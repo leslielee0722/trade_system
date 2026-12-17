@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
+
+if [ ! -d "web/dist" ]; then
+  echo "[quant-system] Building frontend bundle..."
+  npm --prefix web run build
+fi
+
+echo "[quant-system] Launching Quant System Dashboard at http://127.0.0.1:8000"
+exec uv run qsys serve --host 127.0.0.1 --port 8000

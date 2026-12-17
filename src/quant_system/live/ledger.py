@@ -1,0 +1,613 @@
+"""SQLite-backed persistent ledger for manual positions, policy switches, Profit Vault, and alert logs."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from quant_system.core.config import AppConfig
+from quant_system.core.models import ConvictionTier, Direction, Market, PolicyStance, PositionStage
+from quant_system.policy.models import MarketPolicyAssessment
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class PortfolioLedger:
+    """Manages persistent live/paper state in SQLite for human-in-the-loop manual trading."""
+
+    def __init__(self, db_path: str | Path, config: AppConfig) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config = config
+        self._init_schema()
+        self._seed_defaults()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS market_accounts (
+                    market TEXT PRIMARY KEY,
+                    currency TEXT NOT NULL,
+                    initial_capital REAL NOT NULL,
+                    active_cash REAL NOT NULL,
+                    vault_locked REAL NOT NULL DEFAULT 0.0,
+                    policy_switch TEXT NOT NULL DEFAULT 'NEUTRAL',
+                    policy_mode TEXT NOT NULL DEFAULT 'AUTO',
+                    consecutive_losses INTEGER NOT NULL DEFAULT 0,
+                    cooldown_until TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS policy_snapshots (
+                    market TEXT PRIMARY KEY,
+                    assessment_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS positions (
+                    position_id TEXT PRIMARY KEY,
+                    market TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    timeframe TEXT NOT NULL DEFAULT '1D',
+                    strategy_name TEXT NOT NULL DEFAULT 'manual',
+                    conviction_tier TEXT NOT NULL DEFAULT 'MEDIUM',
+                    conviction_score REAL NOT NULL DEFAULT 70.0,
+                    stage TEXT NOT NULL DEFAULT 'PROBE',
+                    entry_time TEXT NOT NULL,
+                    avg_entry_price REAL NOT NULL,
+                    quantity REAL NOT NULL,
+                    initial_quantity REAL NOT NULL,
+                    margin_used REAL NOT NULL,
+                    leverage REAL NOT NULL DEFAULT 1.0,
+                    initial_stop_price REAL NOT NULL,
+                    current_stop_price REAL NOT NULL,
+                    highest_price REAL NOT NULL,
+                    lowest_price REAL NOT NULL,
+                    entry_atr REAL NOT NULL DEFAULT 0.0,
+                    adds_count INTEGER NOT NULL DEFAULT 0,
+                    breakeven_activated INTEGER NOT NULL DEFAULT 0,
+                    climax_trimmed INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    exit_time TEXT,
+                    exit_price REAL,
+                    exit_reason TEXT,
+                    realized_pnl REAL NOT NULL DEFAULT 0.0,
+                    notes TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS alerts (
+                    alert_id TEXT PRIMARY KEY,
+                    dedup_key TEXT,
+                    created_at TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    alert_type TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'INFO',
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    delivered_channels TEXT NOT NULL DEFAULT '[]',
+                    acknowledged INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS app_kv (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            cols = [r["name"] for r in conn.execute("PRAGMA table_info(market_accounts)").fetchall()]
+            if "policy_mode" not in cols:
+                conn.execute("ALTER TABLE market_accounts ADD COLUMN policy_mode TEXT NOT NULL DEFAULT 'AUTO'")
+
+    def _seed_defaults(self) -> None:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            for m, m_cfg in self.config.markets.items():
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO market_accounts
+                    (market, currency, initial_capital, active_cash, vault_locked, policy_switch, consecutive_losses, updated_at)
+                    VALUES (?, ?, ?, ?, 0.0, ?, 0, ?)
+                    """,
+                    (m.value, m_cfg.currency, m_cfg.initial_capital, m_cfg.initial_capital, m_cfg.policy_switch.value, now),
+                )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO app_kv (key, value_json, updated_at)
+                VALUES ('webhooks', ?, ?)
+                """,
+                (
+                    json.dumps(
+                        {
+                            "enabled": False,
+                            "wecom_url": "",
+                            "serverchan_key": "",
+                            "pushplus_token": "",
+                            "scan_interval_minutes": 60,
+                        }
+                    ),
+                    now,
+                ),
+            )
+
+    # --- Market Account & Policy Switch ---
+
+    def get_market_accounts(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM market_accounts ORDER BY market").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_policy_stance(self, market: Market) -> PolicyStance:
+        with self._connect() as conn:
+            row = conn.execute("SELECT policy_switch FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+        if row and row["policy_switch"]:
+            return PolicyStance(row["policy_switch"])
+        return self.config.markets[market].policy_switch
+
+    def get_policy_mode(self, market: Market) -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT policy_mode FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+        return str(row["policy_mode"]) if row and row["policy_mode"] else "AUTO"
+
+    def set_policy_stance(self, market: Market, stance: PolicyStance, mode: str = "MANUAL") -> dict[str, Any]:
+        now = _utc_now_iso()
+        mode_clean = "AUTO" if mode.upper() == "AUTO" else "MANUAL"
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE market_accounts SET policy_switch = ?, policy_mode = ?, updated_at = ? WHERE market = ?",
+                (stance.value, mode_clean, now, market.value),
+            )
+            row = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+        return dict(row)
+
+    def set_policy_mode_auto(self, market: Market) -> dict[str, Any]:
+        """Switch market policy back to AUTO and sync stance from latest stored policy assessment."""
+        now = _utc_now_iso()
+        assessments = self.get_policy_assessments()
+        auto_stance = assessments.get(market.value, {}).get("stance", PolicyStance.NEUTRAL.value)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE market_accounts SET policy_mode = 'AUTO', policy_switch = ?, updated_at = ? WHERE market = ?",
+                (auto_stance, now, market.value),
+            )
+            row = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+        return dict(row)
+
+    def save_policy_assessment(self, assessment: MarketPolicyAssessment) -> tuple[str, str, bool]:
+        """Persist assessment JSON; if market is in AUTO mode, auto-update policy_switch."""
+        now = _utc_now_iso()
+        payload = asdict(assessment)
+        payload["market"] = assessment.market.value
+        payload["polarity"] = assessment.polarity.value
+        payload["stance"] = assessment.stance.value
+        for it in payload.get("items", []):
+            it["market"] = assessment.market.value
+            it["polarity"] = it["polarity"].value if hasattr(it["polarity"], "value") else str(it["polarity"])
+
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO policy_snapshots (market, assessment_json, updated_at) VALUES (?, ?, ?)",
+                (assessment.market.value, json.dumps(payload, ensure_ascii=False), now),
+            )
+            acct = conn.execute(
+                "SELECT policy_switch, policy_mode FROM market_accounts WHERE market = ?",
+                (assessment.market.value,),
+            ).fetchone()
+            prev_stance = str(acct["policy_switch"]) if acct else PolicyStance.NEUTRAL.value
+            mode = str(acct["policy_mode"]) if acct and acct["policy_mode"] else "AUTO"
+            new_stance = assessment.stance.value
+            changed = False
+            if mode == "AUTO":
+                changed = prev_stance != new_stance
+                conn.execute(
+                    "UPDATE market_accounts SET policy_switch = ?, updated_at = ? WHERE market = ?",
+                    (new_stance, now, assessment.market.value),
+                )
+        return prev_stance, new_stance, changed
+
+    def get_policy_assessments(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT market, assessment_json FROM policy_snapshots").fetchall()
+        return {str(r["market"]): json.loads(r["assessment_json"]) for r in rows}
+
+    def activate_manual_cooldown(self, market: Market, days: int = 14) -> dict[str, Any]:
+        """Old Demon's active cooldown lock (e.g., 3/7/14 days: close-only, no new openings)."""
+        if days <= 0 or days > 90:
+            raise ValueError("Cooldown days must be between 1 and 90")
+        now = _utc_now_iso()
+        until_dt = datetime.now(timezone.utc) + timedelta(days=days)
+        tag = f"LOCKED_UNTIL_{until_dt.strftime('%Y-%m-%d')} ({days}D)"
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE market_accounts SET cooldown_until = ?, updated_at = ? WHERE market = ?",
+                (tag, now, market.value),
+            )
+            row = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+        return dict(row)
+
+    def reset_cooldown(self, market: Market) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE market_accounts SET consecutive_losses = 0, cooldown_until = NULL, updated_at = ? WHERE market = ?",
+                (now, market.value),
+            )
+            row = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+        return dict(row)
+
+    def skim_to_vault(self, market: Market, amount: float) -> dict[str, Any]:
+        if amount <= 0:
+            raise ValueError("Vault skim amount must be positive")
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+            if not row:
+                raise KeyError(f"Unknown market {market.value}")
+            skim = min(float(amount), float(row["active_cash"]))
+            conn.execute(
+                "UPDATE market_accounts SET active_cash = active_cash - ?, vault_locked = vault_locked + ?, updated_at = ? WHERE market = ?",
+                (skim, skim, now, market.value),
+            )
+            updated = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+        return dict(updated)
+
+    # --- Manual Position Tracking ---
+
+    def list_positions(self, status: str | None = None, market: Market | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM positions WHERE 1=1"
+        params: list[Any] = []
+        if status:
+            query += " AND status = ?"
+            params.append(status.upper())
+        if market:
+            query += " AND market = ?"
+            params.append(market.value)
+        query += " ORDER BY entry_time DESC"
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def open_manual_position(
+        self,
+        market: Market,
+        symbol: str,
+        direction: Direction,
+        entry_price: float,
+        quantity: float,
+        stop_price: float,
+        leverage: float = 1.0,
+        conviction_tier: ConvictionTier = ConvictionTier.MEDIUM,
+        conviction_score: float = 70.0,
+        strategy_name: str = "manual",
+        timeframe: str = "1D",
+        entry_atr: float = 0.0,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        m_cfg = self.config.markets[market]
+        if direction == Direction.SHORT and not m_cfg.allow_short:
+            raise ValueError(f"{market.value} strictly forbids SHORT positions")
+        if leverage > m_cfg.max_leverage:
+            raise ValueError(f"Leverage {leverage}x exceeds {market.value} ceiling {m_cfg.max_leverage}x")
+        if entry_price <= 0 or quantity <= 0:
+            raise ValueError("entry_price and quantity must be positive")
+        if direction == Direction.LONG and stop_price >= entry_price:
+            raise ValueError("LONG stop_price must be strictly below entry_price")
+        if direction == Direction.SHORT and stop_price <= entry_price:
+            raise ValueError("SHORT stop_price must be strictly above entry_price")
+
+        notional = entry_price * quantity
+        margin_used = notional / max(1.0, leverage)
+        pos_id = f"POS-{market.value}-{uuid.uuid4().hex[:8].upper()}"
+        now = _utc_now_iso()
+        est_atr = entry_atr if entry_atr > 0 else abs(entry_price - stop_price) / 2.0
+
+        with self._connect() as conn:
+            acct = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+            if acct and float(acct["active_cash"]) < margin_used:
+                raise ValueError(
+                    f"Insufficient free cash in {market.value}: need {margin_used:,.2f}, have {float(acct['active_cash']):,.2f}"
+                )
+            conn.execute(
+                "UPDATE market_accounts SET active_cash = active_cash - ?, updated_at = ? WHERE market = ?",
+                (margin_used, now, market.value),
+            )
+            conn.execute(
+                """
+                INSERT INTO positions (
+                    position_id, market, symbol, direction, timeframe, strategy_name,
+                    conviction_tier, conviction_score, stage, entry_time, avg_entry_price,
+                    quantity, initial_quantity, margin_used, leverage,
+                    initial_stop_price, current_stop_price, highest_price, lowest_price,
+                    entry_atr, adds_count, breakeven_activated, climax_trimmed, status, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'OPEN', ?)
+                """,
+                (
+                    pos_id,
+                    market.value,
+                    symbol,
+                    direction.value,
+                    timeframe,
+                    strategy_name,
+                    conviction_tier.value,
+                    conviction_score,
+                    PositionStage.PROBE.value,
+                    now,
+                    entry_price,
+                    quantity,
+                    quantity,
+                    margin_used,
+                    leverage,
+                    stop_price,
+                    stop_price,
+                    entry_price,
+                    entry_price,
+                    est_atr,
+                    notes,
+                ),
+            )
+            row = conn.execute("SELECT * FROM positions WHERE position_id = ?", (pos_id,)).fetchone()
+        return dict(row)
+
+    def pyramid_add_position(
+        self,
+        position_id: str,
+        add_price: float,
+        add_quantity: float,
+        new_stop_price: float | None = None,
+    ) -> dict[str, Any]:
+        """Floating-profit pyramiding add-on (constitutional rule: strictly blocks averaging down!)."""
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'", (position_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Open position {position_id} not found")
+
+            direction = Direction(row["direction"])
+            avg_entry = float(row["avg_entry_price"])
+            in_profit = (add_price > avg_entry) if direction == Direction.LONG else (add_price < avg_entry)
+            if not in_profit:
+                raise ValueError("Constitutional violation: NEVER add to a losing position (严禁浮亏摊平)")
+
+            init_qty = float(row["initial_quantity"])
+            if add_quantity > init_qty * self.config.risk.pyramiding_max_add_ratio + 1e-9:
+                raise ValueError("BitKing guardrail: single add-on quantity cannot exceed 1.0x initial base quantity")
+
+            market = Market(row["market"])
+            m_cfg = self.config.markets[market]
+            cur_qty = float(row["quantity"])
+            new_qty = cur_qty + add_quantity
+            new_avg = (avg_entry * cur_qty + add_price * add_quantity) / new_qty
+            extra_margin = min(
+                float(row["margin_used"]),
+                (add_price * add_quantity) / max(1.0, min(m_cfg.max_leverage, 3.0)),
+            )
+            acct = conn.execute("SELECT active_cash FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
+            extra_margin = min(extra_margin, max(0.0, float(acct["active_cash"]) * 0.95))
+            new_margin = float(row["margin_used"]) + extra_margin
+            new_lev = (new_qty * add_price) / max(new_margin, 1e-6)
+            if new_lev > m_cfg.max_leverage:
+                raise ValueError(f"Resulting leverage {new_lev:.2f}x exceeds market cap {m_cfg.max_leverage}x")
+
+            cur_stop = float(row["current_stop_price"])
+            final_stop = cur_stop
+            if new_stop_price is not None:
+                if direction == Direction.LONG and new_stop_price > cur_stop:
+                    final_stop = new_stop_price
+                elif direction == Direction.SHORT and new_stop_price < cur_stop:
+                    final_stop = new_stop_price
+
+            conn.execute(
+                "UPDATE market_accounts SET active_cash = active_cash - ?, updated_at = ? WHERE market = ?",
+                (extra_margin, now, market.value),
+            )
+            conn.execute(
+                """
+                UPDATE positions
+                SET avg_entry_price = ?, quantity = ?, margin_used = ?, leverage = ?,
+                    current_stop_price = ?, adds_count = adds_count + 1, stage = 'CONFIRMED'
+                WHERE position_id = ?
+                """,
+                (new_avg, new_qty, new_margin, new_lev, final_stop, position_id),
+            )
+            updated = conn.execute("SELECT * FROM positions WHERE position_id = ?", (position_id,)).fetchone()
+        return dict(updated)
+
+    def update_position_stop(self, position_id: str, new_stop_price: float, mark_breakeven: bool = False) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'", (position_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Open position {position_id} not found")
+            direction = Direction(row["direction"])
+            cur_stop = float(row["current_stop_price"])
+            # Monotonic ratchet guardrail: stop-loss should not widen risk
+            if direction == Direction.LONG and new_stop_price < cur_stop:
+                raise ValueError("Stop-loss cannot be lowered on a LONG position (动态止损只进不退)")
+            if direction == Direction.SHORT and new_stop_price > cur_stop:
+                raise ValueError("Stop-loss cannot be raised on a SHORT position (动态止损只进不退)")
+            stage = PositionStage.CONFIRMED.value if mark_breakeven else row["stage"]
+            be = 1 if (mark_breakeven or int(row["breakeven_activated"]) == 1) else 0
+            conn.execute(
+                "UPDATE positions SET current_stop_price = ?, breakeven_activated = ?, stage = ? WHERE position_id = ?",
+                (new_stop_price, be, stage, position_id),
+            )
+            updated = conn.execute("SELECT * FROM positions WHERE position_id = ?", (position_id,)).fetchone()
+        return dict(updated)
+
+    def close_manual_position(
+        self,
+        position_id: str,
+        exit_price: float,
+        exit_reason: str = "MANUAL_EXIT",
+        close_ratio: float = 1.0,
+    ) -> dict[str, Any]:
+        if exit_price <= 0 or not (0.0 < close_ratio <= 1.0):
+            raise ValueError("Invalid exit_price or close_ratio")
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'", (position_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Open position {position_id} not found")
+
+            direction = Direction(row["direction"])
+            qty = float(row["quantity"])
+            avg_entry = float(row["avg_entry_price"])
+            margin_used = float(row["margin_used"])
+            close_qty = qty * close_ratio
+            release_margin = margin_used * close_ratio
+            pnl = (exit_price - avg_entry) * close_qty if direction == Direction.LONG else (avg_entry - exit_price) * close_qty
+            market = row["market"]
+
+            conn.execute(
+                "UPDATE market_accounts SET active_cash = active_cash + ?, updated_at = ? WHERE market = ?",
+                (max(0.0, release_margin + pnl), now, market),
+            )
+
+            if close_ratio >= 0.999:
+                total_realized = float(row["realized_pnl"]) + pnl
+                conn.execute(
+                    """
+                    UPDATE positions
+                    SET status = 'CLOSED', exit_time = ?, exit_price = ?, exit_reason = ?,
+                        realized_pnl = ?, quantity = 0.0, margin_used = 0.0
+                    WHERE position_id = ?
+                    """,
+                    (now, exit_price, exit_reason, total_realized, position_id),
+                )
+                # Update consecutive loss counter & cooldown guardrail
+                if total_realized < 0:
+                    acct = conn.execute("SELECT consecutive_losses FROM market_accounts WHERE market = ?", (market,)).fetchone()
+                    new_losses = int(acct["consecutive_losses"]) + 1
+                    if new_losses >= self.config.risk.max_consecutive_losses:
+                        conn.execute(
+                            "UPDATE market_accounts SET consecutive_losses = 0, cooldown_until = ?, updated_at = ? WHERE market = ?",
+                            (f"COOLDOWN_ACTIVE_{self.config.risk.cooldown_bars}D", now, market),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE market_accounts SET consecutive_losses = ?, updated_at = ? WHERE market = ?",
+                            (new_losses, now, market),
+                        )
+                elif total_realized > 0:
+                    conn.execute(
+                        "UPDATE market_accounts SET consecutive_losses = 0, updated_at = ? WHERE market = ?",
+                        (now, market),
+                    )
+            else:
+                conn.execute(
+                    """
+                    UPDATE positions
+                    SET quantity = ?, margin_used = ?, realized_pnl = realized_pnl + ?,
+                        climax_trimmed = 1, stage = 'CLIMAX_TRIMMED'
+                    WHERE position_id = ?
+                    """,
+                    (qty - close_qty, margin_used - release_margin, pnl, position_id),
+                )
+            updated = conn.execute("SELECT * FROM positions WHERE position_id = ?", (position_id,)).fetchone()
+        return dict(updated)
+
+    # --- Alerts & Webhooks ---
+
+    def get_webhook_config(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'webhooks'").fetchone()
+        raw = json.loads(row["value_json"]) if row else {}
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "wecom_url": str(raw.get("wecom_url", "")),
+            "serverchan_key": str(raw.get("serverchan_key", "")),
+            "pushplus_token": str(raw.get("pushplus_token", "")),
+            "scan_interval_minutes": int(raw.get("scan_interval_minutes", 60)),
+        }
+
+    def save_webhook_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        now = _utc_now_iso()
+        cur = self.get_webhook_config()
+        for k in ("enabled", "wecom_url", "serverchan_key", "pushplus_token", "scan_interval_minutes"):
+            if k in payload:
+                cur[k] = payload[k]
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('webhooks', ?, ?)",
+                (json.dumps(cur), now),
+            )
+        return cur
+
+    def has_alert_dedup(self, dedup_key: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM alerts WHERE dedup_key = ? LIMIT 1", (dedup_key,)).fetchone()
+        return row is not None
+
+    def record_alert(
+        self,
+        market: str,
+        symbol: str,
+        alert_type: str,
+        severity: str,
+        title: str,
+        message: str,
+        detail: dict[str, Any] | None = None,
+        delivered_channels: list[str] | None = None,
+        dedup_key: str | None = None,
+    ) -> dict[str, Any]:
+        alert_id = f"ALT-{uuid.uuid4().hex[:8].upper()}"
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO alerts (
+                    alert_id, dedup_key, created_at, market, symbol, alert_type,
+                    severity, title, message, detail_json, delivered_channels, acknowledged
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    alert_id,
+                    dedup_key,
+                    now,
+                    market,
+                    symbol,
+                    alert_type,
+                    severity,
+                    title,
+                    message,
+                    json.dumps(detail or {}, ensure_ascii=False, default=str),
+                    json.dumps(delivered_channels or []),
+                ),
+            )
+            row = conn.execute("SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)).fetchone()
+        return self._format_alert(row)
+
+    def list_alerts(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM alerts ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [self._format_alert(r) for r in rows]
+
+    def acknowledge_alert(self, alert_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute("UPDATE alerts SET acknowledged = 1 WHERE alert_id = ?", (alert_id,))
+            row = conn.execute("SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Alert {alert_id} not found")
+        return self._format_alert(row)
+
+    @staticmethod
+    def _format_alert(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["detail"] = json.loads(d.pop("detail_json", "{}"))
+        d["delivered_channels"] = json.loads(d.get("delivered_channels", "[]"))
+        return d

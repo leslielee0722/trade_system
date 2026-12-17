@@ -1,0 +1,250 @@
+# 量化交易系统全局配置文件（先做加法，再做减法：所有模块均可独立开关与消融）
+
+system:
+  base_currency: "CNY"
+  fx_rates:
+    CNY: 1.0
+    USD: 7.20
+    USDT: 7.20
+  data_dir: "data_store"
+  reports_dir: "reports"
+
+markets:
+  A_SHARE:
+    enabled: true
+    currency: "CNY"
+    initial_capital: 200000.0
+    allow_short: false            # A股严格只做多，熊市空仓防守
+    max_leverage: 1.0             # A股无杠杆
+    normal_leverage_cap: 1.0
+    t_plus_one: true              # T+1 限制
+    price_limit_pct: 0.10         # 主板 10% 涨跌停
+    commission_rate: 0.00025      # 万2.5 佣金
+    stamp_duty_sell_rate: 0.0005  # 卖出万5 印花税
+    slippage_bps: 5.0             # 5 bps 滑点
+    margin_annual_rate: 0.0
+    funding_rate_8h: 0.0
+    maintenance_margin_rate: 0.0
+    benchmark: "000300.SH"
+    policy_switch: "NEUTRAL"      # TAILWIND / NEUTRAL / HEADWIND（实时人工可调）
+    max_open_positions: 4
+    position_budget_multiplier: 1.0
+    short_min_tier: "HIGH"
+    enabled_strategies: ["s1_consolidation_breakout", "s3_kama_adaptive"]
+    universe:
+      etfs: ["510300.SH", "510500.SH", "159915.SZ", "512010.SH", "512480.SH"]
+      watchlist: ["600519.SH", "300750.SZ", "601318.SH", "000858.SZ", "600036.SH"]
+
+  US_STOCK:
+    enabled: true
+    currency: "USD"
+    initial_capital: 30000.0
+    allow_short: true             # 美股多空双向
+    max_leverage: 5.0             # 最高 5x（仅高档浮盈加码阶段开放）
+    normal_leverage_cap: 2.0      # 常态低杠杆复利 1~2x
+    t_plus_one: false
+    price_limit_pct: null
+    commission_rate: 0.0005       # 佣金/综合摩擦
+    stamp_duty_sell_rate: 0.0
+    slippage_bps: 4.0
+    margin_annual_rate: 0.065     # 年化 6.5% 融资/融券利息
+    funding_rate_8h: 0.0
+    maintenance_margin_rate: 0.15 # 5x 对应安全维持保证金检查
+    benchmark: "SPY"
+    policy_switch: "NEUTRAL"
+    max_open_positions: 4
+    position_budget_multiplier: 1.0
+    short_min_tier: "HIGH"        # 美股具长期慢牛与暴力空头回补特征，仅高确定性 A 级熊市共振才做空
+    enabled_strategies: ["s1_consolidation_breakout", "s3_kama_adaptive", "s6_volume_impulse_continuation"]
+    universe:
+      etfs: ["SPY", "QQQ", "SMH", "XLE", "GLD"]
+      watchlist: ["NVDA", "AAPL", "MSFT", "AMZN", "META"]
+
+  BTC:
+    enabled: true
+    currency: "USDT"
+    initial_capital: 15000.0
+    allow_short: true             # BTC 多空双向
+    max_leverage: 5.0             # 最高 5x（仅高档浮盈加码阶段开放）
+    normal_leverage_cap: 3.0      # 常态 1~3x 低杠杆复利
+    t_plus_one: false
+    price_limit_pct: null
+    commission_rate: 0.0005       # 合约 Taker 0.05%
+    stamp_duty_sell_rate: 0.0
+    slippage_bps: 6.0
+    margin_annual_rate: 0.0
+    funding_rate_8h: 0.0001       # 默认每8小时 0.01% 资金费率（实测有历史费率时优先用真实费率）
+    maintenance_margin_rate: 0.05 # 维持保证金率 + 强平安全垫
+    benchmark: "BTC/USDT"
+    policy_switch: "NEUTRAL"
+    max_open_positions: 1
+    position_budget_multiplier: 2.0 # BTC 单标的子账户提升资金利用率（仍严守以损定仓与强平安全垫）
+    short_min_tier: "MEDIUM"      # BTC 趋势空头清晰，中档及以上即可顺势做空
+    enabled_strategies: ["s1_consolidation_breakout", "s2_vegas_tunnel", "s3_kama_adaptive", "s6_volume_impulse_continuation"]
+    universe:
+      etfs: []
+      watchlist: ["BTC/USDT"]
+
+screener:
+  enabled: true
+  exclude_st: true
+  min_roe: 0.05
+  min_net_profit_positive_years: 1
+  min_avg_daily_turnover_cny: 100000000.0
+  min_avg_daily_turnover_usd: 20000000.0
+  min_price_usd: 5.0
+
+regime:
+  enabled: true
+  weekly_ma_period: 20            # Tony 极简周线 MA20 牛熊尺
+  daily_ma_fast: 20               # MA20 强弱分界
+  daily_ma_slow: 60
+  daily_ma_long: 200
+  dow_pivot_lookback: 5           # 道氏结构高低点识别窗口
+  er_period: 20                   # Kaufman 效率比周期
+  er_chop_threshold: 0.22         # ER 低于此值且趋势弱视为震荡空仓
+  adx_period: 14
+  adx_chop_threshold: 18.0
+  enable_valuation_throttle: true # 高位乖离/估值压缩新开仓上限
+  high_deviation_200d_pct: 0.35   # 相对200日线偏离超35%视为高位谨慎区
+  high_deviation_size_mult: 0.60
+  enable_macro_liquidity: true    # DXY / US10Y / ETF资金流宏观滤网
+
+strategies:
+  # 经三轮科学「加法+减法」实证的主力策略库（S4/S5 源码保留于插件库，随时可回归对比）
+  enabled_list:
+    - "s1_consolidation_breakout"
+    - "s2_vegas_tunnel"
+    - "s3_kama_adaptive"
+    - "s6_volume_impulse_continuation"
+  params:
+    s1_consolidation_breakout:
+      timeframe: "1D"
+      donchian_period: 20
+      consolidation_window: 20
+      max_range_atr_ratio: 6.5    # 盘整振幅压缩门槛
+      min_consolidation_bars: 8
+    s2_vegas_tunnel:
+      timeframe: "1D"
+      ema_fast: 144
+      ema_slow: 169
+      filter_ema: 12
+      breakout_body_atr_mult: 1.0 # 大阳线/大阴线实体要求
+      pullback_tolerance_atr: 0.6
+    s3_kama_adaptive:
+      timeframe: "1D"
+      er_period: 10
+      fast_sc: 2
+      slow_sc: 30
+      min_er_entry: 0.30
+      slope_filter_atr: 0.15
+    s4_structural_patterns:
+      timeframe: "1D"
+      pivot_window: 4
+      enable_triangle: true
+      enable_bottom_123: true
+      enable_exhaustion: true
+      enable_fib_cluster: true
+      fib_levels: [0.382, 0.618]
+      fib_tolerance_pct: 0.025
+    s5_trend_shock_pullback:
+      timeframe: "1D"
+      shock_atr_mult: 1.8         # 强趋势中单日逆向急跌/急涨 ≥ 1.8 ATR
+      trend_ma_period: 60
+      min_trend_er: 0.28
+    s6_volume_impulse_continuation:
+      timeframe: "1D"
+      impulse_vol_mult: 1.8       # 老恶魔放量脉冲：成交量 ≥ 1.8x 均量
+      impulse_body_atr_mult: 1.1  # 强实体阳/阴线 ≥ 1.1 ATR
+      hold_lookback_bars: 3       # 后续1~3根K线守住实体不破，小碎步延续入场
+
+scoring:
+  weights:
+    regime_alignment: 30.0        # 大势与周期共振 + ER纯净度
+    pattern_quality: 25.0         # 盘整蓄势与形态突破质量
+    macro_and_policy: 15.0        # 宏观流动性 / A股政策顺风
+    relative_strength: 15.0       # 标的相对强度 + 多策略共振
+    risk_reward: 15.0             # 止损清晰度与预期盈亏比
+  tiers:
+    low_max: 63.0                 # < 63: LOW (C级，三市场实证均为负期望噪音区)
+    medium_max: 72.0              # 63~71.9: MEDIUM (B级), >= 72: HIGH (A级，解锁金字塔加码与3~5x弹性)
+  tier_actions:
+    LOW:
+      trade_enabled: false        # 默认放弃低档机会（可开关用于消融检验）
+      probe_fraction: 0.25
+      target_position_pct: 0.10
+      max_leverage: 1.0
+      risk_per_trade_pct: 0.005
+      allow_pyramiding: false
+    MEDIUM:
+      trade_enabled: true
+      probe_fraction: 1.0         # Tony 大小机会分治：中档单仓位模式，不乱加仓拉高成本
+      target_position_pct: 0.25
+      max_leverage: 2.0
+      risk_per_trade_pct: 0.010
+      allow_pyramiding: false
+    HIGH:
+      trade_enabled: true
+      probe_fraction: 0.35        # 高档试探起步 + 浮盈金字塔加码
+      target_position_pct: 0.60
+      max_leverage: 5.0
+      risk_per_trade_pct: 0.015
+      allow_pyramiding: true
+
+risk:
+  # 两阶段持仓生命周期
+  enable_three_day_rule: false    # 消融实证：日线中长线强制3天平仓易洗出正常回踩单；保留开关供4H短周期或消融对比
+  three_day_bars: 3               # 若启用短周期试探规则，3根bar未盈利果断离场
+  enable_breakeven_stop: true     # Tony 保本推损（高原稳健点 1.8 ATR）
+  breakeven_trigger_atr: 1.8      # 浮盈 ≥ 1.8 ATR 时将止损推至开仓保本位(+微小缓冲)
+  breakeven_buffer_pct: 0.001
+
+  # 金字塔浮盈加码约束（仅高档开放）
+  pyramiding_min_profit_atr: 1.0  # 前仓浮盈至少 1 ATR 才允许加仓（绝不浮亏摊平）
+  pyramiding_max_adds: 2          # 最多加仓 2 次
+  pyramiding_max_add_ratio: 1.0   # 比特皇约束：单次加仓不超过底仓的 1 倍
+  pyramiding_cap_at_initial_leverage: false # 老恶魔滚仓保护开关（可选：滚仓后实际杠杆不超初始杠杆）
+  require_addon_confirmation: true # 优先由三买/Vegas回踩/突破新高触发加仓
+
+  # 高波动振幅自动降杠杆（老恶魔防插针铁律）
+  enable_volatility_leverage_cut: true
+  high_amplitude_threshold_crypto: 0.10
+  high_amplitude_threshold_equity: 0.06
+  high_amplitude_leverage_mult: 0.50
+
+  # 动态跟踪止损（主趋势期）
+  initial_stop_atr_mult: 2.0      # 试探期窄硬止损
+  trailing_stop_mode: "hybrid"    # "chandelier" / "kama" / "hybrid"
+  trailing_atr_mult: 3.0          # 主趋势宽幅吊灯止损，忍受短期波动
+
+  # 见顶加速分级保护
+  enable_climax_exit: true
+  climax_deviation_ma20_pct: 0.22 # 相对 MA20 乖离超 22%（BTC可按ATR自适应）
+  climax_roc_atr_mult: 4.5        # 近5日涨速超 4.5 ATR
+  climax_trim_ratio: 0.40         # 先落袋 40% 仓位
+  climax_tight_atr_mult: 1.5      # 剩余仓位止损收紧至 1.5 ATR
+
+  # 心态与复利保护护城河
+  max_consecutive_losses: 3       # 比特皇铁律：连亏3次无条件停手冷静
+  cooldown_bars: 5                # 冷静期（默认 5 个交易日/bar）
+  enable_martingale_retry: false  # 比特皇连亏微增仓实验开关（默认关闭，仅用于消融对比）
+  max_total_portfolio_exposure: 1.0 # 单市场同时持仓保证金占用上限
+  max_open_positions_per_market: 4
+  liquidation_safety_buffer: 0.20 # 强平安全垫
+
+  # 复利体量递增降杠杆阶梯（比特皇复利法则）
+  enable_equity_leverage_decay: true
+  equity_leverage_tiers:
+    - min_multiple: 1.0           # 1x~3x 初始本金：允许至配置上限（最高5x）
+      leverage_cap: 5.0
+    - min_multiple: 3.0           # 净值翻 3 倍后：最高降为 3x
+      leverage_cap: 3.0
+    - min_multiple: 10.0          # 净值翻 10 倍后：最高降为 2x
+      leverage_cap: 2.0
+    - min_multiple: 30.0          # 净值跨大台阶后：纯现货 1x
+      leverage_cap: 1.0
+
+  # Profit Vault「提半留半」利润锁仓金库
+  enable_profit_vault: true
+  vault_trigger_gain_pct: 0.50    # 活跃本金每实现 +50% 净收益创新高
+  vault_skim_ratio: 0.50          # 划出 50% 超额利润锁定进安全金库（不再用于开仓）

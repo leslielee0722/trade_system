@@ -602,9 +602,14 @@ export interface ResearchPayload {
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     ...options,
   });
+  if (res.status === 401 && typeof window !== "undefined" && window.location.pathname !== "/login") {
+    window.location.replace("/login");
+    throw new Error("未登录或会话已失效，正在跳转登录页...");
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -619,6 +624,9 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus: () => request<{ auth_enabled: boolean; authenticated: boolean; username: string | null }>("/api/auth/status"),
+  logout: () => request<{ status: string }>("/api/auth/logout", { method: "POST" }),
+  logoutAll: () => request<{ status: string }>("/api/auth/logout-all", { method: "POST" }),
   getDashboard: (refresh = false) => request<DashboardPayload>(`/api/dashboard?refresh=${refresh}`),
   getSystemLogic: () => request<SystemLogicPayload>("/api/system-logic"),
   getUniverse: () => request<Record<Market, { benchmark: string; currency: string; allow_short: boolean; max_leverage: number; routed_strategies: string[]; symbols: string[] }>>("/api/universe"),

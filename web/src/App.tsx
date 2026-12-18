@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FlaskConical,
   Link2,
+  LogOut,
   Newspaper,
   RefreshCw,
   ShieldAlert,
@@ -53,6 +54,12 @@ const MARKET_LABEL: Record<Market, string> = {
 
 export function App() {
   const [tab, setTab] = useState<TabId>("overview");
+  const [authState, setAuthState] = useState<{ checked: boolean; auth_enabled: boolean; authenticated: boolean; username: string | null }>({
+    checked: false,
+    auth_enabled: false,
+    authenticated: false,
+    username: null,
+  });
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
   const [universe, setUniverse] = useState<Record<Market, { symbols: string[]; routed_strategies: string[] }> | null>(null);
   const [closedPositions, setClosedPositions] = useState<any[]>([]);
@@ -338,8 +345,33 @@ export function App() {
   };
 
   useEffect(() => {
-    loadCore(false);
+    let active = true;
+    (async () => {
+      try {
+        const st = await api.getAuthStatus();
+        if (!active) return;
+        if (st.auth_enabled && !st.authenticated) {
+          window.location.replace("/login");
+          return;
+        }
+        setAuthState({ checked: true, ...st });
+        await loadCore(false);
+      } catch {
+        window.location.replace("/login");
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } finally {
+      window.location.replace("/login");
+    }
+  };
 
   useEffect(() => {
     if (tab === "chart") loadChart(chartMarket, chartSymbol);
@@ -670,6 +702,24 @@ export function App() {
     }
   };
 
+  if (!authState.checked || (authState.auth_enabled && !authState.authenticated)) {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: "#060911",
+          color: "#94a3b8",
+          fontSize: 13,
+        }}
+      >
+        正在校验安全访问会话...
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       {/* Top Navigation */}
@@ -731,6 +781,11 @@ export function App() {
           <button className="btn" disabled={loading} onClick={() => handleScanNow(true, true)}>
             拉新行情并推送
           </button>
+          {authState.auth_enabled && (
+            <button className="btn" onClick={handleLogout} title={`退出当前登录 (${authState.username || "admin"})`}>
+              <LogOut size={13} /> 退出登录
+            </button>
+          )}
         </div>
       </header>
 

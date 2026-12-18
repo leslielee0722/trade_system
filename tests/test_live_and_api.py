@@ -106,12 +106,15 @@ def test_dashboard_basic_auth_protection(tmp_path: Path, monkeypatch: pytest.Mon
     app = create_app(enable_scheduler=False, env_path=env_file)
     client = TestClient(app)
 
-    # Health check stays open for Docker healthcheck & includes security headers
+    # Health check stays open for Docker healthcheck, leaks ZERO internal metadata when unauth, & includes security headers
     health = client.get("/api/health")
     assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
     assert health.headers.get("x-frame-options") == "DENY"
     assert health.headers.get("x-content-type-options") == "nosniff"
-    assert health.headers.get("cache-control") == "no-store"
+    assert "no-store" in (health.headers.get("cache-control") or "")
+    assert "noindex" in (health.headers.get("x-robots-tag") or "")
+    assert "frame-ancestors 'none'" in (health.headers.get("content-security-policy") or "")
 
     # Protected routes reject unauthenticated access (does not count toward brute-force lockout)
     unauth = client.get("/api/webhooks")
@@ -130,7 +133,61 @@ def test_dashboard_basic_auth_protection(tmp_path: Path, monkeypatch: pytest.Mon
     locked = client.get("/api/webhooks", headers={"Authorization": f"Basic {bad_token}"})
     assert locked.status_code == 429
     assert int(locked.headers.get("retry-after", "0")) > 0
-
     # Even valid credentials are blocked during lockout window for that IP
     assert client.get("/api/webhooks", headers={"Authorization": f"Basic {good_token}"}).status_code == 429
+
+
+def test_strict_zero_leak_login_gate_and_session_logout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DASHBOARD_USER", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DASHBOARD_USER=owner\nDASHBOARD_PASSWORD=StrongPass!2026\nAUTH_MAX_FAILURES=3\nAUTH_LOCKOUT_SECONDS=120\n",
+        encoding="utf-8",
+    )
+
+    app = create_app(enable_scheduler=False, env_path=env_file)
+    client = TestClient(app)
+
+    # 1. Unauthenticated browser GET / redirects cleanly to /login (NEVER serves React dashboard HTML!)
+    r_root = client.get("/", headers={"Accept": "text/html"}, follow_redirects=False)
+    assert r_root.status_code == 302
+    assert r_root.headers.get("location") == "/login"
+
+    # 2. Unauthenticated GET /login serves ONLY minimal standalone login HTML (zero strategy/dashboard leaks)
+    r_login = client.get("/login")
+    assert r_login.status_code == 200
+    assert "私有系统安全登录" in r_login.text
+    assert "/assets/" not in r_login.text
+    assert "MA60" not in r_login.text
+
+    # 3. Unauthenticated GET /assets/* (compiled JS/CSS bundles) and /api/* MUST return 401!
+    assert client.get("/assets/index.js").status_code == 401
+    assert client.get("/api/system-logic").status_code == 401
+    assert client.get("/api/positions").status_code == 401
+    assert client.get("/api/auth/status").json() == {"auth_enabled": True, "authenticated": False, "username": None}
+    assert "Disallow: /" in client.get("/robots.txt").text
+
+    # 4. Login via /api/auth/login issues HttpOnly SameSite=Strict session cookie
+    r_auth = client.post("/api/auth/login", json={"username": "owner", "password": "StrongPass!2026"})
+    assert r_auth.status_code == 200
+    set_cookie = r_auth.headers.get("set-cookie", "")
+    assert "qsys_session=" in set_cookie
+    assert "httponly" in set_cookie.lower()
+    assert "samesite=strict" in set_cookie.lower()
+    saved_cookie = client.cookies.get("qsys_session")
+    assert saved_cookie
+
+    # 5. Authenticated session can access protected APIs & full health metadata
+    assert client.get("/api/auth/status").json() == {"auth_enabled": True, "authenticated": True, "username": "owner"}
+    assert client.get("/api/webhooks").status_code == 200
+    assert "markets" in client.get("/api/health").json()
+
+    # 6. Logout immediately revokes session server-side — even replaying the old cookie fails with 401!
+    r_out = client.post("/api/auth/logout")
+    assert r_out.status_code == 200
+    assert client.get("/api/webhooks").status_code == 401
+    client.cookies.set("qsys_session", saved_cookie)
+    assert client.get("/api/webhooks").status_code == 401
 

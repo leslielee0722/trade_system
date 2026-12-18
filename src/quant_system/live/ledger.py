@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import secrets
 import sqlite3
 import uuid
 from dataclasses import asdict
@@ -130,6 +132,15 @@ class PortfolioLedger:
                     simulated INTEGER NOT NULL DEFAULT 1,
                     source TEXT NOT NULL DEFAULT 'MANUAL',
                     error_msg TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS auth_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    pw_fingerprint TEXT NOT NULL,
+                    client_ip TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL
                 );
                 """
             )
@@ -780,6 +791,65 @@ class PortfolioLedger:
         with self._connect() as conn:
             row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'last_reconcile'").fetchone()
         return json.loads(row["value_json"]) if row else None
+
+    # --- Server-Side Hashed Auth Sessions (Zero Raw Tokens on Disk) ---
+
+    @staticmethod
+    def _hash_token(raw_token: str) -> str:
+        return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    def create_auth_session(
+        self,
+        username: str,
+        pw_fingerprint: str,
+        client_ip: str = "",
+        ttl_seconds: int = 43200,
+    ) -> str:
+        """Create a cryptographically random session token; persist only its SHA-256 hash."""
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = self._hash_token(raw_token)
+        now_ts = datetime.now(timezone.utc).timestamp()
+        exp_ts = now_ts + max(300, ttl_seconds)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now_ts,))
+            conn.execute(
+                """
+                INSERT INTO auth_sessions (token_hash, username, pw_fingerprint, client_ip, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (token_hash, username, pw_fingerprint, client_ip, now_ts, exp_ts),
+            )
+        return raw_token
+
+    def verify_auth_session(self, raw_token: str, expected_pw_fingerprint: str) -> dict[str, Any] | None:
+        if not raw_token or len(raw_token) < 16:
+            return None
+        token_hash = self._hash_token(raw_token)
+        now_ts = datetime.now(timezone.utc).timestamp()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT token_hash, username, pw_fingerprint, expires_at FROM auth_sessions WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if not row:
+                return None
+            if float(row["expires_at"]) <= now_ts or not secrets.compare_digest(
+                str(row["pw_fingerprint"]), expected_pw_fingerprint
+            ):
+                conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+                return None
+        return {"username": str(row["username"]), "expires_at": float(row["expires_at"])}
+
+    def revoke_auth_session(self, raw_token: str) -> None:
+        if not raw_token:
+            return
+        token_hash = self._hash_token(raw_token)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+
+    def revoke_all_auth_sessions(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM auth_sessions")
 
     def list_alerts(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._connect() as conn:

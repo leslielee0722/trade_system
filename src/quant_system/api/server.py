@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import ipaddress
 import json
 import logging
@@ -20,7 +21,7 @@ import pandas as pd
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -185,6 +186,112 @@ class DailyDigestReq(BaseModel):
     force: bool = True
 
 
+class LoginReq(BaseModel):
+    username: str
+    password: str
+
+
+SESSION_COOKIE_NAME = "qsys_session"
+
+_LOGIN_PAGE_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow,noarchive" />
+  <title>访问验证 · 安全登录</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: #060911; color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .box {
+      width: 100%; max-width: 380px; padding: 32px 28px; border-radius: 14px;
+      background: #0d1322; border: 1px solid #1e293b;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.55);
+    }
+    .icon {
+      width: 42px; height: 42px; border-radius: 10px; margin-bottom: 16px;
+      background: linear-gradient(135deg,#0284c7,#2563eb);
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 16px; color: #fff;
+    }
+    h1 { font-size: 19px; font-weight: 700; margin-bottom: 6px; color: #f8fafc; }
+    p { font-size: 12.5px; color: #94a3b8; margin-bottom: 22px; line-height: 1.5; }
+    label { display: block; font-size: 12px; color: #cbd5e1; margin-bottom: 6px; }
+    input {
+      width: 100%; padding: 10px 12px; margin-bottom: 14px; border-radius: 8px;
+      border: 1px solid #25324a; background: #070b14; color: #f8fafc; font-size: 14px;
+      outline: none;
+    }
+    input:focus { border-color: #38bdf8; }
+    button {
+      width: 100%; padding: 11px; border: 0; border-radius: 8px; cursor: pointer;
+      background: #0284c7; color: #fff; font-size: 14px; font-weight: 600;
+    }
+    button:hover { background: #0369a1; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .err {
+      display: none; margin-top: 14px; padding: 10px 12px; border-radius: 8px;
+      background: rgba(239,68,68,0.12); border: 1px solid #7f1d1d; color: #fca5a5;
+      font-size: 12.5px; line-height: 1.4;
+    }
+    .foot { margin-top: 18px; font-size: 11px; color: #64748b; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="icon">🔒</div>
+    <h1>私有系统安全登录</h1>
+    <p>本系统受访问控制保护。未经身份验证无法查看任何页面、资产或数据。</p>
+    <form id="f" autocomplete="on">
+      <label for="u">用户名</label>
+      <input id="u" name="username" type="text" required autocomplete="username" autofocus />
+      <label for="p">密码</label>
+      <input id="p" name="password" type="password" required autocomplete="current-password" />
+      <button id="b" type="submit">验证并登录</button>
+      <div id="e" class="err"></div>
+    </form>
+    <div class="foot">HttpOnly 会话保护 · 失败超限自动锁定 · 12 小时自动过期</div>
+  </div>
+  <script>
+    const f = document.getElementById("f"), b = document.getElementById("b"), e = document.getElementById("e");
+    f.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      e.style.display = "none";
+      b.disabled = true; b.textContent = "验证中...";
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({
+            username: document.getElementById("u").value.trim(),
+            password: document.getElementById("p").value
+          })
+        });
+        if (res.ok) {
+          window.location.replace("/");
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        e.textContent = data.detail || "用户名或密码错误";
+        e.style.display = "block";
+      } catch (_) {
+        e.textContent = "网络请求失败，请稍后重试";
+        e.style.display = "block";
+      } finally {
+        b.disabled = false; b.textContent = "验证并登录";
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
+
 # --- App Factory ---
 
 def create_app(
@@ -294,9 +401,11 @@ def create_app(
     dashboard_user = (os.environ.get("DASHBOARD_USER") or env_file_map.get("DASHBOARD_USER") or "admin").strip() or "admin"
     auth_max_failures = max(3, int(os.environ.get("AUTH_MAX_FAILURES") or env_file_map.get("AUTH_MAX_FAILURES") or "5"))
     auth_lockout_seconds = max(60, int(os.environ.get("AUTH_LOCKOUT_SECONDS") or env_file_map.get("AUTH_LOCKOUT_SECONDS") or "900"))
+    session_ttl_seconds = max(600, int(os.environ.get("AUTH_SESSION_TTL_SECONDS") or env_file_map.get("AUTH_SESSION_TTL_SECONDS") or "43200"))
+    pw_fingerprint = hashlib.sha256(f"{dashboard_user}:{dashboard_password}".encode("utf-8")).hexdigest()[:16] if dashboard_password else ""
 
     app = FastAPI(
-        title="多市场自适应趋势量化交易系统 API",
+        title="私有量化交易系统 API",
         version="0.2.0",
         lifespan=lifespan,
         docs_url=None if dashboard_password else "/docs",
@@ -322,6 +431,67 @@ def create_app(
                 return xff.split(",")[0].strip()
         return peer
 
+    def _is_https_request(request: Request) -> bool:
+        if request.url.scheme == "https":
+            return True
+        peer = request.client.host if request.client else ""
+        if _is_trusted_proxy(peer):
+            return (request.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+        return False
+
+    failed_attempts: dict[str, deque[float]] = {}
+    locked_until: dict[str, float] = {}
+
+    def _check_ip_lockout(client_ip: str) -> int:
+        now = time.monotonic()
+        lock_exp = locked_until.get(client_ip, 0.0)
+        if lock_exp > now:
+            return max(1, int(lock_exp - now))
+        if lock_exp:
+            locked_until.pop(client_ip, None)
+        return 0
+
+    def _record_auth_failure(client_ip: str) -> int:
+        now = time.monotonic()
+        window = failed_attempts.setdefault(client_ip, deque())
+        cutoff = now - 600.0
+        while window and window[0] < cutoff:
+            window.popleft()
+        window.append(now)
+        if len(window) >= auth_max_failures:
+            locked_until[client_ip] = now + auth_lockout_seconds
+            failed_attempts.pop(client_ip, None)
+            logger.warning(
+                "Auth lockout triggered for IP %s (%d failed attempts, locked %ds).",
+                client_ip,
+                auth_max_failures,
+                auth_lockout_seconds,
+            )
+            return auth_lockout_seconds
+        return 0
+
+    def _authenticate_request(request: Request) -> tuple[bool, str | None]:
+        """Verify either HttpOnly server-backed session cookie or HTTP Basic Auth header."""
+        if not dashboard_password:
+            return True, dashboard_user
+        # 1) HttpOnly Session Cookie
+        raw_cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
+        if raw_cookie:
+            sess = ledger.verify_auth_session(raw_cookie, pw_fingerprint)
+            if sess is not None:
+                return True, sess["username"]
+        # 2) HTTP Basic Auth (API/script compatibility)
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+                req_user, _, req_pass = decoded.partition(":")
+                if secrets.compare_digest(req_user, dashboard_user) and secrets.compare_digest(req_pass, dashboard_password):
+                    return True, dashboard_user
+            except Exception:
+                return False, None
+        return False, None
+
     @app.middleware("http")
     async def _security_headers_middleware(request: Request, call_next: Any):
         response = await call_next(request)
@@ -329,79 +499,154 @@ def create_app(
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
-        if request.url.path.startswith("/api/"):
-            response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("X-Robots-Tag", "noindex, nofollow, noarchive")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        )
+        # Never allow browser/proxy caching of protected HTML, JS bundles, or API payloads
+        if dashboard_password or request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+            response.headers["Pragma"] = "no-cache"
         return response
 
     if dashboard_password:
         logger.info(
-            "HTTP Basic Auth + brute-force protection enabled (user=%s, max_failures=%d, lockout=%ds).",
+            "Strict Zero-Leak Auth Gate enabled (Session Cookie + Basic Auth, user=%s, max_failures=%d, lockout=%ds, ttl=%ds).",
             dashboard_user,
             auth_max_failures,
             auth_lockout_seconds,
+            session_ttl_seconds,
         )
-        failed_attempts: dict[str, deque[float]] = {}
-        locked_until: dict[str, float] = {}
+
+        PUBLIC_UNAUTH_PATHS = {"/api/health", "/login", "/robots.txt", "/api/auth/login", "/api/auth/status", "/api/auth/logout"}
 
         @app.middleware("http")
-        async def _basic_auth_middleware(request: Request, call_next: Any):
-            if request.method == "OPTIONS" or request.url.path == "/api/health":
+        async def _auth_gate_middleware(request: Request, call_next: Any):
+            if request.method == "OPTIONS":
+                return await call_next(request)
+
+            path = request.url.path
+            if path in PUBLIC_UNAUTH_PATHS:
                 return await call_next(request)
 
             client_ip = _client_ip(request)
-            now = time.monotonic()
-            lock_exp = locked_until.get(client_ip, 0.0)
-            if lock_exp > now:
-                retry_after = max(1, int(lock_exp - now))
+            retry_after = _check_ip_lockout(client_ip)
+            if retry_after > 0:
                 return JSONResponse(
                     status_code=429,
                     content={"detail": f"Too many failed login attempts. Retry after {retry_after}s."},
                     headers={"Retry-After": str(retry_after)},
                 )
-            elif lock_exp:
-                locked_until.pop(client_ip, None)
 
-            auth_header = request.headers.get("Authorization", "")
-            authorized = False
-            if auth_header.startswith("Basic "):
-                try:
-                    decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
-                    req_user, _, req_pass = decoded.partition(":")
-                    authorized = secrets.compare_digest(req_user, dashboard_user) and secrets.compare_digest(
-                        req_pass, dashboard_password
-                    )
-                except Exception:
-                    authorized = False
-
+            authorized, authed_user = _authenticate_request(request)
             if not authorized:
+                auth_header = request.headers.get("Authorization", "")
                 if auth_header:
-                    window = failed_attempts.setdefault(client_ip, deque())
-                    cutoff = now - 600.0
-                    while window and window[0] < cutoff:
-                        window.popleft()
-                    window.append(now)
-                    if len(window) >= auth_max_failures:
-                        locked_until[client_ip] = now + auth_lockout_seconds
-                        failed_attempts.pop(client_ip, None)
-                        logger.warning(
-                            "Auth lockout triggered for IP %s (%d failed attempts, locked %ds).",
-                            client_ip,
-                            auth_max_failures,
-                            auth_lockout_seconds,
-                        )
+                    lock_sec = _record_auth_failure(client_ip)
+                    if lock_sec > 0:
                         return JSONResponse(
                             status_code=429,
-                            content={"detail": f"Too many failed login attempts. Retry after {auth_lockout_seconds}s."},
-                            headers={"Retry-After": str(auth_lockout_seconds)},
+                            content={"detail": f"Too many failed login attempts. Retry after {lock_sec}s."},
+                            headers={"Retry-After": str(lock_sec)},
                         )
+
+                # Browser page navigation to root -> clean redirect to zero-leak /login page (zero dashboard HTML/JS exposed!)
+                accept = (request.headers.get("Accept") or "").lower()
+                if request.method == "GET" and path == "/" and "text/html" in accept and not auth_header:
+                    return RedirectResponse(url="/login", status_code=302)
+
+                headers = {"WWW-Authenticate": 'Basic realm="Quant System Dashboard"'} if path.startswith("/api/") else {}
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Authentication required"},
-                    headers={"WWW-Authenticate": 'Basic realm="Quant System Dashboard"'},
+                    headers=headers,
                 )
 
+            request.state.authenticated_user = authed_user
             failed_attempts.pop(client_ip, None)
             return await call_next(request)
+
+    @app.get("/robots.txt", include_in_schema=False)
+    def robots_txt() -> PlainTextResponse:
+        return PlainTextResponse("User-agent: *\nDisallow: /\n")
+
+    @app.get("/login", include_in_schema=False)
+    def login_page(request: Request):
+        if not dashboard_password:
+            return RedirectResponse(url="/", status_code=302)
+        ok, _ = _authenticate_request(request)
+        if ok:
+            return RedirectResponse(url="/", status_code=302)
+        return HTMLResponse(content=_LOGIN_PAGE_HTML, status_code=200)
+
+    @app.get("/api/auth/status")
+    def auth_status(request: Request) -> dict[str, Any]:
+        if not dashboard_password:
+            return {"auth_enabled": False, "authenticated": True, "username": dashboard_user}
+        ok, user = _authenticate_request(request)
+        return {"auth_enabled": True, "authenticated": ok, "username": user if ok else None}
+
+    @app.post("/api/auth/login")
+    def auth_login(req: LoginReq, request: Request) -> JSONResponse:
+        if not dashboard_password:
+            return JSONResponse({"status": "ok", "username": dashboard_user})
+        client_ip = _client_ip(request)
+        retry_after = _check_ip_lockout(client_ip)
+        if retry_after > 0:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": f"登录失败次数过多，请 {retry_after} 秒后再试。"},
+                headers={"Retry-After": str(retry_after)},
+            )
+        valid = secrets.compare_digest(req.username.strip(), dashboard_user) and secrets.compare_digest(
+            req.password, dashboard_password
+        )
+        if not valid:
+            lock_sec = _record_auth_failure(client_ip)
+            if lock_sec > 0:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": f"登录失败次数过多，已锁定 {lock_sec} 秒。"},
+                    headers={"Retry-After": str(lock_sec)},
+                )
+            return JSONResponse(status_code=401, content={"detail": "用户名或密码错误"})
+
+        failed_attempts.pop(client_ip, None)
+        token = ledger.create_auth_session(
+            username=dashboard_user,
+            pw_fingerprint=pw_fingerprint,
+            client_ip=client_ip,
+            ttl_seconds=session_ttl_seconds,
+        )
+        resp = JSONResponse({"status": "ok", "username": dashboard_user})
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=session_ttl_seconds,
+            httponly=True,
+            secure=_is_https_request(request),
+            samesite="strict",
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    def auth_logout(request: Request) -> JSONResponse:
+        raw_cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
+        if raw_cookie:
+            ledger.revoke_auth_session(raw_cookie)
+        resp = JSONResponse({"status": "logged_out"})
+        resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/", httponly=True, samesite="strict")
+        return resp
+
+    @app.post("/api/auth/logout-all")
+    def auth_logout_all() -> JSONResponse:
+        ledger.revoke_all_auth_sessions()
+        resp = JSONResponse({"status": "all_sessions_revoked"})
+        resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/", httponly=True, samesite="strict")
+        return resp
 
     raw_cors = (os.environ.get("CORS_ALLOW_ORIGINS") or env_file_map.get("CORS_ALLOW_ORIGINS") or "").strip()
     cors_origins = (
@@ -473,7 +718,12 @@ def create_app(
     # --- Health & Config ---
 
     @app.get("/api/health")
-    def health() -> dict[str, Any]:
+    def health(request: Request) -> dict[str, Any]:
+        # When auth is enabled and caller is unauthenticated, leak ZERO internal metadata (only status=ok for Docker healthcheck)
+        if dashboard_password:
+            ok, _ = _authenticate_request(request)
+            if not ok:
+                return {"status": "ok"}
         return {
             "status": "ok",
             "version": "0.2.0",

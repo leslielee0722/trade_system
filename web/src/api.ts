@@ -287,6 +287,13 @@ export interface DashboardPayload {
   scanned_at: string;
   global: {
     base_currency: string;
+    funds_source?: string;
+    okx_demo_connected?: boolean;
+    okx_demo_total_eq_usd?: number;
+    okx_demo_avail_usd?: number;
+    okx_demo_margin_used_usd?: number;
+    okx_demo_unrealized_pnl_usd?: number;
+    okx_demo_error?: string;
     initial_capital_cny: number;
     active_equity_cny: number;
     vault_locked_cny: number;

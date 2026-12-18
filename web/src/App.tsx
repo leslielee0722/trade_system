@@ -795,17 +795,26 @@ export function App() {
           <>
             <section className="grid-4">
               <div className="card">
-                <div className="kpi-label">全局折算总财富 ({dashboard.global.base_currency})</div>
-                <div className="kpi-value">¥ {dashboard.global.total_wealth_cny.toLocaleString()}</div>
-                <div className={`kpi-sub ${dashboard.global.total_return_pct >= 0 ? "pos" : "neg"}`}>
-                  累计收益 {dashboard.global.total_return_pct >= 0 ? "+" : ""}
-                  {dashboard.global.total_return_pct}%（初始 ¥{dashboard.global.initial_capital_cny.toLocaleString()}）
+                <div className="kpi-label">
+                  OKX 模拟盘总权益 ({dashboard.global.okx_demo_connected ? "实时同步" : "未接入 · 归零"})
+                </div>
+                <div className="kpi-value">
+                  $ {(dashboard.global.okx_demo_total_eq_usd ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+                <div className={`kpi-sub ${(dashboard.global.okx_demo_unrealized_pnl_usd ?? 0) >= 0 ? "pos" : "neg"}`}>
+                  {dashboard.global.okx_demo_connected
+                    ? `折合 ¥${dashboard.global.total_wealth_cny.toLocaleString()} · 持仓浮盈亏 ${(dashboard.global.okx_demo_unrealized_pnl_usd ?? 0) >= 0 ? "+" : ""}$${(dashboard.global.okx_demo_unrealized_pnl_usd ?? 0).toLocaleString()}`
+                    : "折合 ¥0 · 请前往「OKX 对接」填入模拟盘密钥自动同步"}
                 </div>
               </div>
               <div className="card">
-                <div className="kpi-label">活跃交易净值</div>
-                <div className="kpi-value">¥ {dashboard.global.active_equity_cny.toLocaleString()}</div>
-                <div className="kpi-sub">跨三市场独立保证金与现金</div>
+                <div className="kpi-label">OKX 模拟盘可用余额 / 保证金</div>
+                <div className="kpi-value">
+                  $ {(dashboard.global.okx_demo_avail_usd ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+                <div className="kpi-sub">
+                  已占保证金 $ {(dashboard.global.okx_demo_margin_used_usd ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · 无模拟盘资金时统一显示 0
+                </div>
               </div>
               <div className="card">
                 <div className="kpi-label">组合实时风险 / 15% 回撤警戒</div>
@@ -883,9 +892,12 @@ export function App() {
                       </strong>
                     </div>
                     <div className="metric-row">
-                      <span>子账户总财富 / 金库</span>
+                      <span>{m === "A_SHARE" ? "A股实盘/模拟资金" : "OKX 模拟盘资金（共享）"}</span>
                       <strong>
-                        {acct.total_wealth.toLocaleString()} {acct.currency} (金库 {acct.vault_locked.toLocaleString()})
+                        {acct.total_wealth.toLocaleString()} {acct.currency}
+                        {m !== "A_SHARE" && dashboard.global.okx_demo_connected
+                          ? ` (占用 ${acct.margin_in_positions.toLocaleString()})`
+                          : ""}
                       </strong>
                     </div>
                     <div className="metric-row">

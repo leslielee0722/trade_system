@@ -316,7 +316,7 @@ def create_app(
     research_cache_path = Path(cfg.system.reports_dir) / "research_cache.json"
     experiments_log_path = Path(cfg.system.reports_dir) / "experiments_log.json"
 
-    state: dict[str, Any] = {"last_scan": None, "scheduler": None}
+    state: dict[str, Any] = {"last_scan": None, "scheduler": None, "okx_funds_cache": None}
 
     def _market_symbols_map() -> dict[Market, list[str]]:
         return {
@@ -667,51 +667,141 @@ def create_app(
         allow_headers=["Authorization", "Content-Type"],
     )
 
-    def _compute_global_summary(scan_data: dict[str, Any]) -> dict[str, Any]:
-        accounts = scan_data["accounts"]
-        monitors = scan_data["position_monitors"]
-        total_init_cny = 0.0
-        total_active_cny = 0.0
-        total_vault_cny = 0.0
-        enriched_accounts: list[dict[str, Any]] = []
+    def _fetch_okx_demo_funds(force: bool = False) -> dict[str, Any]:
+        """Fetch live OKX Demo (Simulated) funds as the primary dashboard source of truth; returns 0 when unavailable."""
+        now_mono = time.monotonic()
+        cached = state.get("okx_funds_cache")
+        if not force and cached is not None and (now_mono - cached["ts"]) < 30.0:
+            return cached["data"]
 
+        empty = {
+            "connected": False,
+            "simulated": True,
+            "source": "OKX_DEMO_DISCONNECTED",
+            "total_eq_usd": 0.0,
+            "avail_usd": 0.0,
+            "margin_used_usd": 0.0,
+            "unrealized_pnl_usd": 0.0,
+            "positions": [],
+            "error": "",
+        }
+        creds = env_store.load_okx()
+        if not creds.simulated or not creds.is_configured:
+            if not creds.simulated:
+                empty["simulated"] = False
+                empty["error"] = "当前未处于 OKX 模拟盘模式"
+            state["okx_funds_cache"] = {"ts": now_mono, "data": empty}
+            return empty
+
+        try:
+            adapter = OKXExecutionAdapter(creds)
+            bal = adapter.get_account_balance()
+            positions = adapter.get_open_positions()
+            total_eq = round(float(bal.get("total_eq_usd", 0.0)), 2)
+            imr = round(float(bal.get("imr_usd", 0.0)), 2)
+            # Prefer explicit USDT avail_bal if present, else total_eq - imr
+            usdt_detail = next((d for d in bal.get("details", []) if str(d.get("ccy", "")).upper() == "USDT"), None)
+            avail = round(float(usdt_detail["avail_bal"]), 2) if usdt_detail else round(max(0.0, total_eq - imr), 2)
+            upl = round(sum(float(p.get("unrealized_pnl", 0.0)) for p in positions), 2)
+            data = {
+                "connected": True,
+                "simulated": True,
+                "source": "OKX_DEMO",
+                "total_eq_usd": total_eq,
+                "avail_usd": avail,
+                "margin_used_usd": imr,
+                "unrealized_pnl_usd": upl,
+                "positions": positions,
+                "error": "",
+            }
+        except Exception as exc:
+            logger.warning("Failed to fetch OKX Demo funds for dashboard (defaulting to 0): %s", exc)
+            data = {**empty, "error": str(exc)[:160]}
+
+        state["okx_funds_cache"] = {"ts": now_mono, "data": data}
+        return data
+
+    def _compute_global_summary(scan_data: dict[str, Any], force_okx_refresh: bool = False) -> dict[str, Any]:
+        accounts = scan_data["accounts"]
+        okx_funds = _fetch_okx_demo_funds(force=force_okx_refresh)
+        fx_usd = cfg.fx_to_base("USDT")
+
+        total_eq_usd = float(okx_funds["total_eq_usd"]) if okx_funds["connected"] else 0.0
+        avail_usd = float(okx_funds["avail_usd"]) if okx_funds["connected"] else 0.0
+        margin_usd = float(okx_funds["margin_used_usd"]) if okx_funds["connected"] else 0.0
+        upl_usd = float(okx_funds["unrealized_pnl_usd"]) if okx_funds["connected"] else 0.0
+        okx_positions = okx_funds.get("positions", [])
+
+        total_wealth_cny = round(total_eq_usd * fx_usd, 2)
+        base_before_upl = total_eq_usd - upl_usd
+        total_ret_pct = round((upl_usd / base_before_upl) * 100.0, 2) if (okx_funds["connected"] and base_before_upl > 1e-6) else 0.0
+
+        enriched_accounts: list[dict[str, Any]] = []
         for acct in accounts:
             m_name = acct["market"]
-            fx = cfg.fx_to_base(acct["currency"])
-            m_pos = [p for p in monitors if p["market"] == m_name]
-            margin_in_pos = sum(float(p["margin_used"]) for p in m_pos)
-            unrealized = sum(float(p["unrealized_pnl"]) for p in m_pos)
-            active_eq = float(acct["active_cash"]) + margin_in_pos + unrealized
-            vault_bal = float(acct["vault_locked"])
-            wealth = active_eq + vault_bal
+            is_okx_market = m_name in {"BTC", "US_STOCK"}
+            if is_okx_market and okx_funds["connected"]:
+                m_okx_pos = [
+                    p for p in okx_positions
+                    if (m_name == "BTC" and str(p.get("inst_id", "")).upper().startswith("BTC-"))
+                    or (m_name == "US_STOCK" and not str(p.get("inst_id", "")).upper().startswith("BTC-"))
+                ]
+                m_margin = round(sum(float(p.get("margin_usd", 0.0)) for p in m_okx_pos), 2)
+                m_upl = round(sum(float(p.get("unrealized_pnl", 0.0)) for p in m_okx_pos), 2)
+                enriched_accounts.append(
+                    {
+                        **acct,
+                        "currency": "USDT",
+                        "initial_capital": round(total_eq_usd, 2),
+                        "active_cash": round(avail_usd, 2),
+                        "vault_locked": 0.0,
+                        "margin_in_positions": m_margin,
+                        "unrealized_pnl": m_upl,
+                        "active_equity": round(total_eq_usd, 2),
+                        "total_wealth": round(total_eq_usd, 2),
+                        "total_wealth_cny": total_wealth_cny,
+                        "return_pct": total_ret_pct,
+                        "open_positions_count": len(m_okx_pos),
+                        "max_leverage": cfg.markets[Market(m_name)].max_leverage,
+                        "allow_short": cfg.markets[Market(m_name)].allow_short,
+                        "funds_source": "OKX_DEMO_SHARED",
+                    }
+                )
+            else:
+                # No OKX Demo balance (or A-share not on OKX Demo) -> strictly show 0
+                enriched_accounts.append(
+                    {
+                        **acct,
+                        "initial_capital": 0.0,
+                        "active_cash": 0.0,
+                        "vault_locked": 0.0,
+                        "margin_in_positions": 0.0,
+                        "unrealized_pnl": 0.0,
+                        "active_equity": 0.0,
+                        "total_wealth": 0.0,
+                        "total_wealth_cny": 0.0,
+                        "return_pct": 0.0,
+                        "open_positions_count": 0,
+                        "max_leverage": cfg.markets[Market(m_name)].max_leverage,
+                        "allow_short": cfg.markets[Market(m_name)].allow_short,
+                        "funds_source": "ZERO_UNCONNECTED",
+                    }
+                )
 
-            total_init_cny += float(acct["initial_capital"]) * fx
-            total_active_cny += active_eq * fx
-            total_vault_cny += vault_bal * fx
-
-            enriched_accounts.append(
-                {
-                    **acct,
-                    "margin_in_positions": round(margin_in_pos, 2),
-                    "unrealized_pnl": round(unrealized, 2),
-                    "active_equity": round(active_eq, 2),
-                    "total_wealth": round(wealth, 2),
-                    "total_wealth_cny": round(wealth * fx, 2),
-                    "return_pct": round((wealth / max(float(acct["initial_capital"]), 1e-6) - 1.0) * 100.0, 2),
-                    "open_positions_count": len(m_pos),
-                    "max_leverage": cfg.markets[Market(m_name)].max_leverage,
-                    "allow_short": cfg.markets[Market(m_name)].allow_short,
-                }
-            )
-
-        total_wealth_cny = total_active_cny + total_vault_cny
         return {
             "base_currency": cfg.system.base_currency,
-            "initial_capital_cny": round(total_init_cny, 2),
-            "active_equity_cny": round(total_active_cny, 2),
-            "vault_locked_cny": round(total_vault_cny, 2),
-            "total_wealth_cny": round(total_wealth_cny, 2),
-            "total_return_pct": round((total_wealth_cny / max(total_init_cny, 1e-6) - 1.0) * 100.0, 2),
+            "funds_source": okx_funds["source"],
+            "okx_demo_connected": okx_funds["connected"],
+            "okx_demo_total_eq_usd": round(total_eq_usd, 2),
+            "okx_demo_avail_usd": round(avail_usd, 2),
+            "okx_demo_margin_used_usd": round(margin_usd, 2),
+            "okx_demo_unrealized_pnl_usd": round(upl_usd, 2),
+            "okx_demo_error": okx_funds["error"],
+            "initial_capital_cny": total_wealth_cny,
+            "active_equity_cny": total_wealth_cny,
+            "vault_locked_cny": 0.0,
+            "total_wealth_cny": total_wealth_cny,
+            "total_return_pct": total_ret_pct,
             "accounts": enriched_accounts,
         }
 
@@ -918,7 +1008,7 @@ def create_app(
             # Always sync latest manual positions/accounts cleanly
             state["last_scan"] = scanner.scan_all(refresh=False, push_webhooks=False)
         scan = state["last_scan"]
-        global_acct = _compute_global_summary(scan)
+        global_acct = _compute_global_summary(scan, force_okx_refresh=refresh)
         return {
             "scanned_at": scan["scanned_at"],
             "global": global_acct,
@@ -1321,6 +1411,7 @@ def create_app(
     @app.put("/api/okx/config")
     def save_okx_config(req: OKXConfigReq) -> dict[str, Any]:
         creds = env_store.save_okx(req.model_dump())
+        state["okx_funds_cache"] = None
         # Safety interlock: switching to LIVE mode automatically disables demo auto-trading!
         if not creds.simulated:
             ledger.save_okx_auto_config({"enabled": False})
@@ -1407,6 +1498,7 @@ def create_app(
                 ),
                 detail={"order_id": res.get("order_id"), "cl_ord_id": res.get("cl_ord_id"), "inst_id": inst_id, "simulated": adapter.creds.simulated},
             )
+            state["okx_funds_cache"] = None
             return res
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1418,6 +1510,7 @@ def create_app(
         adapter = _okx_adapter()
         try:
             res = adapter.close_okx_position(req.inst_id, mgn_mode=req.mgn_mode, pos_side=req.pos_side)
+            state["okx_funds_cache"] = None
             return {"status": "CLOSED", "inst_id": req.inst_id, "simulated": adapter.creds.simulated, "raw": res.get("data", [])}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -1456,6 +1549,7 @@ def create_app(
         scan_res = scanner.scan_all(refresh=req.refresh, push_webhooks=False)
         state["last_scan"] = scan_res
         trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
+        state["okx_funds_cache"] = None
         return trader.run_cycle(scan_result=scan_res, dry_run=req.dry_run, push_webhooks=req.push_webhooks)
 
     # --- Research, Backtest & Framework v1.0 Validation Lab API ---

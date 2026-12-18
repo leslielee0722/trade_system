@@ -191,3 +191,29 @@ def test_strict_zero_leak_login_gate_and_session_logout(tmp_path: Path, monkeypa
     client.cookies.set("qsys_session", saved_cookie)
     assert client.get("/api/webhooks").status_code == 401
 
+
+def test_dashboard_funds_default_to_zero_without_okx_demo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DASHBOARD_USER", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    monkeypatch.delenv("OKX_API_KEY", raising=False)
+    monkeypatch.delenv("OKX_API_SECRET", raising=False)
+    monkeypatch.delenv("OKX_PASSPHRASE", raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("OKX_SIMULATED=true\n", encoding="utf-8")
+
+    app = create_app(enable_scheduler=False, env_path=env_file)
+    client = TestClient(app)
+    r = client.get("/api/dashboard")
+    assert r.status_code == 200
+    g = r.json()["global"]
+    assert g["okx_demo_connected"] is False
+    assert g["okx_demo_total_eq_usd"] == 0.0
+    assert g["okx_demo_avail_usd"] == 0.0
+    assert g["total_wealth_cny"] == 0.0
+    assert g["active_equity_cny"] == 0.0
+    for acct in g["accounts"]:
+        assert acct["total_wealth"] == 0.0
+        assert acct["active_equity"] == 0.0
+
+

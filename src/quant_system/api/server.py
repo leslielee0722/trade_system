@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import logging
 import os
 import secrets
+import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -286,23 +289,78 @@ def create_app(
         if state["scheduler"] is not None:
             state["scheduler"].shutdown(wait=False)
 
+    env_file_map = env_store._read_map()
+    dashboard_password = (os.environ.get("DASHBOARD_PASSWORD") or env_file_map.get("DASHBOARD_PASSWORD") or "").strip()
+    dashboard_user = (os.environ.get("DASHBOARD_USER") or env_file_map.get("DASHBOARD_USER") or "admin").strip() or "admin"
+    auth_max_failures = max(3, int(os.environ.get("AUTH_MAX_FAILURES") or env_file_map.get("AUTH_MAX_FAILURES") or "5"))
+    auth_lockout_seconds = max(60, int(os.environ.get("AUTH_LOCKOUT_SECONDS") or env_file_map.get("AUTH_LOCKOUT_SECONDS") or "900"))
+
     app = FastAPI(
         title="多市场自适应趋势量化交易系统 API",
         version="0.2.0",
         lifespan=lifespan,
+        docs_url=None if dashboard_password else "/docs",
+        redoc_url=None if dashboard_password else "/redoc",
+        openapi_url=None if dashboard_password else "/openapi.json",
     )
 
-    env_file_map = env_store._read_map()
-    dashboard_password = (os.environ.get("DASHBOARD_PASSWORD") or env_file_map.get("DASHBOARD_PASSWORD") or "").strip()
-    dashboard_user = (os.environ.get("DASHBOARD_USER") or env_file_map.get("DASHBOARD_USER") or "admin").strip() or "admin"
+    def _is_trusted_proxy(host: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(host)
+            return ip.is_loopback or ip.is_private
+        except ValueError:
+            return False
+
+    def _client_ip(request: Request) -> str:
+        peer = request.client.host if request.client else "unknown"
+        if _is_trusted_proxy(peer):
+            real_ip = (request.headers.get("X-Real-IP") or "").strip()
+            if real_ip:
+                return real_ip
+            xff = (request.headers.get("X-Forwarded-For") or "").strip()
+            if xff:
+                return xff.split(",")[0].strip()
+        return peer
+
+    @app.middleware("http")
+    async def _security_headers_middleware(request: Request, call_next: Any):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     if dashboard_password:
-        logger.info("HTTP Basic Auth enabled for dashboard & API (user=%s).", dashboard_user)
+        logger.info(
+            "HTTP Basic Auth + brute-force protection enabled (user=%s, max_failures=%d, lockout=%ds).",
+            dashboard_user,
+            auth_max_failures,
+            auth_lockout_seconds,
+        )
+        failed_attempts: dict[str, deque[float]] = {}
+        locked_until: dict[str, float] = {}
 
         @app.middleware("http")
         async def _basic_auth_middleware(request: Request, call_next: Any):
             if request.method == "OPTIONS" or request.url.path == "/api/health":
                 return await call_next(request)
+
+            client_ip = _client_ip(request)
+            now = time.monotonic()
+            lock_exp = locked_until.get(client_ip, 0.0)
+            if lock_exp > now:
+                retry_after = max(1, int(lock_exp - now))
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": f"Too many failed login attempts. Retry after {retry_after}s."},
+                    headers={"Retry-After": str(retry_after)},
+                )
+            elif lock_exp:
+                locked_until.pop(client_ip, None)
+
             auth_header = request.headers.get("Authorization", "")
             authorized = False
             if auth_header.startswith("Basic "):
@@ -314,20 +372,54 @@ def create_app(
                     )
                 except Exception:
                     authorized = False
+
             if not authorized:
+                if auth_header:
+                    window = failed_attempts.setdefault(client_ip, deque())
+                    cutoff = now - 600.0
+                    while window and window[0] < cutoff:
+                        window.popleft()
+                    window.append(now)
+                    if len(window) >= auth_max_failures:
+                        locked_until[client_ip] = now + auth_lockout_seconds
+                        failed_attempts.pop(client_ip, None)
+                        logger.warning(
+                            "Auth lockout triggered for IP %s (%d failed attempts, locked %ds).",
+                            client_ip,
+                            auth_max_failures,
+                            auth_lockout_seconds,
+                        )
+                        return JSONResponse(
+                            status_code=429,
+                            content={"detail": f"Too many failed login attempts. Retry after {auth_lockout_seconds}s."},
+                            headers={"Retry-After": str(auth_lockout_seconds)},
+                        )
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Authentication required"},
                     headers={"WWW-Authenticate": 'Basic realm="Quant System Dashboard"'},
                 )
+
+            failed_attempts.pop(client_ip, None)
             return await call_next(request)
 
+    raw_cors = (os.environ.get("CORS_ALLOW_ORIGINS") or env_file_map.get("CORS_ALLOW_ORIGINS") or "").strip()
+    cors_origins = (
+        [o.strip() for o in raw_cors.split(",") if o.strip()]
+        if raw_cors
+        else [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ]
+    )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=cors_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
 
     def _compute_global_summary(scan_data: dict[str, Any]) -> dict[str, Any]:

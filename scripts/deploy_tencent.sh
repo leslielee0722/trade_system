@@ -10,8 +10,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_IP="${SERVER_IP:-43.166.15.132}"
+DOMAIN="${DOMAIN:-yuchi-quant.duckdns.org}"
 SSH_USER="${SSH_USER:-ubuntu}"
-SSH_PORT="${SSH_PORT:-22}"
+SSH_PORT="${SSH_PORT:-2222}"
 REMOTE_DIR="${REMOTE_DIR:-quant-system}"
 SYNC_DATA="false"
 
@@ -67,6 +68,7 @@ rsync -avz --delete \
   --exclude='.env.*' \
   --exclude='data_store/' \
   --exclude='reports/' \
+  --exclude='certs/' \
   "${ROOT_DIR}/" "${TARGET}:~/${REMOTE_DIR}/"
 
 if [ "$SYNC_DATA" = "true" ]; then
@@ -76,16 +78,21 @@ if [ "$SYNC_DATA" = "true" ]; then
     "${ROOT_DIR}/data_store/" "${TARGET}:~/${REMOTE_DIR}/data_store/"
 fi
 
-echo "[3/5] 远程检查 Docker、Swap、时间同步，并安全初始化 .env..."
-ssh "${SSH_OPTS[@]}" "$TARGET" "REMOTE_DIR='${REMOTE_DIR}' bash -s" <<'REMOTE_SCRIPT'
+echo "[3/5] 远程检查 Docker、Swap、时间同步与 .env..."
+ssh "${SSH_OPTS[@]}" "$TARGET" "REMOTE_DIR='${REMOTE_DIR}' SERVER_IP='${SERVER_IP}' DOMAIN='${DOMAIN}' bash -s" <<'REMOTE_SCRIPT'
 set -euo pipefail
 
 cd "$HOME/$REMOTE_DIR"
 
-# 1. 确保已安装 Docker 与 Docker Compose 插件
+# 1. 确保已安装 Docker 与 Docker Compose 插件（兼容 Ubuntu 20.04）
 if ! command -v docker >/dev/null 2>&1; then
   echo "  -> 未检测到 Docker，正在安装..."
-  curl -fsSL https://get.docker.com | sudo sh
+  if ! curl -fsSL https://get.docker.com | sudo sh; then
+    echo "  -> 官方脚本回退：直接安装核心 Docker 组件..."
+    sudo DEBIAN_FRONTEND=noninteractive apt-get update -y
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin
+  fi
+  sudo systemctl enable --now docker || true
   sudo usermod -aG docker "$USER" || true
 fi
 
@@ -157,13 +164,23 @@ else
   fi
 fi
 
-echo "[4/5] 构建并启动 Docker 容器（首次构建约需 2~4 分钟）..."
+# 5. 配置每日 03:15 自动备份 SQLite 账本到 ~/backups（保留 14 天）
+mkdir -p "$HOME/backups"
+chmod 700 "$HOME/backups"
+CRON_JOB="15 3 * * * cp -p $HOME/$REMOTE_DIR/data_store/ledger.db $HOME/backups/ledger-\$(date +\%F).db 2>/dev/null && find $HOME/backups -name 'ledger-*.db' -mtime +14 -delete"
+EXISTING_CRON="$(crontab -l 2>/dev/null || true)"
+{
+  printf '%s\n' "$EXISTING_CRON" | grep -Fv "data_store/ledger.db" | grep -v '^$' || true
+  printf '%s\n' "$CRON_JOB"
+} | crontab -
+
+echo "[4/5] 构建并启动 Docker 容器（Caddy 自动申请/续期 Let's Encrypt 证书）..."
 $DOCKER_CMD compose up -d --build
 
-echo "[5/5] 等待服务健康检查与三市场连通性自检..."
+echo "[5/5] 等待服务健康检查、正式 HTTPS 证书签发与三市场连通性自检..."
 READY="false"
-for i in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:8000/api/health >/dev/null 2>&1; then
+for i in $(seq 1 45); do
+  if curl -fsS http://127.0.0.1:8000/api/health >/dev/null 2>&1 && curl -fsS --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/api/health" >/dev/null 2>&1; then
     READY="true"
     break
   fi
@@ -171,14 +188,14 @@ for i in $(seq 1 30); do
 done
 
 if [ "$READY" != "true" ]; then
-  echo "  [错误] 服务未在 60 秒内就绪，最近日志如下："
+  echo "  [错误] 正式 HTTPS 服务未在 90 秒内就绪，最近日志如下："
   $DOCKER_CMD compose logs --tail=60
   exit 1
 fi
 
-echo "  -> 健康检查通过: $(curl -fsS http://127.0.0.1:8000/api/health)"
+echo "  -> 正式 HTTPS 证书健康检查通过: $(curl -fsS --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/api/health")"
 echo "  -> 三市场网络连通性检测："
-$DOCKER_CMD exec quant-system uv run python -c "
+$DOCKER_CMD exec quant-system /app/.venv/bin/python -c "
 import requests
 checks = [
     ('OKX API', 'https://www.okx.com/api/v5/public/time'),
@@ -197,8 +214,8 @@ REMOTE_SCRIPT
 echo ""
 echo "============================================================"
 echo " 部署完成！"
-echo " 1) 确认腾讯云控制台「防火墙」已放行 TCP 8000 端口"
-echo " 2) 浏览器访问: http://${SERVER_IP}:8000"
+echo " 1) 确认腾讯云控制台「防火墙」已放行 TCP 443 / 80，且关闭明文 8000"
+echo " 2) 浏览器 HTTPS 访问: https://${DOMAIN}"
 echo " 3) 登录 Web 看板填写 OKX API 密钥后，务必在 OKX 后台绑定白名单 IP: ${SERVER_IP}"
-echo " 4) 查看实时日志: ssh ${TARGET} 'cd ~/${REMOTE_DIR} && docker compose logs -f'"
+echo " 4) 查看实时日志: ssh -p ${SSH_PORT} ${TARGET} 'cd ~/${REMOTE_DIR} && sudo docker compose logs -f'"
 echo "============================================================"

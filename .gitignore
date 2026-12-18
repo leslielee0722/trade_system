@@ -8,6 +8,7 @@ dist/
 build/
 data_store/
 reports/
+certs/
 web/node_modules/
 web/dist/
 .env

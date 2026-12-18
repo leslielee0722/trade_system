@@ -3,6 +3,7 @@ web/node_modules/
 web/dist/
 data_store/
 reports/
+certs/
 .git/
 .pytest_cache/
 __pycache__/

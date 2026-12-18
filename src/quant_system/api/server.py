@@ -164,7 +164,7 @@ class OKXAutoConfigReq(BaseModel):
     min_tier: str = "MEDIUM"
     max_positions: int = Field(default=4, ge=1, le=10)
     max_daily_orders: int = Field(default=4, ge=1, le=20)
-    max_leverage: float = Field(default=3.0, ge=1.0, le=3.0)
+    max_leverage: float = Field(default=3.0, ge=1.0, le=10.0)
     risk_per_trade_pct: float = Field(default=0.0045, ge=0.001, le=0.025)
     auto_pyramiding: bool = True
     allowed_markets: list[str] = Field(default_factory=lambda: ["BTC", "US_STOCK"])
@@ -940,9 +940,9 @@ def create_app(
             "scoring": {
                 "weights": {"initial_risk_pct": 0.45, "addon_risk_pct": 0.30, "idea_max_risk_pct": 0.75, "portfolio_cap_pct": 3.0, "drawdown_halt_pct": 15.0},
                 "tiers": [
-                    {"tier": "首仓 (INITIAL)", "score_range": "首次触发", "trade_enabled": True, "probe_fraction_pct": 60, "target_position_pct": 0.45, "max_leverage": 3.0, "risk_per_trade_pct": 0.45, "allow_pyramiding": True},
-                    {"tier": "加仓 (PYRAMID)", "score_range": "+1R保本后再触发", "trade_enabled": fw.enable_pyramiding, "probe_fraction_pct": 40, "target_position_pct": 0.30, "max_leverage": 3.0, "risk_per_trade_pct": 0.30, "allow_pyramiding": False},
-                    {"tier": "合计上限 (IDEA)", "score_range": "单想法封顶", "trade_enabled": True, "probe_fraction_pct": 100, "target_position_pct": 0.75, "max_leverage": 3.0, "risk_per_trade_pct": 0.75, "allow_pyramiding": False},
+                    {"tier": "首仓 (INITIAL)", "score_range": "首次触发", "trade_enabled": True, "probe_fraction_pct": 60, "target_position_pct": 0.45, "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": 0.45, "allow_pyramiding": True},
+                    {"tier": "加仓 (PYRAMID)", "score_range": "+1R保本后再触发", "trade_enabled": fw.enable_pyramiding, "probe_fraction_pct": 40, "target_position_pct": 0.30, "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": 0.30, "allow_pyramiding": False},
+                    {"tier": "合计上限 (IDEA)", "score_range": "单想法封顶", "trade_enabled": True, "probe_fraction_pct": 100, "target_position_pct": 0.75, "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": 0.75, "allow_pyramiding": False},
                 ],
             },
             "risk_params": {

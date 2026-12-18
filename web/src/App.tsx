@@ -48,8 +48,8 @@ type TabId = "overview" | "logic" | "policy" | "chart" | "positions" | "okx" | "
 
 const MARKET_LABEL: Record<Market, string> = {
   A_SHARE: "A股 (CNY · 1D · 1x多)",
-  US_STOCK: "美股 (USD · 1D · 最高3x)",
-  BTC: "BTC (USDT · 4H · 最高3x)",
+  US_STOCK: "美股 (USD · 1D · 最高10x)",
+  BTC: "BTC (USDT · 4H · 最高10x)",
 };
 
 export function App() {
@@ -99,6 +99,8 @@ export function App() {
     auto_pyramiding: true,
     allowed_markets: ["BTC", "US_STOCK"],
   });
+  const [okxMaxLevInput, setOkxMaxLevInput] = useState("3");
+  const [okxRiskPctInput, setOkxRiskPctInput] = useState("0.45");
   const [okxAutoResult, setOkxAutoResult] = useState<OKXAutoRunResult | null>(null);
   const [okxBusy, setOkxBusy] = useState(false);
   const [okxOrder, setOkxOrder] = useState({
@@ -239,16 +241,20 @@ export function App() {
       setOkxAuto(autoData);
       setOmsOrders(orders);
       setReconcileReport(rec);
+      const loadedMaxLev = Math.min(10, Math.max(1, autoData.config.max_leverage));
+      const loadedRiskPct = Math.min(0.025, Math.max(0.001, autoData.config.risk_per_trade_pct));
       setOkxAutoForm({
         enabled: autoData.config.enabled,
         min_tier: autoData.config.min_tier,
         max_positions: autoData.config.max_positions,
         max_daily_orders: autoData.config.max_daily_orders,
-        max_leverage: Math.min(3, autoData.config.max_leverage),
-        risk_per_trade_pct: autoData.config.risk_per_trade_pct,
+        max_leverage: loadedMaxLev,
+        risk_per_trade_pct: loadedRiskPct,
         auto_pyramiding: autoData.config.auto_pyramiding,
         allowed_markets: autoData.config.allowed_markets,
       });
+      setOkxMaxLevInput(String(loadedMaxLev));
+      setOkxRiskPctInput(String(Number((loadedRiskPct * 100).toFixed(2))));
     } catch (e: any) {
       showToast(`读取 OKX 配置失败: ${e.message}`, true);
     }
@@ -459,14 +465,36 @@ export function App() {
 
   const handleSaveOKXAuto = async (e: React.FormEvent) => {
     e.preventDefault();
+    const parsedLev = Number(okxMaxLevInput);
+    const parsedRiskPct = Number(okxRiskPctInput);
+    if (!Number.isFinite(parsedLev) || parsedLev < 1 || parsedLev > 10) {
+      showToast("自动最大杠杆需在 1 ~ 10 倍之间", true);
+      return;
+    }
+    if (!Number.isFinite(parsedRiskPct) || parsedRiskPct < 0.1 || parsedRiskPct > 2.5) {
+      showToast("首仓风险预算需在 0.1% ~ 2.5% 之间（默认 0.45%）", true);
+      return;
+    }
+    const payload = {
+      ...okxAutoForm,
+      max_leverage: Number(parsedLev.toFixed(2)),
+      risk_per_trade_pct: Number((parsedRiskPct / 100).toFixed(4)),
+    };
     setOkxBusy(true);
     try {
-      const saved = await api.saveOKXAuto(okxAutoForm);
+      const saved = await api.saveOKXAuto(payload);
       setOkxAuto((prev) => ({ ...saved, recent_logs: prev?.recent_logs || [] }));
+      setOkxAutoForm((prev) => ({
+        ...prev,
+        max_leverage: saved.config.max_leverage,
+        risk_per_trade_pct: saved.config.risk_per_trade_pct,
+      }));
+      setOkxMaxLevInput(String(saved.config.max_leverage));
+      setOkxRiskPctInput(String(Number((saved.config.risk_per_trade_pct * 100).toFixed(2))));
       showToast(
         saved.config.enabled
-          ? "OKX 虚拟盘自动交易已启用（仅在虚拟盘运行，实盘物理隔离）"
-          : "OKX 虚拟盘自动交易已保存（当前暂停）"
+          ? `OKX 虚拟盘自动交易已保存并开启（上限 ${saved.config.max_leverage}x · 首仓风险 ${(saved.config.risk_per_trade_pct * 100).toFixed(2)}%）`
+          : `OKX 虚拟盘自动交易配置已保存（当前暂停 · 上限 ${saved.config.max_leverage}x）`
       );
     } catch (err: any) {
       showToast(err.message, true);
@@ -482,7 +510,8 @@ export function App() {
       setOkxAutoResult(res);
       const latestAuto = await api.getOKXAuto();
       setOkxAuto(latestAuto);
-      showToast(res.message);
+      await loadCore(false);
+      showToast(res.message, res.status !== "EXECUTED_OK");
     } catch (err: any) {
       showToast(err.message, true);
     } finally {
@@ -500,7 +529,11 @@ export function App() {
       const latestAuto = await api.getOKXAuto();
       setOkxAuto(latestAuto);
       setOkxAutoForm((prev) => ({ ...prev, enabled: latestAuto.config.enabled }));
-      showToast(`OKX 配置已安全保存至本地 .env (${saved.simulated ? "模拟盘" : "实盘"})`);
+      await loadCore(false);
+      showToast(
+        `OKX 配置已保存至服务器 .env (${saved.simulated ? "模拟盘 Demo" : "实盘 Live"} · ${saved.configured ? `密钥 ${saved.api_key_masked}` : "密钥未填写完整"})`,
+        !saved.configured
+      );
     } catch (err: any) {
       showToast(err.message, true);
     } finally {
@@ -512,7 +545,10 @@ export function App() {
     setOkxBusy(true);
     try {
       const res = await api.testOKX();
-      showToast(`OKX 连通正常：${res.auth_message}${res.total_eq_usd !== null ? ` · 总权益 $${res.total_eq_usd}` : ""}`);
+      showToast(
+        `OKX 测试结果：${res.auth_message}${res.total_eq_usd !== null ? ` · 总权益 $${res.total_eq_usd}` : ""}`,
+        !res.auth_ok
+      );
     } catch (err: any) {
       showToast(err.message, true);
     } finally {
@@ -525,7 +561,13 @@ export function App() {
     try {
       const data = await api.syncOKX();
       setOkxSync(data);
-      showToast(`OKX 同步成功 (${data.simulated ? "模拟盘" : "实盘"})：已获取最新余额、持仓与美股/BTC 合约映射`);
+      await loadCore(false);
+      showToast(
+        data.configured
+          ? `OKX 同步成功 (${data.simulated ? "模拟盘" : "实盘"})：已获取最新余额、持仓与美股/BTC 合约映射`
+          : "已拉取公共合约映射，但尚未配置 OKX API 密钥，无法获取虚拟盘余额与持仓",
+        !data.configured
+      );
     } catch (err: any) {
       showToast(err.message, true);
     } finally {
@@ -2077,7 +2119,7 @@ export function App() {
                     <Activity size={16} color={okxCfg?.simulated !== false ? "#10b981" : "#ef4444"} /> OKX 模拟盘全自动交易引擎（实盘物理隔离）
                   </div>
                   <div className="card-subtitle">
-                    仅在模拟盘（`simulated=true`）允许定时自动建仓（强制附带止损单）、浮盈滚仓与动态止损/赶顶平仓；切回实盘时代码层自动锁定禁用
+                    仅在 OKX 虚拟盘（`simulated=true`）允许定时自动建仓（强制附带 OCO 止损止盈）、单次浮盈加仓与依据消失平仓；切回实盘时代码层自动锁定禁用
                   </div>
                 </div>
                 <span className={`badge ${okxCfg?.simulated !== false ? (okxAutoForm.enabled ? "badge-bull" : "badge-accent") : "badge-critical"}`}>
@@ -2123,25 +2165,25 @@ export function App() {
                     />
                   </div>
                   <div className="field">
-                    <label>自动最大杠杆 (≤3x)</label>
+                    <label>自动最大杠杆 (≤10x)</label>
                     <input
                       type="number"
                       step="0.5"
                       min={1}
-                      max={3}
-                      value={okxAutoForm.max_leverage}
-                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, max_leverage: Number(e.target.value) })}
+                      max={10}
+                      value={okxMaxLevInput}
+                      onChange={(e) => setOkxMaxLevInput(e.target.value)}
                     />
                   </div>
                   <div className="field">
-                    <label>首仓风险预算 (默认 0.45%)</label>
+                    <label>首仓风险预算 % (默认 0.45%)</label>
                     <input
                       type="number"
                       step="0.05"
                       min={0.1}
                       max={2.5}
-                      value={Number((okxAutoForm.risk_per_trade_pct * 100).toFixed(2))}
-                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, risk_per_trade_pct: Number(e.target.value) / 100 })}
+                      value={okxRiskPctInput}
+                      onChange={(e) => setOkxRiskPctInput(e.target.value)}
                     />
                   </div>
                   <div className="field">
@@ -2217,12 +2259,17 @@ export function App() {
                       <Link2 size={16} color="#38bdf8" /> OKX v5 API 与代理安全配置（BTC + 美股）
                     </div>
                     <div className="card-subtitle">
-                      密钥仅存在本地 `.env`（权限 600，已 gitignore）；申请 Key 时绝对不要勾选「提现」权限
+                      密钥仅保存在服务器 `.env`（权限 600，绝不提交 Git）；申请 Key 时绝对不要勾选「提现」权限
                     </div>
                   </div>
-                  <span className={`badge ${okxCfg?.simulated !== false ? "badge-bull" : "badge-critical"}`}>
-                    {okxCfg?.simulated !== false ? "模拟盘 Demo" : "⚠ 真实实盘 Live"}
-                  </span>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                    <span className={`badge ${okxCfg?.simulated !== false ? "badge-bull" : "badge-critical"}`}>
+                      {okxCfg?.simulated !== false ? "模拟盘 Demo" : "⚠ 真实实盘 Live"}
+                    </span>
+                    <span className={`badge ${okxCfg?.configured ? "badge-bull" : "badge-warn"}`}>
+                      {okxCfg?.configured ? `已配置 ${okxCfg.api_key_masked}` : "未配置 API 密钥"}
+                    </span>
+                  </div>
                 </div>
 
                 <form style={{ display: "flex", flexDirection: "column", gap: 10 }} onSubmit={handleSaveOKX}>
@@ -2286,7 +2333,7 @@ export function App() {
 
                   <div style={{ display: "flex", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
                     <button className="btn btn-primary" type="submit" disabled={okxBusy}>
-                      保存配置至本地 .env
+                      保存配置至服务器 .env
                     </button>
                     <button className="btn" type="button" disabled={okxBusy} onClick={handleTestOKX}>
                       测试连通与鉴权
@@ -2316,7 +2363,7 @@ export function App() {
                           ...okxOrder,
                           market: m,
                           symbol: m === "BTC" ? "BTC/USDT" : "NVDA",
-                          inst_id: m === "BTC" ? "BTC-USDT-SWAP" : "XNVDA-USDT",
+                          inst_id: m === "BTC" ? "BTC-USDT-SWAP" : "NVDA-USDT-SWAP",
                         });
                       }}
                     >
@@ -2329,7 +2376,7 @@ export function App() {
                     <input
                       value={okxOrder.inst_id}
                       onChange={(e) => setOkxOrder({ ...okxOrder, inst_id: e.target.value })}
-                      placeholder="如 BTC-USDT-SWAP / XNVDA-USDT"
+                      placeholder="如 BTC-USDT-SWAP / NVDA-USDT-SWAP"
                       required
                     />
                   </div>

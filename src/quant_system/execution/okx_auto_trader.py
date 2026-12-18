@@ -4,7 +4,7 @@ STRICT CONSTITUTIONAL SAFETY LOCKS:
 1. GLOBAL KILL SWITCH & 15% RISK_HALT: Halts new entries & flattens Demo positions if drawdown >= 15%.
 2. LIVE-MODE HARD LOCK: Refuses to auto-execute unless `creds.simulated is True` (`x-simulated-trading: 1`).
 3. MANDATORY OCO PROTECTION (Sec. 12.2): Every entry attaches BOTH exchange stop-loss AND 2R take-profit (`attachAlgoOrds`).
-4. 0.45% INITIAL / 0.30% SINGLE ADD-ON, 3.0% PORTFOLIO RISK CAP, MAX 3x LEVERAGE, 0.5 ATR GAP GUARD.
+4. 0.45% INITIAL / 0.30% SINGLE ADD-ON, 3.0% PORTFOLIO RISK CAP, MAX 10x LEVERAGE, 0.5 ATR GAP GUARD.
 """
 
 from __future__ import annotations
@@ -97,8 +97,8 @@ class OKXDemoAutoTrader:
 
         max_positions = int(auto_cfg.get("max_positions", 4))
         max_daily_orders = int(auto_cfg.get("max_daily_orders", 4))
-        max_leverage = min(3.0, float(auto_cfg.get("max_leverage", 3.0)))  # Framework v1.0 hard ceiling 3x
-        initial_risk_pct = min(self.fw.initial_risk_pct, float(auto_cfg.get("risk_per_trade_pct", self.fw.initial_risk_pct)))
+        max_leverage = min(10.0, max(1.0, float(auto_cfg.get("max_leverage", 3.0))))
+        initial_risk_pct = min(0.025, max(0.001, float(auto_cfg.get("risk_per_trade_pct", self.fw.initial_risk_pct))))
         auto_pyramiding = bool(auto_cfg.get("auto_pyramiding", self.fw.enable_pyramiding))
         allowed_markets = set(auto_cfg.get("allowed_markets", ["BTC", "US_STOCK"]))
 
@@ -301,7 +301,7 @@ class OKXDemoAutoTrader:
             # Sec. 11.2 strictly floored 0.45% risk sizing anchored on OKX Demo equity
             risk_dollars = okx_equity * initial_risk_pct
             qty_by_risk = risk_dollars / stop_dist
-            lev = min(max_leverage, float(sig.get("suggested_leverage", 1.0)), 3.0)
+            lev = min(max_leverage, max(1.0, float(sig.get("suggested_leverage", 1.0))))
             max_notional = okx_equity * lev * 0.85
             base_qty = min(qty_by_risk, max_notional / entry_px)
 
@@ -366,7 +366,7 @@ class OKXDemoAutoTrader:
                         "OKX_AUTO_ENTRY", "HIGH",
                         f"[虚拟盘自动 OCO 建仓] {inst_id} {sig['direction']} ({sig['strategy']})",
                         (
-                            f"- **策略**: `{sig['strategy']}` | **首仓风险**: `0.45%`\n"
+                            f"- **策略**: `{sig['strategy']}` | **首仓风险**: `{initial_risk_pct * 100:.2f}%`\n"
                             f"- **委托**: `{okx_sz}` 张 | **均价**: `{oms_res.get('avg_fill_price', entry_px)}` | **杠杆**: `{lev}x`\n"
                             f"- **交易所 OCO 托管**: 止损 `{stop_px}` | 2R止盈 `{tp_px or 'MA20跟踪'}` | 单号 `{oms_res.get('order_id')}`"
                         ),

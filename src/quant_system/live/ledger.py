@@ -643,7 +643,7 @@ class PortfolioLedger:
             "max_positions": int(raw.get("max_positions", 4)),
             "max_daily_orders": int(raw.get("max_daily_orders", 4)),
             "max_leverage": min(10.0, float(raw.get("max_leverage", 3.0))),
-            "risk_per_trade_pct": float(raw.get("risk_per_trade_pct", 0.01)),
+            "risk_per_trade_pct": float(raw.get("risk_per_trade_pct", 0.0045)),
             "auto_pyramiding": bool(raw.get("auto_pyramiding", True)),
             "allowed_markets": list(raw.get("allowed_markets", ["BTC", "US_STOCK"])),
             "last_run_at": raw.get("last_run_at"),

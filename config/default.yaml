@@ -86,7 +86,7 @@ markets:
     currency: "USD"
     initial_capital: 30000.0
     allow_short: true             # 美股多空双向
-    max_leverage: 3.0             # 按以损定仓自然派生且封顶 3x 防强平
+    max_leverage: 10.0            # 硬上限 10x（常态低杠杆复利 1~3x，确定性机会最高 10x）
     normal_leverage_cap: 3.0      # 常态低杠杆复利 1~3x
     t_plus_one: false
     price_limit_pct: null
@@ -111,7 +111,7 @@ markets:
     currency: "USDT"
     initial_capital: 15000.0
     allow_short: true             # BTC 多空双向
-    max_leverage: 3.0             # 按以损定仓自然派生且封顶 3x 防强平
+    max_leverage: 10.0            # 硬上限 10x（常态低杠杆复利 1~3x，确定性机会最高 10x）
     normal_leverage_cap: 3.0      # 常态 1~3x 低杠杆复利
     t_plus_one: false
     price_limit_pct: null

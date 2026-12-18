@@ -182,3 +182,43 @@ def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) 
     assert res_exec2["orders_sent"] == 0
     assert len(demo_adapter.placed_orders) == 1
 
+
+def test_okx_auto_config_supports_10x_leverage_ceiling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+    from quant_system.api.server import create_app
+
+    for key in ("DASHBOARD_PASSWORD", "DASHBOARD_USER", "OKX_API_KEY", "OKX_API_SECRET", "OKX_PASSPHRASE"):
+        monkeypatch.delenv(key, raising=False)
+
+    app = create_app(enable_scheduler=False, env_path=tmp_path / ".env")
+    client = TestClient(app)
+
+    res = client.put(
+        "/api/okx/auto",
+        json={
+            "enabled": True,
+            "min_tier": "MEDIUM",
+            "max_positions": 4,
+            "max_daily_orders": 4,
+            "max_leverage": 10.0,
+            "risk_per_trade_pct": 0.0045,
+            "auto_pyramiding": True,
+            "allowed_markets": ["BTC", "US_STOCK"],
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["config"]["max_leverage"] == 10.0
+    assert body["config"]["risk_per_trade_pct"] == 0.0045
+
+    res_too_high = client.put(
+        "/api/okx/auto",
+        json={
+            "enabled": True,
+            "max_leverage": 12.0,
+            "risk_per_trade_pct": 0.0045,
+        },
+    )
+    assert res_too_high.status_code == 422
+
+

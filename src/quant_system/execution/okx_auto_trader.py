@@ -292,10 +292,15 @@ class OKXDemoAutoTrader:
                 continue
 
             entry_px = float(sig["entry_price"])
+            live_px = self.adapter.get_ticker_price(inst_id)
+            if live_px and live_px > 0:
+                entry_px = live_px
             stop_px = float(sig["stop_price"])
             tp_px = float(sig["target_price"]) if sig.get("target_price") else None
             stop_dist = abs(entry_px - stop_px)
             if stop_dist <= 1e-9 or entry_px <= 0:
+                continue
+            if (sig["direction"] == "LONG" and stop_px >= entry_px) or (sig["direction"] == "SHORT" and stop_px <= entry_px):
                 continue
 
             # Sec. 11.2 strictly floored 0.45% risk sizing anchored on OKX Demo equity

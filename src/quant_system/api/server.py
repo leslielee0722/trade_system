@@ -1448,6 +1448,8 @@ def create_app(
         inst_id = req.inst_id or resolve_okx_inst_id(req.market, req.symbol, req.inst_type)
         ref_px = req.limit_price
         if not ref_px:
+            ref_px = adapter.get_ticker_price(inst_id)
+        if not ref_px:
             try:
                 df_ref = warehouse.load_ohlcv(
                     req.market,

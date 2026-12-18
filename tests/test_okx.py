@@ -127,6 +127,9 @@ class _FakeOKXAdapter(OKXExecutionAdapter):
             return {"ct_val": 0.01, "lot_sz": 0.01, "min_sz": 0.01}
         return {"ct_val": 1.0, "lot_sz": 0.01, "min_sz": 0.01}
 
+    def get_ticker_price(self, inst_id: str) -> float | None:
+        return 50000.0
+
 
 def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) -> None:
     cfg = load_config()
@@ -220,5 +223,99 @@ def test_okx_auto_config_supports_10x_leverage_ceiling(tmp_path: Path, monkeypat
         },
     )
     assert res_too_high.status_code == 422
+
+
+def test_okx_long_short_mode_pos_side_and_tick_sz_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+    creds = OKXCredentials(api_key="k", api_secret="s", passphrase="p", simulated=True, td_mode="cross")
+    adapter = OKXExecutionAdapter(creds)
+    captured: list[tuple[str, str, dict | None]] = []
+
+    def fake_request(method: str, path: str, params=None, body_obj=None, auth=False):
+        captured.append((method, path, body_obj))
+        if path == "/api/v5/public/instruments":
+            return {"code": "0", "data": [{"ctVal": "0.01", "lotSz": "0.01", "minSz": "0.01", "tickSz": "0.01", "lever": "5"}]}
+        if path == "/api/v5/account/config":
+            return {"code": "0", "data": [{"posMode": "long_short_mode"}]}
+        if path == "/api/v5/market/ticker":
+            return {"code": "0", "data": [{"last": "43875.6"}]}
+        if path == "/api/v5/account/set-leverage":
+            return {"code": "0", "data": [{"lever": body_obj["lever"]}]}
+        if path == "/api/v5/trade/order":
+            return {"code": "0", "data": [{"ordId": "ORD-999", "sCode": "0", "sMsg": ""}]}
+        return {"code": "0", "data": []}
+
+    monkeypatch.setattr(adapter, "_request", fake_request)
+
+    ack = adapter.place_confirmed_order(
+        inst_id="BTC-USDT-SWAP",
+        direction=Direction.SHORT,
+        size=0.653,
+        stop_loss_price=46692.658,
+        take_profit_price=40123.456,
+        leverage=10.0,
+        order_type="market",
+        cl_ord_id="QSO123456",
+    )
+    assert ack.order_id == "ORD-999"
+
+    lev_call = [b for _, p, b in captured if p == "/api/v5/account/set-leverage"][0]
+    assert lev_call["lever"] == "5"  # clamped to instrument max lever 5x
+    assert "posSide" not in lev_call  # cross mode must omit posSide
+
+    ord_call = [b for _, p, b in captured if p == "/api/v5/trade/order"][0]
+    assert ord_call["posSide"] == "short"
+    assert ord_call["side"] == "sell"
+    assert ord_call["sz"] == "0.65"
+    assert ord_call["attachAlgoOrds"][0]["slTriggerPx"] == "46692.66"
+    assert ord_call["attachAlgoOrds"][0]["tpTriggerPx"] == "40123.46"
+
+
+def test_oms_retry_after_rejected_issues_fresh_cl_ord_id(tmp_path: Path) -> None:
+    from quant_system.execution.oms import OrderManagementSystem
+
+    cfg = load_config()
+    ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
+
+    class _FlakyAdapter(_FakeOKXAdapter):
+        def __init__(self, creds: OKXCredentials) -> None:
+            super().__init__(creds)
+            self.calls = 0
+
+        def place_confirmed_order(self, **kwargs) -> OrderAck:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("OKX API error (1): All operations failed | [51000] Parameter posSide error")
+            return super().place_confirmed_order(**kwargs)
+
+    ad = _FlakyAdapter(OKXCredentials("k", "s", "p", simulated=True))
+    oms = OrderManagementSystem(cfg, ledger, ad)
+
+    with pytest.raises(RuntimeError, match="51000"):
+        oms.submit_okx_order(
+            market=Market.BTC,
+            symbol="BTC/USDT",
+            inst_id="BTC-USDT-SWAP",
+            direction=Direction.SHORT,
+            size=0.65,
+            stop_loss_price=46692.66,
+            leverage=1.0,
+            ref_price=44000.0,
+            idempotency_nonce="SAME-NONCE",
+        )
+
+    # Second attempt with same nonce must succeed with a fresh clOrdId (no UNIQUE collision)
+    res2 = oms.submit_okx_order(
+        market=Market.BTC,
+        symbol="BTC/USDT",
+        inst_id="BTC-USDT-SWAP",
+        direction=Direction.SHORT,
+        size=0.65,
+        stop_loss_price=46692.66,
+        leverage=1.0,
+        ref_price=44000.0,
+        idempotency_nonce="SAME-NONCE",
+    )
+    assert res2["status"] == "FILLED"
+
 
 

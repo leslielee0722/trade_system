@@ -66,8 +66,12 @@ class OrderManagementSystem:
         nonce = idempotency_nonce or datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
         cl_ord_id = make_idempotent_cl_ord_id("QSO", inst_id, direction.value, nonce)
         existing = self.ledger.get_oms_order(cl_ord_id)
-        if existing and existing["state"] in {"SUBMITTED", "PARTIALLY_FILLED", "FILLED"}:
-            return {"status": "IDEMPOTENT_REPLAY", "order": existing, "message": f"幂等拦截：订单 {cl_ord_id} 已提交"}
+        if existing:
+            if existing["state"] in {"SUBMITTED", "PARTIALLY_FILLED", "FILLED"}:
+                return {"status": "IDEMPOTENT_REPLAY", "order": existing, "message": f"幂等拦截：订单 {cl_ord_id} 已提交"}
+            # Previous attempt was REJECTED/CANCELED -> issue a brand-new clOrdId so retry never collides in SQLite or OKX
+            retry_nonce = f"{nonce}:retry:{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
+            cl_ord_id = make_idempotent_cl_ord_id("QSO", inst_id, direction.value, retry_nonce)
 
         # 2. Mandatory Pre-Trade Risk Gate
         gate_res = self.risk_gate.check_order(
@@ -116,7 +120,7 @@ class OrderManagementSystem:
         except Exception as exc:
             err_str = str(exc)
             fail_state = "UNKNOWN_NEED_CHECK" if "timeout" in err_str.lower() else "REJECTED"
-            self.ledger.update_oms_order(cl_ord_id, state=fail_state, error_msg=err_str[:240])
+            self.ledger.update_oms_order(cl_ord_id, state=fail_state, error_msg=err_str[:500])
             raise
 
         # 5. Query actual fill execution details from OKX (actual fillPx, accFillSz, fee)

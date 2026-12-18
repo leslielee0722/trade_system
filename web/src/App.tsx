@@ -508,8 +508,9 @@ export function App() {
     try {
       const res = await api.runOKXAuto(false);
       setOkxAutoResult(res);
-      const latestAuto = await api.getOKXAuto();
+      const [latestAuto, latestOrders] = await Promise.all([api.getOKXAuto(), api.listOMSOrders(30)]);
       setOkxAuto(latestAuto);
+      setOmsOrders(latestOrders);
       await loadCore(false);
       showToast(res.message, res.status !== "EXECUTED_OK");
     } catch (err: any) {
@@ -608,6 +609,11 @@ export function App() {
     } catch (err: any) {
       showToast(`OKX 下单失败: ${err.message}`, true);
     } finally {
+      try {
+        setOmsOrders(await api.listOMSOrders(30));
+      } catch {
+        // ignore secondary refresh error
+      }
       setOkxBusy(false);
     }
   };
@@ -2238,11 +2244,14 @@ export function App() {
                           </td>
                           <td>{a.size ? `${a.size} / 损 ${a.stop_loss}` : "-"}</td>
                           <td>
-                            <span className={`badge ${a.status === "EXECUTED" || a.status === "FILLED" ? "badge-bull" : "badge-low"}`}>
+                            <span className={`badge ${a.status === "EXECUTED" || a.status === "FILLED" ? "badge-bull" : a.status === "ERROR" ? "badge-critical" : "badge-low"}`}>
                               {a.status}
                             </span>
                           </td>
-                          <td>{a.reason}</td>
+                          <td>
+                            {a.reason}
+                            {a.error && <div style={{ color: "#f87171", fontSize: 11.5, marginTop: 2 }}>{a.error}</div>}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -2702,6 +2711,11 @@ export function App() {
                               >
                                 {o.state}
                               </span>
+                              {o.error_msg && (
+                                <div style={{ fontSize: 11, color: "#fca5a5", marginTop: 3, maxWidth: 260, whiteSpace: "normal", lineHeight: 1.35 }}>
+                                  {o.error_msg}
+                                </div>
+                              )}
                             </td>
                             <td style={{ fontSize: 11, color: "#94a3b8" }}>{o.source}</td>
                           </tr>

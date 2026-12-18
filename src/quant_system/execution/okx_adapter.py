@@ -17,6 +17,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -176,6 +177,8 @@ class OKXExecutionAdapter(ExecutionAdapter):
     def __init__(self, creds: OKXCredentials, timeout: int = 10) -> None:
         self.creds = creds
         self.timeout = timeout
+        self._pos_mode_cache: str | None = None
+        self._spec_cache: dict[str, dict[str, Any]] = {}
 
     def _proxies(self) -> dict[str, str] | None:
         p = self.creds.proxy_url.strip()
@@ -232,8 +235,14 @@ class OKXExecutionAdapter(ExecutionAdapter):
         )
         data = resp.json()
         if resp.status_code != 200 or str(data.get("code", "")) != "0":
-            msg = data.get("msg") or (data.get("data", [{}])[0].get("sMsg") if data.get("data") else "")
-            raise RuntimeError(f"OKX API error ({data.get('code', resp.status_code)}): {msg}")
+            top_msg = str(data.get("msg") or "").strip()
+            sub_parts: list[str] = []
+            if isinstance(data.get("data"), list):
+                for item in data["data"]:
+                    if isinstance(item, dict) and (item.get("sCode") or item.get("sMsg")):
+                        sub_parts.append(f"[{item.get('sCode', '')}] {item.get('sMsg', '')}".strip())
+            detail = " | ".join(p for p in ([top_msg] + sub_parts) if p) or "Unknown OKX error"
+            raise RuntimeError(f"OKX API error ({data.get('code', resp.status_code)}): {detail}")
         return data
 
     # --- Public Endpoints ---
@@ -291,16 +300,63 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "mapped_watchlist": mapped,
         }
 
-    def get_instrument_spec(self, inst_id: str) -> dict[str, float]:
-        """Fetch contract face value (ctVal), lot size (lotSz), and min size (minSz) from OKX."""
+    def get_instrument_spec(self, inst_id: str) -> dict[str, Any]:
+        """Fetch contract face value (ctVal), lot size (lotSz), min size (minSz), tickSz, and max lever from OKX."""
+        if inst_id in self._spec_cache:
+            return self._spec_cache[inst_id]
         itype = "SWAP" if inst_id.upper().endswith("-SWAP") else "SPOT"
         res = self._request("GET", "/api/v5/public/instruments", params={"instType": itype, "instId": inst_id})
         row = res["data"][0] if res.get("data") else {}
-        return {
+        tick_str = str(row.get("tickSz") or "0.01")
+        lot_str = str(row.get("lotSz") or "0.01")
+        spec = {
             "ct_val": float(row.get("ctVal", 1.0) or 1.0),
-            "lot_sz": float(row.get("lotSz", 0.01) or 0.01),
+            "lot_sz": float(lot_str),
             "min_sz": float(row.get("minSz", 0.01) or 0.01),
+            "tick_sz": float(tick_str),
+            "tick_sz_str": tick_str,
+            "lot_sz_str": lot_str,
+            "max_lever": float(row.get("lever", 10.0) or 10.0),
         }
+        self._spec_cache[inst_id] = spec
+        return spec
+
+    @staticmethod
+    def format_to_step(value: float, step_str: str, rounding: str = ROUND_HALF_UP) -> str:
+        """Quantize a float strictly onto an OKX tickSz / lotSz step string without float artifacts."""
+        step = Decimal(str(step_str or "0.01"))
+        if step <= 0:
+            return f"{value:.4f}".rstrip("0").rstrip(".")
+        d_val = Decimal(str(value))
+        units = (d_val / step).to_integral_value(rounding=rounding)
+        q = (units * step).quantize(step)
+        s = format(q, "f")
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        return s or "0"
+
+    def get_ticker_price(self, inst_id: str) -> float | None:
+        """Fetch real-time last traded price from OKX public ticker."""
+        try:
+            res = self._request("GET", "/api/v5/market/ticker", params={"instId": inst_id})
+            row = res["data"][0] if res.get("data") else {}
+            px = float(row.get("last", 0.0) or 0.0)
+            return px if px > 0 else None
+        except Exception:
+            return None
+
+    def get_account_pos_mode(self) -> str:
+        """Query & cache OKX account position mode ('long_short_mode' vs 'net_mode')."""
+        if self._pos_mode_cache:
+            return self._pos_mode_cache
+        try:
+            res = self._request("GET", "/api/v5/account/config", auth=True)
+            row = res["data"][0] if res.get("data") else {}
+            mode = str(row.get("posMode", "net_mode") or "net_mode")
+            self._pos_mode_cache = mode
+            return mode
+        except Exception:
+            return "net_mode"
 
     @staticmethod
     def convert_base_qty_to_okx_sz(base_qty: float, ct_val: float, lot_sz: float, min_sz: float) -> float:
@@ -383,14 +439,26 @@ class OKXExecutionAdapter(ExecutionAdapter):
 
     # --- Confirmed Order Placement with Exchange-Side Stop-Loss ---
 
-    def set_leverage(self, inst_id: str, leverage: float, mgn_mode: str | None = None) -> dict[str, Any]:
+    def set_leverage(
+        self,
+        inst_id: str,
+        leverage: float,
+        mgn_mode: str | None = None,
+        pos_side: str | None = None,
+        inst_max_lever: float | None = None,
+    ) -> dict[str, Any]:
         if leverage > self.creds.max_leverage:
             raise ValueError(f"风控宪法拦截：OKX 下单杠杆 {leverage}x 超过最高上限 {self.creds.max_leverage}x")
-        body = {
+        eff_lev = min(leverage, inst_max_lever) if (inst_max_lever and inst_max_lever >= 1.0) else leverage
+        mode = mgn_mode or self.creds.td_mode
+        body: dict[str, Any] = {
             "instId": inst_id,
-            "lever": str(max(1, int(round(leverage)))),
-            "mgnMode": mgn_mode or self.creds.td_mode,
+            "lever": str(max(1, int(round(eff_lev)))),
+            "mgnMode": mode,
         }
+        # OKX v5 rule: isolated margin in long_short_mode requires posSide; cross mode must omit posSide
+        if mode == "isolated" and pos_side in {"long", "short"}:
+            body["posSide"] = pos_side
         return self._request("POST", "/api/v5/account/set-leverage", body_obj=body, auth=True)
 
     def place_confirmed_order(
@@ -414,17 +482,52 @@ class OKXExecutionAdapter(ExecutionAdapter):
 
         is_swap = inst_id.upper().endswith("-SWAP")
         mode = td_mode or (self.creds.td_mode if is_swap else "cash")
+
+        tick_sz_str = "0.01"
+        lot_sz_str = "0.01"
+        inst_max_lever = self.creds.max_leverage
+        try:
+            spec = self.get_instrument_spec(inst_id)
+            tick_sz_str = str(spec.get("tick_sz_str", "0.01"))
+            lot_sz_str = str(spec.get("lot_sz_str", "0.01"))
+            inst_max_lever = float(spec.get("max_lever", self.creds.max_leverage))
+        except Exception:
+            pass
+
+        pos_side: str | None = None
         if is_swap:
-            self.set_leverage(inst_id, leverage, mgn_mode=mode)
+            pos_mode = self.get_account_pos_mode()
+            if pos_mode == "long_short_mode":
+                pos_side = "long" if direction == Direction.LONG else "short"
+            self.set_leverage(inst_id, leverage, mgn_mode=mode, pos_side=pos_side, inst_max_lever=inst_max_lever)
+
+        # Validate SL/TP against live price for market orders so stale signal bars don't trigger cryptic OKX errors
+        eff_tp = take_profit_price
+        if order_type.lower() == "market":
+            live_px = self.get_ticker_price(inst_id)
+            if live_px and live_px > 0:
+                if direction == Direction.LONG and stop_loss_price >= live_px:
+                    raise ValueError(f"做多止损价 ({stop_loss_price}) 必须低于 OKX 当前市价 ({live_px})")
+                if direction == Direction.SHORT and stop_loss_price <= live_px:
+                    raise ValueError(f"做空止损价 ({stop_loss_price}) 必须高于 OKX 当前市价 ({live_px})")
+                if eff_tp and eff_tp > 0:
+                    if (direction == Direction.LONG and eff_tp <= live_px) or (direction == Direction.SHORT and eff_tp >= live_px):
+                        logger.warning("Dropping stale TP %s vs live %s for %s %s", eff_tp, live_px, inst_id, direction.value)
+                        eff_tp = None
+
+        sl_str = self.format_to_step(stop_loss_price, tick_sz_str, ROUND_HALF_UP)
+        sz_str = self.format_to_step(size, lot_sz_str, ROUND_DOWN)
+        if Decimal(sz_str) <= 0:
+            raise ValueError(f"下单数量 {size} 低于合约 {inst_id} 最小步长 {lot_sz_str}")
 
         side = "buy" if direction == Direction.LONG else "sell"
         algo: dict[str, str] = {
-            "slTriggerPx": f"{stop_loss_price:.4f}",
+            "slTriggerPx": sl_str,
             "slOrdPx": "-1",  # Market stop-loss execution on trigger
             "slTriggerPxType": "last",
         }
-        if take_profit_price and take_profit_price > 0:
-            algo["tpTriggerPx"] = f"{take_profit_price:.4f}"
+        if eff_tp and eff_tp > 0:
+            algo["tpTriggerPx"] = self.format_to_step(eff_tp, tick_sz_str, ROUND_HALF_UP)
             algo["tpOrdPx"] = "-1"
             algo["tpTriggerPxType"] = "last"
 
@@ -433,13 +536,15 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "tdMode": mode,
             "side": side,
             "ordType": order_type.lower(),
-            "sz": str(round(size, 6)),
+            "sz": sz_str,
             "attachAlgoOrds": [algo],
         }
+        if pos_side:
+            body["posSide"] = pos_side
         if cl_ord_id:
             body["clOrdId"] = cl_ord_id[:32]
         if order_type.lower() == "limit" and limit_price:
-            body["px"] = f"{limit_price:.4f}"
+            body["px"] = self.format_to_step(limit_price, tick_sz_str, ROUND_HALF_UP)
 
         res = self._request("POST", "/api/v5/trade/order", body_obj=body, auth=True)
         row = res["data"][0] if res.get("data") else {}
@@ -448,7 +553,7 @@ class OKXExecutionAdapter(ExecutionAdapter):
         return OrderAck(
             order_id=str(row.get("ordId", "")),
             status="SUBMITTED",
-            message=f"OKX {'模拟盘' if self.creds.simulated else '实盘'} 下单成功 (附带止损 {stop_loss_price:.4f})",
+            message=f"OKX {'模拟盘' if self.creds.simulated else '实盘'} 下单成功 (附带止损 {sl_str})",
         )
 
     def get_order_detail(self, inst_id: str, ord_id: str | None = None, cl_ord_id: str | None = None) -> dict[str, Any]:

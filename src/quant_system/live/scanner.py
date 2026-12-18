@@ -1,30 +1,37 @@
-"""Live multi-market scanner: evaluates regimes, monitors open manual positions, and detects fresh signals."""
+"""Live multi-market scanner strictly aligned with Framework v1.0 (docs/trading_system_framework.md).
+
+- Pure Daily MA60 direction filter (LONG_ONLY / SHORT_ONLY / NO_TRADE)
+- Multi-timeframe execution: A-Share & US Stock on 1D, BTC on 4H (zero-lookahead daily alignment)
+- Module A (MA20 pullback, primary) + Module B (BBWidth squeeze breakout, independent toggle)
+- 0.45% initial / 0.30% single add-on = 0.75% idea risk, 3.0% global risk cap, 1.5% correlated US cap
+- 15% drawdown hard halt (RISK_HALT), +1R breakeven, 2R TP, Premise Invalidated, 10-bar Time Stop
+"""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 import pandas as pd
 
 import quant_system.strategies  # noqa: F401
+from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
-from quant_system.core.models import ConvictionTier, Direction, Market, PositionStage
-from quant_system.core.registry import strategy_registry
+from quant_system.core.models import Direction, DirectionState, Market, Timeframe
 from quant_system.data.store import DataWarehouse
-from quant_system.indicators.core import atr, kama, relative_strength
-from quant_system.indicators.patterns import detect_climax_acceleration
+from quant_system.indicators.core import atr, sma
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.policy.retriever import PolicyRetriever
-from quant_system.regime.market_regime import MarketRegimeEngine
-from quant_system.risk.sizer import VolatilityPositionSizer
-from quant_system.scoring.conviction import ConvictionScorer
-from quant_system.strategies.addons import AddonTriggerEngine
+from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
+from quant_system.strategies.framework_modules import (
+    detect_framework_signals_at_bar,
+    prepare_execution_indicators,
+)
 
 
 class LiveSignalScanner:
-    """Scans A-share, US Stock, and BTC for fresh signals, regime states, and open-position risk alerts."""
+    """Scans A-share (1D), US Stock (1D), and BTC (4H) under Framework v1.0 mechanical rules."""
 
     def __init__(
         self,
@@ -34,16 +41,18 @@ class LiveSignalScanner:
         policy_retriever: PolicyRetriever | None = None,
     ) -> None:
         self.config = config
+        self.fw = config.framework
         self.warehouse = warehouse
         self.ledger = ledger
+        self.assets = AssetMasterRegistry(config)
         self.policy_retriever = policy_retriever or PolicyRetriever()
-        self.regime_engine = MarketRegimeEngine(config.regime)
-        self.scorer = ConvictionScorer(config.scoring)
-        self.sizer = VolatilityPositionSizer(config.risk, config.scoring)
-        self.addon_engine = AddonTriggerEngine()
+
+    def _exec_tf(self, market: Market) -> Timeframe:
+        raw = self.fw.execution_timeframes.get(market.value, "1D").upper()
+        return Timeframe.H4 if raw == "4H" else Timeframe.D1
 
     def refresh_policies(self, markets: list[Market] | None = None, push_webhooks: bool = True) -> dict[str, Any]:
-        """Retrieve latest online policy news, classify POSITIVE/NEUTRAL/NEGATIVE, and auto-update AUTO markets."""
+        """Retrieve latest online policy news as informational context (does NOT override pure MA60 direction)."""
         targets = markets or [m for m, mc in self.config.markets.items() if mc.enabled]
         dispatcher = NotificationDispatcher(self.ledger.get_webhook_config())
         assessments = self.policy_retriever.fetch_all_markets(targets)
@@ -61,199 +70,291 @@ class LiveSignalScanner:
                     self.config.markets[m].benchmark,
                     "POLICY_SHIFT",
                     sev,
-                    f"政策极性切换 | {m.value}: {ass.polarity_zh} ({ass.score:+.2f})",
+                    f"政策情报更新 | {m.value}: {ass.polarity_zh} ({ass.score:+.2f})",
                     (
-                        f"- **政策状态变更**: `{prev_s}` → `{new_s}`（{ass.polarity_zh}，置信度 `{ass.confidence:.0%}`）\n"
+                        f"- **政策情绪参考**: `{prev_s}` → `{new_s}`（{ass.polarity_zh}，置信度 `{ass.confidence:.0%}`）\n"
                         f"- **摘要**: {ass.summary_reason}\n"
-                        f"- **自动驱动**: 当前处于 `AUTO` 自动模式，系统已实时同步调整大势与仓位系数。"
+                        f"- **说明**: 按 Framework v1.0 规则，方向判定严格以日线 MA60 为准，政策情报作为宏观参考。"
                     ),
                     {"market": m.value, "prev": prev_s, "new": new_s, "score": ass.score},
                 )
         return self.ledger.get_policy_assessments()
 
-    def scan_all(self, refresh: bool = False, lookback_days: int = 420, push_webhooks: bool = True) -> dict[str, Any]:
-        end_dt = pd.Timestamp.now().normalize()
+    def scan_all(self, refresh: bool = False, lookback_days: int = 360, push_webhooks: bool = True) -> dict[str, Any]:
+        fw = self.fw
+        end_dt = pd.Timestamp.now().normalize() + pd.Timedelta(days=1)
         start_dt = end_dt - pd.Timedelta(days=lookback_days)
-        macro_df = self.warehouse.load_macro(start=start_dt, end=end_dt, refresh=refresh)
 
-        # Auto-refresh online policy intelligence on refresh scan or when no policy snapshot exists yet
         policy_cache = self.ledger.get_policy_assessments()
         if refresh or not policy_cache:
-            policy_cache = self.refresh_policies(push_webhooks=push_webhooks)
+            try:
+                policy_cache = self.refresh_policies(push_webhooks=push_webhooks)
+            except Exception:
+                policy_cache = self.ledger.get_policy_assessments()
 
         dispatcher = NotificationDispatcher(self.ledger.get_webhook_config())
         accounts = {a["market"]: a for a in self.ledger.get_market_accounts()}
         open_positions = self.ledger.list_positions(status="OPEN")
+        ks = self.ledger.get_kill_switch()
+
+        # Precompute consolidated global equity & open portfolio risk across ALL markets (Sec. 11.3)
+        global_init_base = 0.0
+        global_eq_base = 0.0
+        global_hwm_base = 0.0
+        current_open_risk_base = 0.0
+        us_long_risk_base = 0.0
+        us_short_risk_base = 0.0
+
+        # Preload data per market/symbol
+        daily_cache: dict[tuple[Market, str], pd.DataFrame] = {}
+        exec_cache: dict[tuple[Market, str], pd.DataFrame] = {}
+        dir_cache: dict[tuple[Market, str], pd.DataFrame] = {}
+
+        for m, m_cfg in self.config.markets.items():
+            if not m_cfg.enabled:
+                continue
+            tf = self._exec_tf(m)
+            m_open = [p for p in open_positions if p["market"] == m.value]
+            open_syms = {p["symbol"] for p in m_open}
+            syms = list(dict.fromkeys([m_cfg.benchmark] + m_cfg.universe.all_symbols + list(open_syms)))
+
+            for sym in syms:
+                d_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=refresh)
+                if d_df.empty:
+                    continue
+                e_df = (
+                    self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=tf, refresh=refresh)
+                    if tf == Timeframe.H4
+                    else d_df
+                )
+                if e_df.empty:
+                    e_df = d_df
+                daily_cache[(m, sym)] = d_df
+                exec_cache[(m, sym)] = e_df
+                dir_cache[(m, sym)] = compute_daily_direction_series(
+                    d_df,
+                    ma_period=fw.direction_ma_period,
+                    confirm_bars=fw.direction_confirm_bars,
+                    cross_lookback=fw.direction_cross_lookback,
+                    max_crosses=fw.direction_max_crosses,
+                    atr_period=fw.atr_period,
+                )
+
+            acct = accounts.get(m.value, {})
+            fx = self.config.fx_to_base(m_cfg.currency)
+            init_cap = float(acct.get("initial_capital", m_cfg.initial_capital))
+            active_cash = float(acct.get("active_cash", init_cap))
+            vault_locked = float(acct.get("vault_locked", 0.0))
+            m_eq = active_cash + vault_locked
+            for p in m_open:
+                df_ref = exec_cache.get((m, p["symbol"]))
+                px = float(df_ref["close"].iloc[-1]) if df_ref is not None and not df_ref.empty else float(p["avg_entry_price"])
+                avg_e = float(p["avg_entry_price"])
+                qty = float(p["quantity"])
+                cur_stop = float(p["current_stop_price"])
+                upnl = (px - avg_e) * qty if p["direction"] == "LONG" else (avg_e - px) * qty
+                m_eq += float(p["margin_used"]) + upnl
+
+                # Open risk to current_stop (0 once at breakeven or better)
+                risk_dist = max(0.0, avg_e - cur_stop) if p["direction"] == "LONG" else max(0.0, cur_stop - avg_e)
+                r_base = risk_dist * qty * fx
+                current_open_risk_base += r_base
+                if m == Market.US_STOCK:
+                    if p["direction"] == "LONG":
+                        us_long_risk_base += r_base
+                    else:
+                        us_short_risk_base += r_base
+
+            global_init_base += init_cap * fx
+            global_eq_base += m_eq * fx
+            hwm_m = max(float(acct.get("high_water_mark", init_cap)), m_eq)
+            global_hwm_base += hwm_m * fx
+
+        global_hwm_base = max(global_hwm_base, global_init_base, global_eq_base, 1.0)
+        current_dd_pct = max(0.0, (1.0 - global_eq_base / global_hwm_base) * 100.0)
+        dd_halt_triggered = (current_dd_pct / 100.0) >= fw.drawdown_halt_pct
+        if dd_halt_triggered and not ks.get("active", False):
+            # Sec. 11.4: 15% drawdown triggers immediate RISK_HALT Kill Switch!
+            self.ledger.set_kill_switch(True, f"回撤警戒线触发 ({current_dd_pct:.2f}% >= {fw.drawdown_halt_pct*100:.0f}%) — RISK_HALT")
+            self.ledger.save_okx_auto_config({"enabled": False})
+            ks = self.ledger.get_kill_switch()
+            self._emit_alert(
+                dispatcher,
+                push_webhooks,
+                f"RISK_HALT:{datetime.now().strftime('%Y-%m-%d')}",
+                "GLOBAL",
+                "PORTFOLIO",
+                "RISK_HALT",
+                "CRITICAL",
+                f"🔴 触发 15% 回撤强平警戒线 (RISK_HALT)",
+                f"- **当前全局回撤**: `-{current_dd_pct:.2f}%`（阈值 `-{fw.drawdown_halt_pct*100:.0f}%`）\n- **系统动作**: 已自动激活全局急停开关并暂停自动交易，请立即平仓并复核系统稳定性！",
+                {"drawdown_pct": round(current_dd_pct, 2)},
+            )
+
+        current_open_risk_pct = (current_open_risk_base / max(global_eq_base, 1e-9)) * 100.0
+        us_long_risk_pct = (us_long_risk_base / max(global_eq_base, 1e-9)) * 100.0
+        us_short_risk_pct = (us_short_risk_base / max(global_eq_base, 1e-9)) * 100.0
 
         regime_summary: dict[str, Any] = {}
         entry_signals: list[dict[str, Any]] = []
         position_monitors: list[dict[str, Any]] = []
         new_alerts: list[dict[str, Any]] = []
 
+        active_modules = []
+        if fw.enable_module_a:
+            active_modules.append("MODULE_A_PULLBACK")
+        if fw.enable_module_b:
+            active_modules.append("MODULE_B_CONTRACTION_BREAKOUT")
+
         for m, m_cfg in self.config.markets.items():
             if not m_cfg.enabled:
                 continue
-            bm_df = self.warehouse.load_ohlcv(m, m_cfg.benchmark, start=start_dt, end=end_dt, refresh=refresh)
-            if bm_df.empty:
+            bm_df = daily_cache.get((m, m_cfg.benchmark))
+            bm_dir = dir_cache.get((m, m_cfg.benchmark))
+            if bm_df is None or bm_df.empty or bm_dir is None or bm_dir.empty:
                 continue
 
+            tf = self._exec_tf(m)
+            last_row = bm_dir.iloc[-1]
+            dir_state = str(last_row["direction_state"])
             policy_stance = self.ledger.get_policy_stance(m)
             policy_mode = self.ledger.get_policy_mode(m)
             p_ass = policy_cache.get(m.value, {})
-            regime_map = self.regime_engine.compute_series(m, bm_df, macro_df=macro_df, policy_stance=policy_stance)
-            last_ts = bm_df.index[-1]
-            cur_regime = regime_map[last_ts]
+
             regime_summary[m.value] = {
                 "market": m.value,
                 "benchmark": m_cfg.benchmark,
-                "as_of": str(last_ts.date()),
-                "benchmark_close": round(float(bm_df["close"].iloc[-1]), 2),
-                "regime": cur_regime.regime.value,
-                "weekly_above_ma20": cur_regime.weekly_above_ma20,
-                "dow_trend": cur_regime.dow_trend,
-                "efficiency_ratio": round(cur_regime.efficiency_ratio, 3),
-                "adx": round(cur_regime.adx, 1),
-                "deviation_200d_pct": round(cur_regime.deviation_200d * 100.0, 2),
-                "valuation_size_mult": round(cur_regime.valuation_size_mult, 2),
-                "macro_score": round(cur_regime.macro_score, 3),
+                "as_of": str(bm_dir.index[-1].date()),
+                "benchmark_close": round(float(last_row["close"]), 2),
+                "direction_state": dir_state,
+                "daily_ma60": round(float(last_row["ma60"]), 2) if pd.notna(last_row["ma60"]) else None,
+                "cross_count_20": int(last_row["cross_count_20"]),
+                "execution_timeframe": tf.value,
+                "regime": str(last_row["market_regime"]),
+                "volatility_regime": str(last_row["volatility_regime"]),
+                "weekly_above_ma20": dir_state == DirectionState.LONG_ONLY.value,
+                "dow_trend": "UP" if dir_state == DirectionState.LONG_ONLY.value else ("DOWN" if dir_state == DirectionState.SHORT_ONLY.value else "RANGE"),
+                "efficiency_ratio": round(float(last_row["atr_pct"]) * 10.0, 3),
+                "adx": 0.0,
+                "deviation_200d_pct": 0.0,
+                "valuation_size_mult": 1.0,
+                "macro_score": 0.0,
                 "policy_stance": policy_stance.value,
                 "policy_mode": policy_mode,
                 "policy_polarity_zh": p_ass.get("polarity_zh", "中性"),
                 "policy_score": p_ass.get("score", 0.0),
                 "policy_confidence": p_ass.get("confidence", 0.0),
                 "policy_summary": p_ass.get("summary_reason", ""),
-                "notes": cur_regime.notes,
-                "routed_strategies": m_cfg.enabled_strategies or self.config.strategies.enabled_list,
+                "notes": f"日线 MA60={float(last_row['ma60']):.2f} · 近20日穿越 {int(last_row['cross_count_20'])} 次 · 执行周期 {tf.value}",
+                "routed_strategies": active_modules,
             }
 
-            # Load market symbols
-            strat_names = m_cfg.enabled_strategies or self.config.strategies.enabled_list
-            strategies = [
-                strategy_registry.create(name, params=self.config.strategies.params.get(name, {}))
-                for name in strat_names
-            ]
             acct = accounts.get(m.value, {})
-            active_cash = float(acct.get("active_cash", m_cfg.initial_capital))
+            fx = self.config.fx_to_base(m_cfg.currency)
             m_open = [p for p in open_positions if p["market"] == m.value]
             open_syms = {p["symbol"] for p in m_open}
-            in_cooldown = bool(acct.get("cooldown_until"))
 
-            # Preload OHLCV for universe + any manually opened symbols
-            symbols_to_load = list(dict.fromkeys(m_cfg.universe.all_symbols + list(open_syms)))
-            ohlcv_cache: dict[str, pd.DataFrame] = {}
-            for sym in symbols_to_load:
-                df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, refresh=refresh)
-                if not df.empty and len(df) >= 60:
-                    ohlcv_cache[sym] = df
-
-            # Estimate current active equity for sizing
-            active_equity = active_cash
-            for p in m_open:
-                px = float(ohlcv_cache[p["symbol"]]["close"].iloc[-1]) if p["symbol"] in ohlcv_cache else float(p["avg_entry_price"])
-                upnl = (px - float(p["avg_entry_price"])) * float(p["quantity"]) if p["direction"] == "LONG" else (float(p["avg_entry_price"]) - px) * float(p["quantity"])
-                active_equity += float(p["margin_used"]) + upnl
-
-            # 1. Monitor open manual positions (stop breach, breakeven, trailing stop, climax, 3-day, pyramid add-on)
+            # 1. Monitor open positions on execution timeframe (Sec. 9 & 10)
             for p in m_open:
                 sym = p["symbol"]
-                if sym not in ohlcv_cache:
+                e_df = exec_cache.get((m, sym))
+                d_dir = dir_cache.get((m, sym))
+                if e_df is None or e_df.empty or d_dir is None or d_dir.empty:
                     continue
-                df = ohlcv_cache[sym]
-                last_bar = df.iloc[-1]
-                bar_date = str(df.index[-1].date())
+
+                ind_df = prepare_execution_indicators(e_df, fw)
+                aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
+                last_bar = e_df.iloc[-1]
+                bar_ts = e_df.index[-1]
+                bar_key = str(bar_ts)
                 mark = float(last_bar["close"])
-                cur_atr = float(atr(df, 14).iloc[-1])
-                cur_kama = float(kama(df["close"], 10, 2, 30).iloc[-1])
-                climax_df = detect_climax_acceleration(
-                    df,
-                    deviation_ma20_pct=self.config.risk.climax_deviation_ma20_pct,
-                    roc_atr_mult=self.config.risk.climax_roc_atr_mult,
-                )
-                climax_up = bool(climax_df["climax_up"].iloc[-1])
-                climax_down = bool(climax_df["climax_down"].iloc[-1])
+                cur_atr = float(ind_df["atr14"].iloc[-1]) if pd.notna(ind_df["atr14"].iloc[-1]) else max(float(p["entry_atr"]), 1e-6)
+                cur_ma20 = float(ind_df["ma20"].iloc[-1]) if pd.notna(ind_df["ma20"].iloc[-1]) else mark
+                sym_dir_state = str(aligned["direction_state"].iloc[-1])
 
                 direction = Direction(p["direction"])
                 avg_entry = float(p["avg_entry_price"])
                 qty = float(p["quantity"])
                 cur_stop = float(p["current_stop_price"])
                 init_stop = float(p["initial_stop_price"])
-                entry_atr = max(float(p["entry_atr"]), cur_atr, 1e-6)
-                upnl = (mark - avg_entry) * qty if direction == Direction.LONG else (avg_entry - mark) * qty
-                u_atr = ((mark - avg_entry) / entry_atr) if direction == Direction.LONG else ((avg_entry - mark) / entry_atr)
                 risk_unit = max(abs(avg_entry - init_stop), 1e-6)
+                tp_2r = avg_entry + fw.fixed_tp_r_mult * risk_unit if direction == Direction.LONG else avg_entry - fw.fixed_tp_r_mult * risk_unit
+                upnl = (mark - avg_entry) * qty if direction == Direction.LONG else (avg_entry - mark) * qty
                 u_r = ((mark - avg_entry) / risk_unit) if direction == Direction.LONG else ((avg_entry - mark) / risk_unit)
+                u_atr = ((mark - avg_entry) / max(cur_atr, 1e-6)) if direction == Direction.LONG else ((avg_entry - mark) / max(cur_atr, 1e-6))
 
                 entry_dt = pd.Timestamp(p["entry_time"]).tz_localize(None) if pd.Timestamp(p["entry_time"]).tzinfo else pd.Timestamp(p["entry_time"])
                 days_held = max(0, (pd.Timestamp.now() - entry_dt).days)
-                liq_price = self.sizer.estimate_liquidation_price(
-                    avg_entry, direction, float(p["leverage"]), m_cfg.maintenance_margin_rate
-                )
+                bars_held = int((e_df.index > entry_dt).sum())
 
-                # Suggested trailing stop
-                high_since = max(float(p["highest_price"]), float(df["high"].tail(max(1, days_held + 1)).max()))
-                low_since = min(float(p["lowest_price"]), float(df["low"].tail(max(1, days_held + 1)).min()))
-                if direction == Direction.LONG:
-                    suggested_trail = min(high_since - self.config.risk.trailing_atr_mult * cur_atr, cur_kama - cur_atr)
-                    stop_breached = float(last_bar["low"]) <= cur_stop or mark <= cur_stop
-                    be_price = avg_entry * (1.0 + self.config.risk.breakeven_buffer_pct)
-                else:
-                    suggested_trail = max(low_since + self.config.risk.trailing_atr_mult * cur_atr, cur_kama + cur_atr)
-                    stop_breached = float(last_bar["high"]) >= cur_stop or mark >= cur_stop
-                    be_price = avg_entry * (1.0 - self.config.risk.breakeven_buffer_pct)
+                expected_dir = DirectionState.LONG_ONLY.value if direction == Direction.LONG else DirectionState.SHORT_ONLY.value
+                stop_breached = (float(last_bar["low"]) <= cur_stop or mark <= cur_stop) if direction == Direction.LONG else (float(last_bar["high"]) >= cur_stop or mark >= cur_stop)
+                tp_hit = (
+                    (fw.exit_mode == "FIXED_2R" and ((direction == Direction.LONG and mark >= tp_2r) or (direction == Direction.SHORT and mark <= tp_2r)))
+                )
+                premise_invalid = sym_dir_state != expected_dir
+                time_stop_due = bars_held >= fw.time_stop_bars and u_r < fw.breakeven_trigger_r and not int(p["breakeven_activated"])
+                ma20_trail_exit = fw.exit_mode == "MA20_TRAILING" and (
+                    (direction == Direction.LONG and mark < cur_ma20) or (direction == Direction.SHORT and mark > cur_ma20)
+                )
 
                 status_flags: list[str] = []
                 if stop_breached:
-                    status_flags.append("STOP_BREACH")
+                    status_flags.append("STOP_LOSS" if not int(p["breakeven_activated"]) else "BREAKEVEN")
                     alert = self._emit_alert(
-                        dispatcher, push_webhooks, f"STOP:{p['position_id']}:{bar_date}",
+                        dispatcher, push_webhooks, f"STOP:{p['position_id']}:{bar_key}",
                         m.value, sym, "STOP_BREACH", "CRITICAL",
                         f"止损触发警报 | {sym} ({direction.value})",
-                        f"- **最新价**: `{mark:.4f}` 已触及动态止损 `{cur_stop:.4f}`\n- **浮盈亏**: `{upnl:+.2f}` ({u_r:+.2f}R)\n- **建议**: 严格执行风控宪法，第一时间平仓离场。",
+                        f"- **最新价**: `{mark:.4f}` 已触及止损 `{cur_stop:.4f}`\n- **浮盈亏**: `{upnl:+.2f}` (`{u_r:+.2f}R`)",
                         {"position_id": p["position_id"], "mark": mark, "stop": cur_stop},
                     )
                     if alert:
                         new_alerts.append(alert)
 
-                if not int(p["breakeven_activated"]) and u_atr >= self.config.risk.breakeven_trigger_atr:
-                    status_flags.append("BREAKEVEN_READY")
+                if tp_hit:
+                    status_flags.append("TAKE_PROFIT_2R")
+                if premise_invalid:
+                    status_flags.append("PREMISE_INVALIDATED")
                     alert = self._emit_alert(
-                        dispatcher, push_webhooks, f"BE:{p['position_id']}:{bar_date}",
-                        m.value, sym, "BREAKEVEN_READY", "HIGH",
-                        f"保本推损提示 | {sym}",
-                        f"- 浮盈已达 `{u_atr:.2f} ATR`（`{u_r:+.2f}R`），脱离成本区。\n- **建议将止损上移至保本位**: `{be_price:.4f}`（Tony 免费彩票原则）。",
-                        {"position_id": p["position_id"], "suggested_be_stop": round(be_price, 4)},
+                        dispatcher, push_webhooks, f"PREMISE:{p['position_id']}:{bar_key}",
+                        m.value, sym, "PREMISE_INVALIDATED", "WARNING",
+                        f"依据消失退出提示 | {sym} (日线 MA60 变为 {sym_dir_state})",
+                        f"- **进场依据消失**: 日线 MA60 方向已切换为 `{sym_dir_state}`，按文档第 9.3 节在下一根开盘退出。",
+                        {"position_id": p["position_id"], "direction_state": sym_dir_state},
                     )
                     if alert:
                         new_alerts.append(alert)
 
-                if (direction == Direction.LONG and climax_up) or (direction == Direction.SHORT and climax_down):
-                    if not int(p["climax_trimmed"]) and u_atr >= 2.0:
-                        status_flags.append("CLIMAX_WARNING")
-                        alert = self._emit_alert(
-                            dispatcher, push_webhooks, f"CLIMAX:{p['position_id']}:{bar_date}",
-                            m.value, sym, "CLIMAX_WARNING", "WARNING",
-                            f"加速赶顶预警 | {sym}",
-                            f"- 检测到缓慢上涨后突然加速（乖离与涨速进入极端区）。\n- **建议**: 先落袋 `{self.config.risk.climax_trim_ratio:.0%}` 利润，并将剩余仓位止损收紧至 `1.5 ATR`。",
-                            {"position_id": p["position_id"], "mark": mark},
-                        )
-                        if alert:
-                            new_alerts.append(alert)
+                if time_stop_due:
+                    status_flags.append("TIME_STOP")
+                if ma20_trail_exit:
+                    status_flags.append("MA20_TRAILING_EXIT")
 
-                # Check High-tier floating profit pyramiding trigger
-                if p["conviction_tier"] == "HIGH" and upnl > 0 and u_atr >= self.config.risk.pyramiding_min_profit_atr:
-                    addon_prep = self.addon_engine.prepare(df)
-                    addon_sig = self.addon_engine.check_bar(sym, df, addon_prep, len(df) - 1, direction)
-                    if addon_sig:
-                        status_flags.append(f"ADDON:{addon_sig.trigger_name}")
-                        alert = self._emit_alert(
-                            dispatcher, push_webhooks, f"ADDON:{p['position_id']}:{bar_date}",
-                            m.value, sym, "ADDON_SIGNAL", "HIGH",
-                            f"浮盈加码确认 | {sym} ({addon_sig.trigger_name})",
-                            f"- 触发加仓信号: `{addon_sig.reason}`\n- 当前浮盈 `{u_atr:.2f} ATR`，单次加仓不超过底仓 1 倍，新增止损参考 `{addon_sig.stop_price:.4f}`。",
-                            {"position_id": p["position_id"], "trigger": addon_sig.trigger_name, "stop": round(addon_sig.stop_price, 4)},
-                        )
-                        if alert:
-                            new_alerts.append(alert)
+                if not int(p["breakeven_activated"]) and u_r >= fw.breakeven_trigger_r:
+                    status_flags.append("BREAKEVEN_READY")
+                    alert = self._emit_alert(
+                        dispatcher, push_webhooks, f"BE:{p['position_id']}:{bar_key}",
+                        m.value, sym, "BREAKEVEN_READY", "HIGH",
+                        f"保本推损提示 (+1R) | {sym}",
+                        f"- 浮盈已达 `{u_r:+.2f}R`，按文档第 9.4 节立即将止损推至成本价 `{avg_entry:.4f}`。",
+                        {"position_id": p["position_id"], "suggested_be_stop": round(avg_entry, 4)},
+                    )
+                    if alert:
+                        new_alerts.append(alert)
+
+                # Sec. 10.3: Pyramiding add-on check (max 1 add, +1R reached, breakeven active, direction intact, signal re-triggers)
+                if (
+                    fw.enable_pyramiding
+                    and int(p["adds_count"]) < fw.max_adds
+                    and int(p["breakeven_activated"]) == 1
+                    and u_r >= fw.breakeven_trigger_r
+                    and not premise_invalid
+                ):
+                    re_sig = detect_framework_signals_at_bar(
+                        len(e_df) - 1, m, sym, tf, m_cfg.allow_short, e_df, ind_df, aligned, fw
+                    )
+                    if re_sig is not None and re_sig.direction == direction:
+                        status_flags.append(f"ADDON_READY:{re_sig.module}")
 
                 position_monitors.append(
                     {
@@ -263,92 +364,129 @@ class LiveSignalScanner:
                         "unrealized_r": round(u_r, 2),
                         "unrealized_atr": round(u_atr, 2),
                         "days_held": days_held,
-                        "liquidation_price": round(liq_price, 4) if liq_price else None,
-                        "suggested_breakeven_stop": round(be_price, 4),
-                        "suggested_trailing_stop": round(suggested_trail, 4),
+                        "bars_held": bars_held,
+                        "target_2r_price": round(tp_2r, 4) if fw.exit_mode == "FIXED_2R" else None,
+                        "daily_direction": sym_dir_state,
+                        "liquidation_price": None,
+                        "suggested_breakeven_stop": round(avg_entry, 4),
+                        "suggested_trailing_stop": round(cur_ma20, 4),
                         "status_flags": status_flags,
                     }
                 )
 
-            # 2. Scan fresh entry signals (last 3 bars so user sees actionable recent breakouts)
-            for sym, df in ohlcv_cache.items():
+            # 2. Scan fresh entry signals (last 3 execution bars)
+            for sym in m_cfg.universe.all_symbols:
                 if sym in open_syms:
                     continue
-                recent_cutoff = df.index[-min(3, len(df))]
-                rs_val = float(relative_strength(df["close"], bm_df["close"], 60).iloc[-1])
+                e_df = exec_cache.get((m, sym))
+                d_dir = dir_cache.get((m, sym))
+                if e_df is None or len(e_df) < 60 or d_dir is None or d_dir.empty:
+                    continue
+
+                ind_df = prepare_execution_indicators(e_df, fw)
+                aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
 
                 recent_hits = []
-                for strat in strategies:
-                    prep = strat.prepare(df)
-                    sigs = strat.generate_signals(m, sym, df, prep)
-                    for ts, sig in sigs.items():
-                        if ts >= recent_cutoff and cur_regime.allows_direction(sig.direction, m_cfg.allow_short):
-                            recent_hits.append((ts, sig))
+                start_i = max(0, len(e_df) - 3)
+                for i in range(start_i, len(e_df)):
+                    sig = detect_framework_signals_at_bar(i, m, sym, tf, m_cfg.allow_short, e_df, ind_df, aligned, fw)
+                    if sig is not None:
+                        recent_hits.append(sig)
 
                 if not recent_hits:
                     continue
-                # Pick latest bar's best signal
-                latest_ts = max(h[0] for h in recent_hits)
-                same_bar = [h[1] for h in recent_hits if h[0] == latest_ts]
-                primary = max(same_bar, key=lambda s: s.pattern_quality)
-                confluences = [s.strategy_name for s in same_bar if s.direction == primary.direction]
-
-                conv = self.scorer.score(primary, cur_regime, relative_strength=rs_val, confluence_strategies=confluences)
-                plan = self.sizer.size_initial_entry(
-                    market_cfg=m_cfg,
-                    tier=conv.tier,
-                    direction=primary.direction,
-                    entry_price=primary.entry_price,
-                    stop_price=primary.stop_price,
-                    active_equity=active_equity,
-                    free_cash=active_cash,
-                    initial_capital=float(acct.get("initial_capital", m_cfg.initial_capital)),
-                    regime=cur_regime,
+                sig = recent_hits[-1]
+                entry_ref = sig.signal_close
+                stop_dist = fw.initial_stop_atr_mult * sig.signal_atr
+                stop_px = entry_ref - stop_dist if sig.direction == Direction.LONG else entry_ref + stop_dist
+                target_px = (
+                    (entry_ref + fw.fixed_tp_r_mult * stop_dist if sig.direction == Direction.LONG else entry_ref - fw.fixed_tp_r_mult * stop_dist)
+                    if fw.exit_mode == "FIXED_2R"
+                    else None
                 )
 
+                # Sec. 11.2 strictly floored sizing anchored on 0.45% initial risk budget
+                slip_rate = m_cfg.slippage_bps / 10000.0
+                est_unit_cost = entry_ref * (2.0 * m_cfg.commission_rate + m_cfg.stamp_duty_sell_rate + 2.0 * slip_rate)
+                risk_budget_base = global_eq_base * fw.initial_risk_pct
+                risk_budget_ccy = risk_budget_base / max(fx, 1e-9)
+                raw_qty = risk_budget_ccy / max(stop_dist + est_unit_cost, 1e-9)
+
+                # Cap at market max_leverage (1x A-share, 3x US/BTC)
+                m_cash = float(acct.get("active_cash", m_cfg.initial_capital))
+                max_notional = m_cash * m_cfg.max_leverage * 0.90
+                raw_qty = min(raw_qty, max_notional / max(entry_ref, 1e-9))
+                qty = self.assets.round_lot_quantity(m, sym, raw_qty)
+
+                actual_risk_base = stop_dist * qty * fx
+                actual_risk_pct = (actual_risk_base / max(global_eq_base, 1e-9)) * 100.0
+                notional = entry_ref * qty
+                lev = round(min(m_cfg.max_leverage, max(1.0, notional / max(m_cash * 0.85, 1e-6))), 2) if notional > m_cash else 1.0
+                margin_req = notional / max(lev, 1.0)
+
+                block_reason = ""
+                if ks.get("active"):
+                    block_reason = "KILL_SWITCH_OR_RISK_HALT"
+                elif qty <= 0:
+                    block_reason = "QTY_BELOW_MIN_LOT"
+                elif current_open_risk_pct + actual_risk_pct > fw.max_portfolio_risk_pct * 100.0 + 1e-6:
+                    block_reason = f"PORTFOLIO_RISK_CAP_3% ({current_open_risk_pct:.2f}%+{actual_risk_pct:.2f}%)"
+                elif m == Market.US_STOCK and fw.enable_correlated_us_cap:
+                    dir_risk = us_long_risk_pct if sig.direction == Direction.LONG else us_short_risk_pct
+                    if dir_risk + actual_risk_pct > fw.max_correlated_us_risk_pct * 100.0 + 1e-6:
+                        block_reason = f"US_CORR_RISK_CAP_1.5% ({dir_risk:.2f}%+{actual_risk_pct:.2f}%)"
+
+                approved = block_reason == ""
                 sig_item = {
                     "market": m.value,
                     "symbol": sym,
-                    "signal_date": str(latest_ts.date()),
-                    "direction": primary.direction.value,
-                    "timeframe": primary.timeframe.value,
-                    "strategy": primary.strategy_name,
-                    "supporting_strategies": conv.supporting_strategies,
-                    "conviction_tier": conv.tier.value,
-                    "conviction_score": conv.total,
-                    "score_breakdown": conv.breakdown,
-                    "entry_price": round(primary.entry_price, 4),
-                    "stop_price": round(primary.stop_price, 4),
-                    "target_price": round(primary.target_price, 4) if primary.target_price else None,
-                    "expected_rr": round(primary.expected_rr, 2),
-                    "suggested_qty": round(plan.quantity, 4) if plan.approved else 0.0,
-                    "suggested_margin": round(plan.margin_required, 2) if plan.approved else 0.0,
-                    "suggested_leverage": round(plan.leverage, 2) if plan.approved else 1.0,
-                    "approved": plan.approved and not in_cooldown,
-                    "block_reason": "COOLDOWN_ACTIVE" if in_cooldown else ("" if plan.approved else plan.reason),
-                    "reason": primary.reason,
+                    "signal_date": str(sig.timestamp) if tf == Timeframe.H4 else str(sig.timestamp.date()),
+                    "direction": sig.direction.value,
+                    "timeframe": tf.value,
+                    "strategy": sig.module,
+                    "supporting_strategies": [sig.module],
+                    "conviction_tier": "HIGH" if sig.module == "MODULE_B_CONTRACTION_BREAKOUT" else "MEDIUM",
+                    "conviction_score": round(actual_risk_pct, 2),  # Risk budget % display compatibility
+                    "risk_budget_pct": round(actual_risk_pct, 3),
+                    "score_breakdown": {"initial_risk_pct": round(actual_risk_pct, 3), "atr14": round(sig.signal_atr, 4)},
+                    "entry_price": round(entry_ref, 4),
+                    "stop_price": round(stop_px, 4),
+                    "target_price": round(target_px, 4) if target_px is not None else None,
+                    "signal_bar_low": round(sig.signal_bar_low, 4),
+                    "signal_bar_high": round(sig.signal_bar_high, 4),
+                    "signal_atr": round(sig.signal_atr, 4),
+                    "expected_rr": round(fw.fixed_tp_r_mult, 2) if fw.exit_mode == "FIXED_2R" else 0.0,
+                    "suggested_qty": round(qty, 4),
+                    "suggested_margin": round(margin_req, 2),
+                    "suggested_leverage": lev,
+                    "approved": approved,
+                    "block_reason": block_reason,
+                    "reason": sig.reason,
                 }
                 entry_signals.append(sig_item)
 
-                # Push webhook only for approved MEDIUM / HIGH signals from the latest trading bar
-                if sig_item["approved"] and conv.tier in {ConvictionTier.MEDIUM, ConvictionTier.HIGH} and latest_ts == df.index[-1]:
-                    lvl = "HIGH" if conv.tier == ConvictionTier.HIGH else "INFO"
+                if approved and sig.timestamp == e_df.index[-1]:
+                    tp_str = f"{target_px:.4f}" if target_px is not None else "MA20收盘破位跟踪"
                     alert = self._emit_alert(
-                        dispatcher, push_webhooks, f"ENTRY:{m.value}:{sym}:{latest_ts.date()}:{primary.direction.value}",
-                        m.value, sym, "ENTRY_SIGNAL", lvl,
-                        f"[{conv.tier.value}级 {conv.total:.0f}分] {m.value} {sym} {primary.direction.value} 信号",
+                        dispatcher,
+                        push_webhooks,
+                        f"FW_ENTRY:{m.value}:{sym}:{sig.timestamp}:{sig.direction.value}",
+                        m.value,
+                        sym,
+                        "ENTRY_SIGNAL",
+                        "HIGH",
+                        f"[{sig.module}] {m.value} {sym} {sig.direction.value} ({tf.value})",
                         (
-                            f"- **策略**: `{', '.join(conv.supporting_strategies)}` ({primary.reason})\n"
-                            f"- **参考入场**: `{primary.entry_price:.4f}` | **初始止损**: `{primary.stop_price:.4f}` | **盈亏比**: `{primary.expected_rr:.1f}:1`\n"
-                            f"- **建议仓位**: 数量 `{plan.quantity:.4f}` | 保证金 `{plan.margin_required:,.2f} {m_cfg.currency}` | 杠杆 `{plan.leverage:.2f}x`\n"
-                            f"- **大势环境**: `{cur_regime.regime.value}` (ER={cur_regime.efficiency_ratio:.2f}, 政策={policy_stance.value})"
+                            f"- **触发规则**: {sig.reason}\n"
+                            f"- **参考价**: `{entry_ref:.4f}` | **2×ATR止损**: `{stop_px:.4f}` | **止盈目标**: `{tp_str}`\n"
+                            f"- **风险定仓 ({fw.initial_risk_pct*100:.2f}%)**: 数量 `{qty}` | 杠杆 `{lev}x` | 当前组合总风险 `{current_open_risk_pct:.2f}% / {fw.max_portfolio_risk_pct*100:.1f}%`"
                         ),
                         sig_item,
                     )
                     if alert:
                         new_alerts.append(alert)
 
-        entry_signals.sort(key=lambda x: (x["approved"], x["conviction_score"]), reverse=True)
+        entry_signals.sort(key=lambda x: (x["approved"], x["signal_date"]), reverse=True)
         return {
             "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "regimes": regime_summary,
@@ -356,6 +494,21 @@ class LiveSignalScanner:
             "position_monitors": position_monitors,
             "new_alerts_count": len(new_alerts),
             "accounts": self.ledger.get_market_accounts(),
+            "portfolio_risk": {
+                "rule_version": fw.rule_version,
+                "exit_mode": fw.exit_mode,
+                "current_open_risk_pct": round(current_open_risk_pct, 3),
+                "max_portfolio_risk_pct": round(fw.max_portfolio_risk_pct * 100.0, 2),
+                "us_long_risk_pct": round(us_long_risk_pct, 3),
+                "us_short_risk_pct": round(us_short_risk_pct, 3),
+                "max_correlated_us_risk_pct": round(fw.max_correlated_us_risk_pct * 100.0, 2),
+                "current_drawdown_pct": round(current_dd_pct, 2),
+                "drawdown_halt_pct": round(fw.drawdown_halt_pct * 100.0, 1),
+                "risk_halt_triggered": dd_halt_triggered,
+                "initial_risk_pct": round(fw.initial_risk_pct * 100.0, 2),
+                "addon_risk_pct": round(fw.addon_risk_pct * 100.0, 2),
+                "idea_max_risk_pct": round(fw.idea_max_risk_pct * 100.0, 2),
+            },
         }
 
     def _emit_alert(

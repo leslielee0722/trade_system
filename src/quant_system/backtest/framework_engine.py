@@ -1,0 +1,926 @@
+"""Authoritative Framework v1.0 Multi-Timeframe Backtest Engine (docs/trading_system_framework.md).
+
+Implements:
+- Daily MA60 pure direction filter (zero-lookahead alignment to 1D for A-share/US and 4H for BTC)
+- Module A (MA20 pullback, primary) & Module B (BBWidth squeeze breakout, independent toggle)
+- 5-state lifecycle: FLAT -> PENDING_ENTRY -> INITIAL_POSITION -> BREAKEVEN_POSITION -> PYRAMID_POSITION
+- Opening-gap slippage rejection (> 0.5 ATR adverse gap)
+- 2x ATR fixed initial stop + Fixed 2R TP (v1) or MA20 close trailing exit (v2)
+- +1R breakeven move, Premise Invalidated exit (direction flip or signal bar break), 10-bar Time Stop
+- 0.45% initial + 0.30% single pyramid add-on = 0.75% idea risk, strictly floored qty
+- 3.0% global simultaneous open risk cap + optional 1.5% correlated US same-direction cap
+- 15% high-water-mark drawdown hard halt & flatten (RISK_HALT)
+- 30-field StandardTradeLog with exact 7 exit reason enums + Sec. 14.3 grouped statistics
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from quant_system.core.asset_master import AssetMasterRegistry
+from quant_system.core.config import AppConfig, FrameworkConfig
+from quant_system.core.models import (
+    Direction,
+    DirectionState,
+    FrameworkExitReason,
+    Market,
+    StandardTradeLog,
+    Timeframe,
+    TradeState,
+)
+from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
+from quant_system.strategies.framework_modules import (
+    FrameworkEntrySignal,
+    detect_framework_signals_at_bar,
+    prepare_execution_indicators,
+)
+
+
+@dataclass
+class _OpenLeg:
+    leg_id: str
+    market: Market
+    symbol: str
+    module: str
+    direction: Direction
+    timeframe: Timeframe
+    is_addon: bool
+    signal_time: pd.Timestamp
+    entry_time: pd.Timestamp
+    entry_price: float
+    initial_stop: float
+    current_stop: float
+    target_price: float | None
+    signal_bar_low: float
+    signal_bar_high: float
+    atr_at_entry: float
+    initial_risk_pct: float
+    quantity: float
+    contract_multiplier: float
+    margin_used: float
+    entry_fee: float
+    entry_slippage_cost: float
+    equity_before: float
+    trend_state: str
+    market_regime: str
+    volatility_regime: str
+    currency: str
+    bars_held: int = 0
+    reached_1r: bool = False
+    breakeven_activated: bool = False
+    direction_ever_flipped: bool = False
+    funding_or_borrow_cost: float = 0.0
+    pending_exit_reason: str | None = None
+
+    def open_risk_ccy(self) -> float:
+        """Max loss from entry/current risk to current_stop (0 once at breakeven or better)."""
+        if self.direction == Direction.LONG:
+            dist = max(0.0, self.entry_price - self.current_stop)
+        else:
+            dist = max(0.0, self.current_stop - self.entry_price)
+        return dist * self.quantity * self.contract_multiplier
+
+    def unrealized_pnl(self, mark_price: float) -> float:
+        if self.direction == Direction.LONG:
+            return (mark_price - self.entry_price) * self.quantity * self.contract_multiplier
+        return (self.entry_price - mark_price) * self.quantity * self.contract_multiplier
+
+
+@dataclass
+class _PendingEntry:
+    signal: FrameworkEntrySignal
+    is_addon: bool
+    risk_pct: float
+
+
+@dataclass
+class FrameworkSummary:
+    scope: str
+    currency: str
+    initial_capital: float
+    final_equity: float
+    total_return_pct: float
+    cagr_pct: float
+    max_drawdown_pct: float
+    calmar_ratio: float
+    sharpe_ratio: float
+    trade_count: int
+    win_rate_pct: float
+    avg_win: float
+    avg_loss: float
+    payoff_ratio: float
+    profit_factor: float
+    expectancy_r: float
+    max_consecutive_losses: int
+    avg_holding_days: float
+    turnover_ratio: float
+    total_costs: float
+    cost_pct_of_gross_profit: float
+    long_pnl: float
+    short_pnl: float
+    rejected_gap_entries: int
+    risk_halt_triggered: bool
+    exit_reason_counts: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class FrameworkBacktestResult:
+    rule_version: str
+    exit_mode: str
+    global_summary: FrameworkSummary
+    market_summaries: dict[Market, FrameworkSummary]
+    grouped_stats: list[dict[str, Any]]
+    trades: list[StandardTradeLog]
+    equity_curve: pd.DataFrame
+    market_curves: dict[Market, pd.DataFrame]
+    correlation_matrix: pd.DataFrame
+    rejected_gap_entries: int
+    risk_halt_triggered: bool
+    risk_halt_time: str | None
+
+
+class FrameworkPortfolioBacktester:
+    """Strict event-driven multi-timeframe backtester adhering to docs/trading_system_framework.md."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self.fw: FrameworkConfig = config.framework
+        self.assets = AssetMasterRegistry(config)
+
+    def _exec_tf(self, market: Market) -> Timeframe:
+        raw = self.fw.execution_timeframes.get(market.value, "1D").upper()
+        return Timeframe.H4 if raw == "4H" else Timeframe.D1
+
+    def run(
+        self,
+        daily_data: dict[Market, dict[str, pd.DataFrame]],
+        exec_data: dict[Market, dict[str, pd.DataFrame]] | None = None,
+        eval_start: str | pd.Timestamp | None = None,
+        eval_end: str | pd.Timestamp | None = None,
+    ) -> FrameworkBacktestResult:
+        """Run unified multi-market, multi-timeframe simulation.
+
+        Parameters
+        ----------
+        daily_data: {Market: {symbol: 1D OHLCV DataFrame}}
+        exec_data: Optional {Market: {symbol: execution TF OHLCV DataFrame}}; defaults to daily_data for 1D markets.
+        """
+        fw = self.fw
+        exec_map = exec_data or daily_data
+        eval_start_ts = pd.Timestamp(eval_start) if eval_start is not None else None
+        eval_end_ts = pd.Timestamp(eval_end) if eval_end is not None else None
+
+        # 1. Precompute daily MA60 direction & execution indicators per (market, symbol)
+        prepared: dict[tuple[Market, str], dict[str, Any]] = {}
+        all_ts_set: set[pd.Timestamp] = set()
+
+        for m, sym_dict in daily_data.items():
+            mc = self.config.markets.get(m)
+            if not mc or not mc.enabled:
+                continue
+            tf = self._exec_tf(m)
+            for sym, d_df in sym_dict.items():
+                e_df = exec_map.get(m, {}).get(sym, d_df)
+                if d_df is None or d_df.empty or e_df is None or e_df.empty:
+                    continue
+                d_dir = compute_daily_direction_series(
+                    d_df,
+                    ma_period=fw.direction_ma_period,
+                    confirm_bars=fw.direction_confirm_bars,
+                    cross_lookback=fw.direction_cross_lookback,
+                    max_crosses=fw.direction_max_crosses,
+                    atr_period=fw.atr_period,
+                )
+                ind_df = prepare_execution_indicators(e_df, fw)
+                aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
+                ts_to_idx = {ts: idx for idx, ts in enumerate(e_df.index)}
+
+                prepared[(m, sym)] = {
+                    "market": m,
+                    "symbol": sym,
+                    "timeframe": tf,
+                    "exec_df": e_df,
+                    "ind_df": ind_df,
+                    "aligned": aligned,
+                    "ts_to_idx": ts_to_idx,
+                }
+                for ts in e_df.index:
+                    if eval_start_ts is not None and ts < eval_start_ts:
+                        continue
+                    if eval_end_ts is not None and ts > eval_end_ts:
+                        continue
+                    all_ts_set.add(ts)
+
+        timeline = sorted(all_ts_set)
+        if not timeline:
+            empty_sum = self._empty_summary("GLOBAL", self.config.system.base_currency, 0.0)
+            return FrameworkBacktestResult(
+                rule_version=fw.rule_version,
+                exit_mode=fw.exit_mode,
+                global_summary=empty_sum,
+                market_summaries={},
+                grouped_stats=[],
+                trades=[],
+                equity_curve=pd.DataFrame(),
+                market_curves={},
+                correlation_matrix=pd.DataFrame(),
+                rejected_gap_entries=0,
+                risk_halt_triggered=False,
+                risk_halt_time=None,
+            )
+
+        # 2. Initialize market sub-accounts & consolidated global book
+        market_cash: dict[Market, float] = {}
+        market_init: dict[Market, float] = {}
+        active_markets = sorted({k[0] for k in prepared.keys()}, key=lambda x: x.value)
+        for m in active_markets:
+            mc = self.config.markets[m]
+            market_cash[m] = float(mc.initial_capital)
+            market_init[m] = float(mc.initial_capital)
+
+        init_global_base = sum(market_init[m] * self.config.fx_to_base(self.config.markets[m].currency) for m in active_markets)
+        high_water_mark = init_global_base
+        risk_halted = False
+        risk_halt_time: str | None = None
+        rejected_gap_entries = 0
+        trade_seq = 0
+
+        # Active state per (market, symbol)
+        open_legs: dict[tuple[Market, str], list[_OpenLeg]] = {k: [] for k in prepared}
+        pending_entries: dict[tuple[Market, str], _PendingEntry | None] = {k: None for k in prepared}
+        last_close_price: dict[tuple[Market, str], float] = {}
+        trades: list[StandardTradeLog] = []
+
+        # Daily sampled equity snapshots (indexed by calendar date)
+        daily_global_rows: dict[pd.Timestamp, dict[str, Any]] = {}
+        daily_market_rows: dict[Market, dict[pd.Timestamp, dict[str, Any]]] = {m: {} for m in active_markets}
+
+        def _market_equity_ccy(m: Market) -> float:
+            eq = market_cash[m]
+            for (mk, sym), legs in open_legs.items():
+                if mk != m or not legs:
+                    continue
+                px = last_close_price.get((mk, sym), legs[0].entry_price)
+                for lg in legs:
+                    eq += lg.margin_used + lg.unrealized_pnl(px)
+            return eq
+
+        def _global_equity_base() -> float:
+            tot = 0.0
+            for m in active_markets:
+                fx = self.config.fx_to_base(self.config.markets[m].currency)
+                tot += _market_equity_ccy(m) * fx
+            return tot
+
+        def _current_portfolio_risk_base() -> float:
+            tot = 0.0
+            for (mk, _sym), legs in open_legs.items():
+                fx = self.config.fx_to_base(self.config.markets[mk].currency)
+                for lg in legs:
+                    tot += lg.open_risk_ccy() * fx
+            return tot
+
+        def _current_us_direction_risk_base(direction: Direction) -> float:
+            fx = self.config.fx_to_base(self.config.markets[Market.US_STOCK].currency) if Market.US_STOCK in self.config.markets else 7.2
+            tot = 0.0
+            for (mk, _sym), legs in open_legs.items():
+                if mk != Market.US_STOCK:
+                    continue
+                for lg in legs:
+                    if lg.direction == direction:
+                        tot += lg.open_risk_ccy() * fx
+            return tot
+
+        def _close_leg(
+            key: tuple[Market, str],
+            leg: _OpenLeg,
+            exit_ts: pd.Timestamp,
+            raw_exit_price: float,
+            exit_reason: str,
+            exec_exception: str = "",
+        ) -> None:
+            nonlocal trade_seq
+            m, sym = key
+            mc = self.config.markets[m]
+            slip_rate = mc.slippage_bps / 10000.0
+            if leg.direction == Direction.LONG:
+                fill_px = raw_exit_price * (1.0 - slip_rate)
+                gross = (fill_px - leg.entry_price) * leg.quantity * leg.contract_multiplier
+            else:
+                fill_px = raw_exit_price * (1.0 + slip_rate)
+                gross = (leg.entry_price - fill_px) * leg.quantity * leg.contract_multiplier
+
+            exit_notional = fill_px * leg.quantity * leg.contract_multiplier
+            exit_fee = exit_notional * (mc.commission_rate + (mc.stamp_duty_sell_rate if leg.direction == Direction.LONG else 0.0))
+            exit_slip_cost = abs(fill_px - raw_exit_price) * leg.quantity * leg.contract_multiplier
+            total_fees = leg.entry_fee + exit_fee
+            total_slip = leg.entry_slippage_cost + exit_slip_cost
+            net_pnl = gross - total_fees - leg.funding_or_borrow_cost
+
+            market_cash[m] += leg.margin_used + gross - exit_fee - leg.funding_or_borrow_cost
+            eq_after = _global_equity_base()
+
+            init_risk_ccy = abs(leg.entry_price - leg.initial_stop) * leg.quantity * leg.contract_multiplier
+            r_mult = net_pnl / max(init_risk_ccy, 1e-9)
+            hold_days = max(0.0, (exit_ts - leg.entry_time).total_seconds() / 86400.0)
+
+            trade_seq += 1
+            trades.append(
+                StandardTradeLog(
+                    trade_id=f"T-{trade_seq:05d}",
+                    symbol=sym,
+                    asset_class=m.value,
+                    module=leg.module,
+                    direction=leg.direction.value,
+                    signal_time=str(leg.signal_time),
+                    entry_time=str(leg.entry_time),
+                    entry_price=round(leg.entry_price, 4),
+                    initial_stop=round(leg.initial_stop, 4),
+                    target_price=round(leg.target_price, 4) if leg.target_price is not None else None,
+                    atr_at_entry=round(leg.atr_at_entry, 4),
+                    initial_risk_pct=round(leg.initial_risk_pct * 100.0, 4),
+                    add_on_flag=leg.is_addon,
+                    add_on_price=round(leg.entry_price, 4) if leg.is_addon else None,
+                    exit_time=str(exit_ts),
+                    exit_price=round(fill_px, 4),
+                    exit_reason=exit_reason,
+                    quantity=round(leg.quantity, 6),
+                    contract_multiplier=leg.contract_multiplier,
+                    fees=round(total_fees, 4),
+                    funding_or_borrow_cost=round(leg.funding_or_borrow_cost, 4),
+                    slippage=round(total_slip, 4),
+                    realized_pnl=round(net_pnl, 4),
+                    r_multiple=round(r_mult, 3),
+                    equity_before=round(leg.equity_before, 2),
+                    equity_after=round(eq_after, 2),
+                    trend_state=leg.trend_state,
+                    market_regime=leg.market_regime,
+                    rule_version=fw.rule_version,
+                    execution_exception=exec_exception,
+                    bars_held=leg.bars_held,
+                    holding_days=round(hold_days, 2),
+                    volatility_regime=leg.volatility_regime,
+                    notional_usd_or_cny=round(leg.entry_price * leg.quantity * leg.contract_multiplier, 2),
+                    currency=leg.currency,
+                )
+            )
+
+        # 3. Main chronological simulation loop
+        for ts in timeline:
+            # Find which symbols have a bar at `ts`
+            step_keys = [k for k, p in prepared.items() if ts in p["ts_to_idx"]]
+            if not step_keys:
+                continue
+
+            # --- PHASE A: Bar Open (Pending Exits first, then Pending Entries) ---
+            for key in step_keys:
+                p = prepared[key]
+                i = p["ts_to_idx"][ts]
+                bar = p["exec_df"].iloc[i]
+                open_px = float(bar["open"])
+                m, sym = key
+                mc = self.config.markets[m]
+
+                # A1: Execute scheduled next-bar-open exits
+                surviving: list[_OpenLeg] = []
+                for lg in open_legs[key]:
+                    if lg.pending_exit_reason is not None:
+                        # Respect T+1 for A-share
+                        if mc.t_plus_one and ts.normalize() <= lg.entry_time.normalize():
+                            surviving.append(lg)
+                        else:
+                            _close_leg(key, lg, ts, open_px, lg.pending_exit_reason)
+                    else:
+                        surviving.append(lg)
+                open_legs[key] = surviving
+
+                # A2: Execute scheduled next-bar-open entry (if not risk-halted)
+                pend = pending_entries[key]
+                pending_entries[key] = None
+                if pend is not None and not risk_halted:
+                    sig = pend.signal
+                    # Opening-gap slippage guard (> 0.5 ATR adverse move -> reject!)
+                    adverse_gap = (
+                        (open_px - sig.signal_close) / max(sig.signal_atr, 1e-9)
+                        if sig.direction == Direction.LONG
+                        else (sig.signal_close - open_px) / max(sig.signal_atr, 1e-9)
+                    )
+                    if fw.max_entry_gap_atr > 0 and adverse_gap > fw.max_entry_gap_atr:
+                        rejected_gap_entries += 1
+                        continue
+
+                    slip_rate = mc.slippage_bps / 10000.0
+                    entry_px = open_px * (1.0 + slip_rate) if sig.direction == Direction.LONG else open_px * (1.0 - slip_rate)
+                    stop_dist = fw.initial_stop_atr_mult * sig.signal_atr
+                    init_stop = entry_px - stop_dist if sig.direction == Direction.LONG else entry_px + stop_dist
+                    if init_stop <= 0:
+                        continue
+
+                    target_px: float | None = None
+                    if fw.exit_mode == "FIXED_2R":
+                        r_dist = abs(entry_px - init_stop)
+                        target_px = entry_px + fw.fixed_tp_r_mult * r_dist if sig.direction == Direction.LONG else entry_px - fw.fixed_tp_r_mult * r_dist
+
+                    # Risk-based sizing formula (Sec. 11.2, strictly floored)
+                    global_eq = _global_equity_base()
+                    fx = self.config.fx_to_base(mc.currency)
+                    risk_budget_base = global_eq * pend.risk_pct
+                    risk_budget_ccy = risk_budget_base / max(fx, 1e-9)
+                    contract_mult = 1.0
+                    est_unit_cost = entry_px * (2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * slip_rate)
+                    denom = stop_dist * contract_mult + est_unit_cost
+                    if denom <= 0:
+                        continue
+                    raw_qty = risk_budget_ccy / denom
+
+                    # Cap notional by sub-account max leverage & available cash
+                    sub_eq_ccy = max(_market_equity_ccy(m), 0.0)
+                    max_lev = mc.max_leverage
+                    max_notional_by_lev = sub_eq_ccy * max_lev * 0.90
+                    max_notional_by_cash = max(market_cash[m], 0.0) * max_lev * 0.95
+                    cap_notional = min(max_notional_by_lev, max_notional_by_cash)
+                    if cap_notional <= 0:
+                        continue
+                    raw_qty = min(raw_qty, cap_notional / max(entry_px * contract_mult, 1e-9))
+
+                    # Floor strictly to AssetMaster lot_size (A-share 100 shares, US/BTC 0.01)
+                    qty = self.assets.round_lot_quantity(m, sym, raw_qty)
+                    if qty <= 0:
+                        continue
+
+                    actual_risk_base = abs(entry_px - init_stop) * qty * contract_mult * fx
+                    # Portfolio simultaneous risk cap <= 3.0% (Sec. 11.3)
+                    if _current_portfolio_risk_base() + actual_risk_base > global_eq * fw.max_portfolio_risk_pct + 1e-6:
+                        continue
+                    # Optional correlated US same-direction risk cap <= 1.5%
+                    if (
+                        m == Market.US_STOCK
+                        and fw.enable_correlated_us_cap
+                        and _current_us_direction_risk_base(sig.direction) + actual_risk_base
+                        > global_eq * fw.max_correlated_us_risk_pct + 1e-6
+                    ):
+                        continue
+
+                    notional = entry_px * qty * contract_mult
+                    eff_lev = min(max_lev, max(1.0, notional / max(market_cash[m] * 0.85, 1e-6))) if notional > market_cash[m] else 1.0
+                    margin_needed = notional / max(eff_lev, 1.0)
+                    entry_fee = notional * mc.commission_rate
+                    if margin_needed + entry_fee > market_cash[m]:
+                        continue
+
+                    market_cash[m] -= margin_needed + entry_fee
+                    entry_slip_cost = abs(entry_px - open_px) * qty * contract_mult
+
+                    leg = _OpenLeg(
+                        leg_id=f"{sym}-{ts.strftime('%Y%m%d%H%M')}-{'ADD' if pend.is_addon else 'INIT'}",
+                        market=m,
+                        symbol=sym,
+                        module=sig.module,
+                        direction=sig.direction,
+                        timeframe=sig.timeframe,
+                        is_addon=pend.is_addon,
+                        signal_time=sig.timestamp,
+                        entry_time=ts,
+                        entry_price=entry_px,
+                        initial_stop=init_stop,
+                        current_stop=init_stop,
+                        target_price=target_px,
+                        signal_bar_low=sig.signal_bar_low,
+                        signal_bar_high=sig.signal_bar_high,
+                        atr_at_entry=sig.signal_atr,
+                        initial_risk_pct=actual_risk_base / max(global_eq, 1e-9),
+                        quantity=qty,
+                        contract_multiplier=contract_mult,
+                        margin_used=margin_needed,
+                        entry_fee=entry_fee,
+                        entry_slippage_cost=entry_slip_cost,
+                        equity_before=global_eq,
+                        trend_state=sig.trend_state,
+                        market_regime=sig.market_regime,
+                        volatility_regime=sig.volatility_regime,
+                        currency=mc.currency,
+                    )
+                    open_legs[key].append(leg)
+
+            # --- PHASE B: Intrabar Exchange-Hosted Stop Loss & Fixed 2R Take Profit ---
+            for key in step_keys:
+                p = prepared[key]
+                i = p["ts_to_idx"][ts]
+                bar = p["exec_df"].iloc[i]
+                open_px = float(bar["open"])
+                high_px = float(bar["high"])
+                low_px = float(bar["low"])
+                close_px = float(bar["close"])
+                last_close_price[key] = close_px
+                m, sym = key
+                mc = self.config.markets[m]
+
+                surviving_b: list[_OpenLeg] = []
+                for lg in open_legs[key]:
+                    # Accrue holding cost (US margin/borrow daily, BTC 4H = 0.5 * 8h funding)
+                    notional_now = close_px * lg.quantity * lg.contract_multiplier
+                    if m == Market.BTC and mc.funding_rate_8h > 0:
+                        step_fund = mc.funding_rate_8h * (0.5 if lg.timeframe == Timeframe.H4 else 3.0)
+                        lg.funding_or_borrow_cost += notional_now * step_fund
+                    elif m == Market.US_STOCK and mc.margin_annual_rate > 0:
+                        if lg.direction == Direction.SHORT or notional_now > lg.margin_used:
+                            borrowed = notional_now if lg.direction == Direction.SHORT else max(0.0, notional_now - lg.margin_used)
+                            lg.funding_or_borrow_cost += borrowed * (mc.margin_annual_rate / 252.0)
+
+                    # Respect T+1 for A-share
+                    can_exit_today = not (mc.t_plus_one and ts.normalize() <= lg.entry_time.normalize())
+                    if can_exit_today:
+                        stop_hit = (low_px <= lg.current_stop) if lg.direction == Direction.LONG else (high_px >= lg.current_stop)
+                        tp_hit = (
+                            (lg.target_price is not None and high_px >= lg.target_price)
+                            if lg.direction == Direction.LONG
+                            else (lg.target_price is not None and low_px <= lg.target_price)
+                        )
+                        # Conservative tie-breaker: SL evaluated before TP if both touched in same bar
+                        if stop_hit:
+                            fill_ref = min(open_px, lg.current_stop) if lg.direction == Direction.LONG else max(open_px, lg.current_stop)
+                            reason = FrameworkExitReason.BREAKEVEN.value if lg.breakeven_activated else FrameworkExitReason.STOP_LOSS.value
+                            _close_leg(key, lg, ts, fill_ref, reason)
+                            continue
+                        if tp_hit and lg.target_price is not None:
+                            fill_ref = max(open_px, lg.target_price) if lg.direction == Direction.LONG else min(open_px, lg.target_price)
+                            _close_leg(key, lg, ts, fill_ref, FrameworkExitReason.TAKE_PROFIT.value)
+                            continue
+
+                    surviving_b.append(lg)
+                open_legs[key] = surviving_b
+
+            # --- PHASE C: 15% Drawdown Hard Halt Check (Sec. 11.4) ---
+            global_eq_now = _global_equity_base()
+            if global_eq_now > high_water_mark:
+                high_water_mark = global_eq_now
+            dd_now = 1.0 - (global_eq_now / max(high_water_mark, 1e-9))
+
+            if not risk_halted and dd_now >= fw.drawdown_halt_pct:
+                risk_halted = True
+                risk_halt_time = str(ts)
+                # Flatten ALL open positions immediately with exit_reason = RISK_HALT
+                for k_all, legs_all in open_legs.items():
+                    if not legs_all:
+                        continue
+                    px_flat = last_close_price.get(k_all, legs_all[0].entry_price)
+                    for lg in list(legs_all):
+                        _close_leg(k_all, lg, ts, px_flat, FrameworkExitReason.RISK_HALT.value, "15%回撤警戒线强平停机")
+                    open_legs[k_all] = []
+                    pending_entries[k_all] = None
+                global_eq_now = _global_equity_base()
+
+            # --- PHASE D: Bar Close Lifecycle Management & New Signal Detection ---
+            if not risk_halted:
+                for key in step_keys:
+                    p = prepared[key]
+                    i = p["ts_to_idx"][ts]
+                    bar = p["exec_df"].iloc[i]
+                    ind = p["ind_df"].iloc[i]
+                    dir_state = str(p["aligned"]["direction_state"].iloc[i])
+                    high_px = float(bar["high"])
+                    low_px = float(bar["low"])
+                    close_px = float(bar["close"])
+                    ma20_val = float(ind["ma20"]) if pd.notna(ind["ma20"]) else np.nan
+                    m, sym = key
+                    mc = self.config.markets[m]
+
+                    legs = open_legs[key]
+                    if legs:
+                        # Update each leg on bar close
+                        for lg in legs:
+                            lg.bars_held += 1
+                            r_dist = max(abs(lg.entry_price - lg.initial_stop), 1e-9)
+                            favorable_r = (
+                                (high_px - lg.entry_price) / r_dist
+                                if lg.direction == Direction.LONG
+                                else (lg.entry_price - low_px) / r_dist
+                            )
+                            if favorable_r >= fw.breakeven_trigger_r:
+                                lg.reached_1r = True
+                                if not lg.breakeven_activated:
+                                    # Sec. 9.4: Move stop to entry price (never widen!)
+                                    if lg.direction == Direction.LONG and lg.entry_price > lg.current_stop:
+                                        lg.current_stop = lg.entry_price
+                                        lg.breakeven_activated = True
+                                    elif lg.direction == Direction.SHORT and lg.entry_price < lg.current_stop:
+                                        lg.current_stop = lg.entry_price
+                                        lg.breakeven_activated = True
+
+                            # Check direction flip
+                            expected_dir = DirectionState.LONG_ONLY.value if lg.direction == Direction.LONG else DirectionState.SHORT_ONLY.value
+                            if dir_state != expected_dir:
+                                lg.direction_ever_flipped = True
+                                lg.pending_exit_reason = FrameworkExitReason.PREMISE_INVALIDATED.value
+                                continue
+
+                            # Check signal bar break (Sec. 9.3)
+                            if lg.direction == Direction.LONG and close_px < lg.signal_bar_low:
+                                lg.pending_exit_reason = FrameworkExitReason.PREMISE_INVALIDATED.value
+                                continue
+                            if lg.direction == Direction.SHORT and close_px > lg.signal_bar_high:
+                                lg.pending_exit_reason = FrameworkExitReason.PREMISE_INVALIDATED.value
+                                continue
+
+                            # Check 10-bar Time Stop (Sec. 9.3: 10 consecutive bars without +1R)
+                            if lg.bars_held >= fw.time_stop_bars and not lg.reached_1r:
+                                lg.pending_exit_reason = FrameworkExitReason.TIME_STOP.value
+                                continue
+
+                            # Check v2 MA20 Close Trailing Exit (Sec. 9.5)
+                            if fw.exit_mode == "MA20_TRAILING" and not np.isnan(ma20_val):
+                                if lg.direction == Direction.LONG and close_px < ma20_val:
+                                    lg.pending_exit_reason = (
+                                        FrameworkExitReason.TAKE_PROFIT.value if close_px > lg.entry_price else FrameworkExitReason.PREMISE_INVALIDATED.value
+                                    )
+                                    continue
+                                if lg.direction == Direction.SHORT and close_px > ma20_val:
+                                    lg.pending_exit_reason = (
+                                        FrameworkExitReason.TAKE_PROFIT.value if close_px < lg.entry_price else FrameworkExitReason.PREMISE_INVALIDATED.value
+                                    )
+                                    continue
+
+                        # Check Pyramiding Add-on (Sec. 10.3): max 1 add, ONLY when initial reached +1R, breakeven active, never flipped!
+                        if fw.enable_pyramiding and len(legs) == 1 and fw.max_adds >= 1:
+                            init_leg = legs[0]
+                            if (
+                                not init_leg.is_addon
+                                and init_leg.reached_1r
+                                and init_leg.breakeven_activated
+                                and not init_leg.direction_ever_flipped
+                                and init_leg.pending_exit_reason is None
+                            ):
+                                sig = detect_framework_signals_at_bar(
+                                    i, m, sym, p["timeframe"], mc.allow_short, p["exec_df"], p["ind_df"], p["aligned"], fw
+                                )
+                                if sig is not None and sig.direction == init_leg.direction:
+                                    pending_entries[key] = _PendingEntry(
+                                        signal=sig,
+                                        is_addon=True,
+                                        risk_pct=fw.addon_risk_pct,
+                                    )
+                    else:
+                        # FLAT -> look for new initial signal (Sec. 7 & 8)
+                        sig = detect_framework_signals_at_bar(
+                            i, m, sym, p["timeframe"], mc.allow_short, p["exec_df"], p["ind_df"], p["aligned"], fw
+                        )
+                        if sig is not None:
+                            pending_entries[key] = _PendingEntry(
+                                signal=sig,
+                                is_addon=False,
+                                risk_pct=fw.initial_risk_pct,
+                            )
+
+            # Record daily snapshot (latest timestamp of each calendar day overwrites)
+            day_key = ts.normalize()
+            open_risk_pct = (_current_portfolio_risk_base() / max(global_eq_now, 1e-9)) * 100.0
+            daily_global_rows[day_key] = {
+                "total_wealth": round(global_eq_now, 2),
+                "active_equity": round(global_eq_now, 2),
+                "vault_balance": 0.0,
+                "open_risk_pct": round(open_risk_pct, 3),
+                "drawdown_pct": round(-dd_now * 100.0, 2),
+            }
+            for m in active_markets:
+                m_eq = _market_equity_ccy(m)
+                daily_market_rows[m][day_key] = {"total_wealth": round(m_eq, 2)}
+
+        # Build curves & summaries
+        eq_df = pd.DataFrame.from_dict(daily_global_rows, orient="index").sort_index()
+        m_curves = {m: pd.DataFrame.from_dict(rows, orient="index").sort_index() for m, rows in daily_market_rows.items() if rows}
+
+        # Correlation matrix across markets
+        ret_cols: dict[str, pd.Series] = {}
+        for m, mc_df in m_curves.items():
+            if len(mc_df) > 10:
+                ret_cols[m.value] = mc_df["total_wealth"].pct_change().fillna(0.0)
+        corr_df = pd.DataFrame(ret_cols).corr().round(3) if len(ret_cols) >= 2 else pd.DataFrame()
+
+        global_summary = self._compute_summary(
+            scope="GLOBAL",
+            currency=self.config.system.base_currency,
+            init_cap=init_global_base,
+            eq_series=eq_df["total_wealth"],
+            trades=trades,
+            convert_to_base=True,
+            rejected_gap_entries=rejected_gap_entries,
+            risk_halt_triggered=risk_halted,
+        )
+
+        market_summaries: dict[Market, FrameworkSummary] = {}
+        for m in active_markets:
+            m_trades = [t for t in trades if t.asset_class == m.value]
+            market_summaries[m] = self._compute_summary(
+                scope=m.value,
+                currency=self.config.markets[m].currency,
+                init_cap=market_init[m],
+                eq_series=m_curves[m]["total_wealth"] if m in m_curves else pd.Series(dtype=float),
+                trades=m_trades,
+                convert_to_base=False,
+                rejected_gap_entries=0,
+                risk_halt_triggered=risk_halted,
+            )
+
+        grouped = self._build_grouped_stats(trades)
+        return FrameworkBacktestResult(
+            rule_version=fw.rule_version,
+            exit_mode=fw.exit_mode,
+            global_summary=global_summary,
+            market_summaries=market_summaries,
+            grouped_stats=grouped,
+            trades=trades,
+            equity_curve=eq_df,
+            market_curves=m_curves,
+            correlation_matrix=corr_df,
+            rejected_gap_entries=rejected_gap_entries,
+            risk_halt_triggered=risk_halted,
+            risk_halt_time=risk_halt_time,
+        )
+
+    def _compute_summary(
+        self,
+        scope: str,
+        currency: str,
+        init_cap: float,
+        eq_series: pd.Series,
+        trades: list[StandardTradeLog],
+        convert_to_base: bool,
+        rejected_gap_entries: int,
+        risk_halt_triggered: bool,
+    ) -> FrameworkSummary:
+        if eq_series.empty or init_cap <= 0:
+            return self._empty_summary(scope, currency, init_cap)
+
+        final_eq = float(eq_series.iloc[-1])
+        total_ret = (final_eq / init_cap - 1.0) * 100.0
+        span_days = max(1, (eq_series.index[-1] - eq_series.index[0]).days)
+        years = max(span_days / 365.25, 0.1)
+        cagr = ((max(final_eq, 1.0) / init_cap) ** (1.0 / years) - 1.0) * 100.0
+
+        peak = eq_series.cummax()
+        dd = (eq_series - peak) / peak.replace(0, np.nan)
+        max_dd = float(dd.min()) * 100.0 if not dd.empty else 0.0
+        calmar = cagr / abs(max_dd) if max_dd < -1e-6 else 0.0
+
+        rets = eq_series.pct_change().dropna()
+        sharpe = float((rets.mean() / rets.std()) * np.sqrt(252)) if len(rets) > 2 and rets.std() > 1e-12 else 0.0
+
+        def _fx(t: StandardTradeLog) -> float:
+            return self.config.fx_to_base(t.currency) if convert_to_base else 1.0
+
+        pnls = [t.realized_pnl * _fx(t) for t in trades]
+        wins = [p for p in pnls if p > 0]
+        losses = [p for p in pnls if p <= 0]
+        win_rate = (len(wins) / len(pnls) * 100.0) if pnls else 0.0
+        avg_win = float(np.mean(wins)) if wins else 0.0
+        avg_loss = float(np.mean(losses)) if losses else 0.0
+        payoff = (avg_win / abs(avg_loss)) if avg_loss < -1e-9 else 0.0
+        gross_profit = sum(wins)
+        gross_loss = abs(sum(losses))
+        pf = gross_profit / gross_loss if gross_loss > 1e-9 else (99.0 if gross_profit > 0 else 0.0)
+        exp_r = float(np.mean([t.r_multiple for t in trades])) if trades else 0.0
+
+        # Max consecutive losses
+        max_consec = 0
+        cur_consec = 0
+        for p in pnls:
+            if p <= 0:
+                cur_consec += 1
+                max_consec = max(max_consec, cur_consec)
+            else:
+                cur_consec = 0
+
+        avg_hold_days = float(np.mean([t.holding_days for t in trades])) if trades else 0.0
+        total_notional = sum(t.notional_usd_or_cny * _fx(t) for t in trades)
+        turnover = total_notional / max(init_cap, 1.0)
+        total_costs = sum((t.fees + t.funding_or_borrow_cost + t.slippage) * _fx(t) for t in trades)
+        cost_pct_gp = (total_costs / gross_profit * 100.0) if gross_profit > 1e-9 else 0.0
+
+        long_pnl = sum(t.realized_pnl * _fx(t) for t in trades if t.direction == "LONG")
+        short_pnl = sum(t.realized_pnl * _fx(t) for t in trades if t.direction == "SHORT")
+
+        exit_counts: dict[str, int] = {}
+        for t in trades:
+            exit_counts[t.exit_reason] = exit_counts.get(t.exit_reason, 0) + 1
+
+        return FrameworkSummary(
+            scope=scope,
+            currency=currency,
+            initial_capital=round(init_cap, 2),
+            final_equity=round(final_eq, 2),
+            total_return_pct=round(total_ret, 2),
+            cagr_pct=round(cagr, 2),
+            max_drawdown_pct=round(max_dd, 2),
+            calmar_ratio=round(calmar, 3),
+            sharpe_ratio=round(sharpe, 3),
+            trade_count=len(trades),
+            win_rate_pct=round(win_rate, 2),
+            avg_win=round(avg_win, 2),
+            avg_loss=round(avg_loss, 2),
+            payoff_ratio=round(payoff, 2),
+            profit_factor=round(pf, 2),
+            expectancy_r=round(exp_r, 3),
+            max_consecutive_losses=max_consec,
+            avg_holding_days=round(avg_hold_days, 1),
+            turnover_ratio=round(turnover, 2),
+            total_costs=round(total_costs, 2),
+            cost_pct_of_gross_profit=round(cost_pct_gp, 2),
+            long_pnl=round(long_pnl, 2),
+            short_pnl=round(short_pnl, 2),
+            rejected_gap_entries=rejected_gap_entries,
+            risk_halt_triggered=risk_halt_triggered,
+            exit_reason_counts=exit_counts,
+        )
+
+    def _build_grouped_stats(self, trades: list[StandardTradeLog]) -> list[dict[str, Any]]:
+        """Mandatory Sec. 14.3 grouped statistics (US L/S, BTC L/S, A-share, Module A/B, Regimes, Vol)."""
+        groups: list[tuple[str, list[StandardTradeLog]]] = [
+            ("美股 · 多头 (US LONG)", [t for t in trades if t.asset_class == "US_STOCK" and t.direction == "LONG"]),
+            ("美股 · 空头 (US SHORT)", [t for t in trades if t.asset_class == "US_STOCK" and t.direction == "SHORT"]),
+            ("BTC · 多头 (4H LONG)", [t for t in trades if t.asset_class == "BTC" and t.direction == "LONG"]),
+            ("BTC · 空头 (4H SHORT)", [t for t in trades if t.asset_class == "BTC" and t.direction == "SHORT"]),
+            ("A股 · 多头 (CN LONG)", [t for t in trades if t.asset_class == "A_SHARE" and t.direction == "LONG"]),
+            ("入场模块 A · MA20 回调", [t for t in trades if t.module == "MODULE_A_PULLBACK"]),
+            ("入场模块 B · 收敛突破", [t for t in trades if t.module == "MODULE_B_CONTRACTION_BREAKOUT"]),
+            ("阶段 · 首仓 (0.45%)", [t for t in trades if not t.add_on_flag]),
+            ("阶段 · 浮盈加仓 (0.30%)", [t for t in trades if t.add_on_flag]),
+            ("市场状态 · 牛市 (BULL)", [t for t in trades if t.market_regime == "BULL"]),
+            ("市场状态 · 熊市 (BEAR)", [t for t in trades if t.market_regime == "BEAR"]),
+            ("波动率 · 高波动 (HIGH_VOL)", [t for t in trades if t.volatility_regime == "HIGH_VOL"]),
+            ("波动率 · 低波动 (LOW_VOL)", [t for t in trades if t.volatility_regime == "LOW_VOL"]),
+        ]
+
+        rows: list[dict[str, Any]] = []
+        for label, subset in groups:
+            if not subset:
+                rows.append(
+                    {
+                        "group": label,
+                        "trades": 0,
+                        "win_rate_pct": 0.0,
+                        "avg_r": 0.0,
+                        "payoff_ratio": 0.0,
+                        "profit_factor": 0.0,
+                        "net_pnl_cny": 0.0,
+                        "avg_hold_days": 0.0,
+                    }
+                )
+                continue
+            pnls = [t.realized_pnl * self.config.fx_to_base(t.currency) for t in subset]
+            wins = [p for p in pnls if p > 0]
+            losses = [p for p in pnls if p <= 0]
+            wr = len(wins) / len(pnls) * 100.0
+            avg_w = float(np.mean(wins)) if wins else 0.0
+            avg_l = float(np.mean(losses)) if losses else 0.0
+            payoff = avg_w / abs(avg_l) if avg_l < -1e-9 else 0.0
+            gp = sum(wins)
+            gl = abs(sum(losses))
+            pf = gp / gl if gl > 1e-9 else (99.0 if gp > 0 else 0.0)
+            rows.append(
+                {
+                    "group": label,
+                    "trades": len(subset),
+                    "win_rate_pct": round(wr, 2),
+                    "avg_r": round(float(np.mean([t.r_multiple for t in subset])), 3),
+                    "payoff_ratio": round(payoff, 2),
+                    "profit_factor": round(pf, 2),
+                    "net_pnl_cny": round(sum(pnls), 2),
+                    "avg_hold_days": round(float(np.mean([t.holding_days for t in subset])), 1),
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _empty_summary(scope: str, currency: str, init_cap: float) -> FrameworkSummary:
+        return FrameworkSummary(
+            scope=scope,
+            currency=currency,
+            initial_capital=round(init_cap, 2),
+            final_equity=round(init_cap, 2),
+            total_return_pct=0.0,
+            cagr_pct=0.0,
+            max_drawdown_pct=0.0,
+            calmar_ratio=0.0,
+            sharpe_ratio=0.0,
+            trade_count=0,
+            win_rate_pct=0.0,
+            avg_win=0.0,
+            avg_loss=0.0,
+            payoff_ratio=0.0,
+            profit_factor=0.0,
+            expectancy_r=0.0,
+            max_consecutive_losses=0,
+            avg_holding_days=0.0,
+            turnover_ratio=0.0,
+            total_costs=0.0,
+            cost_pct_of_gross_profit=0.0,
+            long_pnl=0.0,
+            short_pnl=0.0,
+            rejected_gap_entries=0,
+            risk_halt_triggered=False,
+        )

@@ -2,9 +2,11 @@ import { useEffect, useState } from "react";
 import {
   Activity,
   Bell,
+  BookOpen,
   CandlestickChart,
   ExternalLink,
   FlaskConical,
+  Link2,
   Newspaper,
   RefreshCw,
   ShieldAlert,
@@ -14,27 +16,39 @@ import {
 } from "lucide-react";
 import {
   api,
+  type AssetSpecItem,
   type ChartPayload,
   type ConvictionTier,
+  type DailyDigestResponse,
   type DashboardPayload,
+  type DataQualityAuditPayload,
   type Direction,
   type EntrySignal,
+  type KillSwitchState,
   type Market,
+  type OKXAutoConfig,
+  type OKXAutoPayload,
+  type OKXAutoRunResult,
+  type OKXConfigSummary,
+  type OKXSyncPayload,
+  type OMSOrderItem,
   type PolicyIntelPayload,
   type PolicyStance,
   type PositionMonitor,
+  type ReconcileReport,
   type ResearchPayload,
+  type SystemLogicPayload,
   type WebhookConfig,
 } from "./api";
 import { KlineChart } from "./components/KlineChart";
 import { EquityChart } from "./components/EquityChart";
 
-type TabId = "overview" | "policy" | "chart" | "positions" | "research" | "alerts";
+type TabId = "overview" | "logic" | "policy" | "chart" | "positions" | "okx" | "research" | "alerts";
 
 const MARKET_LABEL: Record<Market, string> = {
-  A_SHARE: "A股 (CNY · 1x多)",
-  US_STOCK: "美股 (USD · 最高5x)",
-  BTC: "BTC (USDT · 最高5x)",
+  A_SHARE: "A股 (CNY · 1D · 1x多)",
+  US_STOCK: "美股 (USD · 1D · 最高3x)",
+  BTC: "BTC (USDT · 4H · 最高3x)",
 };
 
 export function App() {
@@ -43,10 +57,57 @@ export function App() {
   const [universe, setUniverse] = useState<Record<Market, { symbols: string[]; routed_strategies: string[] }> | null>(null);
   const [closedPositions, setClosedPositions] = useState<any[]>([]);
   const [research, setResearch] = useState<ResearchPayload | null>(null);
+  const [systemLogic, setSystemLogic] = useState<SystemLogicPayload | null>(null);
+  const [killSwitch, setKillSwitch] = useState<KillSwitchState>({ active: false, reason: "", updated_at: null });
+  const [assetMaster, setAssetMaster] = useState<AssetSpecItem[]>([]);
+  const [dataQuality, setDataQuality] = useState<DataQualityAuditPayload | null>(null);
+  const [dqLoading, setDqLoading] = useState(false);
+  const [omsOrders, setOmsOrders] = useState<OMSOrderItem[]>([]);
+  const [reconcileReport, setReconcileReport] = useState<ReconcileReport | null>(null);
+  const [reconcileBusy, setReconcileBusy] = useState(false);
+  const [digestPreview, setDigestPreview] = useState<DailyDigestResponse | null>(null);
+  const [digestBusy, setDigestBusy] = useState(false);
   const [policyIntel, setPolicyIntel] = useState<PolicyIntelPayload | null>(null);
   const [policyLoading, setPolicyLoading] = useState(false);
   const [policyMarketFilter, setPolicyMarketFilter] = useState<string>("ALL");
   const [policyPolarityFilter, setPolicyPolarityFilter] = useState<string>("ALL");
+  const [okxCfg, setOkxCfg] = useState<OKXConfigSummary | null>(null);
+  const [okxForm, setOkxForm] = useState({
+    api_key: "",
+    api_secret: "",
+    passphrase: "",
+    simulated: true,
+    proxy_url: "",
+    td_mode: "cross" as "cross" | "isolated",
+  });
+  const [okxSync, setOkxSync] = useState<OKXSyncPayload | null>(null);
+  const [okxAuto, setOkxAuto] = useState<OKXAutoPayload | null>(null);
+  const [okxAutoForm, setOkxAutoForm] = useState<Omit<OKXAutoConfig, "last_run_at" | "last_summary">>({
+    enabled: false,
+    dry_run: true,
+    min_tier: "MEDIUM",
+    max_positions: 4,
+    max_daily_orders: 4,
+    max_leverage: 3,
+    risk_per_trade_pct: 0.01,
+    auto_pyramiding: true,
+    allowed_markets: ["BTC", "US_STOCK"],
+  });
+  const [okxAutoResult, setOkxAutoResult] = useState<OKXAutoRunResult | null>(null);
+  const [okxBusy, setOkxBusy] = useState(false);
+  const [okxOrder, setOkxOrder] = useState({
+    market: "BTC" as Market,
+    symbol: "BTC/USDT",
+    inst_id: "BTC-USDT-SWAP",
+    inst_type: "SWAP",
+    direction: "LONG" as Direction,
+    size: "0.01",
+    stop_loss_price: "",
+    take_profit_price: "",
+    leverage: "2",
+    order_type: "market",
+    limit_price: "",
+  });
   const [loading, setLoading] = useState(false);
   const [researchLoading, setResearchLoading] = useState(false);
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null);
@@ -56,8 +117,8 @@ export function App() {
   const [chartSymbol, setChartSymbol] = useState<string>("BTC/USDT");
   const [chartData, setChartData] = useState<ChartPayload | null>(null);
   const [showMA, setShowMA] = useState(true);
-  const [showKAMA, setShowKAMA] = useState(true);
-  const [showVegas, setShowVegas] = useState(true);
+  const [showKAMA, setShowKAMA] = useState(false);
+  const [showVegas, setShowVegas] = useState(false);
   const [showMarkers, setShowMarkers] = useState(true);
 
   // Manual trade form state
@@ -84,9 +145,11 @@ export function App() {
     scan_interval_minutes: 60,
   });
 
-  // Research date range
+  // Research date range & Framework v1.0 variant toggles
   const [resStart, setResStart] = useState("2021-01-01");
   const [resEnd, setResEnd] = useState("2026-12-01");
+  const [resExitMode, setResExitMode] = useState<"FIXED_2R" | "MA20_TRAILING">("FIXED_2R");
+  const [resModuleB, setResModuleB] = useState(false);
 
   const showToast = (text: string, error = false) => {
     setToast({ text, error });
@@ -105,6 +168,8 @@ export function App() {
       setUniverse(uni);
       setClosedPositions(closed);
       setWebhooks(dash.webhooks);
+      if (dash.kill_switch) setKillSwitch(dash.kill_switch);
+      if (dash.last_reconcile) setReconcileReport(dash.last_reconcile);
     } catch (e: any) {
       showToast(`加载失败: ${e.message}`, true);
     } finally {
@@ -150,6 +215,128 @@ export function App() {
     }
   };
 
+  const loadOKXConfig = async () => {
+    try {
+      const [cfg, autoData, orders, rec] = await Promise.all([
+        api.getOKXConfig(),
+        api.getOKXAuto(),
+        api.listOMSOrders(30),
+        api.getLastReconcile(),
+      ]);
+      setOkxCfg(cfg);
+      setOkxForm((prev) => ({
+        ...prev,
+        simulated: cfg.simulated,
+        proxy_url: cfg.proxy_url,
+        td_mode: cfg.td_mode,
+      }));
+      setOkxAuto(autoData);
+      setOmsOrders(orders);
+      setReconcileReport(rec);
+      setOkxAutoForm({
+        enabled: autoData.config.enabled,
+        dry_run: autoData.config.dry_run,
+        min_tier: autoData.config.min_tier,
+        max_positions: autoData.config.max_positions,
+        max_daily_orders: autoData.config.max_daily_orders,
+        max_leverage: autoData.config.max_leverage,
+        risk_per_trade_pct: autoData.config.risk_per_trade_pct,
+        auto_pyramiding: autoData.config.auto_pyramiding,
+        allowed_markets: autoData.config.allowed_markets,
+      });
+    } catch (e: any) {
+      showToast(`读取 OKX 配置失败: ${e.message}`, true);
+    }
+  };
+
+  const loadSystemLogic = async () => {
+    setDqLoading(true);
+    try {
+      const [logicData, assetData, dqData] = await Promise.all([
+        api.getSystemLogic(),
+        api.getAssetMaster(),
+        api.getDataQuality(),
+      ]);
+      setSystemLogic(logicData);
+      setAssetMaster(assetData.assets);
+      setDataQuality(dqData);
+    } catch (e: any) {
+      showToast(`加载系统逻辑/数据健康失败: ${e.message}`, true);
+    } finally {
+      setDqLoading(false);
+    }
+  };
+
+  const handleToggleKillSwitch = async () => {
+    if (!killSwitch.active) {
+      const reason = window.prompt("触发【全局紧急停机开关】将立即阻断所有新开仓与自动交易！请输入停机原因：", "人工紧急避险");
+      if (reason === null) return;
+      try {
+        const res = await api.setKillSwitch(true, reason || "人工紧急避险");
+        setKillSwitch(res);
+        await loadCore(false);
+        showToast("全局紧急停机开关已激活：所有新开仓与自动交易已拦截", true);
+      } catch (e: any) {
+        showToast(e.message, true);
+      }
+    } else {
+      if (!window.confirm("确认解除【全局紧急停机开关】并恢复正常下单通道？")) return;
+      try {
+        const res = await api.setKillSwitch(false, "人工确认恢复");
+        setKillSwitch(res);
+        await loadCore(false);
+        showToast("全局紧急停机开关已解除，系统恢复正常运行");
+      } catch (e: any) {
+        showToast(e.message, true);
+      }
+    }
+  };
+
+  const handleRefreshDataQuality = async () => {
+    setDqLoading(true);
+    try {
+      const dq = await api.getDataQuality();
+      setDataQuality(dq);
+      showToast(`数据质量巡检完成：${dq.overall_status}（健康 ${dq.healthy_count}/${dq.total_symbols}）`);
+    } catch (e: any) {
+      showToast(e.message, true);
+    } finally {
+      setDqLoading(false);
+    }
+  };
+
+  const handleRunReconcile = async () => {
+    setReconcileBusy(true);
+    try {
+      const [rec, orders] = await Promise.all([api.runReconcile(), api.listOMSOrders(30)]);
+      setReconcileReport(rec);
+      setOmsOrders(orders);
+      showToast(rec.summary, rec.status === "MISMATCH");
+    } catch (e: any) {
+      showToast(e.message, true);
+    } finally {
+      setReconcileBusy(false);
+    }
+  };
+
+  const handleSendDigest = async () => {
+    setDigestBusy(true);
+    try {
+      const res = await api.sendDailyDigest(true);
+      setDigestPreview(res);
+      await loadCore(false);
+      showToast(
+        res.delivered_channels.length > 0
+          ? `每日复盘日报已推送至微信 (${res.delivered_channels.join(", ")})`
+          : "每日复盘日报已生成并归档（未配置微信渠道，可在下方预览）"
+      );
+    } catch (e: any) {
+      showToast(e.message, true);
+    } finally {
+      setDigestBusy(false);
+    }
+  };
+
   useEffect(() => {
     loadCore(false);
   }, []);
@@ -158,6 +345,8 @@ export function App() {
     if (tab === "chart") loadChart(chartMarket, chartSymbol);
     if (tab === "research") loadResearch();
     if (tab === "policy" && !policyIntel) loadPolicyIntel(false);
+    if (tab === "okx" && !okxCfg) loadOKXConfig();
+    if (tab === "logic" && !systemLogic) loadSystemLogic();
   }, [tab, chartMarket, chartSymbol]);
 
   const handleScanNow = async (refresh: boolean, push: boolean) => {
@@ -217,6 +406,139 @@ export function App() {
     });
     setTab("positions");
     showToast(`已从 ${sig.symbol} 信号预填人工录单表单，请核对后提交`);
+  };
+
+  const prefillOKXFromSignal = (sig: EntrySignal) => {
+    const inst = sig.market === "BTC" ? "BTC-USDT-SWAP" : `${sig.symbol}-USDT-SWAP`;
+    setOkxOrder({
+      market: sig.market,
+      symbol: sig.symbol,
+      inst_id: inst,
+      inst_type: "SWAP",
+      direction: sig.direction,
+      size: String(sig.suggested_qty || 0.01),
+      stop_loss_price: String(sig.stop_price),
+      take_profit_price: sig.target_price ? String(sig.target_price) : "",
+      leverage: String(Math.min(10, sig.suggested_leverage || 1)),
+      order_type: "market",
+      limit_price: "",
+    });
+    setTab("okx");
+    showToast(`已从 ${sig.symbol} 信号预填 OKX 下单草案，请核对后二次确认发送`);
+  };
+
+  const handleSaveOKXAuto = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOkxBusy(true);
+    try {
+      const saved = await api.saveOKXAuto(okxAutoForm);
+      setOkxAuto((prev) => ({ ...saved, recent_logs: prev?.recent_logs || [] }));
+      showToast(
+        saved.config.enabled
+          ? `OKX 模拟盘自动交易已启用 (${saved.config.dry_run ? "预演 Dry-Run 模式" : "实单自动执行模式"})`
+          : "OKX 模拟盘自动交易已保存（当前暂停）"
+      );
+    } catch (err: any) {
+      showToast(err.message, true);
+    } finally {
+      setOkxBusy(false);
+    }
+  };
+
+  const handleRunOKXAuto = async (dryRun: boolean) => {
+    if (!dryRun && !window.confirm("确认立即在【OKX 官方模拟盘】执行一轮全自动交易（建仓+止损/滚仓/平仓）？")) {
+      return;
+    }
+    setOkxBusy(true);
+    try {
+      const res = await api.runOKXAuto(dryRun, false);
+      setOkxAutoResult(res);
+      const latestAuto = await api.getOKXAuto();
+      setOkxAuto(latestAuto);
+      showToast(res.message);
+    } catch (err: any) {
+      showToast(err.message, true);
+    } finally {
+      setOkxBusy(false);
+    }
+  };
+
+  const handleSaveOKX = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOkxBusy(true);
+    try {
+      const saved = await api.saveOKXConfig(okxForm);
+      setOkxCfg(saved);
+      setOkxForm((prev) => ({ ...prev, api_key: "", api_secret: "", passphrase: "" }));
+      const latestAuto = await api.getOKXAuto();
+      setOkxAuto(latestAuto);
+      setOkxAutoForm((prev) => ({ ...prev, enabled: latestAuto.config.enabled }));
+      showToast(`OKX 配置已安全保存至本地 .env (${saved.simulated ? "模拟盘" : "实盘"})`);
+    } catch (err: any) {
+      showToast(err.message, true);
+    } finally {
+      setOkxBusy(false);
+    }
+  };
+
+  const handleTestOKX = async () => {
+    setOkxBusy(true);
+    try {
+      const res = await api.testOKX();
+      showToast(`OKX 连通正常：${res.auth_message}${res.total_eq_usd !== null ? ` · 总权益 $${res.total_eq_usd}` : ""}`);
+    } catch (err: any) {
+      showToast(err.message, true);
+    } finally {
+      setOkxBusy(false);
+    }
+  };
+
+  const handleSyncOKX = async () => {
+    setOkxBusy(true);
+    try {
+      const data = await api.syncOKX();
+      setOkxSync(data);
+      showToast(`OKX 同步成功 (${data.simulated ? "模拟盘" : "实盘"})：已获取最新余额、持仓与美股/BTC 合约映射`);
+    } catch (err: any) {
+      showToast(err.message, true);
+    } finally {
+      setOkxBusy(false);
+    }
+  };
+
+  const handleSubmitOKXOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const modeLabel = okxCfg?.simulated !== false ? "【OKX 官方模拟盘】" : "【⚠️ OKX 真实资金实盘】";
+    const confirmed = window.confirm(
+      `确认发送以下订单到 ${modeLabel}？\n\n` +
+        `合约代码: ${okxOrder.inst_id}\n` +
+        `方向: ${okxOrder.direction}  |  杠杆: ${okxOrder.leverage}x (上限10x)\n` +
+        `数量: ${okxOrder.size}  |  订单类型: ${okxOrder.order_type}\n` +
+        `附带交易所硬止损价: ${okxOrder.stop_loss_price}`
+    );
+    if (!confirmed) return;
+    setOkxBusy(true);
+    try {
+      const res = await api.placeOKXOrder({
+        market: okxOrder.market,
+        symbol: okxOrder.symbol,
+        inst_id: okxOrder.inst_id,
+        inst_type: okxOrder.inst_type,
+        direction: okxOrder.direction,
+        size: Number(okxOrder.size),
+        stop_loss_price: Number(okxOrder.stop_loss_price),
+        take_profit_price: okxOrder.take_profit_price ? Number(okxOrder.take_profit_price) : undefined,
+        leverage: Number(okxOrder.leverage),
+        order_type: okxOrder.order_type,
+        limit_price: okxOrder.limit_price ? Number(okxOrder.limit_price) : undefined,
+      });
+      showToast(`${res.message} (订单号: ${res.order_id})`);
+      await handleSyncOKX();
+    } catch (err: any) {
+      showToast(`OKX 下单失败: ${err.message}`, true);
+    } finally {
+      setOkxBusy(false);
+    }
   };
 
   const handleOpenManualPosition = async (e: React.FormEvent) => {
@@ -317,13 +639,34 @@ export function App() {
   const handleRunResearch = async () => {
     setResearchLoading(true);
     try {
-      const data = await api.runResearch(resStart, resEnd, false);
+      const data = await api.runResearch(resStart, resEnd, false, resExitMode, resModuleB);
       setResearch(data);
-      showToast(`全套研究回测完成 (${resStart} ~ ${resEnd})`);
+      showToast(`Framework v1.0 全套研究完成 (${resStart} ~ ${resEnd} · ${resExitMode})`);
     } catch (err: any) {
       showToast(err.message, true);
     } finally {
       setResearchLoading(false);
+    }
+  };
+
+  const handleToggleFrameworkLive = async (patch: { enable_module_b?: boolean; exit_mode?: "FIXED_2R" | "MA20_TRAILING" }) => {
+    const cur = dashboard?.framework_config;
+    if (!cur) return;
+    try {
+      await api.updateFrameworkConfig({
+        enable_module_a: cur.enable_module_a,
+        enable_module_b: patch.enable_module_b ?? cur.enable_module_b,
+        exit_mode: patch.exit_mode ?? cur.exit_mode,
+        enable_pyramiding: cur.enable_pyramiding,
+        enable_correlated_us_cap: cur.enable_correlated_us_cap,
+        enable_us_volume_confirm: cur.enable_us_volume_confirm,
+        max_entry_gap_atr: cur.max_entry_gap_atr,
+      });
+      await loadCore(false);
+      if (systemLogic) await loadSystemLogic();
+      showToast("Framework v1.0 实时运行配置已更新");
+    } catch (err: any) {
+      showToast(err.message, true);
     }
   };
 
@@ -334,14 +677,17 @@ export function App() {
         <div className="brand">
           <div className="brand-badge">QT</div>
           <div>
-            <h1>多市场自适应趋势量化看板</h1>
-            <span>A股 · 美股 · BTC ｜ 只做趋势不做震荡 · 亏小钱赚大钱</span>
+            <h1>多市场中长线波段量化看板 (Framework v1.0)</h1>
+            <span>A股(1D) · 美股(1D) · BTC(4H) ｜ 纯日线MA60 + MA20回调/收敛突破 · 0.75%/3%/15% 硬约束</span>
           </div>
         </div>
 
         <nav className="nav-tabs">
           <button className={`nav-tab ${tab === "overview" ? "active" : ""}`} onClick={() => setTab("overview")}>
             <TrendingUp size={14} /> 总览与信号
+          </button>
+          <button className={`nav-tab ${tab === "logic" ? "active" : ""}`} onClick={() => setTab("logic")}>
+            <BookOpen size={14} /> 系统逻辑
           </button>
           <button className={`nav-tab ${tab === "policy" ? "active" : ""}`} onClick={() => setTab("policy")}>
             <Newspaper size={14} /> 政策情报
@@ -352,6 +698,9 @@ export function App() {
           <button className={`nav-tab ${tab === "positions" ? "active" : ""}`} onClick={() => setTab("positions")}>
             <Wallet size={14} /> 持仓与录单
           </button>
+          <button className={`nav-tab ${tab === "okx" ? "active" : ""}`} onClick={() => setTab("okx")}>
+            <Link2 size={14} /> OKX 对接
+          </button>
           <button className={`nav-tab ${tab === "research" ? "active" : ""}`} onClick={() => setTab("research")}>
             <FlaskConical size={14} /> 回测与消融
           </button>
@@ -361,6 +710,18 @@ export function App() {
         </nav>
 
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <button
+            className={`btn ${killSwitch.active ? "btn-danger" : ""}`}
+            style={
+              killSwitch.active
+                ? { background: "#dc2626", color: "#fff", borderColor: "#ef4444", fontWeight: 700 }
+                : { borderColor: "#7f1d1d", color: "#fca5a5" }
+            }
+            onClick={handleToggleKillSwitch}
+            title={killSwitch.active ? `急停原因: ${killSwitch.reason}` : "全局急停开关：一键阻断所有新开仓与自动交易"}
+          >
+            <ShieldAlert size={13} /> {killSwitch.active ? "急停中 · 点击恢复" : "全局急停"}
+          </button>
           <span style={{ fontSize: 11, color: "#94a3b8" }}>
             {dashboard ? `更新: ${dashboard.scanned_at}` : "加载中..."}
           </span>
@@ -392,29 +753,50 @@ export function App() {
                 <div className="kpi-sub">跨三市场独立保证金与现金</div>
               </div>
               <div className="card">
-                <div className="kpi-label">安全金库锁利 (Profit Vault)</div>
-                <div className="kpi-value warn">¥ {dashboard.global.vault_locked_cny.toLocaleString()}</div>
-                <div className="kpi-sub">Tony 提半留半 · 严禁用于高风险开仓</div>
-              </div>
-              <div className="card">
-                <div className="kpi-label">实时持仓 / 最新信号</div>
+                <div className="kpi-label">组合实时风险 / 15% 回撤警戒</div>
                 <div className="kpi-value info">
-                  {dashboard.position_monitors.length} 持仓 / {dashboard.entry_signals.filter((s) => s.approved).length} 可执行
+                  {(dashboard.portfolio_risk?.current_open_risk_pct ?? 0).toFixed(2)}% / {(dashboard.portfolio_risk?.max_portfolio_risk_pct ?? 3.0).toFixed(1)}%
                 </div>
                 <div className="kpi-sub">
-                  评分门槛：低 &lt;{dashboard.scoring_tiers.low_max} · 中 {dashboard.scoring_tiers.low_max}-{dashboard.scoring_tiers.medium_max} · 高 ≥{dashboard.scoring_tiers.medium_max}
+                  当前回撤 -{(dashboard.portfolio_risk?.current_drawdown_pct ?? 0).toFixed(2)}%（15%强平）· 美股同向{" "}
+                  {(dashboard.portfolio_risk?.us_long_risk_pct ?? 0).toFixed(2)}%/1.5%
+                </div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Framework v1.0 实时开关</div>
+                <div className="kpi-value" style={{ fontSize: 16 }}>
+                  {dashboard.framework_config?.exit_mode === "MA20_TRAILING" ? "v2 · MA20 跟踪" : "v1 · 固定 2R OCO"}
+                </div>
+                <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                  <button
+                    className={`btn btn-sm ${dashboard.framework_config?.enable_module_b ? "btn-primary" : ""}`}
+                    onClick={() => handleToggleFrameworkLive({ enable_module_b: !dashboard.framework_config?.enable_module_b })}
+                  >
+                    模块B收敛突破: {dashboard.framework_config?.enable_module_b ? "开" : "关"}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() =>
+                      handleToggleFrameworkLive({
+                        exit_mode: dashboard.framework_config?.exit_mode === "FIXED_2R" ? "MA20_TRAILING" : "FIXED_2R",
+                      })
+                    }
+                  >
+                    切换离场版
+                  </button>
                 </div>
               </div>
             </section>
 
-            {/* Three-Market Adaptive Regime Cards */}
+            {/* Three-Market Pure Daily MA60 Direction Filter Cards */}
             <section className="grid-3">
               {(["A_SHARE", "US_STOCK", "BTC"] as Market[]).map((m) => {
                 const reg = dashboard.regimes[m];
                 const acct = dashboard.global.accounts.find((a) => a.market === m);
                 if (!reg || !acct) return null;
+                const dirState = reg.direction_state || "NO_TRADE";
                 const badgeCls =
-                  reg.regime === "BULL" ? "badge-bull" : reg.regime === "BEAR" ? "badge-bear" : "badge-chop";
+                  dirState === "LONG_ONLY" ? "badge-bull" : dirState === "SHORT_ONLY" ? "badge-bear" : "badge-chop";
                 return (
                   <div className="card" key={m}>
                     <div className="card-header">
@@ -424,27 +806,25 @@ export function App() {
                           基准 {reg.benchmark}: {reg.benchmark_close} ({reg.as_of})
                         </div>
                       </div>
-                      <span className={`badge ${badgeCls}`}>{reg.regime}</span>
+                      <span className={`badge ${badgeCls}`}>{dirState}</span>
                     </div>
 
                     <div className="metric-row">
-                      <span>周线 MA20 / 道氏结构</span>
+                      <span>日线 MA60 方向过滤</span>
                       <strong>
-                        {reg.weekly_above_ma20 ? "站上 MA20 (多)" : "跌破 MA20 (空)"} · {reg.dow_trend}
+                        MA60 {reg.daily_ma60 ?? "-"} · 近20日穿越 {reg.cross_count_20 ?? 0} 次
                       </strong>
                     </div>
                     <div className="metric-row">
-                      <span>Kaufman ER / ADX</span>
+                      <span>执行周期 / 波动率状态</span>
                       <strong>
-                        ER {reg.efficiency_ratio.toFixed(3)} · ADX {reg.adx.toFixed(1)}
+                        {reg.execution_timeframe ?? "1D"} 收盘确认 · {reg.volatility_regime ?? "LOW_VOL"}
                       </strong>
                     </div>
                     <div className="metric-row">
-                      <span>200日线乖离 / 宏观流动性</span>
+                      <span>风险预算 / 杠杆上限</span>
                       <strong>
-                        {reg.deviation_200d_pct >= 0 ? "+" : ""}
-                        {reg.deviation_200d_pct}% · Macro {reg.macro_score >= 0 ? "+" : ""}
-                        {reg.macro_score}
+                        首仓 0.45% + 加仓 0.30% · 上限 {acct.max_leverage}x
                       </strong>
                     </div>
                     <div className="metric-row">
@@ -625,9 +1005,16 @@ export function App() {
                               K线
                             </button>
                             {sig.approved && (
-                              <button className="btn btn-sm btn-success" onClick={() => prefillFromSignal(sig)}>
-                                一键录单
-                              </button>
+                              <>
+                                <button className="btn btn-sm btn-success" onClick={() => prefillFromSignal(sig)}>
+                                  记账
+                                </button>
+                                {sig.market !== "A_SHARE" && (
+                                  <button className="btn btn-sm btn-primary" onClick={() => prefillOKXFromSignal(sig)}>
+                                    发往 OKX
+                                  </button>
+                                )}
+                              </>
                             )}
                           </td>
                         </tr>
@@ -637,6 +1024,463 @@ export function App() {
                 </div>
               )}
             </section>
+          </>
+        )}
+
+        {/* ================= TAB 1.2: TRADING SYSTEM LOGIC & RULEBOOK ================= */}
+        {tab === "logic" && (
+          <>
+            {!systemLogic ? (
+              <div className="card empty-state">正在加载实时系统逻辑汇总...</div>
+            ) : (
+              <>
+                <section
+                  className="card"
+                  style={{
+                    background: "linear-gradient(135deg, rgba(2,132,199,0.16), rgba(16,185,129,0.10))",
+                    borderColor: "rgba(56,189,248,0.45)",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                    <div>
+                      <div style={{ fontSize: 12, color: "#38bdf8", fontWeight: 600, marginBottom: 4 }}>
+                        TRADING SYSTEM ARCHITECTURE · 实时同步当前生效配置 (config/default.yaml)
+                      </div>
+                      <h2 style={{ fontSize: 20, fontWeight: 800, color: "#f8fafc" }}>{systemLogic.philosophy.core_motto}</h2>
+                    </div>
+                    <button className="btn" onClick={loadSystemLogic}>
+                      <RefreshCw size={12} /> 同步最新配置
+                    </button>
+                  </div>
+                </section>
+
+                {/* 6-Layer Decision Pipeline */}
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">
+                      <BookOpen size={16} color="#38bdf8" /> 一、6 层决策流水线全景（每根 K 线严格无未来函数推进）
+                    </div>
+                  </div>
+                  <div className="grid-3">
+                    {systemLogic.pipeline_layers.map((ly) => (
+                      <div key={ly.layer} className="card" style={{ background: "#0b1120" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                          <span className="badge badge-accent">{ly.layer}</span>
+                          <strong style={{ fontSize: 13.5 }}>{ly.name}</strong>
+                        </div>
+                        <p style={{ fontSize: 12, color: "#cbd5e1", lineHeight: 1.6 }}>{ly.summary}</p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Core Constitution */}
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">
+                      <ShieldAlert size={16} color="#f59e0b" /> 二、核心底层宪法（Framework v1.0 必须无条件服从的 6 条硬约束）
+                    </div>
+                  </div>
+                  <div className="grid-3">
+                    {systemLogic.philosophy.constitution.map((item) => (
+                      <div key={item.title} className="card" style={{ background: "#0b1120" }}>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: "#f8fafc", marginBottom: 6 }}>{item.title}</div>
+                        <p style={{ fontSize: 12, color: "#94a3b8", lineHeight: 1.6 }}>{item.detail}</p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Sec 3.1 Single-Role Indicator Allocation */}
+                {systemLogic.indicator_roles && systemLogic.indicator_roles.length > 0 && (
+                  <section className="card">
+                    <div className="card-header">
+                      <div className="card-title">二·附、指标职责分配表（一指标一职责 · 避免同源重复计票）</div>
+                      <div className="card-subtitle">严格对应 docs/trading_system_framework.md 第 3.1 节；RSI/MACD 不纳入主引擎</div>
+                    </div>
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>指标或数据</th>
+                            <th>唯一职责</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {systemLogic.indicator_roles.map((ir) => (
+                            <tr key={ir.indicator}>
+                              <td>
+                                <strong>{ir.indicator}</strong>
+                              </td>
+                              <td>{ir.role}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                )}
+
+                {/* Markets Matrix */}
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">三、三市场独立子账户与差异化规则对照表</div>
+                    <div className="card-subtitle">资金与风控物理隔离，汇总层按汇率统一折算全局净值与回撤</div>
+                  </div>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>市场</th>
+                          <th>币种 / 初始本金</th>
+                          <th>大势基准</th>
+                          <th>多空方向</th>
+                          <th>常态 / 最高杠杆</th>
+                          <th>做空评级门槛</th>
+                          <th>特殊撮合 / 维持保证金</th>
+                          <th>当前路由策略</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {systemLogic.markets_matrix.map((m) => (
+                          <tr key={m.market}>
+                            <td>
+                              <strong>{m.market}</strong>
+                            </td>
+                            <td>
+                              {m.currency} · {m.initial_capital.toLocaleString()}
+                            </td>
+                            <td>{m.benchmark}</td>
+                            <td>
+                              <span className={`badge ${m.allow_short ? "badge-accent" : "badge-bull"}`}>
+                                {m.allow_short ? "多空双向" : "严格只做多"}
+                              </span>
+                            </td>
+                            <td>
+                              {m.normal_leverage_cap}x / <strong className="warn">{m.max_leverage}x</strong>
+                            </td>
+                            <td>{m.short_min_tier}</td>
+                            <td>
+                              {m.t_plus_one ? `T+1 · 涨跌停±${(m.price_limit_pct || 0.1) * 100}%` : `T+0 · 维持保证金 ${(m.maintenance_margin_rate * 100).toFixed(0)}%`}
+                            </td>
+                            <td style={{ color: "#38bdf8" }}>{m.routed_strategies.join(" + ")}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                {/* Strategies Catalog + Addon Triggers */}
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">四、可插拔策略库（S1–S6 全景）与浮盈滚仓触发器</div>
+                    <div className="card-subtitle">体现「先做加法，再做减法」：有效策略精准路由上阵，噪声策略保留源码随时可回归消融</div>
+                  </div>
+                  <div className="table-wrap" style={{ marginBottom: 16 }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>策略模块</th>
+                          <th>理念出处</th>
+                          <th>状态 / 上阵市场</th>
+                          <th>核心量化入场逻辑</th>
+                          <th>初始止损结构</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {systemLogic.strategies_catalog.map((s) => (
+                          <tr key={s.id}>
+                            <td>
+                              <strong>{s.title}</strong>
+                            </td>
+                            <td>{s.origin}</td>
+                            <td>
+                              {s.status === "ACTIVE" ? (
+                                <span className="badge badge-bull">启用 · {s.active_markets.join("/")}</span>
+                              ) : (
+                                <span className="badge badge-low">已减法归档</span>
+                              )}
+                            </td>
+                            <td style={{ whiteSpace: "normal", maxWidth: 420 }}>{s.logic}</td>
+                            <td style={{ whiteSpace: "normal", maxWidth: 220 }}>{s.stop_rule}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="card-subtitle" style={{ marginBottom: 8 }}>
+                    高档（A 级）浮盈滚仓三大结构确认器（必须浮盈 ≥ {systemLogic.risk_params.pyramiding_min_profit_atr} ATR 才触发）：
+                  </div>
+                  <div className="grid-3">
+                    {systemLogic.addon_triggers.map((tr) => (
+                      <div key={tr.name} className="card" style={{ background: "#0b1120", padding: "12px 14px" }}>
+                        <strong style={{ fontSize: 12.5, color: "#10b981" }}>{tr.name}</strong>
+                        <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 4 }}>{tr.rule}</div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Scoring Model & Risk / Rolling Parameters */}
+                <div className="grid-2">
+                  <section className="card">
+                    <div className="card-header">
+                      <div className="card-title">五、五维三档确定性评分模型（总分 100 分）</div>
+                    </div>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
+                      <span className="badge badge-accent">大势与ER共振 {systemLogic.scoring.weights.regime_alignment}分</span>
+                      <span className="badge badge-accent">形态蓄势质量 {systemLogic.scoring.weights.pattern_quality}分</span>
+                      <span className="badge badge-accent">宏观与政策 {systemLogic.scoring.weights.macro_and_policy}分</span>
+                      <span className="badge badge-accent">相对强度/多策略共振 {systemLogic.scoring.weights.relative_strength}分</span>
+                      <span className="badge badge-accent">止损与盈亏比 {systemLogic.scoring.weights.risk_reward}分</span>
+                    </div>
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>评级</th>
+                            <th>分数段</th>
+                            <th>是否交易</th>
+                            <th>首仓试探</th>
+                            <th>目标保证金</th>
+                            <th>杠杆上限</th>
+                            <th>单笔风险</th>
+                            <th>滚仓</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {systemLogic.scoring.tiers.map((t) => (
+                            <tr key={t.tier}>
+                              <td>
+                                <span className={`badge ${t.tier === "HIGH" ? "badge-high" : t.tier === "MEDIUM" ? "badge-medium" : "badge-low"}`}>
+                                  {t.tier}
+                                </span>
+                              </td>
+                              <td>{t.score_range}</td>
+                              <td>{t.trade_enabled ? <span className="pos">执行</span> : <span className="warn">放弃过滤</span>}</td>
+                              <td>{t.probe_fraction_pct}%</td>
+                              <td>{t.target_position_pct}%</td>
+                              <td>{t.max_leverage}x</td>
+                              <td>{t.risk_per_trade_pct}%</td>
+                              <td>{t.allow_pyramiding ? <span className="pos">允许</span> : "单仓位"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+
+                  <section className="card">
+                    <div className="card-header">
+                      <div className="card-title">六、持仓生命周期、滚仓护栏与复利降杠杆阶梯</div>
+                    </div>
+                    <div className="metric-row">
+                      <span>Tony 保本推损触发 / 主趋势动态止损</span>
+                      <strong>
+                        浮盈 ≥ {systemLogic.risk_params.breakeven_trigger_atr} ATR → 保本 · {systemLogic.risk_params.trailing_atr_mult} ATR ({systemLogic.risk_params.trailing_stop_mode})
+                      </strong>
+                    </div>
+                    <div className="metric-row">
+                      <span>浮盈滚仓规则（严禁浮亏摊平）</span>
+                      <strong>
+                        浮盈 ≥ {systemLogic.risk_params.pyramiding_min_profit_atr} ATR · 最多 {systemLogic.risk_params.pyramiding_max_adds} 次 · 单次 ≤ {systemLogic.risk_params.pyramiding_max_add_ratio}x 底仓
+                      </strong>
+                    </div>
+                    <div className="metric-row">
+                      <span>见顶加速分级保护 (Climax Exit)</span>
+                      <strong>
+                        先落袋 {systemLogic.risk_params.climax_trim_ratio_pct}% + 剩余止损收紧至 {systemLogic.risk_params.climax_tight_atr_mult} ATR
+                      </strong>
+                    </div>
+                    <div className="metric-row">
+                      <span>老恶魔高波动自动降杠杆</span>
+                      <strong>
+                        BTC振幅 ≥{systemLogic.risk_params.high_amplitude_threshold_crypto_pct}% / 股票 ≥{systemLogic.risk_params.high_amplitude_threshold_equity_pct}% → 杠杆 ×{systemLogic.risk_params.high_amplitude_leverage_mult}
+                      </strong>
+                    </div>
+                    <div className="metric-row">
+                      <span>连亏熔断冷静期 / 日线 3 天强平</span>
+                      <strong>
+                        连亏 {systemLogic.risk_params.max_consecutive_losses} 次停手 {systemLogic.risk_params.cooldown_bars} 日 · 日线3天强平:{" "}
+                        {systemLogic.risk_params.enable_three_day_rule ? "开" : "关(已消融优化)"}
+                      </strong>
+                    </div>
+                    <div className="metric-row">
+                      <span>Profit Vault「提半留半」锁利</span>
+                      <strong>
+                        盈利创新高 +{systemLogic.risk_params.vault_trigger_gain_pct}% → 划出 {systemLogic.risk_params.vault_skim_ratio_pct}% 锁入安全金库
+                      </strong>
+                    </div>
+                    <div style={{ marginTop: 12 }}>
+                      <div className="card-subtitle" style={{ marginBottom: 6 }}>比特皇复利阶梯降杠杆（账户越大越保守）：</div>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        {systemLogic.risk_params.equity_leverage_tiers.map((tier) => (
+                          <span key={tier.min_multiple} className="badge badge-warn">
+                            净值 ≥ {tier.min_multiple}x 本金 → 封顶 {tier.leverage_cap}x
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  </section>
+                </div>
+
+                {/* Evolution History */}
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">七、「先做加法，再做减法」三轮真实历史实证演进（2021–2026）</div>
+                    <div className="card-subtitle">每一次留存或裁剪都由 Kaufman 消融实验与样本外验证数据背书</div>
+                  </div>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>迭代轮次</th>
+                          <th>核心变更</th>
+                          <th>全局收益</th>
+                          <th>最大回撤</th>
+                          <th>夏普</th>
+                          <th>盈亏比 PF</th>
+                          <th>关键实证结论</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {systemLogic.evolution_history.map((ev) => (
+                          <tr key={ev.round}>
+                            <td>
+                              <strong>{ev.round}</strong>
+                            </td>
+                            <td style={{ whiteSpace: "normal", maxWidth: 320 }}>{ev.change}</td>
+                            <td className={ev.global_return.startsWith("+") ? "pos" : "neg"}>
+                              <strong>{ev.global_return}</strong>
+                            </td>
+                            <td className="warn">{ev.max_dd}</td>
+                            <td>{ev.sharpe}</td>
+                            <td>{ev.pf}</td>
+                            <td style={{ whiteSpace: "normal", maxWidth: 340, color: "#94a3b8" }}>{ev.takeaway}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                {/* P1: AssetMaster & Data Quality Health Audit */}
+                <div className="grid-2">
+                  <section className="card">
+                    <div className="card-header">
+                      <div>
+                        <div className="card-title">八、统一资产主数据表 (AssetMaster · {assetMaster.length})</div>
+                        <div className="card-subtitle">唯一 asset_id、交易所映射、最小申报手数（A股100股）与交易规则</div>
+                      </div>
+                    </div>
+                    <div className="table-wrap" style={{ maxHeight: 360, overflowY: "auto" }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Asset ID</th>
+                            <th>类型 / 币种</th>
+                            <th>OKX 合约</th>
+                            <th>最小手数 / Tick</th>
+                            <th>交易时段</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {assetMaster.map((a) => (
+                            <tr key={a.asset_id}>
+                              <td>
+                                <strong>{a.asset_id}</strong>
+                              </td>
+                              <td>
+                                {a.asset_type} · {a.currency}
+                              </td>
+                              <td style={{ color: "#94a3b8" }}>{a.okx_swap_id || "-"}</td>
+                              <td>
+                                {a.lot_size} / {a.tick_size}
+                              </td>
+                              <td style={{ fontSize: 11, color: "#94a3b8" }}>{a.trading_hours}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+
+                  <section className="card">
+                    <div className="card-header">
+                      <div>
+                        <div className="card-title">九、数据质量巡检与血缘健康 (DataQuality)</div>
+                        <div className="card-subtitle">
+                          {dataQuality
+                            ? `最近巡检: ${dataQuality.checked_at} · 健康 ${dataQuality.healthy_count}/${dataQuality.total_symbols} · 警告 ${dataQuality.warning_count} · 严重 ${dataQuality.critical_count}`
+                            : "正在检测 Parquet 缓存数据完整性..."}
+                        </div>
+                      </div>
+                      <button className="btn btn-sm btn-primary" disabled={dqLoading} onClick={handleRefreshDataQuality}>
+                        <RefreshCw size={12} /> 重新巡检
+                      </button>
+                    </div>
+                    {dataQuality && (
+                      <>
+                        <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+                          <span
+                            className={`badge ${
+                              dataQuality.overall_status === "HEALTHY"
+                                ? "badge-long"
+                                : dataQuality.overall_status === "WARNING"
+                                ? "badge-warn"
+                                : "badge-critical"
+                            }`}
+                          >
+                            全局数据状态: {dataQuality.overall_status}
+                          </span>
+                          <span className="badge badge-accent">血缘追踪标的: {dataQuality.lineage.length}</span>
+                        </div>
+                        <div className="table-wrap" style={{ maxHeight: 310, overflowY: "auto" }}>
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>市场 / 标的</th>
+                                <th>K线数</th>
+                                <th>最新日期</th>
+                                <th>滞后天数</th>
+                                <th>异常/跳变</th>
+                                <th>状态</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {dataQuality.reports.map((r) => (
+                                <tr key={`${r.market}:${r.symbol}`}>
+                                  <td>
+                                    <strong>{r.symbol}</strong> <span style={{ color: "#64748b", fontSize: 11 }}>{r.market}</span>
+                                  </td>
+                                  <td>{r.bars_count}</td>
+                                  <td>{r.end_date || "-"}</td>
+                                  <td>{r.stale_days >= 0 ? `${r.stale_days}d` : "-"}</td>
+                                  <td>
+                                    {r.invalid_ohlc_bars}/{r.extreme_jump_bars}
+                                  </td>
+                                  <td>
+                                    <span
+                                      className={`badge ${
+                                        r.status === "HEALTHY" ? "badge-long" : r.status === "WARNING" ? "badge-warn" : "badge-critical"
+                                      }`}
+                                    >
+                                      {r.status}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
+                  </section>
+                </div>
+              </>
+            )}
           </>
         )}
 
@@ -933,7 +1777,7 @@ export function App() {
             <section className="card">
               <div className="card-header">
                 <div className="card-title">人工确认下单录单面板（受底层风控宪法实时校验）</div>
-                <div className="card-subtitle">A股严禁做空且限1x · 美股/BTC 最高5x · 强制初始止损</div>
+                <div className="card-subtitle">A股严禁做空且限1x · 美股/BTC 最高10x · 强制初始止损</div>
               </div>
               <form className="form-grid" onSubmit={handleOpenManualPosition}>
                 <div className="field">
@@ -992,12 +1836,12 @@ export function App() {
                   <input type="number" step="any" value={form.stop_price} onChange={(e) => setForm({ ...form, stop_price: e.target.value })} required />
                 </div>
                 <div className="field">
-                  <label>杠杆 (1~5x)</label>
+                  <label>杠杆 (1~10x)</label>
                   <input
                     type="number"
                     step="0.1"
                     min="1"
-                    max={form.market === "A_SHARE" ? "1" : "5"}
+                    max={form.market === "A_SHARE" ? "1" : "10"}
                     value={form.leverage}
                     onChange={(e) => setForm({ ...form, leverage: e.target.value })}
                     required
@@ -1158,18 +2002,658 @@ export function App() {
           </>
         )}
 
-        {/* ================= TAB 4: BACKTEST & KAUFMAN ABLATION LAB ================= */}
+        {/* ================= TAB 3.5: OKX EXCHANGE INTEGRATION ================= */}
+        {tab === "okx" && (
+          <>
+            {/* Dedicated OKX Demo Auto-Trading Engine Control Panel */}
+            <section className="card" style={{ borderColor: okxCfg?.simulated !== false ? "#10b981" : "#ef4444" }}>
+              <div className="card-header">
+                <div>
+                  <div className="card-title">
+                    <Activity size={16} color={okxCfg?.simulated !== false ? "#10b981" : "#ef4444"} /> OKX 模拟盘全自动交易引擎（实盘物理隔离）
+                  </div>
+                  <div className="card-subtitle">
+                    仅在模拟盘（`simulated=true`）允许定时自动建仓（强制附带止损单）、浮盈滚仓与动态止损/赶顶平仓；切回实盘时代码层自动锁定禁用
+                  </div>
+                </div>
+                <span className={`badge ${okxCfg?.simulated !== false ? (okxAutoForm.enabled ? "badge-bull" : "badge-accent") : "badge-critical"}`}>
+                  {okxCfg?.simulated === false
+                    ? "实盘已物理锁定 · 禁止自动交易"
+                    : okxAutoForm.enabled
+                      ? okxAutoForm.dry_run
+                        ? "模拟盘自动 · 预演模式"
+                        : "模拟盘全自动运行中"
+                      : "模拟盘自动 · 待开启"}
+                </span>
+              </div>
+
+              <form onSubmit={handleSaveOKXAuto}>
+                <div className="form-grid" style={{ marginBottom: 12 }}>
+                  <div className="field">
+                    <label>定时全自动开关</label>
+                    <select
+                      disabled={okxCfg?.simulated === false}
+                      value={okxAutoForm.enabled ? "ON" : "OFF"}
+                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, enabled: e.target.value === "ON" })}
+                    >
+                      <option value="OFF">关闭（仅手动运行）</option>
+                      <option value="ON">开启（随定时扫描自动执行）</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>执行模式</label>
+                    <select
+                      disabled={okxCfg?.simulated === false}
+                      value={okxAutoForm.dry_run ? "DRY" : "DEMO_LIVE"}
+                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, dry_run: e.target.value === "DRY" })}
+                    >
+                      <option value="DRY">预演 Dry-Run（只出计划不发单）</option>
+                      <option value="DEMO_LIVE">真实发送到 OKX 模拟盘</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>最低入场评级</label>
+                    <select
+                      value={okxAutoForm.min_tier}
+                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, min_tier: e.target.value as "MEDIUM" | "HIGH" })}
+                    >
+                      <option value="MEDIUM">MEDIUM 及以上 (B+A级)</option>
+                      <option value="HIGH">仅 HIGH (A级高确定性)</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>最大同时持仓数</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={okxAutoForm.max_positions}
+                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, max_positions: Number(e.target.value) })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>单日最大自动单数</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={okxAutoForm.max_daily_orders}
+                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, max_daily_orders: Number(e.target.value) })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>自动最大杠杆 (≤10x)</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min={1}
+                      max={10}
+                      value={okxAutoForm.max_leverage}
+                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, max_leverage: Number(e.target.value) })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>单笔风险预算 (%)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={0.2}
+                      max={2.5}
+                      value={Number((okxAutoForm.risk_per_trade_pct * 100).toFixed(2))}
+                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, risk_per_trade_pct: Number(e.target.value) / 100 })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>浮盈自动滚仓</label>
+                    <select
+                      value={okxAutoForm.auto_pyramiding ? "YES" : "NO"}
+                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, auto_pyramiding: e.target.value === "YES" })}
+                    >
+                      <option value="YES">开启（浮盈≥1ATR+结构确认）</option>
+                      <option value="NO">关闭（仅首仓）</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <button className="btn btn-primary" type="submit" disabled={okxBusy || okxCfg?.simulated === false}>
+                    保存自动交易配置
+                  </button>
+                  <button className="btn" type="button" disabled={okxBusy || okxCfg?.simulated === false} onClick={() => handleRunOKXAuto(true)}>
+                    预演本轮计划 (Dry-Run)
+                  </button>
+                  <button className="btn btn-success" type="button" disabled={okxBusy || okxCfg?.simulated === false} onClick={() => handleRunOKXAuto(false)}>
+                    立即执行一轮模拟盘自动交易
+                  </button>
+                  {okxAuto?.config.last_run_at && (
+                    <span style={{ fontSize: 11.5, color: "#94a3b8", marginLeft: 6 }}>
+                      上次运行: {okxAuto.config.last_run_at.slice(0, 19).replace("T", " ")} UTC · {okxAuto.config.last_summary}
+                    </span>
+                  )}
+                </div>
+              </form>
+
+              {okxAutoResult && okxAutoResult.actions.length > 0 && (
+                <div className="table-wrap" style={{ marginTop: 14 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>动作</th>
+                        <th>合约 / 标的</th>
+                        <th>方向 / 杠杆</th>
+                        <th>数量 / 止损</th>
+                        <th>状态</th>
+                        <th>说明</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {okxAutoResult.actions.map((a, idx) => (
+                        <tr key={idx}>
+                          <td>
+                            <strong>{a.action}</strong>
+                          </td>
+                          <td>{a.inst_id || a.symbol}</td>
+                          <td>
+                            {a.direction ? `${a.direction} ${a.leverage ?? 1}x` : "-"}
+                          </td>
+                          <td>{a.size ? `${a.size} / 损 ${a.stop_loss}` : "-"}</td>
+                          <td>
+                            <span className={`badge ${a.status === "EXECUTED" ? "badge-bull" : a.status === "DRY_RUN" ? "badge-accent" : "badge-low"}`}>
+                              {a.status}
+                            </span>
+                          </td>
+                          <td>{a.reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            <div className="grid-2">
+              <section className="card">
+                <div className="card-header">
+                  <div>
+                    <div className="card-title">
+                      <Link2 size={16} color="#38bdf8" /> OKX v5 API 与代理安全配置（BTC + 美股）
+                    </div>
+                    <div className="card-subtitle">
+                      密钥仅存在本地 `.env`（权限 600，已 gitignore）；申请 Key 时绝对不要勾选「提现」权限
+                    </div>
+                  </div>
+                  <span className={`badge ${okxCfg?.simulated !== false ? "badge-bull" : "badge-critical"}`}>
+                    {okxCfg?.simulated !== false ? "模拟盘 Demo" : "⚠ 真实实盘 Live"}
+                  </span>
+                </div>
+
+                <form style={{ display: "flex", flexDirection: "column", gap: 10 }} onSubmit={handleSaveOKX}>
+                  <div style={{ display: "flex", gap: 16, alignItems: "center", fontSize: 13 }}>
+                    <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={okxForm.simulated}
+                        onChange={(e) => setOkxForm({ ...okxForm, simulated: e.target.checked })}
+                      />
+                      使用 OKX 官方模拟盘（`x-simulated-trading: 1`，强烈建议先用模拟盘验收）
+                    </label>
+                  </div>
+
+                  <div className="field">
+                    <label>OKX API Key {okxCfg?.configured ? `(已配置: ${okxCfg.api_key_masked}，留空保持不变)` : ""}</label>
+                    <input
+                      placeholder="输入 OKX API Key"
+                      value={okxForm.api_key}
+                      onChange={(e) => setOkxForm({ ...okxForm, api_key: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>OKX Secret Key {okxCfg?.has_secret ? "(已保存，留空保持不变)" : ""}</label>
+                    <input
+                      type="password"
+                      placeholder="输入 OKX Secret Key"
+                      value={okxForm.api_secret}
+                      onChange={(e) => setOkxForm({ ...okxForm, api_secret: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>OKX Passphrase {okxCfg?.has_passphrase ? "(已保存，留空保持不变)" : ""}</label>
+                    <input
+                      type="password"
+                      placeholder="输入创建 API 时设置的 Passphrase"
+                      value={okxForm.passphrase}
+                      onChange={(e) => setOkxForm({ ...okxForm, passphrase: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label>网络代理地址（国内网络必填，海外服务器可留空）</label>
+                      <input
+                        placeholder="例如 http://127.0.0.1:7890"
+                        value={okxForm.proxy_url}
+                        onChange={(e) => setOkxForm({ ...okxForm, proxy_url: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>合约保证金模式</label>
+                      <select
+                        value={okxForm.td_mode}
+                        onChange={(e) => setOkxForm({ ...okxForm, td_mode: e.target.value as "cross" | "isolated" })}
+                      >
+                        <option value="cross">全仓 (cross)</option>
+                        <option value="isolated">逐仓 (isolated)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
+                    <button className="btn btn-primary" type="submit" disabled={okxBusy}>
+                      保存配置至本地 .env
+                    </button>
+                    <button className="btn" type="button" disabled={okxBusy} onClick={handleTestOKX}>
+                      测试连通与鉴权
+                    </button>
+                    <button className="btn btn-success" type="button" disabled={okxBusy} onClick={handleSyncOKX}>
+                      <RefreshCw size={12} /> 同步账户/持仓/美股标的
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <div>
+                    <div className="card-title">一键确认下单到 OKX（强制附带交易所止损单）</div>
+                    <div className="card-subtitle">代码层硬校验：杠杆 ≤ 10x、必须填写止损价、冷静期锁定时自动拦截</div>
+                  </div>
+                </div>
+                <form className="form-grid" onSubmit={handleSubmitOKXOrder}>
+                  <div className="field">
+                    <label>市场</label>
+                    <select
+                      value={okxOrder.market}
+                      onChange={(e) => {
+                        const m = e.target.value as Market;
+                        setOkxOrder({
+                          ...okxOrder,
+                          market: m,
+                          symbol: m === "BTC" ? "BTC/USDT" : "NVDA",
+                          inst_id: m === "BTC" ? "BTC-USDT-SWAP" : "XNVDA-USDT",
+                        });
+                      }}
+                    >
+                      <option value="BTC">BTC</option>
+                      <option value="US_STOCK">US_STOCK (OKX美股)</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>OKX 合约/现货 instId</label>
+                    <input
+                      value={okxOrder.inst_id}
+                      onChange={(e) => setOkxOrder({ ...okxOrder, inst_id: e.target.value })}
+                      placeholder="如 BTC-USDT-SWAP / XNVDA-USDT"
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label>方向</label>
+                    <select
+                      value={okxOrder.direction}
+                      onChange={(e) => setOkxOrder({ ...okxOrder, direction: e.target.value as Direction })}
+                    >
+                      <option value="LONG">LONG 买入/做多</option>
+                      <option value="SHORT">SHORT 卖出/做空</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>数量 (张/币)</label>
+                    <input
+                      type="number"
+                      step="any"
+                      value={okxOrder.size}
+                      onChange={(e) => setOkxOrder({ ...okxOrder, size: e.target.value })}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label>杠杆 (硬上限 10x)</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="1"
+                      max="10"
+                      value={okxOrder.leverage}
+                      onChange={(e) => setOkxOrder({ ...okxOrder, leverage: e.target.value })}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label>交易所条件止损价 (必填)</label>
+                    <input
+                      type="number"
+                      step="any"
+                      value={okxOrder.stop_loss_price}
+                      onChange={(e) => setOkxOrder({ ...okxOrder, stop_loss_price: e.target.value })}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label>止盈价 (选填)</label>
+                    <input
+                      type="number"
+                      step="any"
+                      value={okxOrder.take_profit_price}
+                      onChange={(e) => setOkxOrder({ ...okxOrder, take_profit_price: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>订单类型</label>
+                    <select
+                      value={okxOrder.order_type}
+                      onChange={(e) => setOkxOrder({ ...okxOrder, order_type: e.target.value })}
+                    >
+                      <option value="market">市价单 (market)</option>
+                      <option value="limit">限价单 (limit)</option>
+                    </select>
+                  </div>
+                  {okxOrder.order_type === "limit" && (
+                    <div className="field">
+                      <label>限价委托价</label>
+                      <input
+                        type="number"
+                        step="any"
+                        value={okxOrder.limit_price}
+                        onChange={(e) => setOkxOrder({ ...okxOrder, limit_price: e.target.value })}
+                        required
+                      />
+                    </div>
+                  )}
+                  <div className="field">
+                    <button className="btn btn-primary" type="submit" disabled={okxBusy} style={{ justifyContent: "center" }}>
+                      二次确认发往 OKX
+                    </button>
+                  </div>
+                </form>
+              </section>
+            </div>
+
+            {okxSync && (
+              <>
+                <section className="grid-4">
+                  <div className="card">
+                    <div className="kpi-label">OKX 账户模式 / 总权益</div>
+                    <div className="kpi-value">
+                      {okxSync.balance ? `$ ${okxSync.balance.total_eq_usd.toLocaleString()}` : "仅公共行情"}
+                    </div>
+                    <div className="kpi-sub">{okxSync.simulated ? "OKX 模拟盘 Demo" : "OKX 实盘 Live"}</div>
+                  </div>
+                  <div className="card">
+                    <div className="kpi-label">BTC 永续实时资金费率 (8h)</div>
+                    <div className="kpi-value info">{(okxSync.funding.funding_rate * 100).toFixed(4)}%</div>
+                    <div className="kpi-sub">合约: {okxSync.funding.inst_id}</div>
+                  </div>
+                  <div className="card">
+                    <div className="kpi-label">OKX 当前在途持仓</div>
+                    <div className="kpi-value warn">{okxSync.positions.length} 个</div>
+                    <div className="kpi-sub">保证金占用 ${okxSync.balance?.imr_usd.toLocaleString() ?? 0}</div>
+                  </div>
+                  <div className="card">
+                    <div className="kpi-label">OKX 已发现现货 / 永续总数</div>
+                    <div className="kpi-value">
+                      {okxSync.instruments.spot_count} / {okxSync.instruments.swap_count}
+                    </div>
+                    <div className="kpi-sub">已自动匹配观察池 BTC + 美股 instId</div>
+                  </div>
+                </section>
+
+                <div className="grid-2">
+                  <section className="card">
+                    <div className="card-header">
+                      <div className="card-title">OKX 实时在途持仓 ({okxSync.positions.length})</div>
+                    </div>
+                    {okxSync.positions.length === 0 ? (
+                      <div className="empty-state">当前 OKX 账户无在途合约持仓</div>
+                    ) : (
+                      <div className="table-wrap">
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>合约</th>
+                              <th>方向 / 杠杆</th>
+                              <th>数量</th>
+                              <th>均价 → 标记价</th>
+                              <th>强平价</th>
+                              <th>浮盈亏</th>
+                              <th>操作</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {okxSync.positions.map((p, idx) => (
+                              <tr key={`${p.inst_id}-${idx}`}>
+                                <td>
+                                  <strong>{p.inst_id}</strong>
+                                </td>
+                                <td>
+                                  <span className={`badge ${p.direction === "LONG" ? "badge-long" : "badge-short"}`}>
+                                    {p.direction} {p.leverage}x
+                                  </span>
+                                </td>
+                                <td>{p.quantity}</td>
+                                <td>
+                                  {p.avg_price} → {p.mark_price}
+                                </td>
+                                <td className="warn">{p.liquidation_price ?? "-"}</td>
+                                <td className={p.unrealized_pnl >= 0 ? "pos" : "neg"}>
+                                  {p.unrealized_pnl >= 0 ? "+" : ""}
+                                  {p.unrealized_pnl} ({p.unrealized_pnl_ratio_pct}%)
+                                </td>
+                                <td>
+                                  <button
+                                    className="btn btn-sm btn-danger"
+                                    onClick={async () => {
+                                      if (!window.confirm(`确认市价平掉 OKX 持仓 ${p.inst_id}？`)) return;
+                                      try {
+                                        await api.closeOKXPosition({
+                                          inst_id: p.inst_id,
+                                          mgn_mode: p.mgn_mode,
+                                          pos_side: p.pos_side,
+                                        });
+                                        showToast(`已发送 ${p.inst_id} 平仓指令`);
+                                        await handleSyncOKX();
+                                      } catch (err: any) {
+                                        showToast(err.message, true);
+                                      }
+                                    }}
+                                  >
+                                    市价平仓
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="card">
+                    <div className="card-header">
+                      <div className="card-title">观察池 BTC & 美股 → OKX 精确 instId 自动映射</div>
+                    </div>
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>系统标的</th>
+                            <th>市场</th>
+                            <th>OKX 永续 (SWAP)</th>
+                            <th>OKX 现货 (SPOT)</th>
+                            <th>状态</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {okxSync.instruments.mapped_watchlist.map((item) => (
+                            <tr key={item.symbol}>
+                              <td>
+                                <strong>{item.symbol}</strong>
+                              </td>
+                              <td>{item.market}</td>
+                              <td>{item.swap_inst_id ?? "-"}</td>
+                              <td>{item.spot_inst_id ?? "-"}</td>
+                              <td>
+                                {item.tradable_on_okx ? (
+                                  <span className="pos">可交易</span>
+                                ) : (
+                                  <span className="warn">当前区域未上线</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                </div>
+              </>
+            )}
+
+            {/* P0: Local vs OKX Reconciler & OMS Idempotent Order State Machine */}
+            <div className="grid-2" style={{ marginTop: 16 }}>
+              <section className="card">
+                <div className="card-header">
+                  <div>
+                    <div className="card-title">本地账本 vs OKX 持仓对账 (PositionReconciler)</div>
+                    <div className="card-subtitle">发现任何持仓差异将自动冻结模拟盘自动交易并推送微信红警</div>
+                  </div>
+                  <button className="btn btn-sm btn-primary" disabled={reconcileBusy} onClick={handleRunReconcile}>
+                    <RefreshCw size={12} /> {reconcileBusy ? "对账中..." : "立即对账"}
+                  </button>
+                </div>
+                {reconcileReport ? (
+                  <>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 10 }}>
+                      <span
+                        className={`badge ${
+                          reconcileReport.status === "MATCHED"
+                            ? "badge-long"
+                            : reconcileReport.status === "MISMATCH"
+                            ? "badge-critical"
+                            : "badge-warn"
+                        }`}
+                      >
+                        {reconcileReport.status}
+                      </span>
+                      <span style={{ fontSize: 12, color: "#94a3b8" }}>
+                        {reconcileReport.checked_at ? `时间: ${reconcileReport.checked_at}` : "尚未执行"}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 13, marginBottom: 10 }}>{reconcileReport.summary}</div>
+                    {reconcileReport.discrepancies.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {reconcileReport.discrepancies.map((d, idx) => (
+                          <div
+                            key={idx}
+                            style={{ padding: "8px 10px", borderRadius: 6, background: "#2a1215", border: "1px solid #7f1d1d", fontSize: 12 }}
+                          >
+                            <strong>[{d.type}] {d.symbol}</strong>: {d.detail}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="empty-state">点击右上角「立即对账」核对本地 SQLite 与 OKX 实盘/模拟盘持仓</div>
+                )}
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <div>
+                    <div className="card-title">OMS 幂等订单状态机 ({omsOrders.length})</div>
+                    <div className="card-subtitle">每笔订单经 PreTradeRiskGate 校验并携带唯一 clOrdId 防重复发单</div>
+                  </div>
+                  <button
+                    className="btn btn-sm"
+                    onClick={async () => {
+                      setOmsOrders(await api.listOMSOrders(30));
+                    }}
+                  >
+                    刷新订单
+                  </button>
+                </div>
+                {omsOrders.length === 0 ? (
+                  <div className="empty-state">暂无 OMS 订单记录。通过手动 OKX 确认下单或模拟盘自动交易生成的订单将在此完整留痕。</div>
+                ) : (
+                  <div className="table-wrap" style={{ maxHeight: 280, overflowY: "auto" }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>clOrdId</th>
+                          <th>合约 / 方向</th>
+                          <th>请求→成交</th>
+                          <th>均价 / 手续费</th>
+                          <th>状态</th>
+                          <th>来源</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {omsOrders.map((o) => (
+                          <tr key={o.cl_ord_id}>
+                            <td style={{ fontFamily: "monospace", fontSize: 11 }}>{o.cl_ord_id}</td>
+                            <td>
+                              <strong>{o.inst_id}</strong> {o.direction} {o.leverage}x
+                            </td>
+                            <td>
+                              {o.requested_sz} → {o.filled_sz}
+                            </td>
+                            <td>
+                              {o.avg_fill_price} / {o.fee_paid}
+                            </td>
+                            <td>
+                              <span
+                                className={`badge ${
+                                  o.state === "FILLED" ? "badge-long" : o.state === "REJECTED" ? "badge-critical" : "badge-warn"
+                                }`}
+                              >
+                                {o.state}
+                              </span>
+                            </td>
+                            <td style={{ fontSize: 11, color: "#94a3b8" }}>{o.source}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </div>
+          </>
+        )}
+
+        {/* ================= TAB 4: FRAMEWORK v1.0 BACKTEST & VALIDATION LAB ================= */}
         {tab === "research" && (
           <>
             <section className="card">
               <div className="card-header">
                 <div>
-                  <div className="card-title">Kaufman 科学回测与「先加法、后减法」消融实验室</div>
+                  <div className="card-title">Framework v1.0 科学回测与防过拟合验证实验室（A股/美股 1D + BTC 4H）</div>
                   <div className="card-subtitle">
-                    基于本地缓存三市场真实历史数据运行：单策略榜单 + 三档评分校验 + 10组消融实验 + Walk-Forward 样本外验证
+                    纯日线 MA60 方向 + 模块 A/B + 0.45%/0.30%/3%/15% 风控：分组统计 + 2R vs MA20 对比 + Sec.15 参数平台扫描 + 30 字段标准日志
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <select
+                    value={resExitMode}
+                    onChange={(e) => setResExitMode(e.target.value as "FIXED_2R" | "MA20_TRAILING")}
+                    style={{ background: "#090d16", border: "1px solid #25324a", color: "#f8fafc", padding: "5px 8px", borderRadius: 6 }}
+                  >
+                    <option value="FIXED_2R">离场: 固定 2R 止盈 (v1)</option>
+                    <option value="MA20_TRAILING">离场: MA20 破位跟踪 (v2)</option>
+                  </select>
+                  <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12 }}>
+                    <input type="checkbox" checked={resModuleB} onChange={(e) => setResModuleB(e.target.checked)} />
+                    启用模块B收敛突破
+                  </label>
                   <input
                     type="date"
                     value={resStart}
@@ -1186,6 +2670,9 @@ export function App() {
                   <button className="btn btn-primary" disabled={researchLoading} onClick={handleRunResearch}>
                     {researchLoading ? "回测运行中..." : "重跑全套研究"}
                   </button>
+                  <a className="btn" href="/api/research/trades.csv" download="framework_trades_30fields.csv">
+                    导出 30 字段 CSV
+                  </a>
                 </div>
               </div>
 
@@ -1193,37 +2680,68 @@ export function App() {
                 <>
                   <div className="grid-4" style={{ marginBottom: 16 }}>
                     <div className="card" style={{ background: "#0b1120" }}>
-                      <div className="kpi-label">全局总收益 / CAGR</div>
-                      <div className="kpi-value pos">+{research.global_summary.total_return_pct}%</div>
-                      <div className="kpi-sub">年化 {research.global_summary.cagr_pct}%</div>
+                      <div className="kpi-label">全局总收益 / CAGR ({research.exit_mode ?? "FIXED_2R"})</div>
+                      <div className={`kpi-value ${research.global_summary.total_return_pct >= 0 ? "pos" : "neg"}`}>
+                        {research.global_summary.total_return_pct >= 0 ? "+" : ""}
+                        {research.global_summary.total_return_pct}%
+                      </div>
+                      <div className="kpi-sub">年化 {research.global_summary.cagr_pct}% · 跳空拒单 {research.global_summary.rejected_gap_entries ?? 0} 次</div>
                     </div>
                     <div className="card" style={{ background: "#0b1120" }}>
-                      <div className="kpi-label">全局最大回撤 / Calmar</div>
+                      <div className="kpi-label">全局最大回撤 / 15% 红线</div>
                       <div className="kpi-value warn">{research.global_summary.max_drawdown_pct}%</div>
                       <div className="kpi-sub">
-                        夏普 {research.global_summary.sharpe_ratio} · Calmar {research.global_summary.calmar_ratio}
+                        夏普 {research.global_summary.sharpe_ratio} · Calmar {research.global_summary.calmar_ratio} · 强平{" "}
+                        {research.global_summary.risk_halt_triggered ? "已触发" : "未触发"}
                       </div>
                     </div>
                     <div className="card" style={{ background: "#0b1120" }}>
-                      <div className="kpi-label">胜率 / 盈亏比 PF / 期望</div>
+                      <div className="kpi-label">胜率 / 盈亏比 / 期望 R</div>
                       <div className="kpi-value info">{research.global_summary.win_rate_pct}%</div>
                       <div className="kpi-sub">
-                        PF {research.global_summary.profit_factor} · 期望 +{research.global_summary.expectancy_r}R ({research.global_summary.trade_count}笔)
+                        PF {research.global_summary.profit_factor} · 赔率 {research.global_summary.payoff_ratio ?? "-"} · 期望{" "}
+                        {research.global_summary.expectancy_r >= 0 ? "+" : ""}
+                        {research.global_summary.expectancy_r}R ({research.global_summary.trade_count}笔)
                       </div>
                     </div>
                     <div className="card" style={{ background: "#0b1120" }}>
-                      <div className="kpi-label">安全金库锁利 / 累计交易磨损</div>
-                      <div className="kpi-value warn">¥ {Number(research.global_summary.vault_locked).toLocaleString()}</div>
+                      <div className="kpi-label">期末净值 / 累计交易费用</div>
+                      <div className="kpi-value">¥ {Number(research.global_summary.final_total_wealth ?? research.global_summary.final_equity ?? 0).toLocaleString()}</div>
                       <div className="kpi-sub">
-                        期末总财富 ¥{Number(research.global_summary.final_total_wealth).toLocaleString()} · 磨损{" "}
+                        连亏上限 {research.global_summary.max_consecutive_losses ?? 0} 次 · 均持 {research.global_summary.avg_holding_days ?? 0} 天 · 磨损{" "}
                         {research.global_summary.wear_pct_of_initial ?? 0}%
                       </div>
                     </div>
                   </div>
                   <EquityChart data={research.global_equity_curve} />
+
+                  {/* Sec. 14.5 Pass/Fail Verification Checklist */}
+                  {research.pass_checklist && research.pass_checklist.length > 0 && (
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10, marginTop: 14 }}>
+                      {research.pass_checklist.map((item) => (
+                        <div
+                          key={item.criterion}
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 8,
+                            background: item.passed ? "rgba(16,185,129,0.08)" : "rgba(239,68,68,0.08)",
+                            border: `1px solid ${item.passed ? "#065f46" : "#7f1d1d"}`,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                            <strong style={{ fontSize: 12 }}>{item.criterion}</strong>
+                            <span className={`badge ${item.passed ? "badge-long" : "badge-critical"}`}>
+                              {item.passed ? "PASS" : "FAIL"}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "#94a3b8", marginTop: 4 }}>{item.detail}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </>
               ) : (
-                <div className="empty-state">{researchLoading ? "正在运行全套三市场回测与消融研究（约 25 秒）..." : "点击重跑研究"}</div>
+                <div className="empty-state">{researchLoading ? "正在运行 2021–2026 Framework v1.0 全量回测与参数平台扫描..." : "点击重跑研究"}</div>
               )}
             </section>
 
@@ -1232,13 +2750,13 @@ export function App() {
                 <div className="grid-2">
                   <section className="card">
                     <div className="card-header">
-                      <div className="card-title">单策略榜单 vs 分市场路由组合</div>
+                      <div className="card-title">核心变体与模块对比（固定 2R vs MA20 跟踪 · 模块 A / B / A+B · 消融）</div>
                     </div>
                     <div className="table-wrap">
                       <table>
                         <thead>
                           <tr>
-                            <th>策略组合</th>
+                            <th>测试方案</th>
                             <th>总收益%</th>
                             <th>最大回撤%</th>
                             <th>夏普</th>
@@ -1246,20 +2764,20 @@ export function App() {
                             <th>期望R</th>
                             <th>A股%</th>
                             <th>美股%</th>
-                            <th>BTC%</th>
+                            <th>BTC(4H)%</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {research.strategy_leaderboard.map((r) => (
-                            <tr key={r.strategy}>
+                          {(research.variant_comparison || []).map((r) => (
+                            <tr key={r.variant}>
                               <td>
-                                <strong>{r.strategy}</strong>
+                                <strong>{r.variant}</strong>
                               </td>
-                              <td className={r.global_return_pct >= 0 ? "pos" : "neg"}>{r.global_return_pct}%</td>
+                              <td className={r.return_pct >= 0 ? "pos" : "neg"}>{r.return_pct}%</td>
                               <td className="warn">{r.max_dd_pct}%</td>
                               <td>{r.sharpe}</td>
                               <td>{r.profit_factor}</td>
-                              <td>{r.expectancy_r}</td>
+                              <td className={r.expectancy_r >= 0 ? "pos" : "neg"}>{r.expectancy_r}R</td>
                               <td>{r["A_SHARE_ret%"]}%</td>
                               <td>{r["US_STOCK_ret%"]}%</td>
                               <td>{r["BTC_ret%"]}%</td>
@@ -1272,35 +2790,35 @@ export function App() {
 
                   <section className="card">
                     <div className="card-header">
-                      <div className="card-title">三档确定性评分有效性校验（低 / 中 / 高）</div>
+                      <div className="card-title">第 14.3 节必选分组统计（多空 / 市场 / 模块 / 阶段 / 波动率）</div>
                     </div>
                     <div className="table-wrap">
                       <table>
                         <thead>
                           <tr>
-                            <th>范围</th>
-                            <th>评级</th>
+                            <th>分组维度</th>
                             <th>笔数</th>
                             <th>胜率%</th>
                             <th>平均R</th>
-                            <th>盈亏比 PF</th>
-                            <th>净盈亏</th>
+                            <th>赔率</th>
+                            <th>PF</th>
+                            <th>净盈亏 (CNY)</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {research.tier_validation
-                            .filter((t) => t.count > 0)
-                            .map((t, idx) => (
-                              <tr key={idx}>
-                                <td>{t.scope}</td>
+                          {(research.grouped_stats || [])
+                            .filter((g) => g.trades > 0)
+                            .map((g) => (
+                              <tr key={g.group}>
                                 <td>
-                                  <span className={`badge ${t.tier === "HIGH" ? "badge-high" : "badge-medium"}`}>{t.tier}</span>
+                                  <strong>{g.group}</strong>
                                 </td>
-                                <td>{t.count}</td>
-                                <td>{t.win_rate_pct}%</td>
-                                <td className={t.avg_r >= 0 ? "pos" : "neg"}>{t.avg_r}R</td>
-                                <td>{t.profit_factor}</td>
-                                <td className={t.net_pnl >= 0 ? "pos" : "neg"}>{t.net_pnl}</td>
+                                <td>{g.trades}</td>
+                                <td>{g.win_rate_pct}%</td>
+                                <td className={g.avg_r >= 0 ? "pos" : "neg"}>{g.avg_r}R</td>
+                                <td>{g.payoff_ratio}</td>
+                                <td>{g.profit_factor}</td>
+                                <td className={g.net_pnl_cny >= 0 ? "pos" : "neg"}>{g.net_pnl_cny.toLocaleString()}</td>
                               </tr>
                             ))}
                         </tbody>
@@ -1312,33 +2830,33 @@ export function App() {
                 <div className="grid-2">
                   <section className="card">
                     <div className="card-header">
-                      <div className="card-title">逐模块消融实验（Kaufman 科学“做减法”铁证）</div>
+                      <div className="card-title">第 15 节参数平台防过拟合扫描（粗粒度邻域稳健性）</div>
                     </div>
-                    <div className="table-wrap">
+                    <div className="table-wrap" style={{ maxHeight: 390, overflowY: "auto" }}>
                       <table>
                         <thead>
                           <tr>
-                            <th>消融实验</th>
+                            <th>参数</th>
+                            <th>取值</th>
                             <th>总收益%</th>
                             <th>最大回撤%</th>
                             <th>夏普</th>
-                            <th>Calmar</th>
-                            <th>交易数</th>
                             <th>PF</th>
+                            <th>期望R</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {research.ablation_table.map((a) => (
-                            <tr key={a.experiment}>
+                          {(research.parameter_plateau || []).map((p, idx) => (
+                            <tr key={`${p.field}-${idx}`} style={p.is_default ? { background: "rgba(56,189,248,0.08)" } : undefined}>
+                              <td>{p.parameter}</td>
                               <td>
-                                <strong>{a.experiment}</strong>
+                                <strong>{p.value}</strong> {p.is_default && <span className="badge badge-accent">默认</span>}
                               </td>
-                              <td className={a.return_pct >= 0 ? "pos" : "neg"}>{a.return_pct}%</td>
-                              <td className="warn">{a.max_dd_pct}%</td>
-                              <td>{a.sharpe}</td>
-                              <td>{a.calmar}</td>
-                              <td>{a.trades}</td>
-                              <td>{a.profit_factor}</td>
+                              <td className={p.return_pct >= 0 ? "pos" : "neg"}>{p.return_pct}%</td>
+                              <td className="warn">{p.max_dd_pct}%</td>
+                              <td>{p.sharpe}</td>
+                              <td>{p.profit_factor}</td>
+                              <td className={p.expectancy_r >= 0 ? "pos" : "neg"}>{p.expectancy_r}R</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1348,7 +2866,7 @@ export function App() {
 
                   <section className="card">
                     <div className="card-header">
-                      <div className="card-title">Walk-Forward 样本外滚动验证 & 经典复盘快照</div>
+                      <div className="card-title">Walk-Forward 样本外滚动验证 & 30 字段标准交易日志快照</div>
                     </div>
                     <div className="table-wrap" style={{ marginBottom: 16 }}>
                       <table>
@@ -1360,6 +2878,7 @@ export function App() {
                             <th>OOS最大回撤%</th>
                             <th>交易笔数</th>
                             <th>胜率%</th>
+                            <th>期望R</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -1375,6 +2894,7 @@ export function App() {
                               <td className="warn">{w.oos_max_dd_pct}%</td>
                               <td>{w.oos_trades}</td>
                               <td>{w.oos_win_rate_pct}%</td>
+                              <td className={(w.oos_expectancy_r ?? 0) >= 0 ? "pos" : "neg"}>{w.oos_expectancy_r ?? 0}R</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1382,17 +2902,17 @@ export function App() {
                     </div>
 
                     <div className="card-subtitle" style={{ marginBottom: 8 }}>
-                      典型大盈亏复盘快照（比特皇复盘心法 · Top 8）
+                      典型交易复盘快照（7 种规范退出枚举 · 共 {research.trades_count ?? research.reviews.length} 笔，完整 30 字段可点右上角导出 CSV）
                     </div>
                     <div className="table-wrap">
                       <table>
                         <thead>
                           <tr>
                             <th>标的</th>
-                            <th>策略 / 评级</th>
+                            <th>模块 / 阶段</th>
                             <th>R 倍数</th>
                             <th>净盈亏</th>
-                            <th>退出原因</th>
+                            <th>退出原因 (Enum)</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -1406,7 +2926,9 @@ export function App() {
                               </td>
                               <td className={rv.r_multiple >= 0 ? "pos" : "neg"}>{rv.r_multiple}R</td>
                               <td className={rv.net_pnl >= 0 ? "pos" : "neg"}>{rv.net_pnl}</td>
-                              <td>{rv.exit_reason}</td>
+                              <td>
+                                <span className="badge badge-accent">{rv.exit_reason}</span>
+                              </td>
                             </tr>
                           ))}
                         </tbody>
@@ -1414,6 +2936,132 @@ export function App() {
                     </div>
                   </section>
                 </div>
+
+                {/* P2: Friction Stress Tests (1x/2x/3x), 1,000-Iter Monte Carlo & Experiment Log */}
+                <div className="grid-2">
+                  <section className="card">
+                    <div className="card-header">
+                      <div>
+                        <div className="card-title">交易成本与滑点压力测试（1x / 2x / 3x）</div>
+                        <div className="card-subtitle">检验极端高摩擦与恶劣滑点下系统是否仍维持正收益</div>
+                      </div>
+                    </div>
+                    {research.stress_tests && research.stress_tests.length > 0 ? (
+                      <div className="table-wrap">
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>压力情景</th>
+                              <th>总收益%</th>
+                              <th>CAGR%</th>
+                              <th>最大回撤%</th>
+                              <th>夏普</th>
+                              <th>PF</th>
+                              <th>磨损%</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {research.stress_tests.map((s) => (
+                              <tr key={s.scenario}>
+                                <td>
+                                  <strong>{s.scenario}</strong>
+                                </td>
+                                <td className={s.return_pct >= 0 ? "pos" : "neg"}>{s.return_pct}%</td>
+                                <td>{s.cagr_pct}%</td>
+                                <td className="warn">{s.max_dd_pct}%</td>
+                                <td>{s.sharpe}</td>
+                                <td>{s.profit_factor}</td>
+                                <td>{s.wear_pct}%</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <div className="empty-state">点击上方「重跑全套研究」生成 1x/2x/3x 成本压力测试</div>
+                    )}
+                  </section>
+
+                  <section className="card">
+                    <div className="card-header">
+                      <div>
+                        <div className="card-title">1,000 次蒙特卡洛尾部风险分布 (Bootstrap)</div>
+                        <div className="card-subtitle">重排并有放回抽样历史交易序列，测试极端连亏聚集下的尾部回撤</div>
+                      </div>
+                    </div>
+                    {research.monte_carlo && research.monte_carlo.iterations ? (
+                      <div className="grid-2" style={{ gap: 10 }}>
+                        <div className="card" style={{ background: "#0b1120", padding: "12px 14px" }}>
+                          <div className="kpi-label">盈利概率 ({research.monte_carlo.iterations} 次)</div>
+                          <div className="kpi-value pos">{research.monte_carlo.prob_profitable_pct}%</div>
+                          <div className="kpi-sub">样本交易 {research.monte_carlo.sample_trades} 笔</div>
+                        </div>
+                        <div className="card" style={{ background: "#0b1120", padding: "12px 14px" }}>
+                          <div className="kpi-label">收益中位数 (P05 ~ P95)</div>
+                          <div className="kpi-value info">+{research.monte_carlo.median_return_pct}%</div>
+                          <div className="kpi-sub">
+                            P05 {research.monte_carlo.p05_return_pct}% ~ P95 +{research.monte_carlo.p95_return_pct}%
+                          </div>
+                        </div>
+                        <div className="card" style={{ background: "#0b1120", padding: "12px 14px" }}>
+                          <div className="kpi-label">95% 置信最坏回撤 (P95)</div>
+                          <div className="kpi-value warn">{research.monte_carlo.p95_worst_dd_pct}%</div>
+                          <div className="kpi-sub">回撤中位数 {research.monte_carlo.median_max_dd_pct}%</div>
+                        </div>
+                        <div className="card" style={{ background: "#0b1120", padding: "12px 14px" }}>
+                          <div className="kpi-label">99% 极端黑天鹅回撤 (P99)</div>
+                          <div className="kpi-value neg">{research.monte_carlo.p99_worst_dd_pct}%</div>
+                          <div className="kpi-sub">用于核定最大杠杆安全底线</div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="empty-state">点击上方「重跑全套研究」生成 1,000 次蒙特卡洛尾部风险分布</div>
+                    )}
+                  </section>
+                </div>
+
+                {research.experiments_history && research.experiments_history.length > 0 && (
+                  <section className="card">
+                    <div className="card-header">
+                      <div>
+                        <div className="card-title">可复现研究实验台账 (experiments_log · {research.experiments_history.length})</div>
+                        <div className="card-subtitle">每次研究自动记录 Git Commit、配置哈希、收益、回撤、2x 成本韧性与 MC P95 回撤</div>
+                      </div>
+                    </div>
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Run ID</th>
+                            <th>Git</th>
+                            <th>Config Hash</th>
+                            <th>回测区间</th>
+                            <th>收益%</th>
+                            <th>最大回撤%</th>
+                            <th>2x成本收益%</th>
+                            <th>MC P95回撤%</th>
+                            <th>盈利概率%</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {research.experiments_history.slice(0, 10).map((ex) => (
+                            <tr key={ex.run_id}>
+                              <td style={{ fontFamily: "monospace", fontSize: 12 }}>{ex.run_id}</td>
+                              <td style={{ fontFamily: "monospace" }}>{ex.git_commit}</td>
+                              <td style={{ fontFamily: "monospace", color: "#94a3b8" }}>{ex.config_hash}</td>
+                              <td>{ex.window}</td>
+                              <td className={ex.return_pct >= 0 ? "pos" : "neg"}>{ex.return_pct}%</td>
+                              <td className="warn">{ex.max_dd_pct}%</td>
+                              <td>{ex.stress_2x_return_pct ?? "-"}%</td>
+                              <td className="warn">{ex.mc_p95_worst_dd_pct ?? "-"}%</td>
+                              <td className="pos">{ex.mc_prob_profit_pct ?? "-"}%</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                )}
               </>
             )}
           </>
@@ -1473,14 +3121,37 @@ export function App() {
                     onChange={(e) => setWebhooks({ ...webhooks, scan_interval_minutes: Number(e.target.value) })}
                   />
                 </div>
-                <div style={{ display: "flex", gap: 10 }}>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
                   <button className="btn btn-primary" type="submit">
                     保存微信推送配置
                   </button>
                   <button className="btn" type="button" onClick={handleTestWebhooks}>
                     发送微信测试消息
                   </button>
+                  <button className="btn" type="button" disabled={digestBusy} onClick={handleSendDigest}>
+                    {digestBusy ? "生成中..." : "立即推送每日复盘日报"}
+                  </button>
                 </div>
+                <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 4 }}>
+                  系统每日 15:30 (Asia/Shanghai) 自动汇总全局总财富、三市场大势/政策、持仓对账与数据质量健康并推送微信日报。
+                </div>
+                {digestPreview && (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      padding: 12,
+                      borderRadius: 8,
+                      background: "#0b1120",
+                      border: "1px solid #25324a",
+                      fontSize: 12,
+                      whiteSpace: "pre-line",
+                    }}
+                  >
+                    <strong style={{ color: "#38bdf8" }}>{digestPreview.title}</strong>
+                    {"\n"}
+                    {digestPreview.body}
+                  </div>
+                )}
               </form>
             </section>
 

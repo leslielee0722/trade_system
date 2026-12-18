@@ -9,10 +9,17 @@ services:
       - "8000:8000"
     environment:
       - TZ=Asia/Shanghai
+      - QUANT_ENV_FILE=/app/.env
     volumes:
+      - ./.env:/app/.env
       - ./config:/app/config
       - ./data_store:/app/data_store
       - ./reports:/app/reports
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/api/health"]
       interval: 30s

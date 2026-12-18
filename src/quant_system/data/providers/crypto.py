@@ -1,8 +1,10 @@
-"""Crypto (BTC) data provider powered by CCXT with automatic yfinance full-history backfill."""
+"""Crypto (BTC) data provider: direct OKX v5 public candles via curl_cffi (4H/1D multi-year) with CCXT & yfinance fallback."""
 
 from __future__ import annotations
 
 import logging
+import os
+import time
 from datetime import datetime
 
 import pandas as pd
@@ -20,6 +22,13 @@ TF_MAP = {
     Timeframe.W1: "1w",
 }
 
+OKX_BAR_MAP = {
+    Timeframe.H1: "1H",
+    Timeframe.H4: "4H",
+    Timeframe.D1: "1Dutc",
+    Timeframe.W1: "1Wutc",
+}
+
 
 @provider_registry.register("crypto_ccxt")
 class CryptoCCXTProvider(DataProvider):
@@ -27,6 +36,103 @@ class CryptoCCXTProvider(DataProvider):
 
     def __init__(self, exchanges: list[str] | None = None) -> None:
         self.exchanges = exchanges or ["okx", "binance", "bybit", "kraken"]
+
+    def _fetch_via_okx_direct(
+        self,
+        symbol: str,
+        start_dt: pd.Timestamp,
+        end_dt: pd.Timestamp,
+        timeframe: Timeframe,
+    ) -> pd.DataFrame:
+        """Fetch authentic OKX BTC-USDT-SWAP OHLCV directly via curl_cffi (fast, zero proxy required)."""
+        from curl_cffi import requests as cffi_requests
+
+        base = symbol.upper().replace("/", "-")
+        inst_id = f"{base}-SWAP" if not base.endswith("-SWAP") else base
+        bar = OKX_BAR_MAP.get(timeframe, "4H")
+        start_ms = int(start_dt.timestamp() * 1000)
+        end_ms = int(end_dt.timestamp() * 1000)
+
+        proxy = os.environ.get("OKX_PROXY_URL") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        session = cffi_requests.Session(impersonate="chrome")
+
+        rows: list[list[float]] = []
+        # 1) Grab latest candles first (/market/candles returns up to 300 most recent bars)
+        after_ms: int | None = None
+        try:
+            r0 = session.get(
+                "https://www.okx.com/api/v5/market/candles",
+                params={"instId": inst_id, "bar": bar, "limit": "300"},
+                proxies=proxies,
+                timeout=12,
+            )
+            payload0 = r0.json()
+            batch0 = payload0.get("data", []) if payload0.get("code") == "0" else []
+            for item in batch0:
+                # OKX candle: [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]
+                ts_val = int(item[0])
+                if len(item) >= 9 and str(item[8]) == "0":
+                    # Skip unclosed live bar for deterministic close-confirmed signals
+                    continue
+                rows.append([ts_val, float(item[1]), float(item[2]), float(item[3]), float(item[4]), float(item[5]), float(item[7])])
+            if batch0:
+                after_ms = int(batch0[-1][0])
+        except Exception as exc:
+            logger.warning("OKX /market/candles failed for %s %s: %s", inst_id, bar, exc)
+
+        # 2) Paginate backwards through /market/history-candles (100 bars/page) until reaching start_ms
+        max_pages = 180 if timeframe == Timeframe.H4 else 40
+        for _ in range(max_pages):
+            if after_ms is not None and after_ms <= start_ms:
+                break
+            params: dict[str, str] = {"instId": inst_id, "bar": bar, "limit": "100"}
+            if after_ms is not None:
+                params["after"] = str(after_ms)
+            try:
+                resp = session.get(
+                    "https://www.okx.com/api/v5/market/history-candles",
+                    params=params,
+                    proxies=proxies,
+                    timeout=12,
+                )
+                payload = resp.json()
+                if payload.get("code") != "0":
+                    break
+                batch = payload.get("data", [])
+                if not batch:
+                    break
+                for item in batch:
+                    ts_val = int(item[0])
+                    rows.append(
+                        [
+                            ts_val,
+                            float(item[1]),
+                            float(item[2]),
+                            float(item[3]),
+                            float(item[4]),
+                            float(item[5]),
+                            float(item[7]) if len(item) > 7 else float(item[4]) * float(item[5]),
+                        ]
+                    )
+                oldest_ts = int(batch[-1][0])
+                if after_ms is not None and oldest_ts >= after_ms:
+                    break
+                after_ms = oldest_ts
+                if oldest_ts <= start_ms:
+                    break
+                time.sleep(0.06)  # Respect OKX 20 req/2s public rate limit
+            except Exception as exc:
+                logger.warning("OKX history-candles page failed at after=%s: %s", after_ms, exc)
+                break
+
+        if not rows:
+            return normalize_ohlcv(pd.DataFrame())
+
+        df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume", "turnover"])
+        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True).dt.tz_localize(None)
+        df = normalize_ohlcv(df)
+        return df.loc[(df.index >= start_dt) & (df.index <= end_dt)]
 
     def _fetch_via_exchange(
         self,
@@ -39,7 +145,11 @@ class CryptoCCXTProvider(DataProvider):
         import ccxt
 
         ex_cls = getattr(ccxt, exchange_id)
-        ex = ex_cls({"enableRateLimit": True, "timeout": 12000})
+        opts: dict[str, object] = {"enableRateLimit": True, "timeout": 12000}
+        proxy = os.environ.get("OKX_PROXY_URL") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+        if proxy:
+            opts["proxies"] = {"http": proxy, "https": proxy}
+        ex = ex_cls(opts)
         all_rows: list[list[float]] = []
         since = start_ms
         limit = 500
@@ -94,30 +204,40 @@ class CryptoCCXTProvider(DataProvider):
         end_ms = int(end_dt.timestamp() * 1000)
         tf_str = TF_MAP.get(timeframe, "1d")
 
-        ccxt_df = normalize_ohlcv(pd.DataFrame())
-        for ex_id in self.exchanges:
-            try:
-                df = self._fetch_via_exchange(ex_id, symbol, start_ms, end_ms, tf_str)
-                if not df.empty:
-                    ccxt_df = df
-                    break
-            except Exception as exc:
-                logger.warning("CCXT %s failed for %s: %s", ex_id, symbol, exc)
+        # 1) Primary: Direct OKX v5 public candles (authentic BTC-USDT-SWAP 4H/1D multi-year data)
+        try:
+            okx_df = self._fetch_via_okx_direct(symbol, start_dt, end_dt, timeframe)
+            if not okx_df.empty and okx_df.index.min() <= start_dt + pd.Timedelta(days=30):
+                return okx_df
+        except Exception as exc:
+            logger.warning("Direct OKX candles failed for %s (%s): %s", symbol, timeframe.value, exc)
+            okx_df = normalize_ohlcv(pd.DataFrame())
 
-        # If CCXT returned complete history covering requested start, use it directly
+        # 2) Secondary: CCXT exchanges
+        ccxt_df = okx_df
+        if ccxt_df.empty:
+            for ex_id in self.exchanges:
+                try:
+                    df = self._fetch_via_exchange(ex_id, symbol, start_ms, end_ms, tf_str)
+                    if not df.empty:
+                        ccxt_df = df
+                        break
+                except Exception as exc:
+                    logger.warning("CCXT %s failed for %s: %s", ex_id, symbol, exc)
+
         if not ccxt_df.empty and ccxt_df.index.min() <= start_dt + pd.Timedelta(days=30):
             return ccxt_df
 
-        # Otherwise backfill earlier daily history cleanly via yfinance BTC-USD (e.g. Kraken caps at 720 bars)
-        try:
-            yf_df = self._fetch_yfinance(symbol, start_dt, end_dt, timeframe)
-            if not yf_df.empty:
-                if not ccxt_df.empty:
-                    # Prefer CCXT for the most recent range, yfinance for historical backfill
-                    merged = normalize_ohlcv(pd.concat([yf_df, ccxt_df]))
-                    return merged.loc[(merged.index >= start_dt) & (merged.index <= end_dt)]
-                return yf_df
-        except Exception as exc:
-            logger.error("Crypto fallback yfinance failed for %s: %s", symbol, exc)
+        # 3) Backfill daily history via yfinance if needed (4H yfinance caps at 730d)
+        if timeframe == Timeframe.D1:
+            try:
+                yf_df = self._fetch_yfinance(symbol, start_dt, end_dt, timeframe)
+                if not yf_df.empty:
+                    if not ccxt_df.empty:
+                        merged = normalize_ohlcv(pd.concat([yf_df, ccxt_df]))
+                        return merged.loc[(merged.index >= start_dt) & (merged.index <= end_dt)]
+                    return yf_df.loc[(yf_df.index >= start_dt) & (yf_df.index <= end_dt)]
+            except Exception as exc:
+                logger.warning("yfinance crypto backfill failed for %s: %s", symbol, exc)
 
         return ccxt_df

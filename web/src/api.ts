@@ -10,6 +10,11 @@ export interface RegimeInfo {
   benchmark: string;
   as_of: string;
   benchmark_close: number;
+  direction_state?: "LONG_ONLY" | "SHORT_ONLY" | "NO_TRADE";
+  daily_ma60?: number | null;
+  cross_count_20?: number;
+  execution_timeframe?: string;
+  volatility_regime?: string;
   regime: "BULL" | "BEAR" | "CHOP";
   weekly_above_ma20: boolean;
   dow_trend: string;
@@ -128,6 +133,156 @@ export interface WebhookConfig {
   scan_interval_minutes: number;
 }
 
+export interface KillSwitchState {
+  active: boolean;
+  reason: string;
+  updated_at: string | null;
+}
+
+export interface AssetSpecItem {
+  asset_id: string;
+  market: Market;
+  asset_type: string;
+  data_symbol: string;
+  okx_swap_id: string | null;
+  okx_spot_id: string | null;
+  currency: string;
+  lot_size: number;
+  tick_size: number;
+  price_limit_pct: number | null;
+  trading_hours: string;
+  timezone: string;
+}
+
+export interface DataQualityAuditPayload {
+  overall_status: "HEALTHY" | "WARNING" | "CRITICAL";
+  total_symbols: number;
+  healthy_count: number;
+  warning_count: number;
+  critical_count: number;
+  checked_at: string;
+  reports: {
+    market: string;
+    symbol: string;
+    bars_count: number;
+    start_date: string;
+    end_date: string;
+    stale_days: number;
+    missing_gap_count: number;
+    duplicate_timestamps: number;
+    invalid_ohlc_bars: number;
+    extreme_jump_bars: number;
+    zero_volume_bars: number;
+    status: "HEALTHY" | "WARNING" | "CRITICAL";
+    issues: string[];
+  }[];
+  lineage: {
+    market: string;
+    symbol: string;
+    provider: string;
+    fetched_at_utc: string;
+    bars: number;
+    start_date: string;
+    end_date: string;
+    sha256_short: string;
+  }[];
+}
+
+export interface OMSOrderItem {
+  cl_ord_id: string;
+  exchange_ord_id: string;
+  market: string;
+  symbol: string;
+  inst_id: string;
+  direction: string;
+  order_type: string;
+  requested_sz: number;
+  filled_sz: number;
+  avg_fill_price: number;
+  fee_paid: number;
+  stop_loss_price: number;
+  leverage: number;
+  simulated: number;
+  source: string;
+  state: string;
+  error_msg: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReconcileReport {
+  checked_at: string | null;
+  status: "MATCHED" | "MISMATCH" | "SKIPPED_NOT_CONFIGURED" | "NEVER_RUN";
+  matched_count: number;
+  discrepancies: {
+    symbol: string;
+    type: string;
+    detail: string;
+  }[];
+  auto_trading_paused: boolean;
+  summary: string;
+}
+
+export interface DailyDigestResponse {
+  title: string;
+  body: string;
+  delivered_channels: string[];
+  alert_id: string;
+}
+
+export interface PortfolioRiskSummary {
+  rule_version: string;
+  exit_mode: "FIXED_2R" | "MA20_TRAILING";
+  current_open_risk_pct: number;
+  max_portfolio_risk_pct: number;
+  us_long_risk_pct: number;
+  us_short_risk_pct: number;
+  max_correlated_us_risk_pct: number;
+  current_drawdown_pct: number;
+  drawdown_halt_pct: number;
+  risk_halt_triggered: boolean;
+  initial_risk_pct: number;
+  addon_risk_pct: number;
+  idea_max_risk_pct: number;
+}
+
+export interface FrameworkConfig {
+  rule_version: string;
+  direction_ma_period: number;
+  direction_confirm_bars: number;
+  direction_cross_lookback: number;
+  direction_max_crosses: number;
+  enable_module_a: boolean;
+  pullback_ma_period: number;
+  enable_module_b: boolean;
+  bb_period: number;
+  bb_std: number;
+  bb_width_window: number;
+  bb_width_quantile: number;
+  bb_min_squeeze_bars: number;
+  breakout_lookback: number;
+  enable_us_volume_confirm: boolean;
+  volume_confirm_mult: number;
+  volume_confirm_window: number;
+  atr_period: number;
+  initial_stop_atr_mult: number;
+  exit_mode: "FIXED_2R" | "MA20_TRAILING";
+  fixed_tp_r_mult: number;
+  breakeven_trigger_r: number;
+  time_stop_bars: number;
+  max_entry_gap_atr: number;
+  idea_max_risk_pct: number;
+  initial_risk_pct: number;
+  addon_risk_pct: number;
+  enable_pyramiding: boolean;
+  max_adds: number;
+  max_portfolio_risk_pct: number;
+  enable_correlated_us_cap: boolean;
+  max_correlated_us_risk_pct: number;
+  drawdown_halt_pct: number;
+  execution_timeframes: Record<string, string>;
+}
+
 export interface DashboardPayload {
   scanned_at: string;
   global: {
@@ -144,16 +299,22 @@ export interface DashboardPayload {
   position_monitors: PositionMonitor[];
   alerts: AlertItem[];
   webhooks: WebhookConfig;
+  kill_switch?: KillSwitchState;
+  last_reconcile?: ReconcileReport | null;
+  portfolio_risk?: PortfolioRiskSummary;
+  framework_config?: FrameworkConfig;
   scoring_tiers: { low_max: number; medium_max: number };
 }
 
 export interface ChartPayload {
   market: Market;
   symbol: string;
+  timeframe?: string;
+  direction_state?: string;
   routed_strategies: string[];
-  candles: { time: string; open: number; high: number; low: number; close: number; volume: number }[];
+  candles: { time: string | number; open: number; high: number; low: number; close: number; volume: number }[];
   indicators: {
-    time: string;
+    time: string | number;
     ma20: number | null;
     ma60: number | null;
     kama: number | null;
@@ -163,7 +324,7 @@ export interface ChartPayload {
     atr: number | null;
   }[];
   markers: {
-    time: string;
+    time: string | number;
     position: "belowBar" | "aboveBar";
     color: string;
     shape: "arrowUp" | "arrowDown";
@@ -215,19 +376,228 @@ export interface PolicyIntelPayload {
   active_stances: Record<string, PolicyStance>;
 }
 
+export interface OKXConfigSummary {
+  configured: boolean;
+  api_key_masked: string;
+  has_secret: boolean;
+  has_passphrase: boolean;
+  simulated: boolean;
+  proxy_url: string;
+  td_mode: "cross" | "isolated";
+  max_leverage: number;
+}
+
+export interface OKXSyncPayload {
+  simulated: boolean;
+  configured: boolean;
+  balance: {
+    total_eq_usd: number;
+    adj_eq_usd: number;
+    imr_usd: number;
+    mmr_usd: number;
+    details: { ccy: string; eq: number; avail_bal: number; eq_usd: number; upl: number }[];
+  } | null;
+  positions: {
+    inst_id: string;
+    inst_type: string;
+    direction: Direction;
+    pos_side: string;
+    quantity: number;
+    avg_price: number;
+    mark_price: number;
+    liquidation_price: number | null;
+    leverage: number;
+    margin_usd: number;
+    unrealized_pnl: number;
+    unrealized_pnl_ratio_pct: number;
+    mgn_mode: string;
+  }[];
+  funding: { inst_id: string; funding_rate: number; next_funding_rate: number; funding_time: string };
+  instruments: {
+    spot_count: number;
+    swap_count: number;
+    mapped_watchlist: {
+      symbol: string;
+      market: string;
+      swap_inst_id: string | null;
+      spot_inst_id: string | null;
+      tradable_on_okx: boolean;
+    }[];
+  };
+}
+
+export interface OKXAutoConfig {
+  enabled: boolean;
+  dry_run: boolean;
+  min_tier: "MEDIUM" | "HIGH";
+  max_positions: number;
+  max_daily_orders: number;
+  max_leverage: number;
+  risk_per_trade_pct: number;
+  auto_pyramiding: boolean;
+  allowed_markets: string[];
+  last_run_at: string | null;
+  last_summary: string;
+}
+
+export interface OKXAutoPayload {
+  simulated_allowed: boolean;
+  okx_configured: boolean;
+  config: OKXAutoConfig;
+  recent_logs: AlertItem[];
+}
+
+export interface OKXAutoRunResult {
+  executed_at: string;
+  status: string;
+  dry_run: boolean;
+  okx_demo_equity_usd?: number;
+  orders_sent: number;
+  planned_or_executed?: number;
+  message: string;
+  actions: Record<string, any>[];
+}
+
+export interface SystemLogicPayload {
+  framework_config?: FrameworkConfig;
+  indicator_roles?: { indicator: string; role: string }[];
+  philosophy: {
+    core_motto: string;
+    constitution: { title: string; detail: string }[];
+  };
+  pipeline_layers: { layer: string; name: string; summary: string }[];
+  markets_matrix: {
+    market: Market;
+    currency: string;
+    initial_capital: number;
+    benchmark: string;
+    allow_short: boolean;
+    normal_leverage_cap: number;
+    max_leverage: number;
+    short_min_tier: string;
+    t_plus_one: boolean;
+    price_limit_pct: number | null;
+    maintenance_margin_rate: number;
+    routed_strategies: string[];
+  }[];
+  strategies_catalog: {
+    id: string;
+    title: string;
+    origin: string;
+    logic: string;
+    stop_rule: string;
+    active_markets: string[];
+    status: "ACTIVE" | "PRUNED_ARCHIVED";
+  }[];
+  addon_triggers: { name: string; rule: string }[];
+  scoring: {
+    weights: Record<string, number>;
+    tiers: {
+      tier: string;
+      score_range: string;
+      trade_enabled: boolean;
+      probe_fraction_pct: number;
+      target_position_pct: number;
+      max_leverage: number;
+      risk_per_trade_pct: number;
+      allow_pyramiding: boolean;
+    }[];
+  };
+  risk_params: {
+    breakeven_trigger_atr: number;
+    trailing_atr_mult: number;
+    trailing_stop_mode: string;
+    pyramiding_min_profit_atr: number;
+    pyramiding_max_adds: number;
+    pyramiding_max_add_ratio: number;
+    pyramiding_cap_at_initial_leverage: boolean;
+    climax_trim_ratio_pct: number;
+    climax_tight_atr_mult: number;
+    high_amplitude_threshold_crypto_pct: number;
+    high_amplitude_threshold_equity_pct: number;
+    high_amplitude_leverage_mult: number;
+    max_consecutive_losses: number;
+    cooldown_bars: number;
+    vault_trigger_gain_pct: number;
+    vault_skim_ratio_pct: number;
+    enable_three_day_rule: boolean;
+    equity_leverage_tiers: { min_multiple: number; leverage_cap: number }[];
+  };
+  evolution_history: {
+    round: string;
+    change: string;
+    global_return: string;
+    max_dd: string;
+    sharpe: string;
+    pf: string;
+    takeaway: string;
+  }[];
+}
+
 export interface ResearchPayload {
   start: string;
   end: string;
+  rule_version?: string;
+  exit_mode?: string;
   global_summary: Record<string, any>;
   market_summaries: Record<string, any>[];
   global_equity_curve: { time: string; total_wealth: number; active_equity: number; vault_balance: number }[];
-  market_curves: Record<string, { time: string; total_wealth: number; regime: string }[]>;
+  market_curves: Record<string, { time: string; total_wealth: number; regime?: string }[]>;
+  grouped_stats?: {
+    group: string;
+    trades: number;
+    win_rate_pct: number;
+    avg_r: number;
+    payoff_ratio: number;
+    profit_factor: number;
+    net_pnl_cny: number;
+    avg_hold_days: number;
+  }[];
+  variant_comparison?: Record<string, any>[];
+  parameter_plateau?: {
+    parameter: string;
+    field: string;
+    value: number;
+    is_default: boolean;
+    return_pct: number;
+    max_dd_pct: number;
+    sharpe: number;
+    profit_factor: number;
+    expectancy_r: number;
+    trades: number;
+  }[];
+  pass_checklist?: { criterion: string; passed: boolean; detail: string }[];
   strategy_leaderboard: Record<string, any>[];
   tier_validation: Record<string, any>[];
   ablation_table: Record<string, any>[];
   walk_forward: Record<string, any>[];
+  stress_tests?: {
+    scenario: string;
+    multiplier: number;
+    return_pct: number;
+    cagr_pct: number;
+    max_dd_pct: number;
+    sharpe: number;
+    profit_factor: number;
+    wear_pct: number;
+  }[];
+  monte_carlo?: {
+    iterations: number;
+    sample_trades: number;
+    median_return_pct: number;
+    p05_return_pct: number;
+    p95_return_pct: number;
+    median_max_dd_pct: number;
+    p95_worst_dd_pct: number;
+    p99_worst_dd_pct: number;
+    prob_profitable_pct: number;
+  };
+  experiment_record?: Record<string, any>;
+  experiments_history?: Record<string, any>[];
   correlation_matrix: Record<string, any>[];
   reviews: Record<string, any>[];
+  trades_count?: number;
+  trades_sample?: Record<string, any>[];
 }
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -250,6 +620,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   getDashboard: (refresh = false) => request<DashboardPayload>(`/api/dashboard?refresh=${refresh}`),
+  getSystemLogic: () => request<SystemLogicPayload>("/api/system-logic"),
   getUniverse: () => request<Record<Market, { benchmark: string; currency: string; allow_short: boolean; max_leverage: number; routed_strategies: string[]; symbols: string[] }>>("/api/universe"),
   triggerScan: (refresh = false, push_webhooks = false) =>
     request<{ scanned_at: string; signals_found: number; new_alerts: number }>("/api/scan", {
@@ -286,6 +657,73 @@ export const api = {
   saveWebhooks: (body: WebhookConfig) => request<WebhookConfig>("/api/webhooks", { method: "PUT", body: JSON.stringify(body) }),
   testWebhooks: () => request<{ delivered_channels: string[]; success: boolean }>("/api/webhooks/test", { method: "POST" }),
   getLatestResearch: () => request<ResearchPayload>("/api/research/latest"),
-  runResearch: (start: string, end: string, refresh = false) =>
-    request<ResearchPayload>("/api/research/run", { method: "POST", body: JSON.stringify({ start, end, refresh }) }),
+  runResearch: (start: string, end: string, refresh = false, exit_mode?: string, enable_module_b?: boolean) =>
+    request<ResearchPayload>("/api/research/run", {
+      method: "POST",
+      body: JSON.stringify({ start, end, refresh, exit_mode, enable_module_b }),
+    }),
+  getFrameworkConfig: () => request<FrameworkConfig>("/api/framework/config"),
+  updateFrameworkConfig: (body: {
+    enable_module_a: boolean;
+    enable_module_b: boolean;
+    exit_mode: "FIXED_2R" | "MA20_TRAILING";
+    enable_pyramiding: boolean;
+    enable_correlated_us_cap: boolean;
+    enable_us_volume_confirm: boolean;
+    max_entry_gap_atr: number;
+  }) => request<FrameworkConfig>("/api/framework/config", { method: "PUT", body: JSON.stringify(body) }),
+  getOKXConfig: () => request<OKXConfigSummary>("/api/okx/config"),
+  saveOKXConfig: (body: {
+    api_key?: string;
+    api_secret?: string;
+    passphrase?: string;
+    simulated: boolean;
+    proxy_url: string;
+    td_mode: "cross" | "isolated";
+  }) => request<OKXConfigSummary>("/api/okx/config", { method: "PUT", body: JSON.stringify(body) }),
+  testOKX: () =>
+    request<{ reachable: boolean; server_ts: string; simulated: boolean; auth_ok: boolean; auth_message: string; total_eq_usd: number | null }>(
+      "/api/okx/test",
+      { method: "POST" }
+    ),
+  syncOKX: () => request<OKXSyncPayload>("/api/okx/sync"),
+  placeOKXOrder: (body: {
+    market: Market;
+    symbol: string;
+    inst_id?: string;
+    inst_type?: string;
+    direction: Direction;
+    size: number;
+    stop_loss_price: number;
+    take_profit_price?: number;
+    leverage: number;
+    order_type?: string;
+    limit_price?: number;
+  }) => request<{ order_id: string; status: string; inst_id: string; simulated: boolean; message: string }>("/api/okx/order", { method: "POST", body: JSON.stringify(body) }),
+  closeOKXPosition: (body: { inst_id: string; mgn_mode: string; pos_side?: string }) =>
+    request<any>("/api/okx/close", { method: "POST", body: JSON.stringify(body) }),
+  getOKXAuto: () => request<OKXAutoPayload>("/api/okx/auto"),
+  saveOKXAuto: (body: Omit<OKXAutoConfig, "last_run_at" | "last_summary">) =>
+    request<OKXAutoPayload>("/api/okx/auto", { method: "PUT", body: JSON.stringify(body) }),
+  runOKXAuto: (dry_run: boolean, refresh = false) =>
+    request<OKXAutoRunResult>("/api/okx/auto/run", {
+      method: "POST",
+      body: JSON.stringify({ dry_run, refresh, push_webhooks: !dry_run }),
+    }),
+  getKillSwitch: () => request<KillSwitchState>("/api/kill-switch"),
+  setKillSwitch: (active: boolean, reason: string) =>
+    request<KillSwitchState>("/api/kill-switch", {
+      method: "POST",
+      body: JSON.stringify({ active, reason }),
+    }),
+  getAssetMaster: () => request<{ total: number; assets: AssetSpecItem[] }>("/api/assets"),
+  getDataQuality: () => request<DataQualityAuditPayload>("/api/data-quality"),
+  listOMSOrders: (limit = 40) => request<OMSOrderItem[]>(`/api/oms/orders?limit=${limit}`),
+  getLastReconcile: () => request<ReconcileReport>("/api/okx/reconcile"),
+  runReconcile: () => request<ReconcileReport>("/api/okx/reconcile", { method: "POST" }),
+  sendDailyDigest: (force = true) =>
+    request<DailyDigestResponse>("/api/digest/send", {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
 };

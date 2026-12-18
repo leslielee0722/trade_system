@@ -159,6 +159,58 @@ class RiskConfig(BaseModel):
     vault_skim_ratio: float = 0.50
 
 
+class FrameworkConfig(BaseModel):
+    """Authoritative v1.0 Swing Framework rules (docs/trading_system_framework.md)."""
+
+    rule_version: str = "v1.0-framework"
+    # Direction filter (Sec. 6): Daily MA60
+    direction_ma_period: int = 60
+    direction_confirm_bars: int = 2
+    direction_cross_lookback: int = 20
+    direction_max_crosses: int = 3
+
+    # Entry Module A (Sec. 7): MA20 pullback
+    enable_module_a: bool = True
+    pullback_ma_period: int = 20
+
+    # Entry Module B (Sec. 8): BBWidth contraction + 20-bar breakout
+    enable_module_b: bool = False
+    bb_period: int = 20
+    bb_std: float = 2.0
+    bb_width_window: int = 120
+    bb_width_quantile: float = 0.20
+    bb_min_squeeze_bars: int = 5
+    breakout_lookback: int = 20
+    enable_us_volume_confirm: bool = True
+    volume_confirm_mult: float = 1.2
+    volume_confirm_window: int = 20
+
+    # Stop, Target & Exit Rules (Sec. 9)
+    atr_period: int = 14
+    initial_stop_atr_mult: float = 2.0
+    exit_mode: str = "FIXED_2R"  # "FIXED_2R" (v1) or "MA20_TRAILING" (v2)
+    fixed_tp_r_mult: float = 2.0
+    breakeven_trigger_r: float = 1.0
+    time_stop_bars: int = 10
+    max_entry_gap_atr: float = 0.5  # Reject entry if next-bar open slips unfavorably > 0.5 ATR
+
+    # Position Sizing, Pyramiding & Portfolio Risk (Sec. 10 & 11)
+    idea_max_risk_pct: float = 0.0075
+    initial_risk_pct: float = 0.0045
+    addon_risk_pct: float = 0.0030
+    enable_pyramiding: bool = True
+    max_adds: int = 1
+    max_portfolio_risk_pct: float = 0.03
+    enable_correlated_us_cap: bool = True
+    max_correlated_us_risk_pct: float = 0.015
+    drawdown_halt_pct: float = 0.15
+
+    # Execution Timeframes (Sec. 5)
+    execution_timeframes: dict[str, str] = Field(
+        default_factory=lambda: {"A_SHARE": "1D", "US_STOCK": "1D", "BTC": "4H"}
+    )
+
+
 class SystemSectionConfig(BaseModel):
     base_currency: str = "CNY"
     fx_rates: dict[str, float] = Field(default_factory=lambda: {"CNY": 1.0, "USD": 7.2, "USDT": 7.2})
@@ -168,6 +220,7 @@ class SystemSectionConfig(BaseModel):
 
 class AppConfig(BaseModel):
     system: SystemSectionConfig = Field(default_factory=SystemSectionConfig)
+    framework: FrameworkConfig = Field(default_factory=FrameworkConfig)
     markets: dict[Market, MarketConfig] = Field(default_factory=dict)
     screener: ScreenerConfig = Field(default_factory=ScreenerConfig)
     regime: RegimeConfig = Field(default_factory=RegimeConfig)

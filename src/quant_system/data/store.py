@@ -18,6 +18,7 @@ from quant_system.data.providers import (
     USStockYFinanceProvider,
     normalize_ohlcv,
 )
+from quant_system.data.quality import DataLineageStore, DataQualityReport, DataQualityValidator
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,8 @@ class DataWarehouse:
             Market.BTC: CryptoCCXTProvider(),
         }
         self.macro_provider = MacroLiquidityProvider()
+        self.lineage = DataLineageStore(self.data_dir / "lineage.json")
+        self.validator = DataQualityValidator()
 
     def _parquet_path(self, market: Market, symbol: str, timeframe: Timeframe) -> Path:
         folder = self.data_dir / market.value.lower() / timeframe.value.lower()
@@ -84,6 +87,7 @@ class DataWarehouse:
         if not fetched.empty:
             merged = normalize_ohlcv(pd.concat([cached, fetched])) if not cached.empty else fetched
             merged.to_parquet(path)
+            self.lineage.record(market, symbol, type(provider).__name__, merged)
             return merged.loc[(merged.index >= start_dt) & (merged.index <= end_dt)]
         if not cached.empty:
             return cached.loc[(cached.index >= start_dt) & (cached.index <= end_dt)]
@@ -117,3 +121,26 @@ class DataWarehouse:
     def query_sql(self, sql: str) -> pd.DataFrame:
         """Run ad-hoc DuckDB analytical SQL directly over cached Parquet files."""
         return duckdb.sql(sql).df()
+
+    def run_quality_audit(self, market_symbols: dict[Market, list[str]]) -> dict[str, Any]:
+        """Audit cached Parquet files across all markets and return health summary + per-symbol reports."""
+        reports: list[DataQualityReport] = []
+        for m, syms in market_symbols.items():
+            for sym in syms:
+                path = self._parquet_path(m, sym, Timeframe.D1)
+                df = normalize_ohlcv(pd.read_parquet(path)) if path.exists() else pd.DataFrame()
+                reports.append(self.validator.validate_dataframe(m, sym, df))
+        healthy = sum(1 for r in reports if r.status == "HEALTHY")
+        warn = sum(1 for r in reports if r.status == "WARNING")
+        crit = sum(1 for r in reports if r.status == "CRITICAL")
+        overall = "CRITICAL" if crit > 0 else ("WARNING" if warn > 0 else "HEALTHY")
+        return {
+            "overall_status": overall,
+            "total_symbols": len(reports),
+            "healthy_count": healthy,
+            "warning_count": warn,
+            "critical_count": crit,
+            "checked_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "reports": [r.__dict__ for r in reports],
+            "lineage": self.lineage.list_all(),
+        }

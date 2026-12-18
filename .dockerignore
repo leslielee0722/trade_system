@@ -6,3 +6,8 @@ reports/
 .git/
 .pytest_cache/
 __pycache__/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log

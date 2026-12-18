@@ -32,6 +32,36 @@ class MarketRegime(str, Enum):
     CHOP = "CHOP"
 
 
+class DirectionState(str, Enum):
+    """Pure daily MA60 direction filter output (trading_system_framework.md Sec. 6)."""
+
+    LONG_ONLY = "LONG_ONLY"
+    SHORT_ONLY = "SHORT_ONLY"
+    NO_TRADE = "NO_TRADE"
+
+
+class TradeState(str, Enum):
+    """5-state execution lifecycle machine (trading_system_framework.md Sec. 13)."""
+
+    FLAT = "FLAT"
+    PENDING_ENTRY = "PENDING_ENTRY"
+    INITIAL_POSITION = "INITIAL_POSITION"
+    BREAKEVEN_POSITION = "BREAKEVEN_POSITION"
+    PYRAMID_POSITION = "PYRAMID_POSITION"
+
+
+class FrameworkExitReason(str, Enum):
+    """Exact 7 exit reason enums (trading_system_framework.md Sec. 16)."""
+
+    STOP_LOSS = "STOP_LOSS"
+    TAKE_PROFIT = "TAKE_PROFIT"
+    PREMISE_INVALIDATED = "PREMISE_INVALIDATED"
+    TIME_STOP = "TIME_STOP"
+    BREAKEVEN = "BREAKEVEN"
+    RISK_HALT = "RISK_HALT"
+    EXECUTION_ERROR = "EXECUTION_ERROR"
+
+
 class PolicyStance(str, Enum):
     TAILWIND = "TAILWIND"
     NEUTRAL = "NEUTRAL"
@@ -60,6 +90,14 @@ class ExitReason(str, Enum):
     REGIME_FLIP = "REGIME_FLIP"
     LIQUIDATION = "LIQUIDATION"
     END_OF_BACKTEST = "END_OF_BACKTEST"
+    # Framework v1.0 canonical exit reasons
+    STOP_LOSS = "STOP_LOSS"
+    TAKE_PROFIT = "TAKE_PROFIT"
+    PREMISE_INVALIDATED = "PREMISE_INVALIDATED"
+    TIME_STOP = "TIME_STOP"
+    BREAKEVEN = "BREAKEVEN"
+    RISK_HALT = "RISK_HALT"
+    EXECUTION_ERROR = "EXECUTION_ERROR"
 
 
 @dataclass
@@ -236,3 +274,45 @@ class ReviewSnapshot:
     er_at_entry: float
     context_bars: list[dict[str, Any]] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class StandardTradeLog:
+    """Exact 30-field standardized trade log (trading_system_framework.md Sec. 16)."""
+
+    trade_id: str
+    symbol: str
+    asset_class: str          # "A_SHARE" / "US_STOCK" / "BTC"
+    module: str               # "MODULE_A_PULLBACK" / "MODULE_B_CONTRACTION_BREAKOUT"
+    direction: str            # "LONG" / "SHORT"
+    signal_time: str
+    entry_time: str
+    entry_price: float
+    initial_stop: float
+    target_price: float | None
+    atr_at_entry: float
+    initial_risk_pct: float
+    add_on_flag: bool
+    add_on_price: float | None
+    exit_time: str
+    exit_price: float
+    exit_reason: str          # One of FrameworkExitReason 7 enums
+    quantity: float
+    contract_multiplier: float
+    fees: float
+    funding_or_borrow_cost: float
+    slippage: float
+    realized_pnl: float
+    r_multiple: float
+    equity_before: float
+    equity_after: float
+    trend_state: str          # "LONG_ONLY" / "SHORT_ONLY"
+    market_regime: str        # "BULL" / "BEAR" / "CHOP" | "HIGH_VOL" / "LOW_VOL"
+    rule_version: str
+    execution_exception: str = ""
+    # Auxiliary analytics fields (not replacing the 30 canonical fields)
+    bars_held: int = 0
+    holding_days: float = 0.0
+    volatility_regime: str = "LOW_VOL"
+    notional_usd_or_cny: float = 0.0
+    currency: str = "USD"

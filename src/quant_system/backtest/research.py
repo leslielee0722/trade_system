@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+import hashlib
+import json
+import subprocess
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from quant_system.backtest.engine import MarketBacktester, PortfolioBacktestResult, PortfolioBacktester
@@ -21,6 +26,9 @@ class ResearchReport:
     ablation_table: pd.DataFrame
     walk_forward_table: pd.DataFrame
     tier_validation_table: pd.DataFrame
+    stress_tests: list[dict[str, Any]] = field(default_factory=list)
+    monte_carlo: dict[str, Any] = field(default_factory=dict)
+    experiment_record: dict[str, Any] = field(default_factory=dict)
 
 
 def run_strategy_leaderboard(
@@ -188,19 +196,168 @@ def build_tier_validation_table(result: PortfolioBacktestResult) -> pd.DataFrame
     return pd.DataFrame(rows)
 
 
+def run_cost_stress_tests(
+    config: AppConfig,
+    market_data: dict[Market, dict[str, pd.DataFrame]],
+    benchmarks: dict[Market, pd.DataFrame],
+    macro_df: pd.DataFrame | None = None,
+    eval_start: str | pd.Timestamp | None = None,
+) -> list[dict[str, Any]]:
+    """Test strategy survival under 1x (base), 2x, and 3x transaction fees, slippage, and funding/interest."""
+    rows: list[dict[str, Any]] = []
+    for mult in (1.0, 2.0, 3.0):
+        c = copy.deepcopy(config)
+        for mc in c.markets.values():
+            mc.commission_rate *= mult
+            mc.stamp_duty_sell_rate *= mult
+            mc.slippage_bps *= mult
+            mc.margin_annual_rate *= mult
+            mc.funding_rate_8h *= mult
+        res = PortfolioBacktester(c).run(market_data, benchmarks, macro_df, eval_start=eval_start)
+        gs = res.global_summary
+        rows.append(
+            {
+                "scenario": f"{mult:.0f}x 交易摩擦 (手续费+滑点+费率)",
+                "multiplier": mult,
+                "return_pct": gs.total_return_pct,
+                "cagr_pct": gs.cagr_pct,
+                "max_dd_pct": gs.max_drawdown_pct,
+                "sharpe": gs.sharpe_ratio,
+                "profit_factor": gs.profit_factor,
+                "wear_pct": gs.wear_pct_of_initial,
+            }
+        )
+    return rows
+
+
+def run_monte_carlo(result: PortfolioBacktestResult, n_sims: int = 1000, seed: int = 42) -> dict[str, Any]:
+    """Bootstrap/shuffle realized trade PnL returns 1,000 times to estimate 95%/99% tail drawdown risk."""
+    fx_pnls: list[float] = []
+    init_cap = max(result.global_summary.initial_capital, 1.0)
+    # Use market FX ratios from equity curve scaling
+    for m, mr in result.market_results.items():
+        # Convert each trade's net_pnl into % of initial global capital using currency approx
+        fx = 7.2 if mr.summary.currency in {"USD", "USDT"} else 1.0
+        for t in mr.trades:
+            fx_pnls.append((t.net_pnl * fx) / init_cap)
+
+    if len(fx_pnls) < 10:
+        return {
+            "iterations": n_sims,
+            "sample_trades": len(fx_pnls),
+            "median_return_pct": result.global_summary.total_return_pct,
+            "p05_return_pct": result.global_summary.total_return_pct,
+            "p95_return_pct": result.global_summary.total_return_pct,
+            "median_max_dd_pct": result.global_summary.max_drawdown_pct,
+            "p95_worst_dd_pct": result.global_summary.max_drawdown_pct,
+            "p99_worst_dd_pct": result.global_summary.max_drawdown_pct,
+            "prob_profitable_pct": 100.0 if result.global_summary.total_return_pct > 0 else 0.0,
+        }
+
+    rng = np.random.default_rng(seed)
+    arr = np.array(fx_pnls, dtype=float)
+    n = len(arr)
+    final_rets = np.zeros(n_sims, dtype=float)
+    max_dds = np.zeros(n_sims, dtype=float)
+
+    for s in range(n_sims):
+        # Bootstrap with replacement to stress unfavorable winning/losing streak clustering
+        sample = rng.choice(arr, size=n, replace=True)
+        equity = 1.0 + np.cumsum(sample)
+        equity = np.maximum(equity, 0.05)
+        peak = np.maximum.accumulate(np.r_[1.0, equity])[1:]
+        dd = (equity - peak) / peak
+        final_rets[s] = (equity[-1] - 1.0) * 100.0
+        max_dds[s] = float(np.min(dd)) * 100.0
+
+    return {
+        "iterations": n_sims,
+        "sample_trades": n,
+        "median_return_pct": round(float(np.percentile(final_rets, 50)), 2),
+        "p05_return_pct": round(float(np.percentile(final_rets, 5)), 2),
+        "p95_return_pct": round(float(np.percentile(final_rets, 95)), 2),
+        "median_max_dd_pct": round(float(np.percentile(max_dds, 50)), 2),
+        "p95_worst_dd_pct": round(float(np.percentile(max_dds, 5)), 2),
+        "p99_worst_dd_pct": round(float(np.percentile(max_dds, 1)), 2),
+        "prob_profitable_pct": round(float(np.mean(final_rets > 0) * 100.0), 2),
+    }
+
+
+def _git_short_commit() -> str:
+    try:
+        out = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, timeout=2)
+        return out.decode("utf-8").strip()
+    except Exception:
+        return "local"
+
+
+def record_experiment(
+    config: AppConfig,
+    baseline: PortfolioBacktestResult,
+    stress_tests: list[dict[str, Any]],
+    monte_carlo: dict[str, Any],
+    start: str = "",
+    end: str = "",
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Persist reproducible experiment metadata (git commit, config hash, core KPIs, MC tail risk)."""
+    cfg_json = json.dumps(config.model_dump(mode="json"), sort_keys=True)
+    cfg_hash = hashlib.sha256(cfg_json.encode("utf-8")).hexdigest()[:10]
+    gs = baseline.global_summary
+    stress_2x = next((s["return_pct"] for s in stress_tests if s.get("multiplier") == 2.0), None)
+    rec = {
+        "run_id": f"EXP-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_commit": _git_short_commit(),
+        "config_hash": cfg_hash,
+        "window": f"{start} ~ {end}" if start else "default",
+        "return_pct": gs.total_return_pct,
+        "max_dd_pct": gs.max_drawdown_pct,
+        "sharpe": gs.sharpe_ratio,
+        "calmar": gs.calmar_ratio,
+        "profit_factor": gs.profit_factor,
+        "trades": gs.trade_count,
+        "stress_2x_return_pct": stress_2x,
+        "mc_p95_worst_dd_pct": monte_carlo.get("p95_worst_dd_pct"),
+        "mc_prob_profit_pct": monte_carlo.get("prob_profitable_pct"),
+    }
+    path = Path(log_path) if log_path else Path(config.system.reports_dir) / "experiments_log.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    history: list[dict[str, Any]] = []
+    if path.exists():
+        try:
+            history = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            history = []
+    history.insert(0, rec)
+    path.write_text(json.dumps(history[:50], ensure_ascii=False, indent=2), encoding="utf-8")
+    return rec
+
+
 def run_full_research(
     config: AppConfig,
     market_data: dict[Market, dict[str, pd.DataFrame]],
     benchmarks: dict[Market, pd.DataFrame],
     macro_df: pd.DataFrame | None = None,
     eval_start: str | pd.Timestamp | None = None,
+    eval_end: str | None = None,
 ) -> ResearchReport:
     baseline = PortfolioBacktester(config).run(market_data, benchmarks, macro_df, eval_start=eval_start)
     leaderboard = run_strategy_leaderboard(config, market_data, benchmarks, macro_df, eval_start=eval_start)
     ablation = run_ablation_study(config, market_data, benchmarks, macro_df, eval_start=eval_start)
     wfa = run_walk_forward(config, market_data, benchmarks, macro_df, n_splits=3, eval_start=eval_start)
     tier_tbl = build_tier_validation_table(baseline)
-    return ResearchReport(baseline, leaderboard, ablation, wfa, tier_tbl)
+    stress = run_cost_stress_tests(config, market_data, benchmarks, macro_df, eval_start=eval_start)
+    mc = run_monte_carlo(baseline, n_sims=1000)
+    exp_rec = record_experiment(
+        config,
+        baseline,
+        stress,
+        mc,
+        start=str(eval_start or ""),
+        end=str(eval_end or ""),
+    )
+    return ResearchReport(baseline, leaderboard, ablation, wfa, tier_tbl, stress, mc, exp_rec)
 
 
 def export_markdown_report(report: ResearchReport, output_path: str | Path, start: str, end: str) -> Path:

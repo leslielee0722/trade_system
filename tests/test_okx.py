@@ -1,0 +1,190 @@
+"""Tests for OKX v5 adapter: HMAC signing, demo trading header, symbol resolution, 5x cap, and .env secrets."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from quant_system.core.config import load_config
+from quant_system.core.models import Direction, Market
+from quant_system.data.store import DataWarehouse
+from quant_system.execution.base import OrderAck
+from quant_system.execution.okx_adapter import (
+    EnvSecretStore,
+    OKXCredentials,
+    OKXExecutionAdapter,
+    resolve_okx_inst_id,
+)
+from quant_system.execution.okx_auto_trader import OKXDemoAutoTrader
+from quant_system.live.ledger import PortfolioLedger
+from quant_system.live.scanner import LiveSignalScanner
+
+
+def test_okx_signature_and_demo_headers() -> None:
+    creds = OKXCredentials(
+        api_key="test-key-12345678",
+        api_secret="super-secret",
+        passphrase="my-passphrase",
+        simulated=True,
+        proxy_url="http://127.0.0.1:7890",
+    )
+    adapter = OKXExecutionAdapter(creds)
+    sig = adapter.build_signature("super-secret", "2026-12-17T08:00:00.000Z", "GET", "/api/v5/account/balance", "")
+    assert isinstance(sig, str) and len(sig) > 20
+
+    headers = adapter._headers("GET", "/api/v5/account/balance", auth=True)
+    assert headers["x-simulated-trading"] == "1"
+    assert headers["OK-ACCESS-KEY"] == "test-key-12345678"
+    assert headers["OK-ACCESS-PASSPHRASE"] == "my-passphrase"
+    assert adapter._proxies() == {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
+
+
+def test_okx_symbol_resolution_btc_and_us_stocks() -> None:
+    avail = {"BTC-USDT-SWAP", "BTC-USDT", "XNVDA-USDT", "NVDA-USDT-SWAP", "XAAPL-USDT"}
+    assert resolve_okx_inst_id(Market.BTC, "BTC/USDT", "SWAP", avail) == "BTC-USDT-SWAP"
+    assert resolve_okx_inst_id(Market.BTC, "BTC/USDT", "SPOT", avail) == "BTC-USDT"
+    assert resolve_okx_inst_id(Market.US_STOCK, "NVDA", "SWAP", avail) == "NVDA-USDT-SWAP"
+    assert resolve_okx_inst_id(Market.US_STOCK, "NVDA", "SPOT", avail) == "XNVDA-USDT"
+    assert resolve_okx_inst_id(Market.US_STOCK, "AAPL", "SWAP", avail) == "XAAPL-USDT"
+
+
+def test_okx_enforces_10x_leverage_ceiling_and_mandatory_stop() -> None:
+    creds = OKXCredentials(api_key="k", api_secret="s", passphrase="p", simulated=True)
+    adapter = OKXExecutionAdapter(creds)
+
+    with pytest.raises(ValueError, match="超过硬上限"):
+        adapter.place_confirmed_order("BTC-USDT-SWAP", Direction.LONG, 0.1, stop_loss_price=75000.0, leverage=15.0)
+
+    with pytest.raises(ValueError, match="止损价必须为正数"):
+        adapter.place_confirmed_order("BTC-USDT-SWAP", Direction.LONG, 0.1, stop_loss_price=0.0, leverage=2.0)
+
+
+def test_env_secret_store_roundtrip_and_masking(tmp_path: Path) -> None:
+    store = EnvSecretStore(tmp_path / ".env")
+    saved = store.save_okx(
+        {
+            "api_key": "abcd1234efgh5678",
+            "api_secret": "sec_val",
+            "passphrase": "pass_val",
+            "simulated": True,
+            "proxy_url": "http://127.0.0.1:7890",
+            "td_mode": "isolated",
+        }
+    )
+    assert saved.is_configured
+    assert saved.simulated is True
+    assert saved.td_mode == "isolated"
+    masked = saved.masked_summary()
+    assert masked["api_key_masked"] == "abcd****5678"
+    assert "sec_val" not in str(masked)
+
+    # Updating proxy without re-entering secrets preserves existing secrets!
+    saved2 = store.save_okx({"api_key": "", "api_secret": "", "passphrase": "", "proxy_url": "http://127.0.0.1:7897"})
+    assert saved2.api_key == "abcd1234efgh5678"
+    assert saved2.api_secret == "sec_val"
+    assert saved2.proxy_url == "http://127.0.0.1:7897"
+
+
+class _FakeOKXAdapter(OKXExecutionAdapter):
+    def __init__(self, creds: OKXCredentials) -> None:
+        super().__init__(creds)
+        self.placed_orders: list[dict] = []
+
+    def get_account_balance(self) -> dict:
+        return {"simulated": self.creds.simulated, "total_eq_usd": 20000.0, "details": []}
+
+    def get_open_positions(self) -> list[dict]:
+        return []
+
+    def discover_instruments(self, watchlist: list[str] | None = None) -> dict:
+        return {
+            "spot_count": 2,
+            "swap_count": 2,
+            "mapped_watchlist": [
+                {"symbol": "BTC/USDT", "market": "BTC", "swap_inst_id": "BTC-USDT-SWAP", "spot_inst_id": "BTC-USDT", "tradable_on_okx": True},
+                {"symbol": "NVDA", "market": "US_STOCK", "swap_inst_id": "NVDA-USDT-SWAP", "spot_inst_id": "XNVDA-USDT", "tradable_on_okx": True},
+            ],
+        }
+
+    def place_confirmed_order(self, **kwargs) -> OrderAck:
+        self.placed_orders.append(kwargs)
+        return OrderAck(order_id=f"DEMO-{len(self.placed_orders)}", status="SUBMITTED", message="ok")
+
+    def get_order_detail(self, inst_id: str, ord_id: str | None = None, cl_ord_id: str | None = None) -> dict:
+        last = self.placed_orders[-1] if self.placed_orders else {}
+        return {
+            "order_id": ord_id or "DEMO-1",
+            "cl_ord_id": cl_ord_id or "",
+            "state": "filled",
+            "avg_px": 50000.0,
+            "acc_fill_sz": float(last.get("size", 1.0)),
+            "fee": 0.45,
+        }
+
+    def get_instrument_spec(self, inst_id: str) -> dict[str, float]:
+        if inst_id == "BTC-USDT-SWAP":
+            return {"ct_val": 0.01, "lot_sz": 0.01, "min_sz": 0.01}
+        return {"ct_val": 1.0, "lot_sz": 0.01, "min_sz": 0.01}
+
+
+def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) -> None:
+    cfg = load_config()
+    wh = DataWarehouse(tmp_path / "data")
+    ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
+    scanner = LiveSignalScanner(cfg, wh, ledger)
+
+    fake_scan = {
+        "entry_signals": [
+            {
+                "market": "BTC",
+                "symbol": "BTC/USDT",
+                "signal_date": "2026-12-17",
+                "direction": "LONG",
+                "strategy": "s3_kama_adaptive",
+                "conviction_tier": "HIGH",
+                "conviction_score": 82.0,
+                "entry_price": 50000.0,
+                "stop_price": 48000.0,
+                "target_price": 62000.0,
+                "suggested_leverage": 2.0,
+                "approved": True,
+                "reason": "KAMA trend long",
+            }
+        ]
+    }
+
+    # 1. LIVE MODE HARD LOCK -> MUST refuse to execute!
+    live_adapter = _FakeOKXAdapter(OKXCredentials("k", "s", "p", simulated=False))
+    live_trader = OKXDemoAutoTrader(cfg, wh, ledger, scanner, live_adapter)
+    res_live = live_trader.run_cycle(scan_result=fake_scan, dry_run=False, push_webhooks=False)
+    assert res_live["status"] == "BLOCKED_LIVE_MODE"
+    assert len(live_adapter.placed_orders) == 0
+
+    # 2. DEMO DRY-RUN -> plans order without sending
+    demo_adapter = _FakeOKXAdapter(OKXCredentials("k", "s", "p", simulated=True))
+    demo_trader = OKXDemoAutoTrader(cfg, wh, ledger, scanner, demo_adapter)
+    res_dry = demo_trader.run_cycle(scan_result=fake_scan, dry_run=True, push_webhooks=False)
+    assert res_dry["status"] == "DRY_RUN_OK"
+    assert res_dry["planned_or_executed"] == 1
+    assert len(demo_adapter.placed_orders) == 0
+
+    # 3. DEMO LIVE EXECUTION -> sends 1 order with mandatory stop-loss, mirrors to local ledger, and 2nd run deduplicates!
+    res_exec1 = demo_trader.run_cycle(scan_result=fake_scan, dry_run=False, push_webhooks=False)
+    assert res_exec1["status"] == "EXECUTED_OK"
+    assert res_exec1["orders_sent"] == 1
+    assert len(demo_adapter.placed_orders) == 1
+    assert demo_adapter.placed_orders[0]["stop_loss_price"] == 48000.0
+    # Verify mirrored directly into local SQLite positions ledger
+    open_pos = ledger.list_positions(status="OPEN")
+    assert len(open_pos) == 1
+    assert open_pos[0]["symbol"] == "BTC/USDT"
+
+    # Contract face-value conversion check (e.g. BTC ctVal=0.01, AAPL ctVal=100)
+    assert OKXExecutionAdapter.convert_base_qty_to_okx_sz(0.10, ct_val=0.01, lot_sz=0.01, min_sz=0.01) == 10.0
+    assert OKXExecutionAdapter.convert_base_qty_to_okx_sz(50.0, ct_val=100.0, lot_sz=1.0, min_sz=1.0) == 0.0
+
+    res_exec2 = demo_trader.run_cycle(scan_result=fake_scan, dry_run=False, push_webhooks=False)
+    assert res_exec2["orders_sent"] == 0
+    assert len(demo_adapter.placed_orders) == 1
+

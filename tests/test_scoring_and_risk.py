@@ -105,11 +105,11 @@ def test_sizer_forbids_averaging_down_and_enforces_leverage_decay() -> None:
     )
     assert a_plan.approved and a_plan.leverage <= 1.0
 
-    # BitKing equity-tiered leverage decay
-    assert sizer.equity_leverage_cap(15000.0, 15000.0, 5.0) == 5.0
-    assert sizer.equity_leverage_cap(50000.0, 15000.0, 5.0) == 3.0
-    assert sizer.equity_leverage_cap(160000.0, 15000.0, 5.0) == 2.0
-    assert sizer.equity_leverage_cap(500000.0, 15000.0, 5.0) == 1.0
+    # BitKing equity-tiered leverage decay (10x -> 5x -> 3x -> 1x)
+    assert sizer.equity_leverage_cap(15000.0, 15000.0, 10.0) == 10.0
+    assert sizer.equity_leverage_cap(50000.0, 15000.0, 10.0) == 5.0
+    assert sizer.equity_leverage_cap(160000.0, 15000.0, 10.0) == 3.0
+    assert sizer.equity_leverage_cap(500000.0, 15000.0, 10.0) == 1.0
 
     # Build a HIGH tier position
     pos = Position(
@@ -144,12 +144,13 @@ def test_sizer_forbids_averaging_down_and_enforces_leverage_decay() -> None:
     good_add = sizer.size_pyramiding_add(pos, btc_cfg, 52500.0, 50500.0, 15000.0, 12000.0, 15000.0)
     assert good_add.approved
     assert good_add.quantity <= pos.initial_quantity + 1e-9
-    assert good_add.leverage <= 5.0
+    assert good_add.leverage <= 10.0
 
 
 def test_lifecycle_three_day_rule_breakeven_and_climax_trim() -> None:
     cfg = load_config()
     cfg.risk.enable_three_day_rule = True
+    cfg.risk.enable_climax_exit = True
     lm = PositionLifecycleManager(cfg.risk)
 
     def _new_pos() -> Position:

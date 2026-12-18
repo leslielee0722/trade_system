@@ -9,6 +9,52 @@ system:
   data_dir: "data_store"
   reports_dir: "reports"
 
+# ===== 权威交易系统框架 v1.0（以 docs/trading_system_framework.md 为最高准则） =====
+framework:
+  rule_version: "v1.0-framework"
+  # 日线 MA60 纯净方向过滤器（Sec. 6）
+  direction_ma_period: 60
+  direction_confirm_bars: 2
+  direction_cross_lookback: 20
+  direction_max_crosses: 3
+  # 入场模块 A（主模块，默认开启）：MA20 趋势回调（Sec. 7）
+  enable_module_a: true
+  pullback_ma_period: 20
+  # 入场模块 B（独立扩展开关，默认关闭，回测实验室自动做单 B 与 A+B 对比）：BBWidth 收敛突破（Sec. 8）
+  enable_module_b: false
+  bb_period: 20
+  bb_std: 2.0
+  bb_width_window: 120
+  bb_width_quantile: 0.20
+  bb_min_squeeze_bars: 5
+  breakout_lookback: 20
+  enable_us_volume_confirm: true
+  volume_confirm_mult: 1.2
+  volume_confirm_window: 20
+  # 止损、止盈、保本、依据消失与时间止损（Sec. 9）
+  atr_period: 14
+  initial_stop_atr_mult: 2.0
+  exit_mode: "FIXED_2R"           # "FIXED_2R"（第一版默认）或 "MA20_TRAILING"（第二版趋势跟踪）
+  fixed_tp_r_mult: 2.0
+  breakeven_trigger_r: 1.0
+  time_stop_bars: 10
+  max_entry_gap_atr: 0.5          # 下一根开盘不利跳空 > 0.5 ATR 自动拒单
+  # 资金管理、分批浮盈加仓与回撤强平（Sec. 10 & 11）
+  idea_max_risk_pct: 0.0075       # 单交易想法最大风险 0.75%
+  initial_risk_pct: 0.0045        # 首仓风险预算 0.45%
+  addon_risk_pct: 0.0030          # 浮盈加仓风险预算 0.30%（最多 1 次）
+  enable_pyramiding: true
+  max_adds: 1
+  max_portfolio_risk_pct: 0.03    # 全组合同时在途风险上限 3.0%
+  enable_correlated_us_cap: true
+  max_correlated_us_risk_pct: 0.015 # 同向高相关美股风险上限 1.5%
+  drawdown_halt_pct: 0.15         # 从历史权益高点回撤 >= 15% 全平并停机复核 (RISK_HALT)
+  # 执行周期（Sec. 5）：美股/A股用日线，BTC 用 4 小时
+  execution_timeframes:
+    A_SHARE: "1D"
+    US_STOCK: "1D"
+    BTC: "4H"
+
 markets:
   A_SHARE:
     enabled: true
@@ -40,8 +86,8 @@ markets:
     currency: "USD"
     initial_capital: 30000.0
     allow_short: true             # 美股多空双向
-    max_leverage: 5.0             # 最高 5x（仅高档浮盈加码阶段开放）
-    normal_leverage_cap: 2.0      # 常态低杠杆复利 1~2x
+    max_leverage: 3.0             # 按以损定仓自然派生且封顶 3x 防强平
+    normal_leverage_cap: 3.0      # 常态低杠杆复利 1~3x
     t_plus_one: false
     price_limit_pct: null
     commission_rate: 0.0005       # 佣金/综合摩擦
@@ -49,7 +95,7 @@ markets:
     slippage_bps: 4.0
     margin_annual_rate: 0.065     # 年化 6.5% 融资/融券利息
     funding_rate_8h: 0.0
-    maintenance_margin_rate: 0.15 # 5x 对应安全维持保证金检查
+    maintenance_margin_rate: 0.05 # 10x 对应安全维持保证金检查
     benchmark: "SPY"
     policy_switch: "NEUTRAL"
     max_open_positions: 4
@@ -65,7 +111,7 @@ markets:
     currency: "USDT"
     initial_capital: 15000.0
     allow_short: true             # BTC 多空双向
-    max_leverage: 5.0             # 最高 5x（仅高档浮盈加码阶段开放）
+    max_leverage: 3.0             # 按以损定仓自然派生且封顶 3x 防强平
     normal_leverage_cap: 3.0      # 常态 1~3x 低杠杆复利
     t_plus_one: false
     price_limit_pct: null
@@ -74,7 +120,7 @@ markets:
     slippage_bps: 6.0
     margin_annual_rate: 0.0
     funding_rate_8h: 0.0001       # 默认每8小时 0.01% 资金费率（实测有历史费率时优先用真实费率）
-    maintenance_margin_rate: 0.05 # 维持保证金率 + 强平安全垫
+    maintenance_margin_rate: 0.03 # 维持保证金率 + 强平安全垫
     benchmark: "BTC/USDT"
     policy_switch: "NEUTRAL"
     max_open_positions: 1
@@ -187,7 +233,7 @@ scoring:
       trade_enabled: true
       probe_fraction: 0.35        # 高档试探起步 + 浮盈金字塔加码
       target_position_pct: 0.60
-      max_leverage: 5.0
+      max_leverage: 10.0
       risk_per_trade_pct: 0.015
       allow_pyramiding: true
 
@@ -206,19 +252,19 @@ risk:
   pyramiding_cap_at_initial_leverage: false # 老恶魔滚仓保护开关（可选：滚仓后实际杠杆不超初始杠杆）
   require_addon_confirmation: true # 优先由三买/Vegas回踩/突破新高触发加仓
 
-  # 高波动振幅自动降杠杆（老恶魔防插针铁律）
-  enable_volatility_leverage_cut: true
+  # 高波动振幅自动降杠杆（按文档纯净风控默认关闭）
+  enable_volatility_leverage_cut: false
   high_amplitude_threshold_crypto: 0.10
   high_amplitude_threshold_equity: 0.06
   high_amplitude_leverage_mult: 0.50
 
-  # 动态跟踪止损（主趋势期）
-  initial_stop_atr_mult: 2.0      # 试探期窄硬止损
-  trailing_stop_mode: "hybrid"    # "chandelier" / "kama" / "hybrid"
-  trailing_atr_mult: 3.0          # 主趋势宽幅吊灯止损，忍受短期波动
+  # 动态跟踪止损（供对比/归档引擎使用）
+  initial_stop_atr_mult: 2.0
+  trailing_stop_mode: "hybrid"
+  trailing_atr_mult: 3.0
 
-  # 见顶加速分级保护
-  enable_climax_exit: true
+  # 见顶加速分级保护（按文档 Sec 10.1 默认关闭）
+  enable_climax_exit: false
   climax_deviation_ma20_pct: 0.22 # 相对 MA20 乖离超 22%（BTC可按ATR自适应）
   climax_roc_atr_mult: 4.5        # 近5日涨速超 4.5 ATR
   climax_trim_ratio: 0.40         # 先落袋 40% 仓位
@@ -235,12 +281,12 @@ risk:
   # 复利体量递增降杠杆阶梯（比特皇复利法则）
   enable_equity_leverage_decay: true
   equity_leverage_tiers:
-    - min_multiple: 1.0           # 1x~3x 初始本金：允许至配置上限（最高5x）
+    - min_multiple: 1.0           # 1x~3x 初始本金：允许至配置上限（最高10x）
+      leverage_cap: 10.0
+    - min_multiple: 3.0           # 净值翻 3 倍后：最高降为 5x
       leverage_cap: 5.0
-    - min_multiple: 3.0           # 净值翻 3 倍后：最高降为 3x
+    - min_multiple: 10.0          # 净值翻 10 倍后：最高降为 3x
       leverage_cap: 3.0
-    - min_multiple: 10.0          # 净值翻 10 倍后：最高降为 2x
-      leverage_cap: 2.0
     - min_multiple: 30.0          # 净值跨大台阶后：纯现货 1x
       leverage_cap: 1.0
 

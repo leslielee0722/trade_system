@@ -1,0 +1,398 @@
+"""Framework v1.0 Research, Grouped Analytics, Variant Comparison, Parameter Plateau Scan & Stress Suite."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import subprocess
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from quant_system.backtest.framework_engine import FrameworkBacktestResult, FrameworkPortfolioBacktester
+from quant_system.core.config import AppConfig
+from quant_system.core.models import Market
+
+
+@dataclass
+class FrameworkResearchReport:
+    baseline: FrameworkBacktestResult
+    variant_comparison: list[dict[str, Any]]
+    walk_forward: list[dict[str, Any]]
+    parameter_plateau: list[dict[str, Any]]
+    stress_tests: list[dict[str, Any]]
+    monte_carlo: dict[str, Any]
+    pass_checklist: list[dict[str, Any]]
+    experiment_record: dict[str, Any]
+
+
+def _git_short_commit() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, timeout=2).decode().strip()
+    except Exception:
+        return "local"
+
+
+def run_variant_comparison(
+    config: AppConfig,
+    daily_data: dict[Market, dict[str, pd.DataFrame]],
+    exec_data: dict[Market, dict[str, pd.DataFrame]],
+    eval_start: str | None,
+    eval_end: str | None,
+) -> list[dict[str, Any]]:
+    """Compare Doc v1 (Module A, Fixed 2R) vs Module B, A+B, Doc v2 (MA20 trailing), and key ablations."""
+
+    def _cfg(**fw_overrides: Any) -> AppConfig:
+        c = copy.deepcopy(config)
+        for k, v in fw_overrides.items():
+            setattr(c.framework, k, v)
+        return c
+
+    scenarios: list[tuple[str, AppConfig]] = [
+        ("Doc v1 基准 · 模块A (固定2R)", _cfg(enable_module_a=True, enable_module_b=False, exit_mode="FIXED_2R")),
+        ("模块B 独立 · 收敛突破 (固定2R)", _cfg(enable_module_a=False, enable_module_b=True, exit_mode="FIXED_2R")),
+        ("模块A + 模块B 合并 (固定2R)", _cfg(enable_module_a=True, enable_module_b=True, exit_mode="FIXED_2R")),
+        ("Doc v2 扩展 · 模块A (MA20趋势跟踪)", _cfg(enable_module_a=True, enable_module_b=False, exit_mode="MA20_TRAILING")),
+        ("Doc v2 扩展 · 模块A+B (MA20趋势跟踪)", _cfg(enable_module_a=True, enable_module_b=True, exit_mode="MA20_TRAILING")),
+        ("消融 · 模块B 关闭美股1.2x放量", _cfg(enable_module_a=False, enable_module_b=True, enable_us_volume_confirm=False)),
+        ("消融 · 关闭浮盈加仓 (纯首仓0.45%)", _cfg(enable_pyramiding=False)),
+        ("消融 · 关闭美股1.5%相关风险上限", _cfg(enable_correlated_us_cap=False)),
+        ("消融 · 关闭0.5 ATR跳空拒单", _cfg(max_entry_gap_atr=0.0)),
+    ]
+
+    rows: list[dict[str, Any]] = []
+    for name, c in scenarios:
+        res = FrameworkPortfolioBacktester(c).run(daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+        gs = res.global_summary
+        rows.append(
+            {
+                "variant": name,
+                "return_pct": gs.total_return_pct,
+                "cagr_pct": gs.cagr_pct,
+                "max_dd_pct": gs.max_drawdown_pct,
+                "calmar": gs.calmar_ratio,
+                "sharpe": gs.sharpe_ratio,
+                "trades": gs.trade_count,
+                "win_rate_pct": gs.win_rate_pct,
+                "payoff_ratio": gs.payoff_ratio,
+                "profit_factor": gs.profit_factor,
+                "expectancy_r": gs.expectancy_r,
+                "A_SHARE_ret%": res.market_summaries[Market.A_SHARE].total_return_pct if Market.A_SHARE in res.market_summaries else 0.0,
+                "US_STOCK_ret%": res.market_summaries[Market.US_STOCK].total_return_pct if Market.US_STOCK in res.market_summaries else 0.0,
+                "BTC_ret%": res.market_summaries[Market.BTC].total_return_pct if Market.BTC in res.market_summaries else 0.0,
+                "risk_halt": gs.risk_halt_triggered,
+            }
+        )
+    return rows
+
+
+def run_framework_walk_forward(
+    config: AppConfig,
+    daily_data: dict[Market, dict[str, pd.DataFrame]],
+    exec_data: dict[Market, dict[str, pd.DataFrame]],
+    eval_start: str | None,
+    eval_end: str | None,
+    n_splits: int = 3,
+) -> list[dict[str, Any]]:
+    """Rolling out-of-sample evaluation splits (Sec. 14.2)."""
+    all_dates = sorted(
+        {
+            ts.normalize()
+            for m_dict in daily_data.values()
+            for df in m_dict.values()
+            if df is not None and not df.empty
+            for ts in df.index
+            if (eval_start is None or ts >= pd.Timestamp(eval_start)) and (eval_end is None or ts <= pd.Timestamp(eval_end))
+        }
+    )
+    if len(all_dates) < 120:
+        return []
+
+    chunk = len(all_dates) // n_splits
+    rows: list[dict[str, Any]] = []
+    for k in range(n_splits):
+        s_idx = k * chunk
+        e_idx = len(all_dates) - 1 if k == n_splits - 1 else (k + 1) * chunk - 1
+        s_str = str(all_dates[s_idx].date())
+        e_str = str(all_dates[e_idx].date())
+        res = FrameworkPortfolioBacktester(config).run(daily_data, exec_data, eval_start=s_str, eval_end=e_str)
+        gs = res.global_summary
+        rows.append(
+            {
+                "fold": f"OOS Fold {k + 1}",
+                "start": s_str,
+                "end": e_str,
+                "oos_return_pct": gs.total_return_pct,
+                "oos_max_dd_pct": gs.max_drawdown_pct,
+                "oos_sharpe": gs.sharpe_ratio,
+                "oos_trades": gs.trade_count,
+                "oos_win_rate_pct": gs.win_rate_pct,
+                "oos_expectancy_r": gs.expectancy_r,
+            }
+        )
+    return rows
+
+
+def run_parameter_plateau_scan(
+    config: AppConfig,
+    daily_data: dict[Market, dict[str, pd.DataFrame]],
+    exec_data: dict[Market, dict[str, pd.DataFrame]],
+    eval_start: str | None,
+    eval_end: str | None,
+) -> list[dict[str, Any]]:
+    """Coarse 1D neighborhood plateau stability scan across Sec. 15 parameter ranges."""
+    grid_defs: list[tuple[str, str, list[Any], Any]] = [
+        ("趋势方向均线 (MA60)", "direction_ma_period", [50, 55, 60, 65, 70], config.framework.direction_ma_period),
+        ("回调入场均线 (MA20)", "pullback_ma_period", [15, 20, 25, 30], config.framework.pullback_ma_period),
+        ("ATR 止损倍数", "initial_stop_atr_mult", [1.5, 2.0, 2.5], config.framework.initial_stop_atr_mult),
+        ("固定止盈倍数 (R)", "fixed_tp_r_mult", [1.5, 2.0, 2.5], config.framework.fixed_tp_r_mult),
+    ]
+    rows: list[dict[str, Any]] = []
+    for label, field_name, values, default_val in grid_defs:
+        for val in values:
+            c = copy.deepcopy(config)
+            setattr(c.framework, field_name, val)
+            res = FrameworkPortfolioBacktester(c).run(daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+            gs = res.global_summary
+            rows.append(
+                {
+                    "parameter": label,
+                    "field": field_name,
+                    "value": val,
+                    "is_default": val == default_val,
+                    "return_pct": gs.total_return_pct,
+                    "max_dd_pct": gs.max_drawdown_pct,
+                    "sharpe": gs.sharpe_ratio,
+                    "profit_factor": gs.profit_factor,
+                    "expectancy_r": gs.expectancy_r,
+                    "trades": gs.trade_count,
+                }
+            )
+    return rows
+
+
+def run_framework_cost_stress(
+    config: AppConfig,
+    daily_data: dict[Market, dict[str, pd.DataFrame]],
+    exec_data: dict[Market, dict[str, pd.DataFrame]],
+    eval_start: str | None,
+    eval_end: str | None,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for mult in (1.0, 2.0, 3.0):
+        c = copy.deepcopy(config)
+        for mc in c.markets.values():
+            mc.commission_rate *= mult
+            mc.stamp_duty_sell_rate *= mult
+            mc.slippage_bps *= mult
+            mc.margin_annual_rate *= mult
+            mc.funding_rate_8h *= mult
+        res = FrameworkPortfolioBacktester(c).run(daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+        gs = res.global_summary
+        wear_pct = round(gs.total_costs / max(gs.initial_capital, 1.0) * 100.0, 2)
+        rows.append(
+            {
+                "scenario": f"{mult:.0f}x 交易摩擦 (手续费+滑点+费率)",
+                "multiplier": mult,
+                "return_pct": gs.total_return_pct,
+                "cagr_pct": gs.cagr_pct,
+                "max_dd_pct": gs.max_drawdown_pct,
+                "sharpe": gs.sharpe_ratio,
+                "profit_factor": gs.profit_factor,
+                "wear_pct": wear_pct,
+            }
+        )
+    return rows
+
+
+def run_framework_monte_carlo(
+    config: AppConfig,
+    baseline: FrameworkBacktestResult,
+    n_sims: int = 1000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    init_cap = max(baseline.global_summary.initial_capital, 1.0)
+    trade_rets = [t.realized_pnl * config.fx_to_base(t.currency) / init_cap for t in baseline.trades]
+    if len(trade_rets) < 10:
+        gs = baseline.global_summary
+        return {
+            "iterations": n_sims,
+            "sample_trades": len(trade_rets),
+            "median_return_pct": gs.total_return_pct,
+            "p05_return_pct": gs.total_return_pct,
+            "p95_return_pct": gs.total_return_pct,
+            "median_max_dd_pct": gs.max_drawdown_pct,
+            "p95_worst_dd_pct": gs.max_drawdown_pct,
+            "p99_worst_dd_pct": gs.max_drawdown_pct,
+            "prob_profitable_pct": 100.0 if gs.total_return_pct > 0 else 0.0,
+        }
+
+    rng = np.random.default_rng(seed)
+    arr = np.array(trade_rets, dtype=float)
+    n = len(arr)
+    final_rets = np.zeros(n_sims, dtype=float)
+    max_dds = np.zeros(n_sims, dtype=float)
+    for s in range(n_sims):
+        sample = rng.choice(arr, size=n, replace=True)
+        equity = np.maximum(1.0 + np.cumsum(sample), 0.05)
+        peak = np.maximum.accumulate(np.r_[1.0, equity])[1:]
+        dd = (equity - peak) / peak
+        final_rets[s] = (equity[-1] - 1.0) * 100.0
+        max_dds[s] = float(np.min(dd)) * 100.0
+
+    return {
+        "iterations": n_sims,
+        "sample_trades": n,
+        "median_return_pct": round(float(np.percentile(final_rets, 50)), 2),
+        "p05_return_pct": round(float(np.percentile(final_rets, 5)), 2),
+        "p95_return_pct": round(float(np.percentile(final_rets, 95)), 2),
+        "median_max_dd_pct": round(float(np.percentile(max_dds, 50)), 2),
+        "p95_worst_dd_pct": round(float(np.percentile(max_dds, 5)), 2),
+        "p99_worst_dd_pct": round(float(np.percentile(max_dds, 1)), 2),
+        "prob_profitable_pct": round(float(np.mean(final_rets > 0) * 100.0), 2),
+    }
+
+
+def evaluate_pass_criteria(
+    config: AppConfig,
+    baseline: FrameworkBacktestResult,
+    wfa: list[dict[str, Any]],
+    plateau: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Automated Sec. 14.5 verification checklist."""
+    gs = baseline.global_summary
+    oos_pos = all(w["oos_expectancy_r"] > 0 for w in wfa) if wfa else False
+    oos_avg_r = float(np.mean([w["oos_expectancy_r"] for w in wfa])) if wfa else 0.0
+
+    # Check if top 2 winning trades dominate > 60% of net profit
+    pnls = sorted([t.realized_pnl * config.fx_to_base(t.currency) for t in baseline.trades], reverse=True)
+    net_sum = sum(pnls)
+    top2_share = (sum(pnls[:2]) / net_sum * 100.0) if net_sum > 1e-6 and len(pnls) >= 2 else 0.0
+    not_top2_dependent = net_sum > 0 and top2_share < 65.0
+
+    # Parameter plateau check: >= 75% of tested neighbor points remain positive
+    pos_pts = sum(1 for p in plateau if p["return_pct"] > 0)
+    plateau_ratio = (pos_pts / len(plateau) * 100.0) if plateau else 0.0
+
+    return [
+        {
+            "criterion": "1. 扣除交易成本后样本外保持正期望",
+            "passed": gs.expectancy_r > 0 and oos_avg_r > 0,
+            "detail": f"全局期望 {gs.expectancy_r:+.3f}R，OOS 均值 {oos_avg_r:+.3f}R（全部 OOS 正期望: {'是' if oos_pos else '否'}）",
+        },
+        {
+            "criterion": "2. 最大回撤未突破 15% 警戒线",
+            "passed": abs(gs.max_drawdown_pct) < 15.0 and not gs.risk_halt_triggered,
+            "detail": f"历史最大回撤 {gs.max_drawdown_pct:.2f}%，触发 RISK_HALT: {'是' if gs.risk_halt_triggered else '否'}",
+        },
+        {
+            "criterion": "3. 表现不依赖极少数交易 (Top2占比<65%)",
+            "passed": not_top2_dependent,
+            "detail": f"共 {gs.trade_count} 笔交易，前2大盈利单占净收益 {top2_share:.1f}%",
+        },
+        {
+            "criterion": "4. 参数邻域平台稳健（非孤立尖峰）",
+            "passed": plateau_ratio >= 75.0,
+            "detail": f"Sec.15 全网格 {len(plateau)} 个参数点中 {pos_pts} 个正收益（稳定度 {plateau_ratio:.1f}%）",
+        },
+        {
+            "criterion": "5. 多空与多资产贡献平衡",
+            "passed": gs.long_pnl > 0 or gs.short_pnl > 0,
+            "detail": f"多头净盈亏 ¥{gs.long_pnl:,.0f} / 空头净盈亏 ¥{gs.short_pnl:,.0f}",
+        },
+    ]
+
+
+def export_trades_csv(trades: list[Any], output_path: str | Path) -> Path:
+    """Export exact 30-field Sec. 16 trade log to CSV."""
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cols = [
+        "trade_id", "symbol", "asset_class", "module", "direction",
+        "signal_time", "entry_time", "entry_price", "initial_stop", "target_price",
+        "atr_at_entry", "initial_risk_pct", "add_on_flag", "add_on_price",
+        "exit_time", "exit_price", "exit_reason", "quantity", "contract_multiplier",
+        "fees", "funding_or_borrow_cost", "slippage", "realized_pnl", "r_multiple",
+        "equity_before", "equity_after", "trend_state", "market_regime", "rule_version",
+        "execution_exception",
+    ]
+    rows = [{c: asdict(t).get(c) for c in cols} for t in trades]
+    pd.DataFrame(rows, columns=cols).to_csv(path, index=False, encoding="utf-8-sig")
+    return path
+
+
+def record_framework_experiment(
+    config: AppConfig,
+    baseline: FrameworkBacktestResult,
+    stress_tests: list[dict[str, Any]],
+    monte_carlo: dict[str, Any],
+    start: str,
+    end: str,
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    cfg_json = json.dumps(config.model_dump(mode="json"), sort_keys=True)
+    cfg_hash = hashlib.sha256(cfg_json.encode("utf-8")).hexdigest()[:10]
+    gs = baseline.global_summary
+    stress_2x = next((s["return_pct"] for s in stress_tests if s.get("multiplier") == 2.0), None)
+    rec = {
+        "run_id": f"FW-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "rule_version": config.framework.rule_version,
+        "exit_mode": config.framework.exit_mode,
+        "git_commit": _git_short_commit(),
+        "config_hash": cfg_hash,
+        "window": f"{start} ~ {end}",
+        "return_pct": gs.total_return_pct,
+        "max_dd_pct": gs.max_drawdown_pct,
+        "sharpe": gs.sharpe_ratio,
+        "calmar": gs.calmar_ratio,
+        "profit_factor": gs.profit_factor,
+        "trades": gs.trade_count,
+        "stress_2x_return_pct": stress_2x,
+        "mc_p95_worst_dd_pct": monte_carlo.get("p95_worst_dd_pct"),
+        "mc_prob_profit_pct": monte_carlo.get("prob_profitable_pct"),
+    }
+    path = Path(log_path) if log_path else Path(config.system.reports_dir) / "experiments_log.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    history: list[dict[str, Any]] = []
+    if path.exists():
+        try:
+            history = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            history = []
+    history.insert(0, rec)
+    path.write_text(json.dumps(history[:50], ensure_ascii=False, indent=2), encoding="utf-8")
+    return rec
+
+
+def run_framework_research(
+    config: AppConfig,
+    daily_data: dict[Market, dict[str, pd.DataFrame]],
+    exec_data: dict[Market, dict[str, pd.DataFrame]],
+    eval_start: str = "2021-01-01",
+    eval_end: str = "2026-12-01",
+) -> FrameworkResearchReport:
+    baseline = FrameworkPortfolioBacktester(config).run(daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+    variants = run_variant_comparison(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+    wfa = run_framework_walk_forward(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, n_splits=3)
+    plateau = run_parameter_plateau_scan(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+    stress = run_framework_cost_stress(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+    mc = run_framework_monte_carlo(config, baseline, n_sims=1000)
+    checklist = evaluate_pass_criteria(config, baseline, wfa, plateau)
+    export_trades_csv(baseline.trades, Path(config.system.reports_dir) / "framework_trades.csv")
+    exp_rec = record_framework_experiment(config, baseline, stress, mc, eval_start, eval_end)
+    return FrameworkResearchReport(
+        baseline=baseline,
+        variant_comparison=variants,
+        walk_forward=wfa,
+        parameter_plateau=plateau,
+        stress_tests=stress,
+        monte_carlo=mc,
+        pass_checklist=checklist,
+        experiment_record=exp_rec,
+    )

@@ -109,6 +109,28 @@ class PortfolioLedger:
                     value_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS oms_orders (
+                    cl_ord_id TEXT PRIMARY KEY,
+                    exchange_ord_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    inst_id TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    order_type TEXT NOT NULL,
+                    requested_sz REAL NOT NULL,
+                    filled_sz REAL NOT NULL DEFAULT 0.0,
+                    avg_fill_price REAL NOT NULL DEFAULT 0.0,
+                    stop_loss_price REAL NOT NULL DEFAULT 0.0,
+                    leverage REAL NOT NULL DEFAULT 1.0,
+                    fee_paid REAL NOT NULL DEFAULT 0.0,
+                    state TEXT NOT NULL DEFAULT 'CREATED',
+                    simulated INTEGER NOT NULL DEFAULT 1,
+                    source TEXT NOT NULL DEFAULT 'MANUAL',
+                    error_msg TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(market_accounts)").fetchall()]
@@ -591,6 +613,173 @@ class PortfolioLedger:
             )
             row = conn.execute("SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)).fetchone()
         return self._format_alert(row)
+
+    def count_alerts_since(self, date_prefix_utc: str, alert_prefix: str = "OKX_AUTO_") -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM alerts WHERE created_at >= ? AND alert_type LIKE ?",
+                (date_prefix_utc, f"{alert_prefix}%"),
+            ).fetchone()
+        return int(row["c"]) if row else 0
+
+    def get_okx_auto_config(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'okx_auto'").fetchone()
+        raw = json.loads(row["value_json"]) if row else {}
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "dry_run": bool(raw.get("dry_run", True)),
+            "min_tier": str(raw.get("min_tier", "MEDIUM")),
+            "max_positions": int(raw.get("max_positions", 4)),
+            "max_daily_orders": int(raw.get("max_daily_orders", 4)),
+            "max_leverage": min(10.0, float(raw.get("max_leverage", 3.0))),
+            "risk_per_trade_pct": float(raw.get("risk_per_trade_pct", 0.01)),
+            "auto_pyramiding": bool(raw.get("auto_pyramiding", True)),
+            "allowed_markets": list(raw.get("allowed_markets", ["BTC", "US_STOCK"])),
+            "last_run_at": raw.get("last_run_at"),
+            "last_summary": str(raw.get("last_summary", "")),
+        }
+
+    def save_okx_auto_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        now = _utc_now_iso()
+        cur = self.get_okx_auto_config()
+        allowed_keys = {
+            "enabled", "dry_run", "min_tier", "max_positions", "max_daily_orders",
+            "max_leverage", "risk_per_trade_pct", "auto_pyramiding", "allowed_markets",
+            "last_run_at", "last_summary",
+        }
+        for k in allowed_keys:
+            if k in payload and payload[k] is not None:
+                cur[k] = payload[k]
+        cur["max_leverage"] = min(10.0, max(1.0, float(cur["max_leverage"])))
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('okx_auto', ?, ?)",
+                (json.dumps(cur, ensure_ascii=False), now),
+            )
+        return cur
+
+    # --- Global Kill Switch, OMS Orders & Reconciliation Storage ---
+
+    def get_kill_switch(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'kill_switch'").fetchone()
+        if not row:
+            return {"active": False, "reason": "", "updated_at": None}
+        return json.loads(row["value_json"])
+
+    def set_kill_switch(self, active: bool, reason: str = "") -> dict[str, Any]:
+        now = _utc_now_iso()
+        payload = {"active": bool(active), "reason": reason.strip(), "updated_at": now}
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('kill_switch', ?, ?)",
+                (json.dumps(payload, ensure_ascii=False), now),
+            )
+        if active:
+            self.save_okx_auto_config({"enabled": False})
+        return payload
+
+    def create_oms_order(
+        self,
+        cl_ord_id: str,
+        market: str,
+        symbol: str,
+        inst_id: str,
+        direction: str,
+        order_type: str,
+        requested_sz: float,
+        stop_loss_price: float,
+        leverage: float,
+        simulated: bool,
+        source: str = "MANUAL",
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO oms_orders (
+                    cl_ord_id, created_at, updated_at, market, symbol, inst_id,
+                    direction, order_type, requested_sz, stop_loss_price, leverage,
+                    state, simulated, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, ?)
+                """,
+                (
+                    cl_ord_id, now, now, market, symbol, inst_id,
+                    direction, order_type, requested_sz, stop_loss_price, leverage,
+                    1 if simulated else 0, source,
+                ),
+            )
+            row = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id = ?", (cl_ord_id,)).fetchone()
+        return dict(row)
+
+    def update_oms_order(
+        self,
+        cl_ord_id: str,
+        state: str,
+        exchange_ord_id: str | None = None,
+        filled_sz: float | None = None,
+        avg_fill_price: float | None = None,
+        fee_paid: float | None = None,
+        error_msg: str | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id = ?", (cl_ord_id,)).fetchone()
+            if not cur:
+                raise KeyError(f"OMS order {cl_ord_id} not found")
+            conn.execute(
+                """
+                UPDATE oms_orders
+                SET state = ?, updated_at = ?,
+                    exchange_ord_id = COALESCE(?, exchange_ord_id),
+                    filled_sz = COALESCE(?, filled_sz),
+                    avg_fill_price = COALESCE(?, avg_fill_price),
+                    fee_paid = COALESCE(?, fee_paid),
+                    error_msg = COALESCE(?, error_msg)
+                WHERE cl_ord_id = ?
+                """,
+                (state, now, exchange_ord_id, filled_sz, avg_fill_price, fee_paid, error_msg, cl_ord_id),
+            )
+            row = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id = ?", (cl_ord_id,)).fetchone()
+        return dict(row)
+
+    def get_oms_order(self, cl_ord_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id = ?", (cl_ord_id,)).fetchone()
+        return dict(row) if row else None
+
+    def has_recent_duplicate_oms_order(self, inst_id: str, direction: str, requested_sz: float, window_seconds: int = 60) -> bool:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=window_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM oms_orders
+                WHERE inst_id = ? AND direction = ? AND ABS(requested_sz - ?) < 1e-6
+                  AND created_at >= ? AND state IN ('CREATED', 'SUBMITTED', 'PARTIALLY_FILLED', 'FILLED')
+                LIMIT 1
+                """,
+                (inst_id, direction, requested_sz, cutoff),
+            ).fetchone()
+        return row is not None
+
+    def list_oms_orders(self, limit: int = 40) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM oms_orders ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_reconcile_report(self, report: dict[str, Any]) -> None:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('last_reconcile', ?, ?)",
+                (json.dumps(report, ensure_ascii=False), now),
+            )
+
+    def get_last_reconcile_report(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'last_reconcile'").fetchone()
+        return json.loads(row["value_json"]) if row else None
 
     def list_alerts(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._connect() as conn:

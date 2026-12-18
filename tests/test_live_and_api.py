@@ -22,9 +22,9 @@ def test_ledger_enforces_constitutional_guardrails(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="forbids SHORT"):
         ledger.open_manual_position(Market.A_SHARE, "510300.SH", Direction.SHORT, 4.0, 1000.0, 4.2)
 
-    # 2. Exceeding 5x leverage cap forbidden
+    # 2. Exceeding 10x leverage cap forbidden
     with pytest.raises(ValueError, match="exceeds"):
-        ledger.open_manual_position(Market.BTC, "BTC/USDT", Direction.LONG, 80000.0, 0.1, 75000.0, leverage=10.0)
+        ledger.open_manual_position(Market.BTC, "BTC/USDT", Direction.LONG, 80000.0, 0.1, 75000.0, leverage=15.0)
 
     # 3. Valid open + FORBID averaging down (浮亏加仓)
     pos = ledger.open_manual_position(
@@ -77,3 +77,41 @@ def test_wechat_notifier_and_fastapi_health() -> None:
     wh_keys = set(wh.json().keys())
     assert {"enabled", "wecom_url", "serverchan_key", "pushplus_token", "scan_interval_minutes"} <= wh_keys
     assert "feishu_url" not in wh_keys and "dingtalk_url" not in wh_keys
+
+    logic_res = client.get("/api/system-logic")
+    assert logic_res.status_code == 200
+    logic = logic_res.json()
+    assert len(logic["pipeline_layers"]) == 6
+    assert len(logic["philosophy"]["constitution"]) == 6
+    assert len(logic["markets_matrix"]) == 3
+    assert any(s["id"] == "MODULE_A_PULLBACK" and s["status"] == "ACTIVE" for s in logic["strategies_catalog"])
+    assert len(logic["indicator_roles"]) == 7
+
+
+def test_dashboard_basic_auth_protection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    monkeypatch.delenv("DASHBOARD_USER", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("DASHBOARD_USER=trader\nDASHBOARD_PASSWORD=secret-pass-123\n", encoding="utf-8")
+
+    app = create_app(enable_scheduler=False, env_path=env_file)
+    client = TestClient(app)
+
+    # Health check stays open for Docker healthcheck
+    assert client.get("/api/health").status_code == 200
+
+    # Protected routes reject unauthenticated or invalid credentials
+    unauth = client.get("/api/webhooks")
+    assert unauth.status_code == 401
+    assert "Basic" in unauth.headers.get("www-authenticate", "")
+
+    bad_token = base64.b64encode(b"trader:wrong").decode("ascii")
+    assert client.get("/api/webhooks", headers={"Authorization": f"Basic {bad_token}"}).status_code == 401
+
+    # Valid credentials succeed
+    good_token = base64.b64encode(b"trader:secret-pass-123").decode("ascii")
+    assert client.get("/api/webhooks", headers={"Authorization": f"Basic {good_token}"}).status_code == 200
+

@@ -57,10 +57,10 @@ def test_full_three_market_backtest_and_research_pipeline() -> None:
         assert t.direction == Direction.LONG
         assert t.peak_leverage <= 1.0 + 1e-6
 
-    # US & BTC peak leverage MUST NEVER exceed 5.0x
+    # US & BTC peak leverage MUST NEVER exceed 10.0x
     for m in [Market.US_STOCK, Market.BTC]:
         for t in res.market_results[m].trades:
-            assert t.peak_leverage <= 5.0 + 1e-6
+            assert t.peak_leverage <= 10.0 + 1e-6
 
     # Run full research suite (Leaderboard + Ablation + Walk-Forward + Tier Validation)
     report = run_full_research(cfg, market_data, benchmarks, eval_start="2021-10-01")

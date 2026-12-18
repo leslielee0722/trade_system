@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { ColorType, createChart, LineStyle } from "lightweight-charts";
+import { ColorType, createChart, LineStyle, type Time } from "lightweight-charts";
 import type { ChartPayload } from "../api";
 
 interface Props {
@@ -51,7 +51,7 @@ export function KlineChart({ data, showMA, showKAMA, showVegas, showMarkers }: P
 
     candleSeries.setData(
       data.candles.map((c) => ({
-        time: c.time,
+        time: c.time as Time,
         open: c.open,
         high: c.high,
         low: c.low,
@@ -62,7 +62,7 @@ export function KlineChart({ data, showMA, showKAMA, showVegas, showMarkers }: P
     if (showMarkers && data.markers.length > 0) {
       candleSeries.setMarkers(
         data.markers.map((m) => ({
-          time: m.time,
+          time: m.time as Time,
           position: m.position,
           color: m.color,
           shape: m.shape,
@@ -92,38 +92,38 @@ export function KlineChart({ data, showMA, showKAMA, showVegas, showMarkers }: P
     });
     volSeries.setData(
       data.candles.map((c) => ({
-        time: c.time,
+        time: c.time as Time,
         value: c.volume,
         color: c.close >= c.open ? "rgba(16, 185, 129, 0.25)" : "rgba(239, 68, 68, 0.25)",
       }))
     );
 
     if (showMA) {
-      const ma20Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 2, title: "MA20" });
+      const ma20Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 2, title: "执行MA20" });
       ma20Series.setData(
-        data.indicators.filter((d) => d.ma20 !== null).map((d) => ({ time: d.time, value: d.ma20 as number }))
+        data.indicators.filter((d) => d.ma20 !== null).map((d) => ({ time: d.time as Time, value: d.ma20 as number }))
       );
-      const ma60Series = chart.addLineSeries({ color: "#f59e0b", lineWidth: 1, title: "MA60" });
+      const ma60Series = chart.addLineSeries({ color: "#f59e0b", lineWidth: 2, title: "日线MA60" });
       ma60Series.setData(
-        data.indicators.filter((d) => d.ma60 !== null).map((d) => ({ time: d.time, value: d.ma60 as number }))
+        data.indicators.filter((d) => d.ma60 !== null).map((d) => ({ time: d.time as Time, value: d.ma60 as number }))
       );
     }
 
     if (showKAMA) {
       const kamaSeries = chart.addLineSeries({ color: "#a78bfa", lineWidth: 2, title: "KAMA" });
       kamaSeries.setData(
-        data.indicators.filter((d) => d.kama !== null).map((d) => ({ time: d.time, value: d.kama as number }))
+        data.indicators.filter((d) => d.kama !== null).map((d) => ({ time: d.time as Time, value: d.kama as number }))
       );
     }
 
     if (showVegas) {
       const vf = chart.addLineSeries({ color: "#14b8a6", lineWidth: 1, lineStyle: LineStyle.Dotted, title: "EMA144" });
       vf.setData(
-        data.indicators.filter((d) => d.vegas_fast !== null).map((d) => ({ time: d.time, value: d.vegas_fast as number }))
+        data.indicators.filter((d) => d.vegas_fast !== null).map((d) => ({ time: d.time as Time, value: d.vegas_fast as number }))
       );
       const vs = chart.addLineSeries({ color: "#0d9488", lineWidth: 1, lineStyle: LineStyle.Dotted, title: "EMA169" });
       vs.setData(
-        data.indicators.filter((d) => d.vegas_slow !== null).map((d) => ({ time: d.time, value: d.vegas_slow as number }))
+        data.indicators.filter((d) => d.vegas_slow !== null).map((d) => ({ time: d.time as Time, value: d.vegas_slow as number }))
       );
     }
 

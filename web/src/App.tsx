@@ -722,9 +722,9 @@ export function App() {
       {/* Top Navigation */}
       <header className="topbar">
         <div className="brand">
-          <div className="brand-badge">QT</div>
+          <div className="brand-badge">YC</div>
           <div>
-            <h1>多市场中长线波段量化看板 (Framework v1.0)</h1>
+            <h1>YC_Trading</h1>
             <span>A股(1D) · 美股(1D) · BTC(4H) ｜ 纯日线MA60 + MA20回调/收敛突破 · 0.75%/3%/15% 硬约束</span>
           </div>
         </div>

@@ -1,0 +1,19 @@
+yuchi-quant.duckdns.org {
+    encode zstd gzip
+
+    tls {
+        protocols tls1.2 tls1.3
+    }
+
+    header {
+        -Server
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+    }
+
+    reverse_proxy quant-system:8000 {
+        header_up X-Real-IP {remote_host}
+    }
+}

@@ -59,11 +59,14 @@ def test_ledger_enforces_constitutional_guardrails(tmp_path: Path) -> None:
     assert us_acct["cooldown_until"] is not None
 
 
-def test_wechat_notifier_and_fastapi_health() -> None:
+def test_wechat_notifier_and_fastapi_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DASHBOARD_USER", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+
     sc = ServerChanNotifier("SCT123456")
     assert sc.endpoint() == "https://sctapi.ftqq.com/SCT123456.send"
 
-    app = create_app(enable_scheduler=False)
+    app = create_app(enable_scheduler=False, env_path=tmp_path / ".env")
     client = TestClient(app)
     r = client.get("/api/health")
     assert r.status_code == 200
@@ -95,23 +98,39 @@ def test_dashboard_basic_auth_protection(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
 
     env_file = tmp_path / ".env"
-    env_file.write_text("DASHBOARD_USER=trader\nDASHBOARD_PASSWORD=secret-pass-123\n", encoding="utf-8")
+    env_file.write_text(
+        "DASHBOARD_USER=trader\nDASHBOARD_PASSWORD=Secret12#$\nAUTH_MAX_FAILURES=3\nAUTH_LOCKOUT_SECONDS=120\n",
+        encoding="utf-8",
+    )
 
     app = create_app(enable_scheduler=False, env_path=env_file)
     client = TestClient(app)
 
-    # Health check stays open for Docker healthcheck
-    assert client.get("/api/health").status_code == 200
+    # Health check stays open for Docker healthcheck & includes security headers
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.headers.get("x-frame-options") == "DENY"
+    assert health.headers.get("x-content-type-options") == "nosniff"
+    assert health.headers.get("cache-control") == "no-store"
 
-    # Protected routes reject unauthenticated or invalid credentials
+    # Protected routes reject unauthenticated access (does not count toward brute-force lockout)
     unauth = client.get("/api/webhooks")
     assert unauth.status_code == 401
     assert "Basic" in unauth.headers.get("www-authenticate", "")
 
+    # Valid credentials with special chars (#, $) succeed and Swagger docs are disabled
+    good_token = base64.b64encode(b"trader:Secret12#$").decode("ascii")
+    assert client.get("/api/webhooks", headers={"Authorization": f"Basic {good_token}"}).status_code == 200
+    assert client.get("/docs", headers={"Authorization": f"Basic {good_token}"}).status_code == 404
+
+    # Brute-force lockout after 3 bad attempts
     bad_token = base64.b64encode(b"trader:wrong").decode("ascii")
     assert client.get("/api/webhooks", headers={"Authorization": f"Basic {bad_token}"}).status_code == 401
+    assert client.get("/api/webhooks", headers={"Authorization": f"Basic {bad_token}"}).status_code == 401
+    locked = client.get("/api/webhooks", headers={"Authorization": f"Basic {bad_token}"})
+    assert locked.status_code == 429
+    assert int(locked.headers.get("retry-after", "0")) > 0
 
-    # Valid credentials succeed
-    good_token = base64.b64encode(b"trader:secret-pass-123").decode("ascii")
-    assert client.get("/api/webhooks", headers={"Authorization": f"Basic {good_token}"}).status_code == 200
+    # Even valid credentials are blocked during lockout window for that IP
+    assert client.get("/api/webhooks", headers={"Authorization": f"Basic {good_token}"}).status_code == 429
 

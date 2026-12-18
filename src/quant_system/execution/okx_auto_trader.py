@@ -54,11 +54,9 @@ class OKXDemoAutoTrader:
     def run_cycle(
         self,
         scan_result: dict[str, Any] | None = None,
-        dry_run: bool | None = None,
         push_webhooks: bool = True,
     ) -> dict[str, Any]:
         auto_cfg = self.ledger.get_okx_auto_config()
-        is_dry_run = bool(auto_cfg.get("dry_run", True)) if dry_run is None else bool(dry_run)
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -68,7 +66,6 @@ class OKXDemoAutoTrader:
             return {
                 "executed_at": now_str,
                 "status": "BLOCKED_KILL_SWITCH",
-                "dry_run": is_dry_run,
                 "message": f"全局急停开关 (Kill Switch) 已开启：{ks.get('reason') or '禁止自动交易'}",
                 "actions": [],
                 "orders_sent": 0,
@@ -76,22 +73,20 @@ class OKXDemoAutoTrader:
 
         # HARD LOCK 1: NEVER auto-trade on LIVE real-money OKX accounts!
         if not self.adapter.creds.simulated:
-            msg = "硬风控拦截：自动交易引擎仅允许在 OKX 官方模拟盘 (simulated=true) 运行，严禁实盘无人值守自动下单！"
+            msg = "硬风控拦截：自动交易引擎仅允许在 OKX 虚拟盘 (simulated=true) 运行，严禁实盘无人值守自动下单！"
             return {
                 "executed_at": now_str,
                 "status": "BLOCKED_LIVE_MODE",
-                "dry_run": is_dry_run,
                 "message": msg,
                 "actions": [],
                 "orders_sent": 0,
             }
 
-        if not is_dry_run and not self.adapter.creds.is_configured:
+        if not self.adapter.creds.is_configured:
             return {
                 "executed_at": now_str,
                 "status": "NOT_CONFIGURED",
-                "dry_run": is_dry_run,
-                "message": "OKX 模拟盘 API 密钥尚未配置，无法执行真实模拟盘下单（可使用 Dry-Run 预演）。",
+                "message": "OKX 虚拟盘 API 密钥尚未配置，请先在「OKX 对接」填写虚拟盘密钥。",
                 "actions": [],
                 "orders_sent": 0,
             }
@@ -107,34 +102,36 @@ class OKXDemoAutoTrader:
         auto_pyramiding = bool(auto_cfg.get("auto_pyramiding", self.fw.enable_pyramiding))
         allowed_markets = set(auto_cfg.get("allowed_markets", ["BTC", "US_STOCK"]))
 
-        okx_equity = 10000.0
-        okx_positions: list[dict[str, Any]] = []
-        available_inst_ids: set[str] | None = None
+        try:
+            bal = self.adapter.get_account_balance()
+            okx_equity = max(0.0, float(bal.get("total_eq_usd", 0.0)))
+            okx_positions = self.adapter.get_open_positions()
+            inst_info = self.adapter.discover_instruments(
+                ["BTC/USDT"] + self.config.markets[Market.US_STOCK].universe.all_symbols
+            )
+            available_inst_ids = {
+                x["swap_inst_id"] for x in inst_info["mapped_watchlist"] if x.get("swap_inst_id")
+            } | {
+                x["spot_inst_id"] for x in inst_info["mapped_watchlist"] if x.get("spot_inst_id")
+            }
+        except Exception as exc:
+            return {
+                "executed_at": now_str,
+                "status": "EXCHANGE_ERROR",
+                "message": f"无法连接 OKX 虚拟盘拉取账户状态: {exc}",
+                "actions": [],
+                "orders_sent": 0,
+            }
 
-        if self.adapter.creds.is_configured:
-            try:
-                bal = self.adapter.get_account_balance()
-                okx_equity = max(100.0, float(bal.get("total_eq_usd", 10000.0)))
-                okx_positions = self.adapter.get_open_positions()
-                inst_info = self.adapter.discover_instruments(
-                    ["BTC/USDT"] + self.config.markets[Market.US_STOCK].universe.all_symbols
-                )
-                available_inst_ids = {
-                    x["swap_inst_id"] for x in inst_info["mapped_watchlist"] if x.get("swap_inst_id")
-                } | {
-                    x["spot_inst_id"] for x in inst_info["mapped_watchlist"] if x.get("spot_inst_id")
-                }
-            except Exception as exc:
-                if not is_dry_run:
-                    return {
-                        "executed_at": now_str,
-                        "status": "EXCHANGE_ERROR",
-                        "dry_run": is_dry_run,
-                        "message": f"无法连接 OKX 模拟盘拉取账户状态: {exc}",
-                        "actions": [],
-                        "orders_sent": 0,
-                    }
-                logger.warning("Dry-run proceeding with simulated equity fallback: %s", exc)
+        if okx_equity <= 0:
+            return {
+                "executed_at": now_str,
+                "status": "ZERO_BALANCE",
+                "okx_demo_equity_usd": 0.0,
+                "message": "当前 OKX 虚拟盘账户权益为 0，跳过自动下单。",
+                "actions": [],
+                "orders_sent": 0,
+            }
 
         open_inst_map = {p["inst_id"]: p for p in okx_positions}
         daily_sent = self.ledger.count_alerts_since(today_str, alert_prefix="OKX_AUTO_")
@@ -144,18 +141,14 @@ class OKXDemoAutoTrader:
         # HARD LOCK 2: 15% Drawdown RISK_HALT -> flatten all Demo positions immediately!
         if p_risk.get("risk_halt_triggered"):
             for inst_id, pos in open_inst_map.items():
-                act = {"action": "RISK_HALT_FLATTEN", "inst_id": inst_id, "reason": "触发 15% 回撤警戒线强制全平", "status": "DRY_RUN"}
-                if not is_dry_run:
-                    self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
-                    act["status"] = "EXECUTED"
-                    orders_sent += 1
-                actions.append(act)
+                self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
+                orders_sent += 1
+                actions.append({"action": "RISK_HALT_FLATTEN", "inst_id": inst_id, "reason": "触发 15% 回撤警戒线强制全平", "status": "EXECUTED"})
             return {
                 "executed_at": now_str,
                 "status": "RISK_HALT",
-                "dry_run": is_dry_run,
                 "orders_sent": orders_sent,
-                "message": "15% 回撤警戒线触发 (RISK_HALT)：已执行模拟盘强制平仓并锁定新开仓。",
+                "message": "15% 回撤警戒线触发 (RISK_HALT)：已执行虚拟盘强制平仓并锁定新开仓。",
                 "actions": actions,
             }
 
@@ -200,18 +193,16 @@ class OKXDemoAutoTrader:
                 reason = f"日线MA60方向变为 {sym_dir} (PREMISE_INVALIDATED)" if premise_invalid else "MA20收盘破位趋势跟踪退出"
                 dedup = f"OKX_AUTO_CLOSE:{inst_id}:{today_str}"
                 if not self.ledger.has_alert_dedup(dedup):
-                    act = {"action": "AUTO_CLOSE", "inst_id": inst_id, "direction": direction.value, "reason": reason, "status": "DRY_RUN"}
-                    if not is_dry_run:
-                        self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
-                        act["status"] = "EXECUTED"
-                        orders_sent += 1
-                        self._record_and_notify(
-                            dispatcher, push_webhooks, dedup, m_guess.value, inst_id,
-                            "OKX_AUTO_CLOSE", "WARNING",
-                            f"[模拟盘依据消失平仓] {inst_id}",
-                            f"- **原因**: {reason}\n- **参考价**: `{mark:.4f}` | **浮盈**: `{pos['unrealized_pnl']:+.2f} USD`",
-                            act,
-                        )
+                    self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
+                    act = {"action": "AUTO_CLOSE", "inst_id": inst_id, "direction": direction.value, "reason": reason, "status": "EXECUTED"}
+                    orders_sent += 1
+                    self._record_and_notify(
+                        dispatcher, push_webhooks, dedup, m_guess.value, inst_id,
+                        "OKX_AUTO_CLOSE", "WARNING",
+                        f"[虚拟盘依据消失平仓] {inst_id}",
+                        f"- **原因**: {reason}\n- **参考价**: `{mark:.4f}` | **浮盈**: `{pos['unrealized_pnl']:+.2f} USD`",
+                        act,
+                    )
                     actions.append(act)
                 continue
 
@@ -237,18 +228,18 @@ class OKXDemoAutoTrader:
                             pass
                         add_sz = self.adapter.convert_base_qty_to_okx_sz(base_add_qty, ct_val, lot_sz, min_sz)
                         lev = min(max_leverage, float(pos.get("leverage", 1.0)))
-                        act = {
-                            "action": "AUTO_PYRAMID",
-                            "inst_id": inst_id,
-                            "direction": direction.value,
-                            "size": add_sz,
-                            "leverage": lev,
-                            "stop_loss": round(add_stop, 4),
-                            "take_profit": round(add_tp, 4) if add_tp else None,
-                            "reason": f"首仓达+{u_r:.1f}R触发 0.30% 单次浮盈加仓 ({re_sig.module})",
-                            "status": "DRY_RUN",
-                        }
-                        if not is_dry_run and add_sz > 0:
+                        if add_sz > 0:
+                            act = {
+                                "action": "AUTO_PYRAMID",
+                                "inst_id": inst_id,
+                                "direction": direction.value,
+                                "size": add_sz,
+                                "leverage": lev,
+                                "stop_loss": round(add_stop, 4),
+                                "take_profit": round(add_tp, 4) if add_tp else None,
+                                "reason": f"首仓达+{u_r:.1f}R触发 0.30% 单次浮盈加仓 ({re_sig.module})",
+                                "status": "EXECUTED",
+                            }
                             res_oms = self.oms.submit_okx_order(
                                 market=m_guess,
                                 symbol=sym_guess,
@@ -272,11 +263,11 @@ class OKXDemoAutoTrader:
                             self._record_and_notify(
                                 dispatcher, push_webhooks, dedup, m_guess.value, inst_id,
                                 "OKX_AUTO_PYRAMID", "HIGH",
-                                f"[模拟盘 0.30% 浮盈加仓] {inst_id} {direction.value}",
+                                f"[虚拟盘 0.30% 浮盈加仓] {inst_id} {direction.value}",
                                 f"- **触发**: `{re_sig.reason}`\n- **加仓**: `{add_sz}` 张 | **SL**: `{add_stop:.4f}` | **TP**: `{add_tp or 'MA20'}`",
                                 act,
                             )
-                        actions.append(act)
+                            actions.append(act)
 
         # --- Phase 2: Auto-Entry on Approved Framework v1.0 Signals (0.45% Risk + Mandatory OCO SL/TP) ---
         current_open_count = len(open_inst_map)
@@ -315,12 +306,11 @@ class OKXDemoAutoTrader:
             base_qty = min(qty_by_risk, max_notional / entry_px)
 
             ct_val, lot_sz, min_sz = 1.0, 0.01, 0.01
-            if self.adapter.creds.is_configured or not is_dry_run:
-                try:
-                    spec = self.adapter.get_instrument_spec(inst_id)
-                    ct_val, lot_sz, min_sz = spec["ct_val"], spec["lot_sz"], spec["min_sz"]
-                except Exception:
-                    pass
+            try:
+                spec = self.adapter.get_instrument_spec(inst_id)
+                ct_val, lot_sz, min_sz = spec["ct_val"], spec["lot_sz"], spec["min_sz"]
+            except Exception:
+                pass
             okx_sz = self.adapter.convert_base_qty_to_okx_sz(base_qty, ct_val, lot_sz, min_sz)
             if okx_sz <= 0:
                 continue
@@ -340,64 +330,62 @@ class OKXDemoAutoTrader:
                 "take_profit": tp_px,
                 "strategy": sig["strategy"],
                 "reason": sig["reason"],
-                "status": "DRY_RUN",
+                "status": "SUBMITTED",
             }
 
-            if not is_dry_run:
-                try:
-                    oms_res = self.oms.submit_okx_order(
-                        market=m_enum,
-                        symbol=sig["symbol"],
-                        inst_id=inst_id,
-                        direction=Direction(sig["direction"]),
-                        size=okx_sz,
-                        stop_loss_price=stop_px,
-                        take_profit_price=tp_px,
-                        leverage=lev,
-                        order_type="market",
-                        ref_price=entry_px,
-                        ct_val=ct_val,
-                        source="OKX_AUTO_ENTRY",
-                        idempotency_nonce=dedup,
-                        conviction_tier=ConvictionTier.MEDIUM,
-                        conviction_score=float(sig.get("conviction_score", 0.45)),
-                        strategy_name=f"fw_{sig['strategy']}",
-                        mirror_to_ledger=True,
+            try:
+                oms_res = self.oms.submit_okx_order(
+                    market=m_enum,
+                    symbol=sig["symbol"],
+                    inst_id=inst_id,
+                    direction=Direction(sig["direction"]),
+                    size=okx_sz,
+                    stop_loss_price=stop_px,
+                    take_profit_price=tp_px,
+                    leverage=lev,
+                    order_type="market",
+                    ref_price=entry_px,
+                    ct_val=ct_val,
+                    source="OKX_AUTO_ENTRY",
+                    idempotency_nonce=dedup,
+                    conviction_tier=ConvictionTier.MEDIUM,
+                    conviction_score=float(sig.get("conviction_score", 0.45)),
+                    strategy_name=f"fw_{sig['strategy']}",
+                    mirror_to_ledger=True,
+                )
+                act["status"] = oms_res.get("status", "EXECUTED")
+                act["order_id"] = oms_res.get("order_id")
+                act["cl_ord_id"] = oms_res.get("cl_ord_id")
+                act["avg_fill_price"] = oms_res.get("avg_fill_price")
+                if act["status"] != "IDEMPOTENT_REPLAY":
+                    orders_sent += 1
+                    current_open_count += 1
+                    open_inst_map[inst_id] = {"inst_id": inst_id, "direction": sig["direction"]}
+                    self._record_and_notify(
+                        dispatcher, push_webhooks, dedup, m_str, inst_id,
+                        "OKX_AUTO_ENTRY", "HIGH",
+                        f"[虚拟盘自动 OCO 建仓] {inst_id} {sig['direction']} ({sig['strategy']})",
+                        (
+                            f"- **策略**: `{sig['strategy']}` | **首仓风险**: `0.45%`\n"
+                            f"- **委托**: `{okx_sz}` 张 | **均价**: `{oms_res.get('avg_fill_price', entry_px)}` | **杠杆**: `{lev}x`\n"
+                            f"- **交易所 OCO 托管**: 止损 `{stop_px}` | 2R止盈 `{tp_px or 'MA20跟踪'}` | 单号 `{oms_res.get('order_id')}`"
+                        ),
+                        act,
                     )
-                    act["status"] = oms_res.get("status", "EXECUTED")
-                    act["order_id"] = oms_res.get("order_id")
-                    act["cl_ord_id"] = oms_res.get("cl_ord_id")
-                    act["avg_fill_price"] = oms_res.get("avg_fill_price")
-                    if act["status"] != "IDEMPOTENT_REPLAY":
-                        orders_sent += 1
-                        current_open_count += 1
-                        open_inst_map[inst_id] = {"inst_id": inst_id, "direction": sig["direction"]}
-                        self._record_and_notify(
-                            dispatcher, push_webhooks, dedup, m_str, inst_id,
-                            "OKX_AUTO_ENTRY", "HIGH",
-                            f"[模拟盘自动 OCO 建仓] {inst_id} {sig['direction']} ({sig['strategy']})",
-                            (
-                                f"- **策略**: `{sig['strategy']}` | **首仓风险**: `0.45%`\n"
-                                f"- **委托**: `{okx_sz}` 张 | **均价**: `{oms_res.get('avg_fill_price', entry_px)}` | **杠杆**: `{lev}x`\n"
-                                f"- **交易所 OCO 托管**: 止损 `{stop_px}` | 2R止盈 `{tp_px or 'MA20跟踪'}` | 单号 `{oms_res.get('order_id')}`"
-                            ),
-                            act,
-                        )
-                except Exception as exc:
-                    act["status"] = "ERROR"
-                    act["error"] = str(exc)
+            except Exception as exc:
+                act["status"] = "ERROR"
+                act["error"] = str(exc)
 
             actions.append(act)
 
         summary = (
-            f"{'[预演 Dry-Run]' if is_dry_run else '[模拟盘实单]'} 执行完成："
-            f"计划/执行 {len(actions)} 项动作，实际发单 {orders_sent} 笔（当前组合风险 {p_risk.get('current_open_risk_pct', 0):.2f}% / 3.0%）。"
+            f"[OKX 虚拟盘自动执行] 完成："
+            f"处理 {len(actions)} 项动作，实际发单 {orders_sent} 笔（当前组合风险 {p_risk.get('current_open_risk_pct', 0):.2f}% / 3.0%）。"
         )
         self.ledger.save_okx_auto_config({"last_run_at": now_str, "last_summary": summary})
         return {
             "executed_at": now_str,
-            "status": "DRY_RUN_OK" if is_dry_run else "EXECUTED_OK",
-            "dry_run": is_dry_run,
+            "status": "EXECUTED_OK",
             "okx_demo_equity_usd": round(okx_equity, 2),
             "orders_sent": orders_sent,
             "planned_or_executed": len(actions),

@@ -161,18 +161,16 @@ class OKXCloseReq(BaseModel):
 
 class OKXAutoConfigReq(BaseModel):
     enabled: bool = False
-    dry_run: bool = True
     min_tier: str = "MEDIUM"
     max_positions: int = Field(default=4, ge=1, le=10)
     max_daily_orders: int = Field(default=4, ge=1, le=20)
-    max_leverage: float = Field(default=3.0, ge=1.0, le=10.0)
-    risk_per_trade_pct: float = Field(default=0.01, ge=0.002, le=0.025)
+    max_leverage: float = Field(default=3.0, ge=1.0, le=3.0)
+    risk_per_trade_pct: float = Field(default=0.0045, ge=0.001, le=0.025)
     auto_pyramiding: bool = True
     allowed_markets: list[str] = Field(default_factory=lambda: ["BTC", "US_STOCK"])
 
 
 class OKXAutoRunReq(BaseModel):
-    dry_run: bool | None = None
     refresh: bool = False
     push_webhooks: bool = True
 
@@ -353,7 +351,7 @@ def create_app(
                         logger.warning("Reconciliation mismatch detected: halting OKX Demo Auto-Trader.")
                         return
                 trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
-                auto_res = trader.run_cycle(scan_result=scan_res, dry_run=bool(auto_cfg.get("dry_run", True)), push_webhooks=True)
+                auto_res = trader.run_cycle(scan_result=scan_res, push_webhooks=True)
                 logger.info("Scheduled OKX Demo Auto-Trader result: %s", auto_res.get("message"))
         except Exception as exc:
             logger.error("Scheduled live scan failed: %s", exc)
@@ -1550,7 +1548,7 @@ def create_app(
         state["last_scan"] = scan_res
         trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
         state["okx_funds_cache"] = None
-        return trader.run_cycle(scan_result=scan_res, dry_run=req.dry_run, push_webhooks=req.push_webhooks)
+        return trader.run_cycle(scan_result=scan_res, push_webhooks=req.push_webhooks)
 
     # --- Research, Backtest & Framework v1.0 Validation Lab API ---
 

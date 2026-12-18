@@ -157,20 +157,14 @@ def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) 
     # 1. LIVE MODE HARD LOCK -> MUST refuse to execute!
     live_adapter = _FakeOKXAdapter(OKXCredentials("k", "s", "p", simulated=False))
     live_trader = OKXDemoAutoTrader(cfg, wh, ledger, scanner, live_adapter)
-    res_live = live_trader.run_cycle(scan_result=fake_scan, dry_run=False, push_webhooks=False)
+    res_live = live_trader.run_cycle(scan_result=fake_scan, push_webhooks=False)
     assert res_live["status"] == "BLOCKED_LIVE_MODE"
     assert len(live_adapter.placed_orders) == 0
 
-    # 2. DEMO DRY-RUN -> plans order without sending
+    # 2. DEMO EXECUTION -> sends 1 order with mandatory stop-loss, mirrors to local ledger, and 2nd run deduplicates!
     demo_adapter = _FakeOKXAdapter(OKXCredentials("k", "s", "p", simulated=True))
     demo_trader = OKXDemoAutoTrader(cfg, wh, ledger, scanner, demo_adapter)
-    res_dry = demo_trader.run_cycle(scan_result=fake_scan, dry_run=True, push_webhooks=False)
-    assert res_dry["status"] == "DRY_RUN_OK"
-    assert res_dry["planned_or_executed"] == 1
-    assert len(demo_adapter.placed_orders) == 0
-
-    # 3. DEMO LIVE EXECUTION -> sends 1 order with mandatory stop-loss, mirrors to local ledger, and 2nd run deduplicates!
-    res_exec1 = demo_trader.run_cycle(scan_result=fake_scan, dry_run=False, push_webhooks=False)
+    res_exec1 = demo_trader.run_cycle(scan_result=fake_scan, push_webhooks=False)
     assert res_exec1["status"] == "EXECUTED_OK"
     assert res_exec1["orders_sent"] == 1
     assert len(demo_adapter.placed_orders) == 1
@@ -184,7 +178,7 @@ def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) 
     assert OKXExecutionAdapter.convert_base_qty_to_okx_sz(0.10, ct_val=0.01, lot_sz=0.01, min_sz=0.01) == 10.0
     assert OKXExecutionAdapter.convert_base_qty_to_okx_sz(50.0, ct_val=100.0, lot_sz=1.0, min_sz=1.0) == 0.0
 
-    res_exec2 = demo_trader.run_cycle(scan_result=fake_scan, dry_run=False, push_webhooks=False)
+    res_exec2 = demo_trader.run_cycle(scan_result=fake_scan, push_webhooks=False)
     assert res_exec2["orders_sent"] == 0
     assert len(demo_adapter.placed_orders) == 1
 

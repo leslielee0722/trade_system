@@ -91,12 +91,11 @@ export function App() {
   const [okxAuto, setOkxAuto] = useState<OKXAutoPayload | null>(null);
   const [okxAutoForm, setOkxAutoForm] = useState<Omit<OKXAutoConfig, "last_run_at" | "last_summary">>({
     enabled: false,
-    dry_run: true,
     min_tier: "MEDIUM",
     max_positions: 4,
     max_daily_orders: 4,
     max_leverage: 3,
-    risk_per_trade_pct: 0.01,
+    risk_per_trade_pct: 0.0045,
     auto_pyramiding: true,
     allowed_markets: ["BTC", "US_STOCK"],
   });
@@ -242,11 +241,10 @@ export function App() {
       setReconcileReport(rec);
       setOkxAutoForm({
         enabled: autoData.config.enabled,
-        dry_run: autoData.config.dry_run,
         min_tier: autoData.config.min_tier,
         max_positions: autoData.config.max_positions,
         max_daily_orders: autoData.config.max_daily_orders,
-        max_leverage: autoData.config.max_leverage,
+        max_leverage: Math.min(3, autoData.config.max_leverage),
         risk_per_trade_pct: autoData.config.risk_per_trade_pct,
         auto_pyramiding: autoData.config.auto_pyramiding,
         allowed_markets: autoData.config.allowed_markets,
@@ -467,8 +465,8 @@ export function App() {
       setOkxAuto((prev) => ({ ...saved, recent_logs: prev?.recent_logs || [] }));
       showToast(
         saved.config.enabled
-          ? `OKX 模拟盘自动交易已启用 (${saved.config.dry_run ? "预演 Dry-Run 模式" : "实单自动执行模式"})`
-          : "OKX 模拟盘自动交易已保存（当前暂停）"
+          ? "OKX 虚拟盘自动交易已启用（仅在虚拟盘运行，实盘物理隔离）"
+          : "OKX 虚拟盘自动交易已保存（当前暂停）"
       );
     } catch (err: any) {
       showToast(err.message, true);
@@ -477,13 +475,13 @@ export function App() {
     }
   };
 
-  const handleRunOKXAuto = async (dryRun: boolean) => {
-    if (!dryRun && !window.confirm("确认立即在【OKX 官方模拟盘】执行一轮全自动交易（建仓+止损/滚仓/平仓）？")) {
+  const handleRunOKXAuto = async () => {
+    if (!window.confirm("确认立即在【OKX 虚拟盘】执行一轮全自动交易（建仓+OCO止盈止损/浮盈加仓/依据消失平仓）？")) {
       return;
     }
     setOkxBusy(true);
     try {
-      const res = await api.runOKXAuto(dryRun, false);
+      const res = await api.runOKXAuto(false);
       setOkxAutoResult(res);
       const latestAuto = await api.getOKXAuto();
       setOkxAuto(latestAuto);
@@ -2087,45 +2085,22 @@ export function App() {
                   {okxCfg?.simulated === false
                     ? "实盘已物理锁定 · 禁止自动交易"
                     : okxAutoForm.enabled
-                      ? okxAutoForm.dry_run
-                        ? "模拟盘自动 · 预演模式"
-                        : "模拟盘全自动运行中"
-                      : "模拟盘自动 · 待开启"}
+                      ? "OKX 虚拟盘全自动运行中"
+                      : "OKX 虚拟盘自动 · 待开启"}
                 </span>
               </div>
 
               <form onSubmit={handleSaveOKXAuto}>
                 <div className="form-grid" style={{ marginBottom: 12 }}>
                   <div className="field">
-                    <label>定时全自动开关</label>
+                    <label>定时全自动开关（仅限 OKX 虚拟盘）</label>
                     <select
                       disabled={okxCfg?.simulated === false}
                       value={okxAutoForm.enabled ? "ON" : "OFF"}
                       onChange={(e) => setOkxAutoForm({ ...okxAutoForm, enabled: e.target.value === "ON" })}
                     >
-                      <option value="OFF">关闭（仅手动运行）</option>
+                      <option value="OFF">关闭（仅手动触发）</option>
                       <option value="ON">开启（随定时扫描自动执行）</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label>执行模式</label>
-                    <select
-                      disabled={okxCfg?.simulated === false}
-                      value={okxAutoForm.dry_run ? "DRY" : "DEMO_LIVE"}
-                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, dry_run: e.target.value === "DRY" })}
-                    >
-                      <option value="DRY">预演 Dry-Run（只出计划不发单）</option>
-                      <option value="DEMO_LIVE">真实发送到 OKX 模拟盘</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label>最低入场评级</label>
-                    <select
-                      value={okxAutoForm.min_tier}
-                      onChange={(e) => setOkxAutoForm({ ...okxAutoForm, min_tier: e.target.value as "MEDIUM" | "HIGH" })}
-                    >
-                      <option value="MEDIUM">MEDIUM 及以上 (B+A级)</option>
-                      <option value="HIGH">仅 HIGH (A级高确定性)</option>
                     </select>
                   </div>
                   <div className="field">
@@ -2149,34 +2124,34 @@ export function App() {
                     />
                   </div>
                   <div className="field">
-                    <label>自动最大杠杆 (≤10x)</label>
+                    <label>自动最大杠杆 (≤3x)</label>
                     <input
                       type="number"
                       step="0.5"
                       min={1}
-                      max={10}
+                      max={3}
                       value={okxAutoForm.max_leverage}
                       onChange={(e) => setOkxAutoForm({ ...okxAutoForm, max_leverage: Number(e.target.value) })}
                     />
                   </div>
                   <div className="field">
-                    <label>单笔风险预算 (%)</label>
+                    <label>首仓风险预算 (默认 0.45%)</label>
                     <input
                       type="number"
-                      step="0.1"
-                      min={0.2}
+                      step="0.05"
+                      min={0.1}
                       max={2.5}
                       value={Number((okxAutoForm.risk_per_trade_pct * 100).toFixed(2))}
                       onChange={(e) => setOkxAutoForm({ ...okxAutoForm, risk_per_trade_pct: Number(e.target.value) / 100 })}
                     />
                   </div>
                   <div className="field">
-                    <label>浮盈自动滚仓</label>
+                    <label>单次浮盈加仓 (+1R保本后 0.30%)</label>
                     <select
                       value={okxAutoForm.auto_pyramiding ? "YES" : "NO"}
                       onChange={(e) => setOkxAutoForm({ ...okxAutoForm, auto_pyramiding: e.target.value === "YES" })}
                     >
-                      <option value="YES">开启（浮盈≥1ATR+结构确认）</option>
+                      <option value="YES">开启（+1R保本后再触发）</option>
                       <option value="NO">关闭（仅首仓）</option>
                     </select>
                   </div>
@@ -2186,11 +2161,8 @@ export function App() {
                   <button className="btn btn-primary" type="submit" disabled={okxBusy || okxCfg?.simulated === false}>
                     保存自动交易配置
                   </button>
-                  <button className="btn" type="button" disabled={okxBusy || okxCfg?.simulated === false} onClick={() => handleRunOKXAuto(true)}>
-                    预演本轮计划 (Dry-Run)
-                  </button>
-                  <button className="btn btn-success" type="button" disabled={okxBusy || okxCfg?.simulated === false} onClick={() => handleRunOKXAuto(false)}>
-                    立即执行一轮模拟盘自动交易
+                  <button className="btn btn-success" type="button" disabled={okxBusy || okxCfg?.simulated === false} onClick={handleRunOKXAuto}>
+                    立即执行一轮 OKX 虚拟盘自动交易
                   </button>
                   {okxAuto?.config.last_run_at && (
                     <span style={{ fontSize: 11.5, color: "#94a3b8", marginLeft: 6 }}>
@@ -2225,7 +2197,7 @@ export function App() {
                           </td>
                           <td>{a.size ? `${a.size} / 损 ${a.stop_loss}` : "-"}</td>
                           <td>
-                            <span className={`badge ${a.status === "EXECUTED" ? "badge-bull" : a.status === "DRY_RUN" ? "badge-accent" : "badge-low"}`}>
+                            <span className={`badge ${a.status === "EXECUTED" || a.status === "FILLED" ? "badge-bull" : "badge-low"}`}>
                               {a.status}
                             </span>
                           </td>

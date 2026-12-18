@@ -435,7 +435,6 @@ export interface OKXSyncPayload {
 
 export interface OKXAutoConfig {
   enabled: boolean;
-  dry_run: boolean;
   min_tier: "MEDIUM" | "HIGH";
   max_positions: number;
   max_daily_orders: number;
@@ -457,7 +456,6 @@ export interface OKXAutoPayload {
 export interface OKXAutoRunResult {
   executed_at: string;
   status: string;
-  dry_run: boolean;
   okx_demo_equity_usd?: number;
   orders_sent: number;
   planned_or_executed?: number;
@@ -720,10 +718,10 @@ export const api = {
   getOKXAuto: () => request<OKXAutoPayload>("/api/okx/auto"),
   saveOKXAuto: (body: Omit<OKXAutoConfig, "last_run_at" | "last_summary">) =>
     request<OKXAutoPayload>("/api/okx/auto", { method: "PUT", body: JSON.stringify(body) }),
-  runOKXAuto: (dry_run: boolean, refresh = false) =>
+  runOKXAuto: (refresh = false) =>
     request<OKXAutoRunResult>("/api/okx/auto/run", {
       method: "POST",
-      body: JSON.stringify({ dry_run, refresh, push_webhooks: !dry_run }),
+      body: JSON.stringify({ refresh, push_webhooks: true }),
     }),
   getKillSwitch: () => request<KillSwitchState>("/api/kill-switch"),
   setKillSwitch: (active: boolean, reason: string) =>

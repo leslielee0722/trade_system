@@ -639,7 +639,6 @@ class PortfolioLedger:
         raw = json.loads(row["value_json"]) if row else {}
         return {
             "enabled": bool(raw.get("enabled", False)),
-            "dry_run": bool(raw.get("dry_run", True)),
             "min_tier": str(raw.get("min_tier", "MEDIUM")),
             "max_positions": int(raw.get("max_positions", 4)),
             "max_daily_orders": int(raw.get("max_daily_orders", 4)),
@@ -655,7 +654,7 @@ class PortfolioLedger:
         now = _utc_now_iso()
         cur = self.get_okx_auto_config()
         allowed_keys = {
-            "enabled", "dry_run", "min_tier", "max_positions", "max_daily_orders",
+            "enabled", "min_tier", "max_positions", "max_daily_orders",
             "max_leverage", "risk_per_trade_pct", "auto_pyramiding", "allowed_markets",
             "last_run_at", "last_summary",
         }

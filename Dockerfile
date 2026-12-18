@@ -19,13 +19,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md ./
 COPY config/ ./config/
+COPY docs/ ./docs/
 COPY src/ ./src/
 COPY --from=web-builder /app/web/dist ./web/dist
 
-RUN uv sync --no-dev --extra web
+RUN uv sync --frozen --no-dev --extra web
 
 EXPOSE 8000
 
-CMD ["uv", "run", "qsys", "serve", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["/app/.venv/bin/qsys", "serve", "--host", "0.0.0.0", "--port", "8000"]

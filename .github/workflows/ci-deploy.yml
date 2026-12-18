@@ -1,0 +1,88 @@
+name: CI & Cloud Auto-Deploy
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    name: Backend Pytest & Frontend Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12 & sync dependencies
+        run: |
+          uv python install 3.12
+          uv sync --extra dev --extra web
+
+      - name: Run full pytest suite
+        run: uv run pytest -q
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build React production bundle
+        run: |
+          npm --prefix web ci --no-audit --no-fund
+          npm --prefix web run build
+
+  deploy-tencent-cloud:
+    name: Auto-Deploy to Tencent Cloud Seoul
+    needs: test-and-build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check if DEPLOY_SSH_KEY secret is configured
+        id: check_secret
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -n "$SSH_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Notice: DEPLOY_SSH_KEY GitHub Secret not set yet; skipping automated remote deploy."
+          fi
+
+      - name: Pull latest main & restart Docker stack on cloud server
+        if: steps.check_secret.outputs.configured == 'true'
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SERVER_IP: ${{ secrets.DEPLOY_HOST || '43.166.15.132' }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT || '2222' }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'ubuntu' }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$SSH_PORT" -H "$SERVER_IP" >> ~/.ssh/known_hosts 2>/dev/null || true
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new "${SSH_USER}@${SERVER_IP}" '
+            set -euo pipefail
+            cd ~/quant-system
+            git fetch origin main
+            git pull --ff-only origin main
+            docker compose up -d --build
+            for i in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:8000/api/health >/dev/null 2>&1; then
+                echo "Cloud production health OK!"
+                exit 0
+              fi
+              sleep 2
+            done
+            docker compose logs --tail=50
+            exit 1
+          '

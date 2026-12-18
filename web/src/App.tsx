@@ -476,9 +476,6 @@ export function App() {
   };
 
   const handleRunOKXAuto = async () => {
-    if (!window.confirm("确认立即在【OKX 虚拟盘】执行一轮全自动交易（建仓+OCO止盈止损/浮盈加仓/依据消失平仓）？")) {
-      return;
-    }
     setOkxBusy(true);
     try {
       const res = await api.runOKXAuto(false);
@@ -538,15 +535,17 @@ export function App() {
 
   const handleSubmitOKXOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    const modeLabel = okxCfg?.simulated !== false ? "【OKX 官方模拟盘】" : "【⚠️ OKX 真实资金实盘】";
-    const confirmed = window.confirm(
-      `确认发送以下订单到 ${modeLabel}？\n\n` +
-        `合约代码: ${okxOrder.inst_id}\n` +
-        `方向: ${okxOrder.direction}  |  杠杆: ${okxOrder.leverage}x (上限10x)\n` +
-        `数量: ${okxOrder.size}  |  订单类型: ${okxOrder.order_type}\n` +
-        `附带交易所硬止损价: ${okxOrder.stop_loss_price}`
-    );
-    if (!confirmed) return;
+    // 虚拟盘直接下单免二次确认；实盘严格保留二次确认防误操作
+    if (okxCfg?.simulated === false) {
+      const confirmed = window.confirm(
+        `确认发送以下订单到 【⚠️ OKX 真实资金实盘】？\n\n` +
+          `合约代码: ${okxOrder.inst_id}\n` +
+          `方向: ${okxOrder.direction}  |  杠杆: ${okxOrder.leverage}x\n` +
+          `数量: ${okxOrder.size}  |  订单类型: ${okxOrder.order_type}\n` +
+          `附带交易所硬止损价: ${okxOrder.stop_loss_price}`
+      );
+      if (!confirmed) return;
+    }
     setOkxBusy(true);
     try {
       const res = await api.placeOKXOrder({
@@ -2409,7 +2408,7 @@ export function App() {
                   )}
                   <div className="field">
                     <button className="btn btn-primary" type="submit" disabled={okxBusy} style={{ justifyContent: "center" }}>
-                      二次确认发往 OKX
+                      {okxCfg?.simulated === false ? "二次确认发往 OKX 实盘" : "直接下单到 OKX 虚拟盘"}
                     </button>
                   </div>
                 </form>
@@ -2490,7 +2489,7 @@ export function App() {
                                   <button
                                     className="btn btn-sm btn-danger"
                                     onClick={async () => {
-                                      if (!window.confirm(`确认市价平掉 OKX 持仓 ${p.inst_id}？`)) return;
+                                      if (!okxSync.simulated && !window.confirm(`确认市价平掉 OKX 实盘持仓 ${p.inst_id}？`)) return;
                                       try {
                                         await api.closeOKXPosition({
                                           inst_id: p.inst_id,

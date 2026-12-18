@@ -699,6 +699,8 @@ export const api = {
       "/api/okx/test",
       { method: "POST" }
     ),
+  getOKXTicker: (inst_id: string) =>
+    request<{ inst_id: string; last: number }>(`/api/okx/ticker?inst_id=${encodeURIComponent(inst_id)}`),
   syncOKX: () => request<OKXSyncPayload>("/api/okx/sync"),
   placeOKXOrder: (body: {
     market: Market;

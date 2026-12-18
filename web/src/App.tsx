@@ -14,6 +14,7 @@ import {
   TrendingUp,
   Vault,
   Wallet,
+  Zap,
 } from "lucide-react";
 import {
   api,
@@ -44,7 +45,7 @@ import {
 import { KlineChart } from "./components/KlineChart";
 import { EquityChart } from "./components/EquityChart";
 
-type TabId = "overview" | "logic" | "policy" | "chart" | "positions" | "okx" | "research" | "alerts";
+type TabId = "overview" | "trade" | "chart" | "okx" | "policy" | "research" | "system";
 
 const MARKET_LABEL: Record<Market, string> = {
   A_SHARE: "A股 (CNY · 1D · 1x多)",
@@ -54,6 +55,10 @@ const MARKET_LABEL: Record<Market, string> = {
 
 export function App() {
   const [tab, setTab] = useState<TabId>("overview");
+  const [orderFormMode, setOrderFormMode] = useState<"okx" | "manual">("okx");
+  const [historySubTab, setHistorySubTab] = useState<"oms" | "closed">("oms");
+  const [systemSubTab, setSystemSubTab] = useState<"alerts" | "logic">("alerts");
+  const [okxLivePrice, setOkxLivePrice] = useState<{ inst_id: string; last: number } | null>(null);
   const [authState, setAuthState] = useState<{ checked: boolean; auth_enabled: boolean; authenticated: boolean; username: string | null }>({
     checked: false,
     auth_enabled: false,
@@ -223,7 +228,18 @@ export function App() {
     }
   };
 
-  const loadOKXConfig = async () => {
+  const loadOKXTicker = async (instId: string) => {
+    const clean = instId.trim().toUpperCase();
+    if (!clean) return;
+    try {
+      const tk = await api.getOKXTicker(clean);
+      setOkxLivePrice(tk);
+    } catch {
+      // keep previous ticker or silent fail if custom/offline instId
+    }
+  };
+
+  const loadOKXConfig = async (autoSync = true) => {
     try {
       const [cfg, autoData, orders, rec] = await Promise.all([
         api.getOKXConfig(),
@@ -255,6 +271,14 @@ export function App() {
       });
       setOkxMaxLevInput(String(loadedMaxLev));
       setOkxRiskPctInput(String(Number((loadedRiskPct * 100).toFixed(2))));
+      if (autoSync && cfg.configured) {
+        api
+          .syncOKX()
+          .then((syncData) => setOkxSync(syncData))
+          .catch(() => {
+            // silent background sync
+          });
+      }
     } catch (e: any) {
       showToast(`读取 OKX 配置失败: ${e.message}`, true);
     }
@@ -381,9 +405,18 @@ export function App() {
     if (tab === "chart") loadChart(chartMarket, chartSymbol);
     if (tab === "research") loadResearch();
     if (tab === "policy" && !policyIntel) loadPolicyIntel(false);
-    if (tab === "okx" && !okxCfg) loadOKXConfig();
-    if (tab === "logic" && !systemLogic) loadSystemLogic();
-  }, [tab, chartMarket, chartSymbol]);
+    if ((tab === "trade" || tab === "okx") && !okxCfg) loadOKXConfig(true);
+    if (tab === "trade" && okxCfg?.configured && !okxSync) {
+      api.syncOKX().then(setOkxSync).catch(() => {});
+    }
+    if (tab === "system" && systemSubTab === "logic" && !systemLogic) loadSystemLogic();
+  }, [tab, chartMarket, chartSymbol, systemSubTab]);
+
+  useEffect(() => {
+    if (tab === "trade" && orderFormMode === "okx") {
+      loadOKXTicker(okxOrder.inst_id);
+    }
+  }, [tab, orderFormMode, okxOrder.inst_id]);
 
   const handleScanNow = async (refresh: boolean, push: boolean) => {
     setLoading(true);
@@ -440,8 +473,9 @@ export function App() {
       strategy_name: sig.strategy,
       notes: sig.reason,
     });
-    setTab("positions");
-    showToast(`已从 ${sig.symbol} 信号预填人工录单表单，请核对后提交`);
+    setOrderFormMode("manual");
+    setTab("trade");
+    showToast(`已从 ${sig.symbol} 信号预填手工录单表单，请核对后提交`);
   };
 
   const prefillOKXFromSignal = (sig: EntrySignal) => {
@@ -459,8 +493,9 @@ export function App() {
       order_type: "market",
       limit_price: "",
     });
-    setTab("okx");
-    showToast(`已从 ${sig.symbol} 信号预填 OKX 下单草案，请核对后二次确认发送`);
+    setOrderFormMode("okx");
+    setTab("trade");
+    showToast(`已从 ${sig.symbol} 信号预填 OKX 下单表单，请核对止损后下单`);
   };
 
   const handleSaveOKXAuto = async (e: React.FormEvent) => {
@@ -545,11 +580,21 @@ export function App() {
   const handleTestOKX = async () => {
     setOkxBusy(true);
     try {
+      // 防呆：如果用户在输入框填了新的密钥或代理但忘了先点保存，自动先保存再测试
+      if (okxForm.api_key.trim() || okxForm.api_secret.trim() || okxForm.passphrase.trim()) {
+        const saved = await api.saveOKXConfig(okxForm);
+        setOkxCfg(saved);
+        setOkxForm((prev) => ({ ...prev, api_key: "", api_secret: "", passphrase: "" }));
+        await loadCore(false);
+      }
       const res = await api.testOKX();
       showToast(
         `OKX 测试结果：${res.auth_message}${res.total_eq_usd !== null ? ` · 总权益 $${res.total_eq_usd}` : ""}`,
         !res.auth_ok
       );
+      if (res.auth_ok) {
+        api.syncOKX().then(setOkxSync).catch(() => {});
+      }
     } catch (err: any) {
       showToast(err.message, true);
     } finally {
@@ -781,26 +826,29 @@ export function App() {
           <button className={`nav-tab ${tab === "overview" ? "active" : ""}`} onClick={() => setTab("overview")}>
             <TrendingUp size={14} /> 总览与信号
           </button>
-          <button className={`nav-tab ${tab === "logic" ? "active" : ""}`} onClick={() => setTab("logic")}>
-            <BookOpen size={14} /> 系统逻辑
-          </button>
-          <button className={`nav-tab ${tab === "policy" ? "active" : ""}`} onClick={() => setTab("policy")}>
-            <Newspaper size={14} /> 政策情报
+          <button className={`nav-tab ${tab === "trade" ? "active" : ""}`} onClick={() => setTab("trade")}>
+            <Zap size={14} /> 交易中心
+            {(okxSync?.positions.length || dashboard?.position_monitors.length || 0) > 0 && (
+              <span className="tab-count">{okxSync?.positions.length || dashboard?.position_monitors.length}</span>
+            )}
           </button>
           <button className={`nav-tab ${tab === "chart" ? "active" : ""}`} onClick={() => setTab("chart")}>
             <CandlestickChart size={14} /> K线与标注
           </button>
-          <button className={`nav-tab ${tab === "positions" ? "active" : ""}`} onClick={() => setTab("positions")}>
-            <Wallet size={14} /> 持仓与录单
-          </button>
           <button className={`nav-tab ${tab === "okx" ? "active" : ""}`} onClick={() => setTab("okx")}>
             <Link2 size={14} /> OKX 对接
           </button>
-          <button className={`nav-tab ${tab === "research" ? "active" : ""}`} onClick={() => setTab("research")}>
-            <FlaskConical size={14} /> 回测与消融
+          <button className={`nav-tab ${tab === "policy" ? "active" : ""}`} onClick={() => setTab("policy")}>
+            <Newspaper size={14} /> 政策情报
           </button>
-          <button className={`nav-tab ${tab === "alerts" ? "active" : ""}`} onClick={() => setTab("alerts")}>
-            <Bell size={14} /> 预警与推送
+          <button className={`nav-tab ${tab === "research" ? "active" : ""}`} onClick={() => setTab("research")}>
+            <FlaskConical size={14} /> 回测与研究
+          </button>
+          <button className={`nav-tab ${tab === "system" ? "active" : ""}`} onClick={() => setTab("system")}>
+            <Bell size={14} /> 系统与预警
+            {(dashboard?.alerts.filter((a) => !a.acknowledged).length ?? 0) > 0 && (
+              <span className="tab-count warn">{dashboard?.alerts.filter((a) => !a.acknowledged).length}</span>
+            )}
           </button>
         </nav>
 
@@ -821,10 +869,10 @@ export function App() {
             {dashboard ? `更新: ${dashboard.scanned_at}` : "加载中..."}
           </span>
           <button className="btn btn-primary" disabled={loading} onClick={() => handleScanNow(false, false)}>
-            <RefreshCw size={13} /> 立即扫描
+            <RefreshCw size={13} /> 刷新信号
           </button>
           <button className="btn" disabled={loading} onClick={() => handleScanNow(true, true)}>
-            拉新行情并推送
+            拉新行情
           </button>
           {authState.auth_enabled && (
             <button className="btn" onClick={handleLogout} title={`退出当前登录 (${authState.username || "admin"})`}>
@@ -1117,16 +1165,15 @@ export function App() {
                               K线
                             </button>
                             {sig.approved && (
-                              <>
-                                <button className="btn btn-sm btn-success" onClick={() => prefillFromSignal(sig)}>
-                                  记账
+                              sig.market !== "A_SHARE" ? (
+                                <button className="btn btn-sm btn-primary" onClick={() => prefillOKXFromSignal(sig)}>
+                                  去 OKX 下单
                                 </button>
-                                {sig.market !== "A_SHARE" && (
-                                  <button className="btn btn-sm btn-primary" onClick={() => prefillOKXFromSignal(sig)}>
-                                    发往 OKX
-                                  </button>
-                                )}
-                              </>
+                              ) : (
+                                <button className="btn btn-sm btn-success" onClick={() => prefillFromSignal(sig)}>
+                                  去手工录单
+                                </button>
+                              )
                             )}
                           </td>
                         </tr>
@@ -1139,8 +1186,36 @@ export function App() {
           </>
         )}
 
-        {/* ================= TAB 1.2: TRADING SYSTEM LOGIC & RULEBOOK ================= */}
-        {tab === "logic" && (
+        {/* ================= TAB 7: SYSTEM & ALERTS SUB-NAV ================= */}
+        {tab === "system" && (
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <div className="subtabs">
+              <button
+                className={`subtab ${systemSubTab === "alerts" ? "active" : ""}`}
+                onClick={() => setSystemSubTab("alerts")}
+              >
+                <Bell size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                微信预警与每日日报
+                {(dashboard?.alerts.filter((a) => !a.acknowledged).length ?? 0) > 0 && (
+                  <span className="tab-count warn" style={{ marginLeft: 6 }}>
+                    {dashboard?.alerts.filter((a) => !a.acknowledged).length}
+                  </span>
+                )}
+              </button>
+              <button
+                className={`subtab ${systemSubTab === "logic" ? "active" : ""}`}
+                onClick={() => setSystemSubTab("logic")}
+              >
+                <BookOpen size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                系统逻辑、资产主数据与数据体检
+              </button>
+            </div>
+            <span style={{ fontSize: 12, color: "#94a3b8" }}>低频运维、风控规则书与通知中心</span>
+          </div>
+        )}
+
+        {/* ================= TAB 7B: TRADING SYSTEM LOGIC & RULEBOOK ================= */}
+        {tab === "system" && systemSubTab === "logic" && (
           <>
             {!systemLogic ? (
               <div className="card empty-state">正在加载实时系统逻辑汇总...</div>
@@ -1883,246 +1958,71 @@ export function App() {
           </section>
         )}
 
-        {/* ================= TAB 3: MANUAL LEDGER & POSITION RISK LIFECYCLE ================= */}
-        {tab === "positions" && dashboard && (
+        {/* ================= TAB 2: TRADE CENTER (AUTO TRIGGER + ORDERS + POSITIONS + OMS) ================= */}
+        {tab === "trade" && dashboard && (
           <>
-            <section className="card">
-              <div className="card-header">
-                <div className="card-title">人工确认下单录单面板（受底层风控宪法实时校验）</div>
-                <div className="card-subtitle">A股严禁做空且限1x · 美股/BTC 最高10x · 强制初始止损</div>
+            {/* Top Live Trading Strip */}
+            <section className="grid-4">
+              <div className="card">
+                <div className="kpi-label">OKX 账户通道 / 模式</div>
+                <div className="kpi-value" style={{ fontSize: 18 }}>
+                  {okxCfg?.configured
+                    ? okxCfg.simulated !== false
+                      ? "模拟盘 Demo · 已就绪"
+                      : "⚠ 实盘 Live · 已就绪"
+                    : "未配置 OKX 密钥"}
+                </div>
+                <div className="kpi-sub" style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 6 }}>
+                  {okxCfg?.configured ? (
+                    <span className="pos">密钥 {okxCfg.api_key_masked}</span>
+                  ) : (
+                    <button className="btn btn-sm btn-primary" onClick={() => setTab("okx")}>
+                      前往「OKX 对接」配置密钥
+                    </button>
+                  )}
+                </div>
               </div>
-              <form className="form-grid" onSubmit={handleOpenManualPosition}>
-                <div className="field">
-                  <label>市场</label>
-                  <select
-                    value={form.market}
-                    onChange={(e) => {
-                      const m = e.target.value as Market;
-                      setForm({
-                        ...form,
-                        market: m,
-                        symbol: universe?.[m]?.symbols[1] || universe?.[m]?.symbols[0] || "",
-                        direction: m === "A_SHARE" ? "LONG" : form.direction,
-                        leverage: m === "A_SHARE" ? "1" : form.leverage,
-                      });
-                    }}
-                  >
-                    <option value="A_SHARE">A_SHARE</option>
-                    <option value="US_STOCK">US_STOCK</option>
-                    <option value="BTC">BTC</option>
-                  </select>
+
+              <div className="card">
+                <div className="kpi-label">OKX 实时总权益 / 可用余额</div>
+                <div className="kpi-value">
+                  $ {(okxSync?.balance?.total_eq_usd ?? dashboard.global.okx_demo_total_eq_usd ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </div>
-                <div className="field">
-                  <label>标的</label>
-                  <input value={form.symbol} onChange={(e) => setForm({ ...form, symbol: e.target.value })} required />
+                <div className="kpi-sub">
+                  可用 $ {(dashboard.global.okx_demo_avail_usd ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · 保证金占用 $ {(okxSync?.balance?.imr_usd ?? dashboard.global.okx_demo_margin_used_usd ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </div>
-                <div className="field">
-                  <label>方向</label>
-                  <select value={form.direction} onChange={(e) => setForm({ ...form, direction: e.target.value as Direction })}>
-                    <option value="LONG">LONG 做多</option>
-                    <option value="SHORT" disabled={form.market === "A_SHARE"}>
-                      SHORT 做空
-                    </option>
-                  </select>
+              </div>
+
+              <div className="card">
+                <div className="kpi-label">在途持仓 / OMS 委托数</div>
+                <div className="kpi-value info">
+                  {okxSync?.positions.length ?? 0} 笔 OKX · {dashboard.position_monitors.length} 笔账本
                 </div>
-                <div className="field">
-                  <label>评级</label>
-                  <select
-                    value={form.conviction_tier}
-                    onChange={(e) => setForm({ ...form, conviction_tier: e.target.value as ConvictionTier })}
-                  >
-                    <option value="HIGH">HIGH (A级·可浮盈加码)</option>
-                    <option value="MEDIUM">MEDIUM (B级·单仓位)</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label>成交价</label>
-                  <input type="number" step="any" value={form.entry_price} onChange={(e) => setForm({ ...form, entry_price: e.target.value })} required />
-                </div>
-                <div className="field">
-                  <label>数量</label>
-                  <input type="number" step="any" value={form.quantity} onChange={(e) => setForm({ ...form, quantity: e.target.value })} required />
-                </div>
-                <div className="field">
-                  <label>初始硬止损价</label>
-                  <input type="number" step="any" value={form.stop_price} onChange={(e) => setForm({ ...form, stop_price: e.target.value })} required />
-                </div>
-                <div className="field">
-                  <label>杠杆 (1~10x)</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    min="1"
-                    max={form.market === "A_SHARE" ? "1" : "10"}
-                    value={form.leverage}
-                    onChange={(e) => setForm({ ...form, leverage: e.target.value })}
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <button className="btn btn-primary" type="submit" style={{ justifyContent: "center" }}>
-                    录入持仓
+                <div className="kpi-sub">OMS 历史委托 {omsOrders.length} 笔 · 历史已平仓 {closedPositions.length} 笔</div>
+              </div>
+
+              <div className="card">
+                <div className="kpi-label">快速同步与风控</div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+                  <button className="btn btn-sm btn-success" disabled={okxBusy} onClick={handleSyncOKX}>
+                    <RefreshCw size={12} /> 同步 OKX 持仓/余额
+                  </button>
+                  <button className="btn btn-sm" onClick={() => setTab("okx")}>
+                    <Link2 size={12} /> OKX 对接设置
                   </button>
                 </div>
-              </form>
-            </section>
-
-            <section className="card">
-              <div className="card-header">
-                <div className="card-title">
-                  <ShieldAlert size={16} color="#f59e0b" /> 在途持仓与动态止损/保本/加码实时监控 ({dashboard.position_monitors.length})
+                <div className="kpi-sub">
+                  组合在途风险 {(dashboard.portfolio_risk?.current_open_risk_pct ?? 0).toFixed(2)}% / {(dashboard.portfolio_risk?.max_portfolio_risk_pct ?? 3.0).toFixed(1)}%
                 </div>
               </div>
-              {dashboard.position_monitors.length === 0 ? (
-                <div className="empty-state">当前空仓 —— 可在上方表单或「总览与信号」页一键录单。</div>
-              ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>标的 / 阶段</th>
-                        <th>方向 / 评级</th>
-                        <th>均价 → 最新价</th>
-                        <th>数量 / 杠杆</th>
-                        <th>浮盈亏 (R / ATR)</th>
-                        <th>当前止损 / 建议跟踪</th>
-                        <th>强平参考 / 持仓天</th>
-                        <th>风控状态</th>
-                        <th>纪律操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {dashboard.position_monitors.map((p) => (
-                        <tr key={p.position_id}>
-                          <td>
-                            <strong>{p.symbol}</strong>
-                            <div style={{ fontSize: 11, color: "#94a3b8" }}>
-                              {p.market} · {p.stage} (加仓{p.adds_count}次)
-                            </div>
-                          </td>
-                          <td>
-                            <span className={`badge ${p.direction === "LONG" ? "badge-long" : "badge-short"}`}>{p.direction}</span>{" "}
-                            <span className={`badge ${p.conviction_tier === "HIGH" ? "badge-high" : "badge-medium"}`}>
-                              {p.conviction_tier}
-                            </span>
-                          </td>
-                          <td>
-                            {p.avg_entry_price} → <strong>{p.mark_price}</strong>
-                          </td>
-                          <td>
-                            {p.quantity} ({p.leverage.toFixed(2)}x)
-                          </td>
-                          <td className={p.unrealized_pnl >= 0 ? "pos" : "neg"}>
-                            {p.unrealized_pnl >= 0 ? "+" : ""}
-                            {p.unrealized_pnl} ({p.unrealized_r >= 0 ? "+" : ""}
-                            {p.unrealized_r}R / {p.unrealized_atr}ATR)
-                          </td>
-                          <td>
-                            <span className="warn">{p.current_stop_price}</span> / {p.suggested_trailing_stop}
-                          </td>
-                          <td>
-                            {p.liquidation_price ?? "无强平"} · {p.days_held}d
-                          </td>
-                          <td>
-                            {p.status_flags.length === 0 ? (
-                              <span className="badge badge-neutral">正常持有</span>
-                            ) : (
-                              p.status_flags.map((f) => (
-                                <span
-                                  key={f}
-                                  className={`badge ${f === "STOP_BREACH" ? "badge-critical" : "badge-warn"}`}
-                                  style={{ marginRight: 4 }}
-                                >
-                                  {f}
-                                </span>
-                              ))
-                            )}
-                          </td>
-                          <td style={{ display: "flex", gap: 5 }}>
-                            <button className="btn btn-sm" onClick={() => handleBreakevenOrStop(p, true)}>
-                              推保本
-                            </button>
-                            <button className="btn btn-sm" onClick={() => handleBreakevenOrStop(p, false)}>
-                              改止损
-                            </button>
-                            {p.conviction_tier === "HIGH" && (
-                              <button className="btn btn-sm btn-success" onClick={() => handlePyramidAdd(p)}>
-                                浮盈加码
-                              </button>
-                            )}
-                            <button className="btn btn-sm" onClick={() => handleClosePosition(p, 0.4)}>
-                              止盈40%
-                            </button>
-                            <button className="btn btn-sm btn-danger" onClick={() => handleClosePosition(p, 1.0)}>
-                              平仓
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
             </section>
 
-            <section className="card">
-              <div className="card-header">
-                <div className="card-title">历史已平仓手工账本 ({closedPositions.length})</div>
-              </div>
-              {closedPositions.length === 0 ? (
-                <div className="empty-state">暂无已平仓记录</div>
-              ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>标的</th>
-                        <th>方向 / 评级</th>
-                        <th>开仓价 → 平仓价</th>
-                        <th>杠杆 / 加码</th>
-                        <th>实现盈亏</th>
-                        <th>平仓原因</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {closedPositions.map((c) => (
-                        <tr key={c.position_id}>
-                          <td>
-                            <strong>{c.symbol}</strong> ({c.market})
-                          </td>
-                          <td>
-                            {c.direction} · {c.conviction_tier}
-                          </td>
-                          <td>
-                            {c.avg_entry_price} → {c.exit_price}
-                          </td>
-                          <td>
-                            {Number(c.leverage).toFixed(2)}x · {c.adds_count}次
-                          </td>
-                          <td className={c.realized_pnl >= 0 ? "pos" : "neg"}>
-                            {c.realized_pnl >= 0 ? "+" : ""}
-                            {Number(c.realized_pnl).toFixed(2)}
-                          </td>
-                          <td>{c.exit_reason}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </>
-        )}
-
-        {/* ================= TAB 3.5: OKX EXCHANGE INTEGRATION ================= */}
-        {tab === "okx" && (
-          <>
-            {/* Dedicated OKX Demo Auto-Trading Engine Control Panel */}
+            {/* Section 1: OKX Demo Auto-Trading Trigger Desk */}
             <section className="card" style={{ borderColor: okxCfg?.simulated !== false ? "#10b981" : "#ef4444" }}>
               <div className="card-header">
                 <div>
                   <div className="card-title">
-                    <Activity size={16} color={okxCfg?.simulated !== false ? "#10b981" : "#ef4444"} /> OKX 模拟盘全自动交易引擎（实盘物理隔离）
+                    <Activity size={16} color={okxCfg?.simulated !== false ? "#10b981" : "#ef4444"} /> 触发交易 · OKX 模拟盘全自动交易引擎（实盘物理隔离）
                   </div>
                   <div className="card-subtitle">
                     仅在 OKX 虚拟盘（`simulated=true`）允许定时自动建仓（强制附带 OCO 止损止盈）、单次浮盈加仓与依据消失平仓；切回实盘时代码层自动锁定禁用
@@ -2239,12 +2139,18 @@ export function App() {
                             <strong>{a.action}</strong>
                           </td>
                           <td>{a.inst_id || a.symbol}</td>
-                          <td>
-                            {a.direction ? `${a.direction} ${a.leverage ?? 1}x` : "-"}
-                          </td>
+                          <td>{a.direction ? `${a.direction} ${a.leverage ?? 1}x` : "-"}</td>
                           <td>{a.size ? `${a.size} / 损 ${a.stop_loss}` : "-"}</td>
                           <td>
-                            <span className={`badge ${a.status === "EXECUTED" || a.status === "FILLED" ? "badge-bull" : a.status === "ERROR" ? "badge-critical" : "badge-low"}`}>
+                            <span
+                              className={`badge ${
+                                a.status === "EXECUTED" || a.status === "FILLED"
+                                  ? "badge-bull"
+                                  : a.status === "ERROR"
+                                    ? "badge-critical"
+                                    : "badge-low"
+                              }`}
+                            >
                               {a.status}
                             </span>
                           </td>
@@ -2259,6 +2165,627 @@ export function App() {
                 </div>
               )}
             </section>
+
+            {/* Section 2: Unified Order Ticket (OKX Direct Order vs Manual Ledger Entry) */}
+            <section className="card">
+              <div className="card-header">
+                <div>
+                  <div className="card-title">
+                    <Zap size={16} color="#38bdf8" /> 交易下单台
+                  </div>
+                  <div className="card-subtitle">
+                    {orderFormMode === "okx"
+                      ? "直连 OKX 委托（强制附带交易所止损单；虚拟盘免弹窗直接下单，实盘保留二次确认）"
+                      : "用于 A 股或场外人工成交后的本地风控账本补录（不向 OKX 发单）"}
+                  </div>
+                </div>
+                <div className="subtabs">
+                  <button
+                    type="button"
+                    className={`subtab ${orderFormMode === "okx" ? "active" : ""}`}
+                    onClick={() => setOrderFormMode("okx")}
+                  >
+                    OKX 直连下单 (BTC / 美股)
+                  </button>
+                  <button
+                    type="button"
+                    className={`subtab ${orderFormMode === "manual" ? "active" : ""}`}
+                    onClick={() => setOrderFormMode("manual")}
+                  >
+                    手工记账录单 (A股 / 离线补录)
+                  </button>
+                </div>
+              </div>
+
+              {orderFormMode === "okx" ? (
+                <>
+                  {/* Live Ticker & One-Click Stop-Loss Helper */}
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      padding: "8px 12px",
+                      borderRadius: 8,
+                      background: "#0b1120",
+                      border: "1px solid #25324a",
+                      marginBottom: 12,
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <span style={{ color: "#94a3b8" }}>当前合约实时参考价：</span>
+                      <strong className="info" style={{ fontSize: 14 }}>
+                        {okxLivePrice && okxLivePrice.inst_id === okxOrder.inst_id.trim().toUpperCase()
+                          ? `${okxLivePrice.inst_id} = $${okxLivePrice.last.toLocaleString()}`
+                          : "获取中..."}
+                      </strong>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => loadOKXTicker(okxOrder.inst_id)}
+                      >
+                        <RefreshCw size={11} /> 刷新盘口
+                      </button>
+                    </div>
+                    {okxLivePrice && okxLivePrice.last > 0 && (
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                        <span style={{ color: "#94a3b8" }}>快捷填止损/2R止盈：</span>
+                        {[0.02, 0.05].map((pct) => {
+                          const isLong = okxOrder.direction === "LONG";
+                          const sl = Number((okxLivePrice.last * (isLong ? 1 - pct : 1 + pct)).toFixed(2));
+                          const tp = Number((okxLivePrice.last * (isLong ? 1 + pct * 2 : 1 - pct * 2)).toFixed(2));
+                          return (
+                            <button
+                              key={pct}
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() =>
+                                setOkxOrder({
+                                  ...okxOrder,
+                                  stop_loss_price: String(sl),
+                                  take_profit_price: String(tp),
+                                })
+                              }
+                            >
+                              {isLong ? `-${pct * 100}%` : `+${pct * 100}%`} 止损 ({sl}) + 2R止盈
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <form className="form-grid" onSubmit={handleSubmitOKXOrder}>
+                    <div className="field">
+                      <label>市场</label>
+                      <select
+                        value={okxOrder.market}
+                        onChange={(e) => {
+                          const m = e.target.value as Market;
+                          const nextInst = m === "BTC" ? "BTC-USDT-SWAP" : "NVDA-USDT-SWAP";
+                          setOkxOrder({
+                            ...okxOrder,
+                            market: m,
+                            symbol: m === "BTC" ? "BTC/USDT" : "NVDA",
+                            inst_id: nextInst,
+                            stop_loss_price: "",
+                            take_profit_price: "",
+                          });
+                        }}
+                      >
+                        <option value="BTC">BTC</option>
+                        <option value="US_STOCK">US_STOCK (OKX美股)</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>OKX 合约/现货 instId</label>
+                      <input
+                        value={okxOrder.inst_id}
+                        onChange={(e) => setOkxOrder({ ...okxOrder, inst_id: e.target.value })}
+                        placeholder="如 BTC-USDT-SWAP / NVDA-USDT-SWAP"
+                        required
+                      />
+                    </div>
+                    <div className="field">
+                      <label>方向</label>
+                      <select
+                        value={okxOrder.direction}
+                        onChange={(e) => setOkxOrder({ ...okxOrder, direction: e.target.value as Direction })}
+                      >
+                        <option value="LONG">LONG 买入/做多</option>
+                        <option value="SHORT">SHORT 卖出/做空</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>数量 (张/币)</label>
+                      <input
+                        type="number"
+                        step="any"
+                        value={okxOrder.size}
+                        onChange={(e) => setOkxOrder({ ...okxOrder, size: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div className="field">
+                      <label>杠杆 (硬上限 10x，美股交易所上限 5x)</label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="1"
+                        max="10"
+                        value={okxOrder.leverage}
+                        onChange={(e) => setOkxOrder({ ...okxOrder, leverage: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div className="field">
+                      <label>交易所条件止损价 (必填)</label>
+                      <input
+                        type="number"
+                        step="any"
+                        value={okxOrder.stop_loss_price}
+                        onChange={(e) => setOkxOrder({ ...okxOrder, stop_loss_price: e.target.value })}
+                        placeholder="可点上方快捷按钮填入"
+                        required
+                      />
+                    </div>
+                    <div className="field">
+                      <label>止盈价 (选填)</label>
+                      <input
+                        type="number"
+                        step="any"
+                        value={okxOrder.take_profit_price}
+                        onChange={(e) => setOkxOrder({ ...okxOrder, take_profit_price: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>订单类型</label>
+                      <select
+                        value={okxOrder.order_type}
+                        onChange={(e) => setOkxOrder({ ...okxOrder, order_type: e.target.value })}
+                      >
+                        <option value="market">市价单 (market)</option>
+                        <option value="limit">限价单 (limit)</option>
+                      </select>
+                    </div>
+                    {okxOrder.order_type === "limit" && (
+                      <div className="field">
+                        <label>限价委托价</label>
+                        <input
+                          type="number"
+                          step="any"
+                          value={okxOrder.limit_price}
+                          onChange={(e) => setOkxOrder({ ...okxOrder, limit_price: e.target.value })}
+                          required
+                        />
+                      </div>
+                    )}
+                    <div className="field">
+                      <button className="btn btn-primary" type="submit" disabled={okxBusy} style={{ justifyContent: "center" }}>
+                        {okxCfg?.simulated === false ? "二次确认发往 OKX 实盘" : "直接下单到 OKX 虚拟盘"}
+                      </button>
+                    </div>
+                  </form>
+                </>
+              ) : (
+                <form className="form-grid" onSubmit={handleOpenManualPosition}>
+                  <div className="field">
+                    <label>市场</label>
+                    <select
+                      value={form.market}
+                      onChange={(e) => {
+                        const m = e.target.value as Market;
+                        setForm({
+                          ...form,
+                          market: m,
+                          symbol: universe?.[m]?.symbols[1] || universe?.[m]?.symbols[0] || "",
+                          direction: m === "A_SHARE" ? "LONG" : form.direction,
+                          leverage: m === "A_SHARE" ? "1" : form.leverage,
+                        });
+                      }}
+                    >
+                      <option value="A_SHARE">A_SHARE (A股)</option>
+                      <option value="US_STOCK">US_STOCK (美股)</option>
+                      <option value="BTC">BTC</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>标的</label>
+                    <input value={form.symbol} onChange={(e) => setForm({ ...form, symbol: e.target.value })} required />
+                  </div>
+                  <div className="field">
+                    <label>方向</label>
+                    <select value={form.direction} onChange={(e) => setForm({ ...form, direction: e.target.value as Direction })}>
+                      <option value="LONG">LONG 做多</option>
+                      <option value="SHORT" disabled={form.market === "A_SHARE"}>
+                        SHORT 做空
+                      </option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>评级</label>
+                    <select
+                      value={form.conviction_tier}
+                      onChange={(e) => setForm({ ...form, conviction_tier: e.target.value as ConvictionTier })}
+                    >
+                      <option value="HIGH">HIGH (A级·可浮盈加码)</option>
+                      <option value="MEDIUM">MEDIUM (B级·单仓位)</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>成交价</label>
+                    <input type="number" step="any" value={form.entry_price} onChange={(e) => setForm({ ...form, entry_price: e.target.value })} required />
+                  </div>
+                  <div className="field">
+                    <label>数量</label>
+                    <input type="number" step="any" value={form.quantity} onChange={(e) => setForm({ ...form, quantity: e.target.value })} required />
+                  </div>
+                  <div className="field">
+                    <label>初始硬止损价</label>
+                    <input type="number" step="any" value={form.stop_price} onChange={(e) => setForm({ ...form, stop_price: e.target.value })} required />
+                  </div>
+                  <div className="field">
+                    <label>杠杆 (A股限1x · 其余最高10x)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="1"
+                      max={form.market === "A_SHARE" ? "1" : "10"}
+                      value={form.leverage}
+                      onChange={(e) => setForm({ ...form, leverage: e.target.value })}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <button className="btn btn-primary" type="submit" style={{ justifyContent: "center" }}>
+                      录入本地持仓账本
+                    </button>
+                  </div>
+                </form>
+              )}
+            </section>
+
+            {/* Section 3: Live OKX Open Positions + Local Risk Monitor */}
+            <section className="card">
+              <div className="card-header">
+                <div>
+                  <div className="card-title">
+                    <Wallet size={16} color="#10b981" /> OKX 实时在途持仓 ({okxSync?.positions.length ?? 0})
+                  </div>
+                  <div className="card-subtitle">实时同步自 OKX 账户，虚拟盘点击「市价平仓」直接执行</div>
+                </div>
+                <button className="btn btn-sm" disabled={okxBusy} onClick={handleSyncOKX}>
+                  <RefreshCw size={12} /> 刷新持仓
+                </button>
+              </div>
+              {!okxCfg?.configured ? (
+                <div className="empty-state">尚未配置 OKX API 密钥，请先前往「OKX 对接」完成绑定。</div>
+              ) : !okxSync || okxSync.positions.length === 0 ? (
+                <div className="empty-state">当前 OKX 账户无在途合约持仓</div>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>合约</th>
+                        <th>方向 / 杠杆</th>
+                        <th>数量</th>
+                        <th>均价 → 标记价</th>
+                        <th>强平价</th>
+                        <th>浮盈亏</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {okxSync.positions.map((p, idx) => (
+                        <tr key={`${p.inst_id}-${idx}`}>
+                          <td>
+                            <strong>{p.inst_id}</strong>
+                          </td>
+                          <td>
+                            <span className={`badge ${p.direction === "LONG" ? "badge-long" : "badge-short"}`}>
+                              {p.direction} {p.leverage}x
+                            </span>
+                          </td>
+                          <td>{p.quantity}</td>
+                          <td>
+                            {p.avg_price} → {p.mark_price}
+                          </td>
+                          <td className="warn">{p.liquidation_price ?? "-"}</td>
+                          <td className={p.unrealized_pnl >= 0 ? "pos" : "neg"}>
+                            {p.unrealized_pnl >= 0 ? "+" : ""}
+                            {p.unrealized_pnl} ({p.unrealized_pnl_ratio_pct}%)
+                          </td>
+                          <td>
+                            <button
+                              className="btn btn-sm btn-danger"
+                              onClick={async () => {
+                                if (!okxSync.simulated && !window.confirm(`确认市价平掉 OKX 实盘持仓 ${p.inst_id}？`)) return;
+                                try {
+                                  await api.closeOKXPosition({
+                                    inst_id: p.inst_id,
+                                    mgn_mode: p.mgn_mode,
+                                    pos_side: p.pos_side,
+                                  });
+                                  showToast(`已发送 ${p.inst_id} 平仓指令`);
+                                  await handleSyncOKX();
+                                } catch (err: any) {
+                                  showToast(err.message, true);
+                                }
+                              }}
+                            >
+                              市价平仓
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            <section className="card">
+              <div className="card-header">
+                <div className="card-title">
+                  <ShieldAlert size={16} color="#f59e0b" /> 本地风控账本在途监控 ({dashboard.position_monitors.length})
+                </div>
+                <div className="card-subtitle">跟踪止损、保本位、金字塔加码与 3 日未盈利纪律</div>
+              </div>
+              {dashboard.position_monitors.length === 0 ? (
+                <div className="empty-state">当前本地风控账本空仓 —— 通过上方下单台或自动交易成交后将自动同步于此。</div>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>标的 / 阶段</th>
+                        <th>方向 / 评级</th>
+                        <th>均价 → 最新价</th>
+                        <th>数量 / 杠杆</th>
+                        <th>浮盈亏 (R / ATR)</th>
+                        <th>当前止损 / 建议跟踪</th>
+                        <th>强平参考 / 持仓天</th>
+                        <th>风控状态</th>
+                        <th>纪律操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dashboard.position_monitors.map((p) => (
+                        <tr key={p.position_id}>
+                          <td>
+                            <strong>{p.symbol}</strong>
+                            <div style={{ fontSize: 11, color: "#94a3b8" }}>
+                              {p.market} · {p.stage} (加仓{p.adds_count}次)
+                            </div>
+                          </td>
+                          <td>
+                            <span className={`badge ${p.direction === "LONG" ? "badge-long" : "badge-short"}`}>{p.direction}</span>{" "}
+                            <span className={`badge ${p.conviction_tier === "HIGH" ? "badge-high" : "badge-medium"}`}>
+                              {p.conviction_tier}
+                            </span>
+                          </td>
+                          <td>
+                            {p.avg_entry_price} → <strong>{p.mark_price}</strong>
+                          </td>
+                          <td>
+                            {p.quantity} ({p.leverage.toFixed(2)}x)
+                          </td>
+                          <td className={p.unrealized_pnl >= 0 ? "pos" : "neg"}>
+                            {p.unrealized_pnl >= 0 ? "+" : ""}
+                            {p.unrealized_pnl} ({p.unrealized_r >= 0 ? "+" : ""}
+                            {p.unrealized_r}R / {p.unrealized_atr}ATR)
+                          </td>
+                          <td>
+                            <span className="warn">{p.current_stop_price}</span> / {p.suggested_trailing_stop}
+                          </td>
+                          <td>
+                            {p.liquidation_price ?? "无强平"} · {p.days_held}d
+                          </td>
+                          <td>
+                            {p.status_flags.length === 0 ? (
+                              <span className="badge badge-neutral">正常持有</span>
+                            ) : (
+                              p.status_flags.map((f) => (
+                                <span
+                                  key={f}
+                                  className={`badge ${f === "STOP_BREACH" ? "badge-critical" : "badge-warn"}`}
+                                  style={{ marginRight: 4 }}
+                                >
+                                  {f}
+                                </span>
+                              ))
+                            )}
+                          </td>
+                          <td style={{ display: "flex", gap: 5 }}>
+                            <button className="btn btn-sm" onClick={() => handleBreakevenOrStop(p, true)}>
+                              推保本
+                            </button>
+                            <button className="btn btn-sm" onClick={() => handleBreakevenOrStop(p, false)}>
+                              改止损
+                            </button>
+                            {p.conviction_tier === "HIGH" && (
+                              <button className="btn btn-sm btn-success" onClick={() => handlePyramidAdd(p)}>
+                                浮盈加码
+                              </button>
+                            )}
+                            <button className="btn btn-sm" onClick={() => handleClosePosition(p, 0.4)}>
+                              止盈40%
+                            </button>
+                            <button className="btn btn-sm btn-danger" onClick={() => handleClosePosition(p, 1.0)}>
+                              平仓
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* Section 4: Orders & Closed History (Sub-tabs) */}
+            <section className="card">
+              <div className="card-header">
+                <div className="subtabs">
+                  <button
+                    type="button"
+                    className={`subtab ${historySubTab === "oms" ? "active" : ""}`}
+                    onClick={() => setHistorySubTab("oms")}
+                  >
+                    OMS 委托订单流水 ({omsOrders.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`subtab ${historySubTab === "closed" ? "active" : ""}`}
+                    onClick={() => setHistorySubTab("closed")}
+                  >
+                    历史已平仓账本 ({closedPositions.length})
+                  </button>
+                </div>
+                {historySubTab === "oms" && (
+                  <button
+                    className="btn btn-sm"
+                    onClick={async () => {
+                      setOmsOrders(await api.listOMSOrders(30));
+                    }}
+                  >
+                    <RefreshCw size={12} /> 刷新订单
+                  </button>
+                )}
+              </div>
+
+              {historySubTab === "oms" ? (
+                omsOrders.length === 0 ? (
+                  <div className="empty-state">暂无 OMS 订单记录。通过手动 OKX 下单或模拟盘自动交易生成的订单将在此完整留痕。</div>
+                ) : (
+                  <div className="table-wrap" style={{ maxHeight: 320, overflowY: "auto" }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>时间 (UTC)</th>
+                          <th>clOrdId</th>
+                          <th>合约 / 方向</th>
+                          <th>请求→成交</th>
+                          <th>均价 / 手续费</th>
+                          <th>状态 / 原因</th>
+                          <th>来源</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {omsOrders.map((o) => (
+                          <tr key={o.cl_ord_id}>
+                            <td style={{ fontSize: 11, color: "#94a3b8" }}>{o.created_at.slice(0, 19).replace("T", " ")}</td>
+                            <td style={{ fontFamily: "monospace", fontSize: 11 }}>{o.cl_ord_id}</td>
+                            <td>
+                              <strong>{o.inst_id}</strong> {o.direction} {o.leverage}x
+                            </td>
+                            <td>
+                              {o.requested_sz} → {o.filled_sz}
+                            </td>
+                            <td>
+                              {o.avg_fill_price} / {o.fee_paid}
+                            </td>
+                            <td>
+                              <span
+                                className={`badge ${
+                                  o.state === "FILLED" ? "badge-long" : o.state === "REJECTED" ? "badge-critical" : "badge-warn"
+                                }`}
+                              >
+                                {o.state}
+                              </span>
+                              {o.error_msg && (
+                                <div style={{ fontSize: 11, color: "#fca5a5", marginTop: 3, maxWidth: 320, whiteSpace: "normal", lineHeight: 1.35 }}>
+                                  {o.error_msg}
+                                </div>
+                              )}
+                            </td>
+                            <td style={{ fontSize: 11, color: "#94a3b8" }}>{o.source}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )
+              ) : closedPositions.length === 0 ? (
+                <div className="empty-state">暂无已平仓记录</div>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>标的</th>
+                        <th>方向 / 评级</th>
+                        <th>开仓价 → 平仓价</th>
+                        <th>杠杆 / 加码</th>
+                        <th>实现盈亏</th>
+                        <th>平仓原因</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {closedPositions.map((c) => (
+                        <tr key={c.position_id}>
+                          <td>
+                            <strong>{c.symbol}</strong> ({c.market})
+                          </td>
+                          <td>
+                            {c.direction} · {c.conviction_tier}
+                          </td>
+                          <td>
+                            {c.avg_entry_price} → {c.exit_price}
+                          </td>
+                          <td>
+                            {Number(c.leverage).toFixed(2)}x · {c.adds_count}次
+                          </td>
+                          <td className={c.realized_pnl >= 0 ? "pos" : "neg"}>
+                            {c.realized_pnl >= 0 ? "+" : ""}
+                            {Number(c.realized_pnl).toFixed(2)}
+                          </td>
+                          <td>{c.exit_reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
+        {/* ================= TAB 4: OKX EXCHANGE CONNECTION & RECONCILIATION ================= */}
+        {tab === "okx" && (
+          <>
+            {okxSync && (
+              <section className="grid-4">
+                <div className="card">
+                  <div className="kpi-label">OKX 账户模式 / 总权益</div>
+                  <div className="kpi-value">
+                    {okxSync.balance ? `$ ${okxSync.balance.total_eq_usd.toLocaleString()}` : "仅公共行情"}
+                  </div>
+                  <div className="kpi-sub">{okxSync.simulated ? "OKX 模拟盘 Demo" : "OKX 实盘 Live"}</div>
+                </div>
+                <div className="card">
+                  <div className="kpi-label">BTC 永续实时资金费率 (8h)</div>
+                  <div className="kpi-value info">{(okxSync.funding.funding_rate * 100).toFixed(4)}%</div>
+                  <div className="kpi-sub">合约: {okxSync.funding.inst_id}</div>
+                </div>
+                <div className="card">
+                  <div className="kpi-label">OKX 当前在途持仓</div>
+                  <div className="kpi-value warn">{okxSync.positions.length} 个</div>
+                  <div className="kpi-sub">保证金占用 ${okxSync.balance?.imr_usd.toLocaleString() ?? 0}</div>
+                </div>
+                <div className="card">
+                  <div className="kpi-label">OKX 已发现现货 / 永续总数</div>
+                  <div className="kpi-value">
+                    {okxSync.instruments.spot_count} / {okxSync.instruments.swap_count}
+                  </div>
+                  <div className="kpi-sub">已自动匹配观察池 BTC + 美股 instId</div>
+                </div>
+              </section>
+            )}
 
             <div className="grid-2">
               <section className="card">
@@ -2348,271 +2875,17 @@ export function App() {
                       测试连通与鉴权
                     </button>
                     <button className="btn btn-success" type="button" disabled={okxBusy} onClick={handleSyncOKX}>
-                      <RefreshCw size={12} /> 同步账户/持仓/美股标的
+                      <RefreshCw size={12} /> 同步合约与余额
                     </button>
-                  </div>
-                </form>
-              </section>
-
-              <section className="card">
-                <div className="card-header">
-                  <div>
-                    <div className="card-title">一键确认下单到 OKX（强制附带交易所止损单）</div>
-                    <div className="card-subtitle">代码层硬校验：杠杆 ≤ 10x、必须填写止损价、冷静期锁定时自动拦截</div>
-                  </div>
-                </div>
-                <form className="form-grid" onSubmit={handleSubmitOKXOrder}>
-                  <div className="field">
-                    <label>市场</label>
-                    <select
-                      value={okxOrder.market}
-                      onChange={(e) => {
-                        const m = e.target.value as Market;
-                        setOkxOrder({
-                          ...okxOrder,
-                          market: m,
-                          symbol: m === "BTC" ? "BTC/USDT" : "NVDA",
-                          inst_id: m === "BTC" ? "BTC-USDT-SWAP" : "NVDA-USDT-SWAP",
-                        });
-                      }}
-                    >
-                      <option value="BTC">BTC</option>
-                      <option value="US_STOCK">US_STOCK (OKX美股)</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label>OKX 合约/现货 instId</label>
-                    <input
-                      value={okxOrder.inst_id}
-                      onChange={(e) => setOkxOrder({ ...okxOrder, inst_id: e.target.value })}
-                      placeholder="如 BTC-USDT-SWAP / NVDA-USDT-SWAP"
-                      required
-                    />
-                  </div>
-                  <div className="field">
-                    <label>方向</label>
-                    <select
-                      value={okxOrder.direction}
-                      onChange={(e) => setOkxOrder({ ...okxOrder, direction: e.target.value as Direction })}
-                    >
-                      <option value="LONG">LONG 买入/做多</option>
-                      <option value="SHORT">SHORT 卖出/做空</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label>数量 (张/币)</label>
-                    <input
-                      type="number"
-                      step="any"
-                      value={okxOrder.size}
-                      onChange={(e) => setOkxOrder({ ...okxOrder, size: e.target.value })}
-                      required
-                    />
-                  </div>
-                  <div className="field">
-                    <label>杠杆 (硬上限 10x)</label>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="1"
-                      max="10"
-                      value={okxOrder.leverage}
-                      onChange={(e) => setOkxOrder({ ...okxOrder, leverage: e.target.value })}
-                      required
-                    />
-                  </div>
-                  <div className="field">
-                    <label>交易所条件止损价 (必填)</label>
-                    <input
-                      type="number"
-                      step="any"
-                      value={okxOrder.stop_loss_price}
-                      onChange={(e) => setOkxOrder({ ...okxOrder, stop_loss_price: e.target.value })}
-                      required
-                    />
-                  </div>
-                  <div className="field">
-                    <label>止盈价 (选填)</label>
-                    <input
-                      type="number"
-                      step="any"
-                      value={okxOrder.take_profit_price}
-                      onChange={(e) => setOkxOrder({ ...okxOrder, take_profit_price: e.target.value })}
-                    />
-                  </div>
-                  <div className="field">
-                    <label>订单类型</label>
-                    <select
-                      value={okxOrder.order_type}
-                      onChange={(e) => setOkxOrder({ ...okxOrder, order_type: e.target.value })}
-                    >
-                      <option value="market">市价单 (market)</option>
-                      <option value="limit">限价单 (limit)</option>
-                    </select>
-                  </div>
-                  {okxOrder.order_type === "limit" && (
-                    <div className="field">
-                      <label>限价委托价</label>
-                      <input
-                        type="number"
-                        step="any"
-                        value={okxOrder.limit_price}
-                        onChange={(e) => setOkxOrder({ ...okxOrder, limit_price: e.target.value })}
-                        required
-                      />
-                    </div>
-                  )}
-                  <div className="field">
-                    <button className="btn btn-primary" type="submit" disabled={okxBusy} style={{ justifyContent: "center" }}>
-                      {okxCfg?.simulated === false ? "二次确认发往 OKX 实盘" : "直接下单到 OKX 虚拟盘"}
-                    </button>
-                  </div>
-                </form>
-              </section>
-            </div>
-
-            {okxSync && (
-              <>
-                <section className="grid-4">
-                  <div className="card">
-                    <div className="kpi-label">OKX 账户模式 / 总权益</div>
-                    <div className="kpi-value">
-                      {okxSync.balance ? `$ ${okxSync.balance.total_eq_usd.toLocaleString()}` : "仅公共行情"}
-                    </div>
-                    <div className="kpi-sub">{okxSync.simulated ? "OKX 模拟盘 Demo" : "OKX 实盘 Live"}</div>
-                  </div>
-                  <div className="card">
-                    <div className="kpi-label">BTC 永续实时资金费率 (8h)</div>
-                    <div className="kpi-value info">{(okxSync.funding.funding_rate * 100).toFixed(4)}%</div>
-                    <div className="kpi-sub">合约: {okxSync.funding.inst_id}</div>
-                  </div>
-                  <div className="card">
-                    <div className="kpi-label">OKX 当前在途持仓</div>
-                    <div className="kpi-value warn">{okxSync.positions.length} 个</div>
-                    <div className="kpi-sub">保证金占用 ${okxSync.balance?.imr_usd.toLocaleString() ?? 0}</div>
-                  </div>
-                  <div className="card">
-                    <div className="kpi-label">OKX 已发现现货 / 永续总数</div>
-                    <div className="kpi-value">
-                      {okxSync.instruments.spot_count} / {okxSync.instruments.swap_count}
-                    </div>
-                    <div className="kpi-sub">已自动匹配观察池 BTC + 美股 instId</div>
-                  </div>
-                </section>
-
-                <div className="grid-2">
-                  <section className="card">
-                    <div className="card-header">
-                      <div className="card-title">OKX 实时在途持仓 ({okxSync.positions.length})</div>
-                    </div>
-                    {okxSync.positions.length === 0 ? (
-                      <div className="empty-state">当前 OKX 账户无在途合约持仓</div>
-                    ) : (
-                      <div className="table-wrap">
-                        <table>
-                          <thead>
-                            <tr>
-                              <th>合约</th>
-                              <th>方向 / 杠杆</th>
-                              <th>数量</th>
-                              <th>均价 → 标记价</th>
-                              <th>强平价</th>
-                              <th>浮盈亏</th>
-                              <th>操作</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {okxSync.positions.map((p, idx) => (
-                              <tr key={`${p.inst_id}-${idx}`}>
-                                <td>
-                                  <strong>{p.inst_id}</strong>
-                                </td>
-                                <td>
-                                  <span className={`badge ${p.direction === "LONG" ? "badge-long" : "badge-short"}`}>
-                                    {p.direction} {p.leverage}x
-                                  </span>
-                                </td>
-                                <td>{p.quantity}</td>
-                                <td>
-                                  {p.avg_price} → {p.mark_price}
-                                </td>
-                                <td className="warn">{p.liquidation_price ?? "-"}</td>
-                                <td className={p.unrealized_pnl >= 0 ? "pos" : "neg"}>
-                                  {p.unrealized_pnl >= 0 ? "+" : ""}
-                                  {p.unrealized_pnl} ({p.unrealized_pnl_ratio_pct}%)
-                                </td>
-                                <td>
-                                  <button
-                                    className="btn btn-sm btn-danger"
-                                    onClick={async () => {
-                                      if (!okxSync.simulated && !window.confirm(`确认市价平掉 OKX 实盘持仓 ${p.inst_id}？`)) return;
-                                      try {
-                                        await api.closeOKXPosition({
-                                          inst_id: p.inst_id,
-                                          mgn_mode: p.mgn_mode,
-                                          pos_side: p.pos_side,
-                                        });
-                                        showToast(`已发送 ${p.inst_id} 平仓指令`);
-                                        await handleSyncOKX();
-                                      } catch (err: any) {
-                                        showToast(err.message, true);
-                                      }
-                                    }}
-                                  >
-                                    市价平仓
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
+                    {okxCfg?.configured && (
+                      <button className="btn" type="button" onClick={() => setTab("trade")}>
+                        <Zap size={12} /> 前往交易中心
+                      </button>
                     )}
-                  </section>
+                  </div>
+                </form>
+              </section>
 
-                  <section className="card">
-                    <div className="card-header">
-                      <div className="card-title">观察池 BTC & 美股 → OKX 精确 instId 自动映射</div>
-                    </div>
-                    <div className="table-wrap">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>系统标的</th>
-                            <th>市场</th>
-                            <th>OKX 永续 (SWAP)</th>
-                            <th>OKX 现货 (SPOT)</th>
-                            <th>状态</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {okxSync.instruments.mapped_watchlist.map((item) => (
-                            <tr key={item.symbol}>
-                              <td>
-                                <strong>{item.symbol}</strong>
-                              </td>
-                              <td>{item.market}</td>
-                              <td>{item.swap_inst_id ?? "-"}</td>
-                              <td>{item.spot_inst_id ?? "-"}</td>
-                              <td>
-                                {item.tradable_on_okx ? (
-                                  <span className="pos">可交易</span>
-                                ) : (
-                                  <span className="warn">当前区域未上线</span>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </section>
-                </div>
-              </>
-            )}
-
-            {/* P0: Local vs OKX Reconciler & OMS Idempotent Order State Machine */}
-            <div className="grid-2" style={{ marginTop: 16 }}>
               <section className="card">
                 <div className="card-header">
                   <div>
@@ -2631,8 +2904,8 @@ export function App() {
                           reconcileReport.status === "MATCHED"
                             ? "badge-long"
                             : reconcileReport.status === "MISMATCH"
-                            ? "badge-critical"
-                            : "badge-warn"
+                              ? "badge-critical"
+                              : "badge-warn"
                         }`}
                       >
                         {reconcileReport.status}
@@ -2649,83 +2922,87 @@ export function App() {
                             key={idx}
                             style={{ padding: "8px 10px", borderRadius: 6, background: "#2a1215", border: "1px solid #7f1d1d", fontSize: 12 }}
                           >
-                            <strong>[{d.type}] {d.symbol}</strong>: {d.detail}
+                            <strong>
+                              [{d.type}] {d.symbol}
+                            </strong>
+                            : {d.detail}
                           </div>
                         ))}
                       </div>
                     )}
                   </>
                 ) : (
-                  <div className="empty-state">点击右上角「立即对账」核对本地 SQLite 与 OKX 实盘/模拟盘持仓</div>
-                )}
-              </section>
-
-              <section className="card">
-                <div className="card-header">
-                  <div>
-                    <div className="card-title">OMS 幂等订单状态机 ({omsOrders.length})</div>
-                    <div className="card-subtitle">每笔订单经 PreTradeRiskGate 校验并携带唯一 clOrdId 防重复发单</div>
-                  </div>
-                  <button
-                    className="btn btn-sm"
-                    onClick={async () => {
-                      setOmsOrders(await api.listOMSOrders(30));
-                    }}
-                  >
-                    刷新订单
-                  </button>
-                </div>
-                {omsOrders.length === 0 ? (
-                  <div className="empty-state">暂无 OMS 订单记录。通过手动 OKX 确认下单或模拟盘自动交易生成的订单将在此完整留痕。</div>
-                ) : (
-                  <div className="table-wrap" style={{ maxHeight: 280, overflowY: "auto" }}>
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>clOrdId</th>
-                          <th>合约 / 方向</th>
-                          <th>请求→成交</th>
-                          <th>均价 / 手续费</th>
-                          <th>状态</th>
-                          <th>来源</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {omsOrders.map((o) => (
-                          <tr key={o.cl_ord_id}>
-                            <td style={{ fontFamily: "monospace", fontSize: 11 }}>{o.cl_ord_id}</td>
-                            <td>
-                              <strong>{o.inst_id}</strong> {o.direction} {o.leverage}x
-                            </td>
-                            <td>
-                              {o.requested_sz} → {o.filled_sz}
-                            </td>
-                            <td>
-                              {o.avg_fill_price} / {o.fee_paid}
-                            </td>
-                            <td>
-                              <span
-                                className={`badge ${
-                                  o.state === "FILLED" ? "badge-long" : o.state === "REJECTED" ? "badge-critical" : "badge-warn"
-                                }`}
-                              >
-                                {o.state}
-                              </span>
-                              {o.error_msg && (
-                                <div style={{ fontSize: 11, color: "#fca5a5", marginTop: 3, maxWidth: 260, whiteSpace: "normal", lineHeight: 1.35 }}>
-                                  {o.error_msg}
-                                </div>
-                              )}
-                            </td>
-                            <td style={{ fontSize: 11, color: "#94a3b8" }}>{o.source}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <div className="empty-state">点击右上角「立即对账」核对本地 SQLite 与 OKX 持仓一致性</div>
                 )}
               </section>
             </div>
+
+            {okxSync && (
+              <section className="card">
+                <div className="card-header">
+                  <div>
+                    <div className="card-title">观察池 BTC & 美股 → OKX 精确 instId 合约映射</div>
+                    <div className="card-subtitle">点击任意可交易标的右侧「去交易」，自动带入合约代码跳转至「交易中心」下单</div>
+                  </div>
+                </div>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>系统标的</th>
+                        <th>市场</th>
+                        <th>OKX 永续 (SWAP)</th>
+                        <th>OKX 现货 (SPOT)</th>
+                        <th>状态</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {okxSync.instruments.mapped_watchlist.map((item) => (
+                        <tr key={item.symbol}>
+                          <td>
+                            <strong>{item.symbol}</strong>
+                          </td>
+                          <td>{item.market}</td>
+                          <td>{item.swap_inst_id ?? "-"}</td>
+                          <td>{item.spot_inst_id ?? "-"}</td>
+                          <td>
+                            {item.tradable_on_okx ? (
+                              <span className="pos">可交易</span>
+                            ) : (
+                              <span className="warn">当前区域未上线</span>
+                            )}
+                          </td>
+                          <td>
+                            {item.tradable_on_okx && (
+                              <button
+                                className="btn btn-sm btn-primary"
+                                onClick={() => {
+                                  const chosenInst = item.swap_inst_id || item.spot_inst_id || "";
+                                  setOkxOrder((prev) => ({
+                                    ...prev,
+                                    market: item.market as Market,
+                                    symbol: item.symbol,
+                                    inst_id: chosenInst,
+                                    inst_type: chosenInst.endsWith("-SWAP") ? "SWAP" : "SPOT",
+                                    stop_loss_price: "",
+                                    take_profit_price: "",
+                                  }));
+                                  setOrderFormMode("okx");
+                                  setTab("trade");
+                                }}
+                              >
+                                去交易
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
           </>
         )}
 
@@ -3166,8 +3443,8 @@ export function App() {
           </>
         )}
 
-        {/* ================= TAB 5: ALERTS & WECHAT NOTIFICATION SETTINGS ================= */}
-        {tab === "alerts" && dashboard && (
+        {/* ================= TAB 7A: ALERTS & WECHAT NOTIFICATION SETTINGS ================= */}
+        {tab === "system" && systemSubTab === "alerts" && dashboard && (
           <div className="grid-2">
             <section className="card">
               <div className="card-header">

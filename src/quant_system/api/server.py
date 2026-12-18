@@ -1422,6 +1422,14 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"OKX 连接失败（若在国内网络请先填写代理地址如 http://127.0.0.1:7890）: {exc}") from exc
 
+    @app.get("/api/okx/ticker")
+    def get_okx_ticker(inst_id: str = Query(..., min_length=3)) -> dict[str, Any]:
+        adapter = _okx_adapter()
+        px = adapter.get_ticker_price(inst_id.strip().upper())
+        if px is None:
+            raise HTTPException(status_code=502, detail=f"无法获取 {inst_id} 实时行情价")
+        return {"inst_id": inst_id.strip().upper(), "last": px}
+
     @app.get("/api/okx/sync")
     def sync_okx() -> dict[str, Any]:
         adapter = _okx_adapter()

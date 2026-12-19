@@ -74,7 +74,7 @@ export function KlineChart({ data, showMA, showMarkers }: Props) {
         price: pl.price,
         color: pl.color,
         lineWidth: 2,
-        lineStyle: LineStyle.Dashed,
+        lineStyle: pl.style === "solid" ? LineStyle.Solid : LineStyle.Dashed,
         axisLabelVisible: true,
         title: pl.title,
       });

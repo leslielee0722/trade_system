@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -52,8 +53,8 @@ class DataWarehouse:
         return folder / f"{_safe_symbol(symbol)}.parquet"
 
     def _atomic_write_parquet(self, df: pd.DataFrame, path: Path) -> None:
-        """P1-10: Write Parquet atomically via tmp file + os.replace to prevent partial reads/corruption."""
-        tmp_path = path.with_suffix(f".tmp.{os.getpid()}.parquet")
+        """P1-10: Write Parquet atomically via per-write unique tmp file + os.replace (thread-safe)."""
+        tmp_path = path.with_suffix(f".tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}.parquet")
         df.to_parquet(tmp_path)
         os.replace(tmp_path, path)
 

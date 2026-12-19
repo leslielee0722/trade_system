@@ -13,6 +13,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -153,6 +154,37 @@ class OKXCloseReq(BaseModel):
     pos_side: str | None = None
 
 
+class OKXOrderPreviewReq(BaseModel):
+    market: Market
+    symbol: str
+    inst_id: str | None = None
+    inst_type: str = "SWAP"
+    direction: Direction
+    desired_base_qty: float | None = Field(default=None, ge=0.0)
+    desired_contracts: float | None = Field(default=None, ge=0.0)
+    stop_loss_price: float = Field(..., gt=0.0)
+    leverage: float = Field(default=2.0, ge=1.0, le=10.0)
+    order_type: str = "market"
+    limit_price: float | None = None
+    strategy_entry_price: float | None = None
+    strategy_stop_price: float | None = None
+    strategy_qty: float | None = None
+
+
+class OKXUpdateStopReq(BaseModel):
+    inst_id: str
+    direction: Direction
+    size: float = Field(..., gt=0.0)
+    new_stop_price: float = Field(..., gt=0.0)
+    mgn_mode: str = "cross"
+    pos_side: str | None = None
+
+
+class EmergencyFlattenReq(BaseModel):
+    reason: str = "手动触发紧急平仓"
+    push_webhooks: bool = False
+
+
 class OKXAutoConfigReq(BaseModel):
     enabled: bool = False
     min_tier: str = "MEDIUM"
@@ -172,6 +204,7 @@ class OKXAutoRunReq(BaseModel):
 class KillSwitchReq(BaseModel):
     active: bool
     reason: str = ""
+    mode: str | None = None
 
 
 class DailyDigestReq(BaseModel):
@@ -709,18 +742,19 @@ def create_app(
             "connected": False,
             "simulated": True,
             "source": "OKX_DEMO_DISCONNECTED",
+            "status": "DISCONNECTED",
             "total_eq_usd": 0.0,
             "avail_usd": 0.0,
             "margin_used_usd": 0.0,
             "unrealized_pnl_usd": 0.0,
             "positions": [],
+            "synced_at": None,
+            "last_valid_at": state.get("okx_last_valid_at"),
             "error": "",
         }
         creds = env_store.load_okx()
-        if not creds.simulated or not creds.is_configured:
-            if not creds.simulated:
-                empty["simulated"] = False
-                empty["error"] = "当前未处于 OKX 模拟盘模式"
+        if not creds.is_configured:
+            empty["simulated"] = creds.simulated
             state["okx_funds_cache"] = {"ts": now_mono, "data": empty}
             return empty
 
@@ -734,23 +768,124 @@ def create_app(
             usdt_detail = next((d for d in bal.get("details", []) if str(d.get("ccy", "")).upper() == "USDT"), None)
             avail = round(float(usdt_detail["avail_bal"]), 2) if usdt_detail else round(max(0.0, total_eq - imr), 2)
             upl = round(sum(float(p.get("unrealized_pnl", 0.0)) for p in positions), 2)
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            state["okx_last_valid_at"] = now_iso
             data = {
                 "connected": True,
-                "simulated": True,
-                "source": "OKX_DEMO",
+                "simulated": creds.simulated,
+                "source": "OKX_DEMO" if creds.simulated else "OKX_LIVE",
+                "status": "CONNECTED_DEMO" if creds.simulated else "CONNECTED_LIVE",
                 "total_eq_usd": total_eq,
                 "avail_usd": avail,
                 "margin_used_usd": imr,
                 "unrealized_pnl_usd": upl,
                 "positions": positions,
+                "synced_at": now_iso,
+                "last_valid_at": now_iso,
                 "error": "",
             }
         except Exception as exc:
-            logger.warning("Failed to fetch OKX Demo funds for dashboard (defaulting to 0): %s", exc)
-            data = {**empty, "error": str(exc)[:160]}
+            logger.warning("Failed to fetch OKX funds for dashboard: %s", exc)
+            data = {
+                **empty,
+                "simulated": creds.simulated,
+                "source": "OKX_SYNC_FAILED",
+                "status": "SYNC_FAILED",
+                "error": str(exc)[:160],
+            }
 
         state["okx_funds_cache"] = {"ts": now_mono, "data": data}
         return data
+
+    def _evaluate_execution_permission(
+        okx_funds: dict[str, Any],
+        scan_data: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Split readiness strictly into Channel Connection, Reconcile Freshness, Scan Status & Execution Permission."""
+        creds = env_store.load_okx()
+        ks = ledger.get_kill_switch()
+        sm = ledger.get_safe_mode()
+        rec = ledger.get_last_reconcile_report()
+        pending_oms = ledger.list_pending_oms_orders()
+        pr = (scan_data or {}).get("portfolio_risk") or {}
+
+        # 1. Channel connection
+        if not creds.is_configured:
+            ch_status = "DISCONNECTED"
+            ch_label = "未配置 OKX 密钥"
+        elif okx_funds.get("connected"):
+            ch_status = "CONNECTED_DEMO" if creds.simulated else "CONNECTED_LIVE"
+            ch_label = "OKX 模拟盘已连接" if creds.simulated else "OKX 实盘已连接"
+        else:
+            ch_status = "SYNC_FAILED"
+            ch_label = f"OKX 同步失败: {okx_funds.get('error') or '请求异常'}"
+
+        # 2. Reconcile status & freshness (stale if > 6 hours old)
+        rec_status = str((rec or {}).get("status") or "NEVER_RUN")
+        rec_checked_at = (rec or {}).get("checked_at")
+        rec_stale = False
+        rec_age_minutes: int | None = None
+        if rec_checked_at:
+            try:
+                ts = datetime.fromisoformat(str(rec_checked_at).replace("Z", "+00:00"))
+                age_sec = (datetime.now(timezone.utc) - ts).total_seconds()
+                rec_age_minutes = max(0, int(age_sec // 60))
+                if age_sec > 6 * 3600:
+                    rec_stale = True
+            except Exception:
+                rec_stale = True
+
+        effective_rec_status = (
+            "STALE" if (rec_status == "MATCHED" and rec_stale) else rec_status
+        )
+
+        # 3. Blocking reasons for local ledger vs OKX exchange risk-increasing orders
+        common_blocks: list[str] = []
+        if sm.get("safe_mode"):
+            common_blocks.append(f"安全模式锁定 ({sm.get('status')}): {sm.get('reason') or '需对账后人工确认解锁'}")
+        if ks.get("active"):
+            ks_mode = ks.get("mode", "BLOCK_NEW_ORDERS")
+            common_blocks.append(f"全局急停激活 ({ks_mode}): {ks.get('reason') or '已禁止新开仓'}")
+        if pr.get("risk_halt_triggered"):
+            common_blocks.append(f"触发全局回撤停机线 (-{pr.get('current_drawdown_pct', 0):.2f}%)")
+
+        okx_blocks = list(common_blocks)
+        if ch_status == "DISCONNECTED":
+            okx_blocks.append("OKX API 密钥未配置，无法向交易所下单")
+        elif ch_status == "SYNC_FAILED":
+            okx_blocks.append(f"OKX 通道同步失败（最后有效时间: {okx_funds.get('last_valid_at') or '无'}）")
+        if creds.is_configured:
+            if effective_rec_status == "MISMATCH":
+                okx_blocks.append("本地与 OKX 持仓/止损对账存在差异 (MISMATCH)，禁止向该账户增仓")
+            elif effective_rec_status == "UNKNOWN":
+                okx_blocks.append("最近一次 OKX 保护单核验超时/未知 (UNKNOWN)，请先重查对账")
+            elif effective_rec_status == "NEVER_RUN":
+                okx_blocks.append("尚未执行首次 OKX 持仓与保护单对账")
+            elif effective_rec_status == "STALE":
+                okx_blocks.append(f"最近一次对账已过期（{rec_age_minutes} 分钟前），请先重新对账")
+        if pending_oms:
+            okx_blocks.append(f"存在 {len(pending_oms)} 笔待确认委托 (PENDING_RECONCILIATION)")
+
+        return {
+            "channel_status": ch_status,
+            "channel_label": ch_label,
+            "channel_synced_at": okx_funds.get("synced_at"),
+            "channel_last_valid_at": okx_funds.get("last_valid_at"),
+            "channel_error": okx_funds.get("error", ""),
+            "environment": "demo" if creds.simulated else "live",
+            "scan_status": "READY" if scan_data is not None else "NO_SCAN_YET",
+            "reconcile_status": effective_rec_status,
+            "reconcile_raw_status": rec_status,
+            "reconcile_checked_at": rec_checked_at,
+            "reconcile_age_minutes": rec_age_minutes,
+            "reconcile_stale": rec_stale,
+            "pending_oms_count": len(pending_oms),
+            "local_ledger_allowed": len(common_blocks) == 0,
+            "okx_execution_allowed": len(okx_blocks) == 0,
+            "execution_allowed": len(okx_blocks) == 0,
+            "blocking_reasons": okx_blocks,
+            "local_blocking_reasons": common_blocks,
+        }
 
     def _compute_global_summary(scan_data: dict[str, Any], force_okx_refresh: bool = False) -> dict[str, Any]:
         accounts = scan_data["accounts"]
@@ -822,12 +957,16 @@ def create_app(
         return {
             "base_currency": cfg.system.base_currency,
             "funds_source": okx_funds["source"],
+            "okx_status": okx_funds.get("status", "DISCONNECTED"),
+            "okx_synced_at": okx_funds.get("synced_at"),
+            "okx_last_valid_at": okx_funds.get("last_valid_at"),
             "okx_demo_connected": okx_funds["connected"],
             "okx_demo_total_eq_usd": round(total_eq_usd, 2),
             "okx_demo_avail_usd": round(avail_usd, 2),
             "okx_demo_margin_used_usd": round(margin_usd, 2),
             "okx_demo_unrealized_pnl_usd": round(upl_usd, 2),
             "okx_demo_error": okx_funds["error"],
+            "okx_positions": okx_positions if okx_funds["connected"] else [],
             "initial_capital_cny": total_wealth_cny,
             "active_equity_cny": total_wealth_cny,
             "vault_locked_cny": 0.0,
@@ -1073,35 +1212,59 @@ def create_app(
             }
         return out
 
-    # --- Dashboard & Live Scanner ---
+    # --- Dashboard, Read-Only Snapshot & Live Scanner ---
 
-    @app.get("/api/dashboard")
-    def get_dashboard(refresh: bool = Query(default=False)) -> dict[str, Any]:
-        if state["last_scan"] is None or refresh:
-            state["last_scan"] = scanner.scan_all(refresh=refresh, push_webhooks=False)
-        else:
-            # Always sync latest manual positions/accounts cleanly
-            state["last_scan"] = scanner.scan_all(refresh=False, push_webhooks=False)
-        scan = state["last_scan"]
-        global_acct = _compute_global_summary(scan, force_okx_refresh=refresh)
+    def _build_state_payload(scan: dict[str, Any] | None, *, force_okx_refresh: bool = False) -> dict[str, Any]:
+        accounts = scan["accounts"] if scan is not None else ledger.get_market_accounts()
+        okx_funds = _fetch_okx_demo_funds(force=force_okx_refresh)
+        global_acct = _compute_global_summary({"accounts": accounts}, force_okx_refresh=False)
+        perm = _evaluate_execution_permission(okx_funds, scan)
+        creds = env_store.load_okx()
         return {
-            "scanned_at": scan["scanned_at"],
+            "has_scan": scan is not None,
+            "scanned_at": scan["scanned_at"] if scan is not None else "",
             "global": global_acct,
-            "regimes": scan["regimes"],
-            "entry_signals": scan["entry_signals"],
-            "position_monitors": scan["position_monitors"],
-            "alerts": ledger.list_alerts(limit=30),
+            "regimes": scan["regimes"] if scan is not None else {},
+            "entry_signals": scan["entry_signals"] if scan is not None else [],
+            "position_monitors": scan["position_monitors"] if scan is not None else [],
+            "alerts": ledger.list_alerts(limit=50),
             "webhooks": ledger.get_webhook_config(),
             "kill_switch": ledger.get_kill_switch(),
             "safe_mode": ledger.get_safe_mode(),
             "last_reconcile": ledger.get_last_reconcile_report(),
-            "portfolio_risk": scan.get("portfolio_risk", {}),
+            "last_flatten": ledger.get_last_flatten_report(),
+            "execution_permission": perm,
+            "portfolio_risk": (scan.get("portfolio_risk", {}) if scan is not None else {}),
             "framework_config": cfg.framework.model_dump(),
+            "okx_config": creds.masked_summary(),
+            "okx_auto": ledger.get_okx_auto_config(),
+            "oms_orders": ledger.list_oms_orders(limit=40),
+            "runtime_meta": {
+                "version": "2.3.0",
+                "rule_version": cfg.framework.rule_version,
+                "config_hash": cfg.config_hash(),
+                "deployment_commit": deploy_commit,
+                "environment": cfg.system.environment,
+            },
             "scoring_tiers": {
                 "low_max": 50.0,
                 "medium_max": cfg.framework.high_conviction_score_threshold,
             },
         }
+
+    @app.get("/api/snapshot")
+    def get_snapshot(refresh_okx: bool = Query(default=False)) -> dict[str, Any]:
+        """Strictly read-only status snapshot for polling & initial render (NEVER runs a scan or pushes alerts)."""
+        return _build_state_payload(state["last_scan"], force_okx_refresh=refresh_okx)
+
+    @app.get("/api/dashboard")
+    def get_dashboard(
+        refresh: bool = Query(default=False),
+        scan: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        if scan or (state["last_scan"] is None and refresh):
+            state["last_scan"] = scanner.scan_all(refresh=refresh, push_webhooks=False)
+        return _build_state_payload(state["last_scan"], force_okx_refresh=refresh)
 
     @app.get("/api/framework/config")
     def get_framework_config() -> dict[str, Any]:
@@ -1139,7 +1302,7 @@ def create_app(
 
     @app.post("/api/kill-switch")
     def set_kill_switch(req: KillSwitchReq) -> dict[str, Any]:
-        ks = ledger.set_kill_switch(req.active, req.reason)
+        ks = ledger.set_kill_switch(req.active, req.reason, mode=req.mode)
         if req.active:
             ledger.save_okx_auto_config({"enabled": False})
         ledger.record_alert(
@@ -1147,8 +1310,8 @@ def create_app(
             symbol="KILL_SWITCH",
             alert_type="KILL_SWITCH",
             severity="CRITICAL" if req.active else "INFO",
-            title="🔴 全局紧急停机开关已激活" if req.active else "🟢 全局紧急停机已解除",
-            message=f"- **状态**: `{'STOPPED' if req.active else 'ACTIVE'}`\n- **原因**: {ks.get('reason', '')}",
+            title="🔴 全局禁止新开仓已激活（不平已有仓）" if req.active else "🟢 全局新开仓限制已解除",
+            message=f"- **模式**: `{ks.get('mode', 'NONE')}`\n- **原因**: {ks.get('reason', '')}",
         )
         return ks
 
@@ -1286,8 +1449,57 @@ def create_app(
         open_pos = [p for p in ledger.list_positions(status="OPEN", market=market) if p["symbol"] == symbol]
         price_lines: list[dict[str, Any]] = []
         for p in open_pos:
-            price_lines.append({"price": float(p["avg_entry_price"]), "color": "#38bdf8", "title": f"持仓均价 ({p['direction']})"})
-            price_lines.append({"price": float(p["current_stop_price"]), "color": "#f59e0b", "title": "当前止损"})
+            price_lines.append({
+                "price": float(p["avg_entry_price"]),
+                "color": "#38bdf8",
+                "title": f"已确认均价 ({p['direction']})",
+                "style": "solid",
+                "kind": "confirmed",
+            })
+            price_lines.append({
+                "price": float(p["current_stop_price"]),
+                "color": "#f59e0b",
+                "title": "生效保护止损",
+                "style": "solid",
+                "kind": "confirmed",
+            })
+            init_r = abs(float(p["avg_entry_price"]) - float(p["initial_stop_price"]))
+            if init_r > 0 and fw.exit_mode == "FIXED_2R":
+                tp_px = (
+                    float(p["avg_entry_price"]) + fw.fixed_tp_r_mult * init_r
+                    if p["direction"] == "LONG"
+                    else float(p["avg_entry_price"]) - fw.fixed_tp_r_mult * init_r
+                )
+                price_lines.append({
+                    "price": round(tp_px, 4),
+                    "color": "#10b981",
+                    "title": f"计划目标 ({fw.fixed_tp_r_mult:g}R)",
+                    "style": "dashed",
+                    "kind": "planned",
+                })
+        # Also draw planned stop line for the latest strategy signal (dashed)
+        if fw_sigs:
+            last_sig = fw_sigs[-1]
+            if last_sig.timestamp >= cutoff:
+                s_stop = last_sig.stop_price if last_sig.stop_price > 0 else (
+                    last_sig.signal_close - fw.initial_stop_atr_mult * last_sig.signal_atr
+                    if last_sig.direction == Direction.LONG
+                    else last_sig.signal_close + fw.initial_stop_atr_mult * last_sig.signal_atr
+                )
+                price_lines.append({
+                    "price": round(float(last_sig.signal_close), 4),
+                    "color": "#94a3b8",
+                    "title": f"计划参考价 ({last_sig.direction.value})",
+                    "style": "dashed",
+                    "kind": "planned",
+                })
+                price_lines.append({
+                    "price": round(float(s_stop), 4),
+                    "color": "#ef4444",
+                    "title": "计划止损线",
+                    "style": "dashed",
+                    "kind": "planned",
+                })
 
         candles = []
         indicators = []
@@ -1313,10 +1525,14 @@ def create_app(
             )
 
         active_mods = ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if fw.enable_pyramiding else ["TREND_BREAKOUT"]
+        tz_label = "UTC" if market == Market.BTC else ("Asia/Shanghai" if market == Market.A_SHARE else "America/New_York")
         return {
             "market": market.value,
             "symbol": symbol,
             "timeframe": exec_tf.value,
+            "timezone": tz_label,
+            "last_bar_time": str(tail_df.index[-1]),
+            "bar_count": len(candles),
             "direction_state": str(aligned["direction_state"].iloc[-1]),
             "routed_strategies": active_mods,
             "candles": candles,
@@ -1485,6 +1701,13 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.post("/api/alerts/{alert_id}/resolve")
+    def resolve_alert(alert_id: str) -> dict[str, Any]:
+        try:
+            return ledger.resolve_alert(alert_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/webhooks")
     def get_webhooks() -> dict[str, Any]:
         return ledger.get_webhook_config()
@@ -1540,10 +1763,224 @@ def create_app(
     @app.get("/api/okx/ticker")
     def get_okx_ticker(inst_id: str = Query(..., min_length=3)) -> dict[str, Any]:
         adapter = _okx_adapter()
-        px = adapter.get_ticker_price(inst_id.strip().upper())
+        clean_id = inst_id.strip().upper()
+        px = adapter.get_ticker_price(clean_id)
         if px is None:
-            raise HTTPException(status_code=502, detail=f"无法获取 {inst_id} 实时行情价")
-        return {"inst_id": inst_id.strip().upper(), "last": px}
+            raise HTTPException(status_code=502, detail=f"无法获取 {clean_id} 实时行情价")
+        return {
+            "inst_id": clean_id,
+            "last": px,
+            "quoted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "environment": "demo" if adapter.creds.simulated else "live",
+        }
+
+    @app.post("/api/okx/order-preview")
+    def preview_okx_order(req: OKXOrderPreviewReq) -> dict[str, Any]:
+        """Authoritative server-side contract spec conversion, risk estimation & execution-permission preview."""
+        adapter = _okx_adapter()
+        inst_id = (req.inst_id or resolve_okx_inst_id(req.market, req.symbol, req.inst_type)).strip().upper()
+        is_swap = inst_id.endswith("-SWAP") or req.inst_type.upper() == "SWAP"
+        env_label = "demo" if adapter.creds.simulated else "live"
+        okx_funds = _fetch_okx_demo_funds(force=False)
+        perm = _evaluate_execution_permission(okx_funds, state["last_scan"])
+
+        blocking: list[str] = list(perm["blocking_reasons"])
+        warnings: list[str] = []
+
+        # 1. Fetch instrument spec from OKX (NEVER hardcode ct_val!)
+        spec_ok = False
+        spec: dict[str, Any] = {}
+        try:
+            spec = adapter.get_instrument_spec(inst_id)
+            spec_ok = True
+        except Exception as exc:
+            blocking.append(f"无法获取 {inst_id} 合约规格（面值/步长）: {exc}")
+
+        ct_val = float(spec.get("ct_val", 1.0)) if (spec_ok and is_swap) else 1.0
+        ct_val_ccy = str(spec.get("ct_val_ccy", req.symbol.split("/")[0])) if is_swap else req.symbol.split("/")[0]
+        lot_sz = float(spec.get("lot_sz", 0.0)) if spec_ok else 0.0
+        min_sz = float(spec.get("min_sz", 0.0)) if spec_ok else 0.0
+        tick_sz = float(spec.get("tick_sz", 0.0)) if spec_ok else 0.0
+        inst_max_lever = float(spec.get("max_lever", cfg.markets[req.market].max_leverage)) if spec_ok else cfg.markets[req.market].max_leverage
+
+        # 2. Fetch real-time quote price
+        quote_price: float | None = None
+        quoted_at: str | None = None
+        try:
+            quote_price = adapter.get_ticker_price(inst_id)
+            if quote_price and quote_price > 0:
+                quoted_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            quote_price = None
+
+        if quote_price is None or quote_price <= 0:
+            blocking.append(f"无法获取 {inst_id} 实时行情价，禁止提交")
+
+        entry_ref = float(req.limit_price) if (req.order_type.lower() == "limit" and req.limit_price and req.limit_price > 0) else float(quote_price or 0.0)
+
+        # 3. Validate direction vs stop price
+        if entry_ref > 0:
+            if req.direction == Direction.LONG and req.stop_loss_price >= entry_ref:
+                blocking.append(f"做多止损价 ({req.stop_loss_price}) 必须低于入场参考价 ({entry_ref})")
+            elif req.direction == Direction.SHORT and req.stop_loss_price <= entry_ref:
+                blocking.append(f"做空止损价 ({req.stop_loss_price}) 必须高于入场参考价 ({entry_ref})")
+
+        # 4. Convert desired base quantity -> exact OKX contract size (or validate direct contracts) — NEVER pad 0 to 0.01!
+        contracts = 0.0
+        base_qty = 0.0
+        if spec_ok:
+            if req.desired_contracts is not None:
+                raw_sz = float(req.desired_contracts)
+                if raw_sz <= 0:
+                    blocking.append("下单数量必须大于 0")
+                elif lot_sz > 0:
+                    contracts = float(adapter.format_to_step(raw_sz, str(spec.get("lot_sz_str", lot_sz))))
+                    if contracts < min_sz or contracts <= 0:
+                        blocking.append(f"下单数量 ({raw_sz}) 低于交易所最小步长/最小张数 ({min_sz})")
+                else:
+                    contracts = raw_sz
+                base_qty = contracts * ct_val if is_swap else contracts
+            elif req.desired_base_qty is not None:
+                if req.desired_base_qty <= 0:
+                    blocking.append("建议资产数量为 0，无法生成有效委托")
+                else:
+                    if is_swap:
+                        contracts = adapter.convert_base_qty_to_okx_sz(
+                            req.desired_base_qty,
+                            ct_val=ct_val,
+                            lot_sz=float(lot_sz or 0.01),
+                            min_sz=float(min_sz or 0.01),
+                        )
+                        if contracts <= 0:
+                            blocking.append(
+                                f"建议资产数量 ({req.desired_base_qty:g} {ct_val_ccy}) 折算后低于最小下单张数 {min_sz} 张（每张={ct_val:g} {ct_val_ccy}）"
+                            )
+                        base_qty = contracts * ct_val
+                    else:
+                        contracts = float(adapter.format_to_step(req.desired_base_qty, str(spec.get("lot_sz_str", lot_sz or "0.0001"))))
+                        if contracts < min_sz or contracts <= 0:
+                            blocking.append(f"现货数量 ({req.desired_base_qty:g}) 低于最小步长 {min_sz}")
+                        base_qty = contracts
+            else:
+                blocking.append("请填写下单张数或资产数量")
+
+        # 5. PreTradeRiskGate check when we have valid size & price
+        if contracts > 0 and entry_ref > 0 and quote_price and quote_price > 0:
+            gate = risk_gate.check_order(
+                market=req.market,
+                inst_id=inst_id,
+                symbol=req.symbol,
+                direction=req.direction,
+                size=contracts,
+                leverage=req.leverage,
+                stop_loss_price=req.stop_loss_price,
+                ref_price=quote_price,
+                limit_price=req.limit_price,
+                ct_val=ct_val,
+            )
+            if not gate.passed:
+                blocking.append(f"事前风控拦截: {gate.reason}")
+
+        # 6. Margin, fee/slippage assumption & stop-loss scenario estimation (explicitly NOT guaranteed max loss!)
+        m_cfg = cfg.markets[req.market]
+        fx = cfg.fx_to_base(m_cfg.currency)
+        notional_usd = base_qty * entry_ref if (base_qty > 0 and entry_ref > 0) else 0.0
+        est_margin_usd = notional_usd / max(1.0, min(req.leverage, inst_max_lever)) if notional_usd > 0 else 0.0
+        cost_rate = 2.0 * (m_cfg.commission_rate + m_cfg.slippage_bps / 10000.0)
+        est_cost_usd = notional_usd * cost_rate
+        stop_dist = abs(entry_ref - req.stop_loss_price) if entry_ref > 0 else 0.0
+        scenario_loss_usd = base_qty * stop_dist + est_cost_usd if (base_qty > 0 and stop_dist > 0) else 0.0
+        scenario_loss_cny = scenario_loss_usd * fx
+
+        pr = (state["last_scan"] or {}).get("portfolio_risk") or {}
+        cur_open_risk_pct = float(pr.get("current_open_risk_pct", 0.0))
+        okx_eq_usd = float(okx_funds.get("total_eq_usd", 0.0)) if okx_funds.get("connected") else 0.0
+        denom_cny = (okx_eq_usd * fx) if okx_eq_usd > 0 else sum(
+            float(mc.initial_capital) * cfg.fx_to_base(mc.currency) for mc in cfg.markets.values()
+        )
+        added_risk_pct = (scenario_loss_cny / max(denom_cny, 1.0)) * 100.0 if scenario_loss_cny > 0 else 0.0
+        post_risk_pct = cur_open_risk_pct + added_risk_pct
+
+        # 7. Strategy override diff (if user modified strategy-recommended stop or qty)
+        strategy_diff: list[str] = []
+        if req.strategy_stop_price and abs(req.stop_loss_price - req.strategy_stop_price) / max(req.strategy_stop_price, 1e-6) > 0.001:
+            strategy_diff.append(f"止损价已手工修改：{req.strategy_stop_price:g} → {req.stop_loss_price:g}")
+        if req.strategy_qty and base_qty > 0 and abs(base_qty - req.strategy_qty) / max(req.strategy_qty, 1e-6) > 0.05:
+            strategy_diff.append(f"折合资产量与策略建议存在差异：建议 {req.strategy_qty:g} vs 当前 {base_qty:g}")
+        if req.leverage > inst_max_lever:
+            blocking.append(f"杠杆 {req.leverage}x 超过 {inst_id} 交易所上限 {inst_max_lever}x")
+        if okx_funds.get("connected") and est_margin_usd > float(okx_funds.get("avail_usd", 0.0)) > 0:
+            warnings.append(f"预计保证金 ${est_margin_usd:.2f} 高于当前可用保证金 ${float(okx_funds.get('avail_usd', 0.0)):.2f}")
+
+        # Deduplicate blocking reasons cleanly
+        dedup_blocking = list(dict.fromkeys(blocking))
+        return {
+            "inst_id": inst_id,
+            "inst_type": "SWAP" if is_swap else "SPOT",
+            "environment": env_label,
+            "spec_ok": spec_ok,
+            "ct_val": ct_val,
+            "ct_val_ccy": ct_val_ccy,
+            "lot_sz": lot_sz,
+            "min_sz": min_sz,
+            "tick_sz": tick_sz,
+            "inst_max_lever": inst_max_lever,
+            "unit_label": f"张（1张 = {ct_val:g} {ct_val_ccy}）" if is_swap else f"{ct_val_ccy}（现货）",
+            "contracts": round(contracts, 6),
+            "base_qty": round(base_qty, 6),
+            "quote_price": quote_price,
+            "quoted_at": quoted_at,
+            "entry_ref": round(entry_ref, 4),
+            "notional_usd": round(notional_usd, 2),
+            "estimated_margin_usd": round(est_margin_usd, 2),
+            "cost_assumption_pct": round(cost_rate * 100.0, 3),
+            "estimated_fee_slippage_usd": round(est_cost_usd, 2),
+            "scenario_stop_loss_usd": round(scenario_loss_usd, 2),
+            "scenario_stop_loss_cny": round(scenario_loss_cny, 2),
+            "added_risk_pct": round(added_risk_pct, 3),
+            "post_order_portfolio_risk_pct": round(post_risk_pct, 3),
+            "strategy_diff": strategy_diff,
+            "warnings": warnings,
+            "can_submit": len(dedup_blocking) == 0,
+            "blocking_reasons": dedup_blocking,
+        }
+
+    @app.post("/api/okx/positions/stop")
+    def update_okx_exchange_stop(req: OKXUpdateStopReq) -> dict[str, Any]:
+        """Explicitly update the OKX EXCHANGE protective stop-loss algo order (distinct from local ledger stop edit)."""
+        adapter = _okx_adapter()
+        if not adapter.creds.is_configured:
+            raise HTTPException(status_code=400, detail="OKX API 密钥未配置，无法修改交易所保护单")
+        try:
+            res = adapter.replace_position_stop_loss(
+                inst_id=req.inst_id.strip().upper(),
+                direction=req.direction,
+                total_size=req.size,
+                new_stop_price=req.new_stop_price,
+                mgn_mode=req.mgn_mode,
+                pos_side=req.pos_side,
+            )
+            ledger.record_alert(
+                market="BTC" if req.inst_id.upper().startswith("BTC-") else "US_STOCK",
+                symbol=req.inst_id.upper(),
+                alert_type="EXCHANGE_STOP_UPDATED",
+                severity="INFO",
+                title=f"交易所保护止损已更新 | {req.inst_id.upper()}",
+                message=f"- 方向: `{req.direction.value}` | 张数: `{req.size}` | 新交易所止损价: `{req.new_stop_price}`",
+            )
+            return {"status": "UPDATED", "inst_id": req.inst_id.upper(), "new_stop_price": req.new_stop_price, "result": res}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"修改 OKX 交易所保护止损失败: {exc}") from exc
+
+    @app.post("/api/okx/emergency-flatten")
+    def trigger_emergency_flatten(req: EmergencyFlattenReq) -> dict[str, Any]:
+        """Dedicated emergency flatten handler (distinct from BLOCK_NEW_ORDERS kill switch)."""
+        adapter = _okx_adapter()
+        trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
+        res = trader.emergency_flatten_all(req.reason, push_webhooks=req.push_webhooks)
+        saved = ledger.save_flatten_report(res)
+        state["okx_funds_cache"] = None
+        return saved
 
     @app.get("/api/okx/sync")
     def sync_okx() -> dict[str, Any]:
@@ -1568,6 +2005,13 @@ def create_app(
     @app.post("/api/okx/order")
     def place_okx_order(req: OKXOrderReq) -> dict[str, Any]:
         adapter = _okx_adapter()
+        # Server-side re-check: block OKX risk-increasing orders when reconcile has explicit discrepancy or unknown protection
+        last_rec = ledger.get_last_reconcile_report()
+        if last_rec and str(last_rec.get("status", "")) in {"MISMATCH", "UNKNOWN"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"对账状态异常 ({last_rec.get('status')})，已禁止向 OKX 账户增加新风险，请先完成对账修复！",
+            )
         inst_id = req.inst_id or resolve_okx_inst_id(req.market, req.symbol, req.inst_type)
         # Always fetch independent live market price for fat-finger limit deviation check (NEVER substitute limit_price!)
         try:
@@ -1731,11 +2175,28 @@ def create_app(
         gs_dict["final_total_wealth"] = gs.final_equity
         gs_dict["wear_pct_of_initial"] = round(gs.total_costs / max(gs.initial_capital, 1.0) * 100.0, 2)
 
+        # Compute last trade exit time & longest flat/halted streak for auditability
+        last_exit_time = max((str(t.exit_time) for t in bl.trades), default=None)
+        longest_flat_days = 0
+        if not eq.empty:
+            if last_exit_time:
+                try:
+                    last_ts = pd.Timestamp(last_exit_time).normalize()
+                    longest_flat_days = max(0, int((eq.index[-1] - last_ts).days))
+                except Exception:
+                    longest_flat_days = 0
+            else:
+                longest_flat_days = max(0, int((eq.index[-1] - eq.index[0]).days))
+
         return {
             "start": start,
             "end": end,
             "rule_version": bl.rule_version,
             "exit_mode": bl.exit_mode,
+            "insufficient_data": len(trades_dicts) == 0,
+            "last_trade_exit_time": last_exit_time,
+            "longest_flat_days": longest_flat_days,
+            "risk_halt_time": str(bl.risk_halt_time) if getattr(bl, "risk_halt_time", None) else None,
             "global_summary": gs_dict,
             "market_summaries": per_market_summaries,
             "global_equity_curve": eq_points,

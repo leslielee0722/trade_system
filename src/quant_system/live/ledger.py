@@ -187,6 +187,11 @@ class PortfolioLedger:
                 conn.execute("ALTER TABLE oms_orders ADD COLUMN ref_price REAL NOT NULL DEFAULT 0.0")
             if "ct_val" not in cols_oms:
                 conn.execute("ALTER TABLE oms_orders ADD COLUMN ct_val REAL NOT NULL DEFAULT 1.0")
+            cols_alerts = [r["name"] for r in conn.execute("PRAGMA table_info(alerts)").fetchall()]
+            if "resolved" not in cols_alerts:
+                conn.execute("ALTER TABLE alerts ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0")
+            if "resolved_at" not in cols_alerts:
+                conn.execute("ALTER TABLE alerts ADD COLUMN resolved_at TEXT")
             conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('schema_version', ?, ?)",
                 (json.dumps({"version": SCHEMA_VERSION}), _utc_now_iso()),
@@ -1127,9 +1132,39 @@ class PortfolioLedger:
             raise KeyError(f"Alert {alert_id} not found")
         return self._format_alert(row)
 
+    def resolve_alert(self, alert_id: str) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE alerts SET acknowledged = 1, resolved = 1, resolved_at = ? WHERE alert_id = ?",
+                (now, alert_id),
+            )
+            row = conn.execute("SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Alert {alert_id} not found")
+        return self._format_alert(row)
+
+    def save_flatten_report(self, report: dict[str, Any]) -> dict[str, Any]:
+        now = _utc_now_iso()
+        payload = {**report, "saved_at": now}
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('last_flatten_report', ?, ?)",
+                (json.dumps(payload, ensure_ascii=False, default=str), now),
+            )
+        return payload
+
+    def get_last_flatten_report(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'last_flatten_report'").fetchone()
+        if not row:
+            return None
+        return json.loads(row["value_json"])
+
     @staticmethod
     def _format_alert(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["detail"] = json.loads(d.pop("detail_json", "{}"))
         d["delivered_channels"] = json.loads(d.get("delivered_channels", "[]"))
+        d["resolved"] = int(d.get("resolved") or 0)
         return d

@@ -149,16 +149,19 @@ class OKXDemoAutoTrader:
                 f"- **触发原因**: {reason}\n- **失败详情**: {fail_msg}",
                 {"orders_sent": orders_sent, "close_failures": close_failures, "remaining_count": len(remaining_positions), "reconcile_status": rec_status, "actions": actions},
             )
-            return {
+            report = {
                 "executed_at": now_str,
                 "status": "FLATTEN_FAILED",
                 "orders_sent": orders_sent,
                 "close_failures": close_failures,
                 "remaining_positions_count": len(remaining_positions),
+                "remaining_positions": remaining_positions,
                 "reconcile_status": rec_status,
                 "message": fail_msg,
                 "actions": actions,
             }
+            self.ledger.save_flatten_report(report)
+            return report
 
         self.ledger.set_kill_switch(True, f"{reason}（已完成紧急撤单强平，对账={rec_status}，等待人工解锁）", mode="BLOCK_NEW_ORDERS")
         self._record_and_notify(
@@ -173,15 +176,18 @@ class OKXDemoAutoTrader:
             f"- **触发原因**: {reason}\n- **已强平仓位数**: `{orders_sent}` | **交易所残留仓位**: `0` | **对账状态**: `{rec_status}`\n- **当前状态**: 已冻结一切新发单 (`BLOCK_NEW_ORDERS`)，等待人工复核解锁。",
             {"orders_sent": orders_sent, "reconcile_status": rec_status, "actions": actions},
         )
-        return {
+        report = {
             "executed_at": now_str,
             "status": "FLATTEN_CONFIRMED",
             "orders_sent": orders_sent,
             "remaining_positions_count": 0,
+            "remaining_positions": [],
             "reconcile_status": rec_status,
             "message": f"已确认完成紧急撤单与强平（平仓 {orders_sent} 笔，交易所清零，对账 {rec_status}），系统已冻结等待人工解锁。",
             "actions": actions,
         }
+        self.ledger.save_flatten_report(report)
+        return report
 
     def run_cycle(
         self,

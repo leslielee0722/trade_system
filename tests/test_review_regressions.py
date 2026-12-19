@@ -329,3 +329,100 @@ def test_v23_market_pyramiding_config_overrides_max_adds(tmp_path: Path) -> None
     ledger.pyramid_add_position(btc_pos["position_id"], add_price=56000.0, add_quantity=0.025, new_stop_price=52500.0)
     with pytest.raises(ValueError, match="最大加仓次数"):
         ledger.pyramid_add_position(btc_pos["position_id"], add_price=60000.0, add_quantity=0.01, new_stop_price=54000.0)
+
+
+def test_v23_ui_snapshot_order_preview_and_reconcile_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DASHBOARD_USER", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+
+    cfg = load_config("config/default.yaml")
+    cfg.system.data_dir = str(tmp_path / "data")
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg.model_dump(mode="json")), encoding="utf-8")
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "OKX_API_KEY=key123456\nOKX_API_SECRET=sec\nOKX_PASSPHRASE=pass\nOKX_SIMULATED=true\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        OKXExecutionAdapter,
+        "get_account_balance",
+        lambda self: {"total_eq_usd": 10000.0, "imr_usd": 0.0, "details": [{"ccy": "USDT", "avail_bal": 10000.0}]},
+    )
+    monkeypatch.setattr(OKXExecutionAdapter, "get_open_positions", lambda self: [])
+    monkeypatch.setattr(
+        OKXExecutionAdapter,
+        "get_instrument_spec",
+        lambda self, inst_id: {"ct_val": 0.01, "ct_val_ccy": "BTC", "lot_sz": 0.01, "lot_sz_str": "0.01", "min_sz": 0.01, "tick_sz": 0.1, "max_lever": 10.0},
+    )
+    monkeypatch.setattr(OKXExecutionAdapter, "get_ticker_price", lambda self, inst_id: 50000.0)
+    monkeypatch.setattr(OKXExecutionAdapter, "get_pending_algo_orders", lambda self, inst_id=None: [])
+
+    app = create_app(config_path=cfg_path, enable_scheduler=False, env_path=env_path)
+    client = TestClient(app)
+
+    # 1. Read-only /api/snapshot must NOT run scan (has_scan=False) and splits readiness clearly
+    r_snap = client.get("/api/snapshot")
+    assert r_snap.status_code == 200
+    snap = r_snap.json()
+    assert snap["has_scan"] is False
+    assert snap["execution_permission"]["channel_status"] == "CONNECTED_DEMO"
+    assert snap["execution_permission"]["reconcile_status"] == "NEVER_RUN"
+    assert snap["execution_permission"]["okx_execution_allowed"] is False
+
+    # 2. Run reconcile -> MATCHED unlocks OKX execution permission
+    r_rec = client.post("/api/okx/reconcile")
+    assert r_rec.status_code == 200
+    assert r_rec.json()["status"] == "MATCHED"
+
+    # 3. Order preview converts 0.02 BTC -> 2.0 contracts (with ct_val=0.01) and rejects 0 without padding to 0.01!
+    r_prev_ok = client.post(
+        "/api/okx/order-preview",
+        json={
+            "market": "BTC",
+            "symbol": SYMBOL,
+            "inst_id": INST,
+            "direction": "LONG",
+            "desired_base_qty": 0.02,
+            "stop_loss_price": 48000.0,
+            "leverage": 2.0,
+        },
+    )
+    assert r_prev_ok.status_code == 200
+    p_ok = r_prev_ok.json()
+    assert p_ok["contracts"] == pytest.approx(2.0)
+    assert p_ok["base_qty"] == pytest.approx(0.02)
+    assert p_ok["quoted_at"] is not None
+    assert p_ok["environment"] == "demo"
+    assert p_ok["can_submit"] is True
+
+    r_prev_zero = client.post(
+        "/api/okx/order-preview",
+        json={
+            "market": "BTC",
+            "symbol": SYMBOL,
+            "inst_id": INST,
+            "direction": "LONG",
+            "desired_base_qty": 0.0,
+            "stop_loss_price": 48000.0,
+            "leverage": 2.0,
+        },
+    )
+    assert r_prev_zero.status_code == 200
+    p_zero = r_prev_zero.json()
+    assert p_zero["contracts"] == 0.0
+    assert p_zero["can_submit"] is False
+
+    # 4. Alert ack vs resolve remain cleanly separated
+    r_ks = client.post("/api/kill-switch", json={"active": True, "reason": "test", "mode": "BLOCK_NEW_ORDERS"})
+    assert r_ks.status_code == 200
+    alerts = client.get("/api/alerts").json()
+    aid = alerts[0]["alert_id"]
+    a_ack = client.post(f"/api/alerts/{aid}/ack").json()
+    assert a_ack["acknowledged"] == 1
+    assert a_ack["resolved"] == 0
+    a_res = client.post(f"/api/alerts/{aid}/resolve").json()
+    assert a_res["resolved"] == 1

@@ -61,13 +61,22 @@ export interface EntrySignal {
   direction: Direction;
   timeframe: string;
   strategy: string;
+  setup_type?: string;
+  strategy_version?: string;
   supporting_strategies: string[];
   conviction_tier: ConvictionTier;
   conviction_score: number;
+  risk_multiplier?: number;
+  risk_budget_pct?: number;
+  reserved_portfolio_risk_pct?: number;
   score_breakdown: Record<string, number>;
   entry_price: number;
   stop_price: number;
+  stop_distance?: number;
   target_price: number | null;
+  signal_bar_low?: number;
+  signal_bar_high?: number;
+  signal_atr?: number;
   expected_rr: number;
   suggested_qty: number;
   suggested_margin: number;
@@ -123,6 +132,8 @@ export interface AlertItem {
   message: string;
   delivered_channels: string[];
   acknowledged: number;
+  resolved?: number;
+  resolved_at?: string | null;
 }
 
 export interface WebhookConfig {
@@ -135,8 +146,109 @@ export interface WebhookConfig {
 
 export interface KillSwitchState {
   active: boolean;
+  mode?: "NONE" | "BLOCK_NEW_ORDERS" | "EMERGENCY_FLATTEN";
   reason: string;
   updated_at: string | null;
+}
+
+export interface SafeModeState {
+  safe_mode: boolean;
+  status: string;
+  reason: string;
+  previous?: Record<string, any> | null;
+  current?: Record<string, any> | null;
+  triggered_at?: string | null;
+  acknowledged_at?: string | null;
+}
+
+export interface ExecutionPermission {
+  channel_status: "CONNECTED_DEMO" | "CONNECTED_LIVE" | "SYNC_FAILED" | "DISCONNECTED";
+  channel_label: string;
+  channel_synced_at: string | null;
+  channel_last_valid_at: string | null;
+  channel_error: string;
+  environment: "demo" | "live";
+  scan_status: "READY" | "NO_SCAN_YET";
+  reconcile_status: "MATCHED" | "MISMATCH" | "UNKNOWN" | "NEVER_RUN" | "STALE" | "SKIPPED_NOT_CONFIGURED";
+  reconcile_raw_status: string;
+  reconcile_checked_at: string | null;
+  reconcile_age_minutes: number | null;
+  reconcile_stale: boolean;
+  pending_oms_count: number;
+  local_ledger_allowed: boolean;
+  okx_execution_allowed: boolean;
+  execution_allowed: boolean;
+  blocking_reasons: string[];
+  local_blocking_reasons: string[];
+}
+
+export interface FlattenReport {
+  executed_at: string;
+  saved_at?: string;
+  status: "FLATTEN_CONFIRMED" | "FLATTEN_FAILED" | string;
+  orders_sent: number;
+  close_failures?: number;
+  remaining_positions_count: number;
+  remaining_positions?: Record<string, any>[];
+  reconcile_status: string;
+  message: string;
+  actions: Record<string, any>[];
+}
+
+export interface RuntimeMeta {
+  version: string;
+  rule_version: string;
+  config_hash: string;
+  deployment_commit: string;
+  environment: "research" | "paper" | "shadow" | "live" | string;
+}
+
+export interface OrderPreviewReq {
+  market: Market;
+  symbol: string;
+  inst_id?: string;
+  inst_type?: string;
+  direction: Direction;
+  desired_base_qty?: number | null;
+  desired_contracts?: number | null;
+  stop_loss_price: number;
+  leverage: number;
+  order_type?: string;
+  limit_price?: number | null;
+  strategy_entry_price?: number | null;
+  strategy_stop_price?: number | null;
+  strategy_qty?: number | null;
+}
+
+export interface OrderPreviewResponse {
+  inst_id: string;
+  inst_type: "SWAP" | "SPOT";
+  environment: "demo" | "live";
+  spec_ok: boolean;
+  ct_val: number;
+  ct_val_ccy: string;
+  lot_sz: number;
+  min_sz: number;
+  tick_sz: number;
+  inst_max_lever: number;
+  unit_label: string;
+  contracts: number;
+  base_qty: number;
+  quote_price: number | null;
+  quoted_at: string | null;
+  entry_ref: number;
+  notional_usd: number;
+  estimated_margin_usd: number;
+  cost_assumption_pct: number;
+  estimated_fee_slippage_usd: number;
+  scenario_stop_loss_usd: number;
+  scenario_stop_loss_cny: number;
+  added_risk_pct: number;
+  post_order_portfolio_risk_pct: number;
+  strategy_diff: string[];
+  warnings: string[];
+  can_submit: boolean;
+  blocking_reasons: string[];
 }
 
 export interface AssetSpecItem {
@@ -201,6 +313,8 @@ export interface OMSOrderItem {
   avg_fill_price: number;
   fee_paid: number;
   stop_loss_price: number;
+  ref_price?: number;
+  ct_val?: number;
   leverage: number;
   simulated: number;
   source: string;
@@ -212,7 +326,7 @@ export interface OMSOrderItem {
 
 export interface ReconcileReport {
   checked_at: string | null;
-  status: "MATCHED" | "MISMATCH" | "SKIPPED_NOT_CONFIGURED" | "NEVER_RUN";
+  status: "MATCHED" | "MISMATCH" | "UNKNOWN" | "STALE" | "SKIPPED_NOT_CONFIGURED" | "NEVER_RUN";
   matched_count: number;
   discrepancies: {
     symbol: string;
@@ -234,12 +348,17 @@ export interface PortfolioRiskSummary {
   rule_version: string;
   exit_mode: "FIXED_2R" | "MA20_TRAILING";
   current_open_risk_pct: number;
+  reserved_total_risk_pct?: number;
+  available_risk_pct?: number;
   max_portfolio_risk_pct: number;
   us_long_risk_pct: number;
   us_short_risk_pct: number;
   max_correlated_us_risk_pct: number;
   current_drawdown_pct: number;
+  global_high_water_mark?: number;
   drawdown_halt_pct: number;
+  dd_throttle_mult?: number;
+  dd_tier?: "NORMAL" | "TIER1_DEFENSE" | "TIER2_DEFENSE" | "HALT";
   risk_halt_triggered: boolean;
   initial_risk_pct: number;
   addon_risk_pct: number;
@@ -262,6 +381,9 @@ export interface FrameworkConfig {
   enable_us_volume_confirm: boolean;
   volume_confirm_mult: number;
   volume_confirm_window: number;
+  enable_conviction_sizing?: boolean;
+  high_conviction_score_threshold?: number;
+  high_conviction_risk_mult?: number;
   atr_period: number;
   initial_stop_atr_mult: number;
   exit_mode: "FIXED_2R" | "MA20_TRAILING";
@@ -274,24 +396,37 @@ export interface FrameworkConfig {
   addon_risk_pct: number;
   enable_pyramiding: boolean;
   max_adds: number;
+  market_pyramiding?: Record<string, { max_adds?: number; ratios?: number[] }>;
+  pyramid_qty_ratios?: number[];
+  pyramid_trigger_r_steps?: number[];
   max_portfolio_risk_pct: number;
   enable_correlated_us_cap: boolean;
   max_correlated_us_risk_pct: number;
+  enable_tiered_dd_throttle?: boolean;
+  dd_tier1_pct?: number;
+  dd_tier1_mult?: number;
+  dd_tier2_pct?: number;
+  dd_tier2_mult?: number;
   drawdown_halt_pct: number;
   execution_timeframes: Record<string, string>;
 }
 
 export interface DashboardPayload {
+  has_scan?: boolean;
   scanned_at: string;
   global: {
     base_currency: string;
     funds_source?: string;
+    okx_status?: "CONNECTED_DEMO" | "CONNECTED_LIVE" | "SYNC_FAILED" | "DISCONNECTED";
+    okx_synced_at?: string | null;
+    okx_last_valid_at?: string | null;
     okx_demo_connected?: boolean;
     okx_demo_total_eq_usd?: number;
     okx_demo_avail_usd?: number;
     okx_demo_margin_used_usd?: number;
     okx_demo_unrealized_pnl_usd?: number;
     okx_demo_error?: string;
+    okx_positions?: OKXSyncPayload["positions"];
     initial_capital_cny: number;
     active_equity_cny: number;
     vault_locked_cny: number;
@@ -305,9 +440,16 @@ export interface DashboardPayload {
   alerts: AlertItem[];
   webhooks: WebhookConfig;
   kill_switch?: KillSwitchState;
+  safe_mode?: SafeModeState;
   last_reconcile?: ReconcileReport | null;
+  last_flatten?: FlattenReport | null;
+  execution_permission?: ExecutionPermission;
   portfolio_risk?: PortfolioRiskSummary;
   framework_config?: FrameworkConfig;
+  okx_config?: OKXConfigSummary;
+  okx_auto?: OKXAutoConfig;
+  oms_orders?: OMSOrderItem[];
+  runtime_meta?: RuntimeMeta;
   scoring_tiers: { low_max: number; medium_max: number };
 }
 
@@ -315,6 +457,9 @@ export interface ChartPayload {
   market: Market;
   symbol: string;
   timeframe?: string;
+  timezone?: string;
+  last_bar_time?: string;
+  bar_count?: number;
   direction_state?: string;
   routed_strategies: string[];
   candles: { time: string | number; open: number; high: number; low: number; close: number; volume: number }[];
@@ -335,7 +480,7 @@ export interface ChartPayload {
     stop: number;
     reason: string;
   }[];
-  price_lines: { price: number; color: string; title: string }[];
+  price_lines: { price: number; color: string; title: string; style?: "solid" | "dashed"; kind?: "confirmed" | "planned" }[];
 }
 
 export interface PolicyNewsItem {
@@ -538,6 +683,10 @@ export interface ResearchPayload {
   end: string;
   rule_version?: string;
   exit_mode?: string;
+  insufficient_data?: boolean;
+  last_trade_exit_time?: string | null;
+  longest_flat_days?: number;
+  risk_halt_time?: string | null;
   global_summary: Record<string, any>;
   market_summaries: Record<string, any>[];
   global_equity_curve: { time: string; total_wealth: number; active_equity: number; vault_balance: number }[];
@@ -626,7 +775,8 @@ export const api = {
   getAuthStatus: () => request<{ auth_enabled: boolean; authenticated: boolean; username: string | null }>("/api/auth/status"),
   logout: () => request<{ status: string }>("/api/auth/logout", { method: "POST" }),
   logoutAll: () => request<{ status: string }>("/api/auth/logout-all", { method: "POST" }),
-  getDashboard: (refresh = false) => request<DashboardPayload>(`/api/dashboard?refresh=${refresh}`),
+  getSnapshot: (refresh_okx = false) => request<DashboardPayload>(`/api/snapshot?refresh_okx=${refresh_okx}`),
+  getDashboard: (refresh = false, scan = true) => request<DashboardPayload>(`/api/dashboard?refresh=${refresh}&scan=${scan}`),
   getSystemLogic: () => request<SystemLogicPayload>("/api/system-logic"),
   getUniverse: () => request<Record<Market, { benchmark: string; currency: string; allow_short: boolean; max_leverage: number; routed_strategies: string[]; symbols: string[] }>>("/api/universe"),
   triggerScan: (refresh = false, push_webhooks = false) =>
@@ -661,6 +811,7 @@ export const api = {
     request<any>(`/api/accounts/${market}/cooldown`, { method: "POST", body: JSON.stringify({ days }) }),
   resetCooldown: (market: Market) => request<any>(`/api/accounts/${market}/reset-cooldown`, { method: "POST" }),
   ackAlert: (id: string) => request<any>(`/api/alerts/${id}/ack`, { method: "POST" }),
+  resolveAlert: (id: string) => request<any>(`/api/alerts/${id}/resolve`, { method: "POST" }),
   saveWebhooks: (body: WebhookConfig) => request<WebhookConfig>("/api/webhooks", { method: "PUT", body: JSON.stringify(body) }),
   testWebhooks: () => request<{ delivered_channels: string[]; success: boolean }>("/api/webhooks/test", { method: "POST" }),
   getLatestResearch: () => request<ResearchPayload>("/api/research/latest"),
@@ -692,7 +843,24 @@ export const api = {
       { method: "POST" }
     ),
   getOKXTicker: (inst_id: string) =>
-    request<{ inst_id: string; last: number }>(`/api/okx/ticker?inst_id=${encodeURIComponent(inst_id)}`),
+    request<{ inst_id: string; last: number; quoted_at?: string; environment?: "demo" | "live" }>(
+      `/api/okx/ticker?inst_id=${encodeURIComponent(inst_id)}`
+    ),
+  previewOKXOrder: (body: OrderPreviewReq) =>
+    request<OrderPreviewResponse>("/api/okx/order-preview", { method: "POST", body: JSON.stringify(body) }),
+  updateOKXExchangeStop: (body: {
+    inst_id: string;
+    direction: Direction;
+    size: number;
+    new_stop_price: number;
+    mgn_mode?: string;
+    pos_side?: string;
+  }) => request<any>("/api/okx/positions/stop", { method: "POST", body: JSON.stringify(body) }),
+  triggerEmergencyFlatten: (reason: string, push_webhooks = false) =>
+    request<FlattenReport>("/api/okx/emergency-flatten", {
+      method: "POST",
+      body: JSON.stringify({ reason, push_webhooks }),
+    }),
   syncOKX: () => request<OKXSyncPayload>("/api/okx/sync"),
   placeOKXOrder: (body: {
     market: Market;
@@ -718,11 +886,13 @@ export const api = {
       body: JSON.stringify({ refresh, push_webhooks: true }),
     }),
   getKillSwitch: () => request<KillSwitchState>("/api/kill-switch"),
-  setKillSwitch: (active: boolean, reason: string) =>
+  setKillSwitch: (active: boolean, reason: string, mode?: "NONE" | "BLOCK_NEW_ORDERS" | "EMERGENCY_FLATTEN") =>
     request<KillSwitchState>("/api/kill-switch", {
       method: "POST",
-      body: JSON.stringify({ active, reason }),
+      body: JSON.stringify({ active, reason, mode }),
     }),
+  getSafeMode: () => request<SafeModeState>("/api/safe-mode"),
+  ackSafeMode: () => request<SafeModeState>("/api/safe-mode/ack", { method: "POST" }),
   getAssetMaster: () => request<{ total: number; assets: AssetSpecItem[] }>("/api/assets"),
   getDataQuality: () => request<DataQualityAuditPayload>("/api/data-quality"),
   listOMSOrders: (limit = 40) => request<OMSOrderItem[]>(`/api/oms/orders?limit=${limit}`),

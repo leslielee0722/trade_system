@@ -77,6 +77,7 @@ class OKXDemoAutoTrader:
 
         actions: list[dict[str, Any]] = []
         orders_sent = 0
+        close_failures = 0
         cancel_res: dict[str, Any] = {}
         try:
             cancel_res = self.adapter.cancel_all_pending_orders()
@@ -91,8 +92,9 @@ class OKXDemoAutoTrader:
             logger.error("Emergency flatten failed to fetch positions: %s", exc)
             return {
                 "executed_at": now_str,
-                "status": "EMERGENCY_FLATTEN_ERROR",
+                "status": "FLATTEN_FAILED",
                 "orders_sent": orders_sent,
+                "reconcile_status": "UNKNOWN",
                 "message": f"紧急强平拉取 OKX 持仓失败: {exc}",
                 "actions": actions,
             }
@@ -104,19 +106,61 @@ class OKXDemoAutoTrader:
                 orders_sent += 1
                 actions.append({"action": "EMERGENCY_FLATTEN", "inst_id": inst_id, "reason": reason, "status": "EXECUTED"})
             except Exception as exc:
+                close_failures += 1
                 logger.error("Emergency close failed for %s: %s", inst_id, exc)
                 actions.append({"action": "EMERGENCY_FLATTEN", "inst_id": inst_id, "error": str(exc), "status": "FAILED"})
 
-        # Reconcile after flatten and lock into BLOCK_NEW_ORDERS awaiting human unlock
+        # Re-query exchange to CONFIRM positions are genuinely zero before marking FLATTEN_CONFIRMED!
+        remaining_positions: list[dict[str, Any]] = []
+        requery_failed = False
+        try:
+            remaining_positions = self.adapter.get_open_positions()
+        except Exception as exc:
+            requery_failed = True
+            logger.error("Post-flatten re-query failed: %s", exc)
+
         rec_status = "SKIPPED"
         try:
             rec = PositionReconciler(self.config, self.ledger, self.adapter).reconcile(push_wechat=False)
             rec_status = rec.get("status", "UNKNOWN")
         except Exception as exc:
+            rec_status = "UNKNOWN"
             logger.warning("Post-flatten reconcile failed: %s", exc)
 
-        self.ledger.set_kill_switch(True, f"{reason}（已完成紧急撤单强平，对账={rec_status}，等待人工解锁）", mode="BLOCK_NEW_ORDERS")
+        flatten_confirmed = (close_failures == 0) and (not requery_failed) and (len(remaining_positions) == 0)
         dispatcher = NotificationDispatcher(self.ledger.get_webhook_config())
+
+        if not flatten_confirmed:
+            # Keep Kill Switch in EMERGENCY_FLATTEN mode so operators & retries know risk is NOT cleared!
+            fail_msg = (
+                f"紧急强平失败 (FLATTEN_FAILED)：平仓失败 {close_failures} 笔，"
+                f"交易所仍残留 {len(remaining_positions)} 笔仓位（对账={rec_status}），保持冻结与紧急状态！"
+            )
+            self.ledger.set_kill_switch(True, fail_msg, mode="EMERGENCY_FLATTEN")
+            self._record_and_notify(
+                dispatcher,
+                push_webhooks,
+                f"EMERGENCY_FLATTEN_FAIL:{datetime.now(timezone.utc).strftime('%Y-%m-%d-%H')}",
+                "GLOBAL",
+                "PORTFOLIO",
+                "OKX_AUTO_EMERGENCY_FLATTEN_FAILED",
+                "CRITICAL",
+                "🔴 严重告警：紧急强平未完全清零 (FLATTEN_FAILED)",
+                f"- **触发原因**: {reason}\n- **失败详情**: {fail_msg}",
+                {"orders_sent": orders_sent, "close_failures": close_failures, "remaining_count": len(remaining_positions), "reconcile_status": rec_status, "actions": actions},
+            )
+            return {
+                "executed_at": now_str,
+                "status": "FLATTEN_FAILED",
+                "orders_sent": orders_sent,
+                "close_failures": close_failures,
+                "remaining_positions_count": len(remaining_positions),
+                "reconcile_status": rec_status,
+                "message": fail_msg,
+                "actions": actions,
+            }
+
+        self.ledger.set_kill_switch(True, f"{reason}（已完成紧急撤单强平，对账={rec_status}，等待人工解锁）", mode="BLOCK_NEW_ORDERS")
         self._record_and_notify(
             dispatcher,
             push_webhooks,
@@ -125,16 +169,17 @@ class OKXDemoAutoTrader:
             "PORTFOLIO",
             "OKX_AUTO_EMERGENCY_FLATTEN",
             "CRITICAL",
-            "🔴 已执行独立紧急强平 (EMERGENCY_FLATTEN)",
-            f"- **触发原因**: {reason}\n- **已强平仓位数**: `{orders_sent}` | **对账状态**: `{rec_status}`\n- **当前状态**: 已冻结一切新发单 (`BLOCK_NEW_ORDERS`)，等待人工复核解锁。",
+            "🔴 已确认完成紧急强平 (FLATTEN_CONFIRMED)",
+            f"- **触发原因**: {reason}\n- **已强平仓位数**: `{orders_sent}` | **交易所残留仓位**: `0` | **对账状态**: `{rec_status}`\n- **当前状态**: 已冻结一切新发单 (`BLOCK_NEW_ORDERS`)，等待人工复核解锁。",
             {"orders_sent": orders_sent, "reconcile_status": rec_status, "actions": actions},
         )
         return {
             "executed_at": now_str,
-            "status": "EMERGENCY_FLATTENED",
+            "status": "FLATTEN_CONFIRMED",
             "orders_sent": orders_sent,
+            "remaining_positions_count": 0,
             "reconcile_status": rec_status,
-            "message": f"已独立执行紧急撤单与强平（平仓 {orders_sent} 笔，对账 {rec_status}），系统已冻结等待人工解锁。",
+            "message": f"已确认完成紧急撤单与强平（平仓 {orders_sent} 笔，交易所清零，对账 {rec_status}），系统已冻结等待人工解锁。",
             "actions": actions,
         }
 
@@ -414,14 +459,39 @@ class OKXDemoAutoTrader:
                                     strategy_name=re_sig.module,
                                     mirror_to_ledger=False,
                                 )
-                                # Synchronously replace OKX exchange stop-loss for the ENTIRE combined position!
-                                # SAFETY HARD LOCK: if SL replacement fails, immediately freeze auto-trading, trigger Kill Switch, and emit CRITICAL alert!
+                                # P0 STRICT FILL CHECK: ONLY update protective SL & local ledger when add-on has CONFIRMED filled_sz > 0!
+                                oms_status = str(res_oms.get("status", ""))
+                                confirmed_fill_sz = float(res_oms.get("filled_sz") or 0.0)
+                                confirmed_fill_px = float(res_oms.get("avg_fill_price") or mark)
+                                has_confirmed_add_fill = (
+                                    oms_status in {"FILLED", "PARTIALLY_FILLED", "PARTIALLY_FILLED_CANCELED"}
+                                    and confirmed_fill_sz > 0
+                                )
+
+                                if not has_confirmed_add_fill:
+                                    act["status"] = oms_status or "PENDING_RECONCILIATION"
+                                    act["order_id"] = res_oms.get("order_id")
+                                    act["filled_sz"] = 0.0
+                                    actions.append(act)
+                                    continue
+
+                                actual_new_total_sz = cur_okx_sz + confirmed_fill_sz
+                                actual_comb_avg = (avg_px * cur_okx_sz + confirmed_fill_px * confirmed_fill_sz) / max(actual_new_total_sz, 1e-9)
+                                actual_cost_buf = actual_comb_avg * (2.0 * mc_m.commission_rate + 2.0 * mc_m.slippage_bps / 10000.0) * self.fw.breakeven_cost_buffer_mult
+                                if direction == Direction.LONG:
+                                    actual_target_sl = (actual_comb_avg + actual_cost_buf) if adds_done == 0 else (actual_comb_avg + 0.30 * r_unit)
+                                    lifted_sl = min(actual_target_sl, confirmed_fill_px - 1.25 * re_sig.signal_atr)
+                                else:
+                                    actual_target_sl = (actual_comb_avg - actual_cost_buf) if adds_done == 0 else (actual_comb_avg - 0.30 * r_unit)
+                                    lifted_sl = max(actual_target_sl, confirmed_fill_px + 1.25 * re_sig.signal_atr)
+
+                                # Synchronously replace OKX exchange stop-loss for the CONFIRMED combined position!
                                 if self.fw.pyramid_sync_stop_lift:
                                     try:
                                         self.adapter.replace_position_stop_loss(
                                             inst_id=inst_id,
                                             direction=direction,
-                                            total_size=new_total_sz,
+                                            total_size=actual_new_total_sz,
                                             new_stop_loss_price=lifted_sl,
                                             mgn_mode=pos.get("mgn_mode", "cross"),
                                             pos_side=pos.get("pos_side"),
@@ -440,7 +510,7 @@ class OKXDemoAutoTrader:
                                             "OKX_AUTO_SL_REPLACE_FAIL",
                                             "CRITICAL",
                                             f"🔴 严重异常：OKX 全仓止损同步失败并已冻结 | {inst_id}",
-                                            f"- **原因**: 加仓后尝试将全仓 `{new_total_sz}` 张止损同步抬升至 `{lifted_sl:.4f}` 失败：`{sl_exc}`\n- **系统动作**: 已自动关闭模拟盘自动交易并触发全局急停开关，请立即手动检查交易所止损单！",
+                                            f"- **原因**: 加仓后尝试将全仓 `{actual_new_total_sz}` 张止损同步抬升至 `{lifted_sl:.4f}` 失败：`{sl_exc}`\n- **系统动作**: 已自动关闭模拟盘自动交易并触发全局急停开关，请立即手动检查交易所止损单！",
                                             {"inst_id": inst_id, "target_sl": lifted_sl, "error": str(sl_exc)},
                                         )
                                         actions.append({"action": "SL_REPLACE_FAIL_FREEZE", "inst_id": inst_id, "error": str(sl_exc), "status": "HALTED"})
@@ -456,20 +526,21 @@ class OKXDemoAutoTrader:
                                     try:
                                         self.ledger.pyramid_add_position(
                                             local_pos["position_id"],
-                                            add_price=float(res_oms.get("avg_fill_price") or mark),
-                                            add_quantity=round(add_sz * ct_val, 6),
+                                            add_price=confirmed_fill_px,
+                                            add_quantity=round(confirmed_fill_sz * ct_val, 6),
                                             new_stop_price=lifted_sl,
                                         )
                                     except Exception as lp_exc:
                                         logger.debug("Local ledger pyramid mirror skipped for %s: %s", inst_id, lp_exc)
-                                act["status"] = res_oms.get("status", "EXECUTED")
+                                act["status"] = oms_status
                                 act["order_id"] = res_oms.get("order_id")
+                                act["filled_sz"] = confirmed_fill_sz
                                 orders_sent += 1
                                 self._record_and_notify(
                                     dispatcher, push_webhooks, dedup, m_guess.value, inst_id,
                                     "OKX_AUTO_PYRAMID", "HIGH",
                                     f"[虚拟盘 Tony {stage_tag}] {inst_id} {direction.value}",
-                                    f"- **触发**: `{re_sig.reason}`\n- **递增加仓**: `{add_sz}` 张 (总 `{new_total_sz:.2f}` 张)\n- **全仓止损同步上移**: `{lifted_sl:.4f}` (合并均价 `{comb_avg:.4f}`)",
+                                    f"- **触发**: `{re_sig.reason}`\n- **实际成交加仓**: `{confirmed_fill_sz}` 张 (总 `{actual_new_total_sz:.2f}` 张)\n- **全仓止损同步上移**: `{lifted_sl:.4f}` (合并均价 `{actual_comb_avg:.4f}`)",
                                     act,
                                 )
                                 actions.append(act)
@@ -508,13 +579,28 @@ class OKXDemoAutoTrader:
             if (sig["direction"] == "LONG" and stop_px >= entry_px) or (sig["direction"] == "SHORT" and stop_px <= entry_px):
                 continue
 
-            # v2.0 High-Conviction heavy sizing + Tiered Drawdown throttle anchored on OKX Demo equity
+            # Take the MINIMUM across all active risk budgets (auto_cfg, framework trial cap, signal budget) + fees/slippage!
             sig_mult = float(sig.get("risk_multiplier", 1.0))
-            eff_risk_pct = min(0.04, initial_risk_pct * max(0.25, sig_mult))
+            fw_base_cap = min(self.fw.initial_risk_pct, self.fw.tony_trial_loss_cap_pct) if self.fw.tony_canonical_mode else self.fw.initial_risk_pct
+            sig_budget_raw = float(sig.get("risk_budget_pct") or 0.0) / 100.0
+            budget_caps = [
+                initial_risk_pct * max(0.25, sig_mult),
+                fw_base_cap * max(0.25, sig_mult),
+                self.fw.idea_max_risk_pct,
+                self.fw.max_portfolio_risk_pct,
+            ]
+            if sig_budget_raw > 0:
+                budget_caps.append(sig_budget_raw)
+            eff_risk_pct = min(0.04, min(budget_caps))
+
+            mc_e = self.config.markets[m_enum]
+            est_unit_friction = entry_px * (2.0 * mc_e.commission_rate + 2.0 * mc_e.slippage_bps / 10000.0)
             risk_dollars = okx_equity * eff_risk_pct
-            qty_by_risk = risk_dollars / stop_dist
-            lev = min(max_leverage, self.config.markets[m_enum].max_leverage, max(1.0, float(sig.get("suggested_leverage", 1.0))))
+            qty_by_risk = risk_dollars / max(stop_dist + est_unit_friction, 1e-9)
+            lev = min(max_leverage, mc_e.max_leverage, max(1.0, float(sig.get("suggested_leverage", 1.0))))
             max_notional = okx_equity * lev * 0.85
+            if self.fw.tony_canonical_mode:
+                max_notional = min(max_notional, okx_equity * self.fw.tony_trial_margin_pct * lev)
             base_qty = min(qty_by_risk, max_notional / entry_px)
 
             ct_val, lot_sz, min_sz = 1.0, 0.01, 0.01
@@ -525,6 +611,9 @@ class OKXDemoAutoTrader:
                 pass
             okx_sz = self.adapter.convert_base_qty_to_okx_sz(base_qty, ct_val, lot_sz, min_sz)
             if okx_sz <= 0:
+                continue
+            # Final pre-submit risk re-verification after lot rounding
+            if okx_sz * ct_val * stop_dist > risk_dollars + 1e-6:
                 continue
 
             act = {

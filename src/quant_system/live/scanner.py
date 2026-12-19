@@ -169,21 +169,28 @@ class LiveSignalScanner:
 
             global_init_base += init_cap * fx
             global_eq_base += m_eq * fx
-            hwm_info = self.ledger.update_market_equity_hwm(m, m_eq)
-            global_hwm_base += float(hwm_info["high_water_mark"]) * fx
+            # Track per-market HWM strictly for per-market diagnostics (NEVER summed into portfolio HWM!)
+            self.ledger.update_market_equity_hwm(m, m_eq)
 
-        # P0-7: Persist consolidated global HWM across restarts so drawdown never resets
-        prev_global_hwm = float(self.ledger.get_global_hwm().get("high_water_mark", 0.0))
-        global_hwm_base = max(prev_global_hwm, global_hwm_base, global_init_base, global_eq_base, 1.0)
+        # P0-7 FIXED: Portfolio HWM MUST ONLY track max(previous_portfolio_hwm, contemporaneous_total_equity)!
         global_hwm_rec = self.ledger.update_global_hwm(global_eq_base)
-        global_hwm_base = max(global_hwm_base, float(global_hwm_rec["high_water_mark"]))
+        global_hwm_base = max(float(global_hwm_rec["high_water_mark"]), global_eq_base, 1.0)
         current_dd_pct = max(0.0, (1.0 - global_eq_base / global_hwm_base) * 100.0)
-        dd_halt_triggered = (current_dd_pct / 100.0) >= fw.drawdown_halt_pct
+        halt_dd_threshold = fw.tony_account_halt_drawdown_pct if fw.tony_canonical_mode else fw.drawdown_halt_pct
+        dd_halt_triggered = (current_dd_pct / 100.0) >= halt_dd_threshold
+        portfolio_dd_mult = 1.0
+        if dd_halt_triggered:
+            portfolio_dd_mult = 0.0
+        elif fw.enable_tiered_dd_throttle:
+            if (current_dd_pct / 100.0) >= fw.dd_tier2_pct:
+                portfolio_dd_mult = fw.dd_tier2_mult
+            elif (current_dd_pct / 100.0) >= fw.dd_tier1_pct:
+                portfolio_dd_mult = fw.dd_tier1_mult
         if dd_halt_triggered and (not ks.get("active", False) or ks.get("mode") != "EMERGENCY_FLATTEN"):
             # P0-3: Set EMERGENCY_FLATTEN mode so independent flatten handler cancels orders & flattens exchange!
             self.ledger.set_kill_switch(
                 True,
-                f"回撤警戒线触发 ({current_dd_pct:.2f}% >= {fw.drawdown_halt_pct*100:.0f}%) — EMERGENCY_FLATTEN",
+                f"回撤警戒线触发 ({current_dd_pct:.2f}% >= {halt_dd_threshold*100:.0f}%) — EMERGENCY_FLATTEN",
                 mode="EMERGENCY_FLATTEN",
             )
             self.ledger.save_okx_auto_config({"enabled": False})
@@ -196,21 +203,22 @@ class LiveSignalScanner:
                 "PORTFOLIO",
                 "RISK_HALT",
                 "CRITICAL",
-                f"🔴 触发 {fw.drawdown_halt_pct*100:.0f}% 回撤强平警戒线 (EMERGENCY_FLATTEN)",
-                f"- **当前全局回撤**: `-{current_dd_pct:.2f}%`（阈值 `-{fw.drawdown_halt_pct*100:.0f}%`）\n- **系统动作**: 已切换至 EMERGENCY_FLATTEN 模式，触发独立强平流程并锁定新开仓！",
+                f"🔴 触发 {halt_dd_threshold*100:.0f}% 回撤强平警戒线 (EMERGENCY_FLATTEN)",
+                f"- **当前全局回撤**: `-{current_dd_pct:.2f}%`（阈值 `-{halt_dd_threshold*100:.0f}%`）\n- **系统动作**: 已切换至 EMERGENCY_FLATTEN 模式，触发独立强平流程并锁定新开仓！",
                 {"drawdown_pct": round(current_dd_pct, 2), "mode": "EMERGENCY_FLATTEN"},
             )
 
-        # P0-5: Include pending/unconfirmed OMS order risk in real-time RiskReservationBook!
+        # P0-5 FIXED: Include unconfirmed OMS orders using stored ref_price + ct_val + remaining size!
         pending_order_risk_base = 0.0
         for po in self.ledger.list_pending_oms_orders():
             pm = Market(po["market"]) if po["market"] in {x.value for x in Market} else Market.BTC
             p_fx = self.config.fx_to_base(self.config.markets[pm].currency)
-            p_ref = float(po.get("avg_fill_price") or 0.0)
+            p_ref = float(po.get("avg_fill_price") or po.get("ref_price") or 0.0)
             p_sl = float(po.get("stop_loss_price") or 0.0)
-            p_sz = float(po.get("requested_sz") or 0.0)
-            if p_ref > 0 and p_sl > 0 and p_sz > 0:
-                pending_order_risk_base += abs(p_ref - p_sl) * p_sz * p_fx
+            p_ct = float(po.get("ct_val") or 1.0)
+            rem_sz = max(0.0, float(po.get("requested_sz") or 0.0) - float(po.get("filled_sz") or 0.0))
+            if p_ref > 0 and p_sl > 0 and rem_sz > 0:
+                pending_order_risk_base += abs(p_ref - p_sl) * rem_sz * p_ct * p_fx
 
         risk_book = RiskReservationBook(
             total_equity_base=global_eq_base,
@@ -480,7 +488,8 @@ class LiveSignalScanner:
                 dd_block = ""
                 if fw.enable_tiered_dd_throttle:
                     if dd_ratio >= fw.dd_tier2_pct:
-                        if sig.conviction_tier != "HIGH":
+                        # Only require HIGH-conviction filter when conviction sizing is enabled (prevents Tony permanent deadlock!)
+                        if fw.enable_conviction_sizing and sig.conviction_tier != "HIGH":
                             dd_block = f"DD_TIER2_DEFENSE (-{current_dd_pct:.1f}% 仅允许A级重仓信号修复)"
                         dd_mult = fw.dd_tier2_mult
                         allow_heavy = False
@@ -614,6 +623,20 @@ class LiveSignalScanner:
                 "current_drawdown_pct": round(current_dd_pct, 2),
                 "global_high_water_mark": round(global_hwm_base, 2),
                 "drawdown_halt_pct": round(fw.drawdown_halt_pct * 100.0, 1),
+                "dd_throttle_mult": round(portfolio_dd_mult, 2),
+                "dd_tier": (
+                    "HALT"
+                    if dd_halt_triggered
+                    else (
+                        "TIER2_DEFENSE"
+                        if (fw.enable_tiered_dd_throttle and current_dd_pct >= fw.dd_tier2_pct * 100.0)
+                        else (
+                            "TIER1_DEFENSE"
+                            if (fw.enable_tiered_dd_throttle and current_dd_pct >= fw.dd_tier1_pct * 100.0)
+                            else "NORMAL"
+                        )
+                    )
+                ),
                 "risk_halt_triggered": dd_halt_triggered,
                 "initial_risk_pct": round(fw.initial_risk_pct * 100.0, 2),
                 "addon_risk_pct": round(fw.addon_risk_pct * 100.0, 2),

@@ -136,7 +136,7 @@ def test_p0_3_emergency_flatten_executes_even_when_kill_switch_active(tmp_path: 
     ledger.set_kill_switch(True, "回撤达25%", mode="EMERGENCY_FLATTEN")
     res = trader.run_cycle(scan_result={"entry_signals": [], "portfolio_risk": {"risk_halt_triggered": True}}, push_webhooks=False)
 
-    assert res["status"] == "EMERGENCY_FLATTENED"
+    assert res["status"] == "FLATTEN_CONFIRMED"
     assert adapter.canceled_all is True
     assert adapter.closed_insts == ["BTC-USDT-SWAP"]
     # Afterward transitions to frozen BLOCK_NEW_ORDERS awaiting human unlock

@@ -1,4 +1,4 @@
-# YC_Trading v2.1 全局核心配置文件
+# YC_Trading v2.3 全局核心配置文件
 # 核心架构：纯日线 MA60 方向过滤 + 分市场趋势突破 + A级高确定性2x重仓/高波0.5x防守 + 法师Tony正金字塔4:2:1滚仓同步上移止损 + 三档阶梯降仓防爆
 
 system:
@@ -12,7 +12,7 @@ system:
   reports_dir: "reports"
 
 framework:
-  rule_version: "v2.2-tony-fusion"
+  rule_version: "v2.3-exec-safety"
   # 1. 日线 MA60 纯净方向过滤器
   direction_ma_period: 60
   direction_confirm_bars: 2

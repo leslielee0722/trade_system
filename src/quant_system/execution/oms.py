@@ -92,7 +92,7 @@ class OrderManagementSystem:
         if not gate_res.passed:
             raise ValueError(gate_res.reason)
 
-        # 3. Record CREATED state before touching exchange
+        # 3. Record CREATED state (including ref_price & ct_val for pending risk reservation)
         self.ledger.create_oms_order(
             cl_ord_id=cl_ord_id,
             market=market.value,
@@ -105,6 +105,8 @@ class OrderManagementSystem:
             leverage=leverage,
             simulated=self.adapter.creds.simulated,
             source=source,
+            ref_price=float(ref_price or limit_price or 0.0),
+            ct_val=float(ct_val or 1.0),
         )
 
         # 4. Submit to OKX with clOrdId & exchange-side stop-loss
@@ -150,7 +152,7 @@ class OrderManagementSystem:
                     final_state = "PARTIALLY_FILLED"
                     break
                 if ex_state in {"canceled", "mmp_canceled"}:
-                    final_state = "CANCELED"
+                    final_state = "PARTIALLY_FILLED_CANCELED" if (filled_sz > 0 and fill_px > 0) else "CANCELED"
                     break
                 if attempt == 0 and order_type.lower() == "market":
                     time.sleep(0.35)
@@ -158,27 +160,28 @@ class OrderManagementSystem:
             logger.warning("Order detail poll failed for %s -> PENDING_RECONCILIATION: %s", cl_ord_id, poll_exc)
             final_state = "PENDING_RECONCILIATION"
 
-        # P0-4: NEVER treat unconfirmed SUBMITTED/timeout as filled!
-        if final_state in {"FILLED", "PARTIALLY_FILLED"} and (filled_sz <= 0 or fill_px <= 0):
+        # P0-4: NEVER treat unconfirmed SUBMITTED/timeout as filled; ALWAYS preserve confirmed partial fills even on cancel!
+        has_confirmed_fill = filled_sz > 0 and fill_px > 0 and final_state in {"FILLED", "PARTIALLY_FILLED", "PARTIALLY_FILLED_CANCELED"}
+        if final_state in {"FILLED", "PARTIALLY_FILLED"} and not has_confirmed_fill:
             final_state = "PENDING_RECONCILIATION"
 
         order_rec = self.ledger.update_oms_order(
             cl_ord_id,
             state=final_state,
-            filled_sz=filled_sz if final_state in {"FILLED", "PARTIALLY_FILLED"} else 0.0,
-            avg_fill_price=fill_px,
+            filled_sz=filled_sz if has_confirmed_fill else 0.0,
+            avg_fill_price=fill_px if has_confirmed_fill else 0.0,
             fee_paid=fee_paid,
         )
 
         # P0-2 Post-fill actual risk calculation based on real execution price + fees
         actual_risk_usd = (
             round(abs(fill_px - stop_loss_price) * filled_sz * ct_val + abs(fee_paid), 4)
-            if final_state in {"FILLED", "PARTIALLY_FILLED"} and fill_px > 0 and filled_sz > 0
+            if has_confirmed_fill
             else 0.0
         )
 
-        # 6. P0-4 STRICT RULE: ONLY confirmed FILLED / PARTIALLY_FILLED orders may mirror into local positions!
-        if mirror_to_ledger and final_state in {"FILLED", "PARTIALLY_FILLED"} and fill_px > 0 and filled_sz > 0:
+        # 6. P0-4 STRICT RULE: ONLY confirmed fills (including partial fill before cancel) mirror into local positions!
+        if mirror_to_ledger and has_confirmed_fill:
             base_qty = round(filled_sz * ct_val, 6)
             try:
                 self.ledger.open_manual_position(
@@ -287,8 +290,9 @@ class PositionReconciler:
                 loc_map[key]["avg_price"] = (loc_map[key]["avg_price"] * prev_q + float(p["avg_entry_price"]) * add_q) / max(tot_q, 1e-9)
                 loc_map[key]["base_qty"] = tot_q
 
-        # P1-9: Fetch active protective algo stop-loss orders if adapter supports it
+        # P1-9: Fetch active protective algo stop-loss orders; timeout/failure MUST NEVER pass as MATCHED!
         algo_by_inst: dict[str, list[dict[str, Any]]] | None = None
+        algo_check_error: str | None = None
         if ex_map and hasattr(self.adapter, "get_pending_algo_orders"):
             try:
                 algos = self.adapter.get_pending_algo_orders()
@@ -296,10 +300,19 @@ class PositionReconciler:
                     algo_by_inst = {}
                     for a in algos:
                         iid = str(a.get("instId", "")).upper()
-                        if iid and (a.get("slTriggerPx") or a.get("algoId")):
+                        # STRICT SL VALIDATION: require valid numeric slTriggerPx > 0 (TP-only algoId is NOT a stop-loss!)
+                        raw_sl = a.get("slTriggerPx")
+                        try:
+                            sl_px = float(raw_sl) if raw_sl not in (None, "") else 0.0
+                        except (TypeError, ValueError):
+                            sl_px = 0.0
+                        if iid and sl_px > 0:
                             algo_by_inst.setdefault(iid, []).append(a)
-            except Exception:
+                else:
+                    algo_check_error = "未返回有效条件单列表"
+            except Exception as algo_exc:
                 algo_by_inst = None
+                algo_check_error = str(algo_exc)
 
         all_keys = sorted(set(ex_map.keys()) | set(loc_map.keys()))
         discrepancies: list[dict[str, Any]] = []
@@ -358,7 +371,18 @@ class PositionReconciler:
                             "detail": f"成交均价漂移 {px_diff_pct*100:.1f}%：本地 {in_loc['avg_price']:.2f} vs OKX {in_ex['avg_price']:.2f}",
                         }
                     )
-                if algo_by_inst is not None and not algo_by_inst.get(in_ex["inst_id"].upper()):
+                if algo_check_error is not None:
+                    has_issue = True
+                    discrepancies.append(
+                        {
+                            "symbol": k,
+                            "type": "STOP_LOSS_CHECK_UNAVAILABLE",
+                            "local": in_loc,
+                            "exchange": in_ex,
+                            "detail": f"无法确认 {in_ex['inst_id']} 交易所保护止损单（查询失败: {algo_check_error}），禁止视为安全！",
+                        }
+                    )
+                elif algo_by_inst is not None and not algo_by_inst.get(in_ex["inst_id"].upper()):
                     has_issue = True
                     discrepancies.append(
                         {
@@ -366,7 +390,7 @@ class PositionReconciler:
                             "type": "MISSING_STOP_LOSS",
                             "local": in_loc,
                             "exchange": in_ex,
-                            "detail": f"保护止损单缺失：OKX 在途仓位 {in_ex['inst_id']} 未查到有效条件止损单，禁止裸奔！",
+                            "detail": f"保护止损单缺失：OKX 在途仓位 {in_ex['inst_id']} 未查到有效 slTriggerPx 止损单（仅有止盈单不算保护），禁止裸奔！",
                         }
                     )
                 if not has_issue:
@@ -399,7 +423,12 @@ class PositionReconciler:
                 delivered_channels=delivered,
             )
 
-        status = "MATCHED" if not discrepancies else "MISMATCH"
+        if not discrepancies:
+            status = "MATCHED"
+        elif algo_check_error is not None and all(d["type"] == "STOP_LOSS_CHECK_UNAVAILABLE" for d in discrepancies):
+            status = "UNKNOWN"
+        else:
+            status = "MISMATCH"
         report = {
             "checked_at": now_iso,
             "status": status,

@@ -448,8 +448,8 @@ class FrameworkPortfolioBacktester:
                     allow_heavy = True
                     if fw.enable_tiered_dd_throttle:
                         if cur_dd_ratio >= fw.dd_tier2_pct:
-                            # Tier 2 defense (15%~25% DD): only allow HIGH-conviction entries at 0.35x risk to recover safely
-                            if sig.conviction_tier != "HIGH" and not pend.is_addon:
+                            # Tier 2 defense: require HIGH conviction ONLY when conviction sizing is enabled (prevents Tony permanent deadlock!)
+                            if fw.enable_conviction_sizing and sig.conviction_tier != "HIGH" and not pend.is_addon:
                                 continue
                             dd_mult = fw.dd_tier2_mult
                             allow_heavy = False
@@ -782,9 +782,12 @@ class FrameworkPortfolioBacktester:
                                     )
                                     continue
 
-                        # Check Pyramiding Add-on (Tony 3-Premise Positive Pyramid Rolling: 1 -> 0.5 -> 0.25 + Synced Stop Lift!)
+                        # Check Pyramiding Add-on (supports optional per-market max_adds & ratios via fw.market_pyramiding)
                         current_adds = len(legs) - 1
-                        if fw.enable_pyramiding and current_adds < fw.max_adds and len(legs) >= 1:
+                        m_pyr_cfg = fw.market_pyramiding.get(m.value, {})
+                        eff_max_adds = int(m_pyr_cfg.get("max_adds", fw.max_adds))
+                        eff_pyr_ratios = list(m_pyr_cfg.get("ratios", fw.pyramid_qty_ratios))
+                        if fw.enable_pyramiding and current_adds < eff_max_adds and len(legs) >= 1:
                             init_leg = legs[0]
                             last_leg = legs[-1]
                             init_r_dist = max(abs(init_leg.entry_price - init_leg.initial_stop), 1e-9)
@@ -799,8 +802,8 @@ class FrameworkPortfolioBacktester:
                                 else float(current_adds + 1)
                             )
                             qty_ratio = (
-                                fw.pyramid_qty_ratios[current_adds]
-                                if current_adds < len(fw.pyramid_qty_ratios)
+                                float(eff_pyr_ratios[current_adds])
+                                if current_adds < len(eff_pyr_ratios)
                                 else (0.5 ** (current_adds + 1))
                             )
                             all_healthy = all(not x.direction_ever_flipped and x.pending_exit_reason is None for x in legs)

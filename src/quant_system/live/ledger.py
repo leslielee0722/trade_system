@@ -182,6 +182,11 @@ class PortfolioLedger:
                 WHERE high_water_mark <= 0
                 """
             )
+            cols_oms = [r["name"] for r in conn.execute("PRAGMA table_info(oms_orders)").fetchall()]
+            if "ref_price" not in cols_oms:
+                conn.execute("ALTER TABLE oms_orders ADD COLUMN ref_price REAL NOT NULL DEFAULT 0.0")
+            if "ct_val" not in cols_oms:
+                conn.execute("ALTER TABLE oms_orders ADD COLUMN ct_val REAL NOT NULL DEFAULT 1.0")
             conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('schema_version', ?, ?)",
                 (json.dumps({"version": SCHEMA_VERSION}), _utc_now_iso()),
@@ -697,7 +702,7 @@ class PortfolioLedger:
             "max_positions": int(raw.get("max_positions", 4)),
             "max_daily_orders": int(raw.get("max_daily_orders", 4)),
             "max_leverage": min(10.0, float(raw.get("max_leverage", 10.0))),
-            "risk_per_trade_pct": float(raw.get("risk_per_trade_pct", 0.0080)),
+            "risk_per_trade_pct": float(raw.get("risk_per_trade_pct", self.config.framework.initial_risk_pct)),
             "auto_pyramiding": bool(raw.get("auto_pyramiding", True)),
             "allowed_markets": list(raw.get("allowed_markets", ["BTC", "US_STOCK"])),
             "last_run_at": raw.get("last_run_at"),
@@ -934,6 +939,8 @@ class PortfolioLedger:
         leverage: float,
         simulated: bool,
         source: str = "MANUAL",
+        ref_price: float = 0.0,
+        ct_val: float = 1.0,
     ) -> dict[str, Any]:
         now = _utc_now_iso()
         with self._connect() as conn:
@@ -942,13 +949,13 @@ class PortfolioLedger:
                 INSERT INTO oms_orders (
                     cl_ord_id, created_at, updated_at, market, symbol, inst_id,
                     direction, order_type, requested_sz, stop_loss_price, leverage,
-                    state, simulated, source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, ?)
+                    state, simulated, source, ref_price, ct_val
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, ?, ?, ?)
                 """,
                 (
                     cl_ord_id, now, now, market, symbol, inst_id,
                     direction, order_type, requested_sz, stop_loss_price, leverage,
-                    1 if simulated else 0, source,
+                    1 if simulated else 0, source, float(ref_price or 0.0), float(ct_val or 1.0),
                 ),
             )
             row = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id = ?", (cl_ord_id,)).fetchone()

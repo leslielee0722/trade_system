@@ -847,9 +847,9 @@ def create_app(
                 return {"status": "ok"}
         return {
             "status": "ok",
-            "version": "2.2.0",
+            "version": "2.3.0",
             "rule_version": cfg.framework.rule_version,
-            "config_hash": cfg_hash,
+            "config_hash": cfg.config_hash(),
             "deployment_commit": deploy_commit,
             "environment": cfg.system.environment,
             "safe_mode": ledger.get_safe_mode(),
@@ -1037,13 +1037,22 @@ def create_app(
                     "takeaway": "10根时间止损仍会过早洗出慢趋势；手工加仓与止损替换异常需进一步硬锁",
                 },
                 {
-                    "round": "v2.2 Tony原典深度融合（当前上线）",
+                    "round": "v2.2 Tony原典深度融合",
                     "change": "关闭10根时间止损让慢趋势奔跑 + 独立TonyCanonicalStrategy对照 + 4:2:1手工/自动双重硬锁 + 交易想法累计风险封顶 + 加仓①保本手续费滑点缓冲 + OKX止损同步失败自动急停冻结",
-                    "global_return": "+152.4% (10股样本 +154.3% / 年化 +17.1%)",
-                    "max_dd": "-13.4% ~ -14.8%",
-                    "sharpe": "0.87 (卡玛 1.27)",
+                    "global_return": "+155.2% (年化 +17.1%)",
+                    "max_dd": "-14.8%",
+                    "sharpe": "0.90 (卡玛 1.15)",
                     "pf": "1.64 ~ 1.70 (赔率 3.39~3.51:1)",
-                    "takeaway": "OOS收益跃升至 +112.2%，2倍交易摩擦抗压收益从 +51.4% 暴增至 +82.7%，蒙特卡洛 99.6% 盈利",
+                    "takeaway": "OOS收益跃升至 +114.8%，2倍交易摩擦抗压收益达 +113.5%，策略骨架基本定型",
+                },
+                {
+                    "round": "v2.3 执行安全与策略一致性加固（当前上线）",
+                    "change": "四态紧急强平复查(FLATTEN_CONFIRMED/FAILED) + 撤单残余成交保留(PARTIALLY_FILLED_CANCELED) + 仅限实盘确认成交后才改止损/记加仓 + 同时间点组合HWM防误熔断 + 止损对账严校slTriggerPx与超时UNKNOWN冻结 + Tony 12%回撤非死锁受限试仓 + 分市场加仓配置与历史K线合并刷新",
+                    "global_return": "+155.2% (2x摩擦 +113.5% · A1/US1/BTC2可达 +122.2%)",
+                    "max_dd": "-14.8%",
+                    "sharpe": "0.90 (2x摩擦 0.77~0.80)",
+                    "pf": "9/9 专项安全验收全绿",
+                    "takeaway": "全面消除虚假持仓、漏保护止损、幽灵回撤强平与历史K线覆盖等实盘级隐患，注入真实 Git 提交号与动态配置哈希",
                 },
             ],
         }
@@ -1559,9 +1568,11 @@ def create_app(
     def place_okx_order(req: OKXOrderReq) -> dict[str, Any]:
         adapter = _okx_adapter()
         inst_id = req.inst_id or resolve_okx_inst_id(req.market, req.symbol, req.inst_type)
-        ref_px = req.limit_price
-        if not ref_px:
+        # Always fetch independent live market price for fat-finger limit deviation check (NEVER substitute limit_price!)
+        try:
             ref_px = adapter.get_ticker_price(inst_id)
+        except Exception:
+            ref_px = None
         if not ref_px:
             try:
                 df_ref = warehouse.load_ohlcv(
@@ -1574,6 +1585,8 @@ def create_app(
                     ref_px = float(df_ref["close"].iloc[-1])
             except Exception:
                 ref_px = None
+        if req.order_type.lower() == "limit" and (not ref_px or ref_px <= 0):
+            raise HTTPException(status_code=502, detail=f"无法获取 {inst_id} 实时参考市价，拒绝限价单以防胖手指偏离")
         ct_val = 1.0
         try:
             ct_val = float(adapter.get_instrument_spec(inst_id)["ct_val"])

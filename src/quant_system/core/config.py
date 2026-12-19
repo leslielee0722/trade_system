@@ -128,6 +128,7 @@ class FrameworkConfig(BaseModel):
     max_sub_account_trade_risk_pct: float = 0.04
     enable_pyramiding: bool = True
     max_adds: int = 2
+    market_pyramiding: dict[str, dict[str, Any]] = Field(default_factory=dict)  # Optional per-market override: {"US_STOCK": {"max_adds": 0}, "BTC": {"max_adds": 2, "ratios": [0.5, 0.25]}}
     enable_tony_pyramid: bool = True
     pyramid_qty_ratios: list[float] = Field(default_factory=lambda: [0.50, 0.25])  # Strict 4:2:1 decreasing
     pyramid_trigger_r_steps: list[float] = Field(default_factory=lambda: [1.25, 2.50])

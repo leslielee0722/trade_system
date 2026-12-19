@@ -77,10 +77,10 @@ class DataWarehouse:
         path = self._parquet_path(market, symbol, timeframe)
 
         cached = pd.DataFrame()
-        if path.exists() and not refresh:
+        if path.exists():
             try:
                 cached = normalize_ohlcv(pd.read_parquet(path))
-                if not cached.empty:
+                if not cached.empty and not refresh:
                     covers_start = cached.index.min() <= start_dt + pd.Timedelta(days=10)
                     covers_end = cached.index.max() >= end_dt - pd.Timedelta(days=5)
                     if covers_start and covers_end:
@@ -91,7 +91,13 @@ class DataWarehouse:
         provider = self.providers[market]
         fetched = provider.fetch_ohlcv(symbol=symbol, start=start_dt, end=end_dt, timeframe=timeframe)
         if not fetched.empty:
-            merged = normalize_ohlcv(pd.concat([cached, fetched])) if not cached.empty else fetched
+            if not cached.empty:
+                # Merge old history with refreshed bars; refreshed rows override overlapping timestamps
+                combined = pd.concat([cached, fetched])
+                combined = combined[~combined.index.duplicated(keep="last")].sort_index()
+                merged = normalize_ohlcv(combined)
+            else:
+                merged = normalize_ohlcv(fetched)
             self._atomic_write_parquet(merged, path)
             self.lineage.record(market, symbol, type(provider).__name__, merged)
             return merged.loc[(merged.index >= start_dt) & (merged.index <= end_dt)]

@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        DEPLOYMENT_COMMIT: ${DEPLOYMENT_COMMIT:-local}
     container_name: quant-system
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     restart: unless-stopped

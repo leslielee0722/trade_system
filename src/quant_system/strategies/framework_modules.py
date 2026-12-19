@@ -318,6 +318,130 @@ def detect_framework_signals_at_bar(
     return None
 
 
+def detect_tony_pyramid_signal(
+    i: int,
+    market: Market,
+    symbol: str,
+    timeframe: Timeframe,
+    direction: Direction,
+    add_index: int,
+    prev_entry_price: float,
+    peak_since_prev: float,
+    exec_df: pd.DataFrame,
+    ind_df: pd.DataFrame,
+    aligned_dir_df: pd.DataFrame,
+    fw: FrameworkConfig,
+) -> FrameworkEntrySignal | None:
+    """Tony Pyramid Rolling Add-on Detector (HH/HL price structure + pullback relay OR trend acceleration).
+
+    Rules enforced:
+    1. Daily MA60 direction intact & matches existing position direction.
+    2. Confirmed structural continuation: price printed a new Higher High (LONG) / Lower Low (SHORT)
+       beyond prev_entry_price by at least 0.8 ATR before triggering add-on.
+    3. Trigger either on:
+       (a) Pullback Relay (HL / LH bounce): pulled back near MA20 or >= 0.5 ATR from peak while holding
+           higher low above prev_entry_price, then prints strong directional resumption bar breaking prior bar extreme; OR
+       (b) Trend Acceleration Breakout: closes above prior 10-bar high (LONG) / below prior 10-bar low (SHORT)
+           with strong directional close.
+    """
+    if i < 12:
+        return None
+    dir_state = str(aligned_dir_df["direction_state"].iloc[i])
+    expected_dir = DirectionState.LONG_ONLY.value if direction == Direction.LONG else DirectionState.SHORT_ONLY.value
+    if dir_state != expected_dir:
+        return None
+
+    row = exec_df.iloc[i]
+    prev_row = exec_df.iloc[i - 1]
+    ind = ind_df.iloc[i]
+    ma20 = ind["ma20"]
+    atr_val = ind["atr14"]
+    if pd.isna(ma20) or pd.isna(atr_val) or float(atr_val) <= 0:
+        return None
+
+    open_v = float(row["open"])
+    high_v = float(row["high"])
+    low_v = float(row["low"])
+    close_v = float(row["close"])
+    prev_high = float(prev_row["high"])
+    prev_low = float(prev_row["low"])
+    ma20_v = float(ma20)
+    atr_v = float(atr_val)
+    bbw_v = float(ind["bb_width"]) if pd.notna(ind["bb_width"]) else None
+    m_regime = str(aligned_dir_df["market_regime"].iloc[i])
+    v_regime = str(aligned_dir_df["volatility_regime"].iloc[i])
+    ts = exec_df.index[i]
+
+    # Do not pyramid into erratic HIGH_VOL whipsaw spikes
+    if v_regime == "HIGH_VOL":
+        return None
+
+    recent_slice = exec_df.iloc[max(0, i - 10) : i]
+    hh10 = float(recent_slice["high"].max())
+    ll10 = float(recent_slice["low"].min())
+    recent_5 = exec_df.iloc[max(0, i - 5) : i + 1]
+
+    stage_label = "②浮盈加仓(递减)" if add_index == 0 else "③加速再加(最轻)"
+    triggered_mode = ""
+
+    if direction == Direction.LONG:
+        # Must be strictly profitable above previous entry AND have printed a Higher High extension
+        if close_v <= prev_entry_price + 0.5 * atr_v:
+            return None
+        if peak_since_prev < prev_entry_price + 0.8 * atr_v:
+            return None
+        # Mode A: Tony Pullback Relay (HH -> pullback holding HL -> bullish resumption above prev bar high & MA20)
+        if fw.pyramid_allow_pullback_relay:
+            pullback_low = float(recent_5["low"].min())
+            had_pullback = (peak_since_prev - pullback_low) >= 0.5 * atr_v or pullback_low <= ma20_v * 1.01
+            higher_low_intact = pullback_low > prev_entry_price - 0.25 * atr_v
+            resumed = close_v > open_v and close_v > ma20_v and close_v > prev_high
+            if had_pullback and higher_low_intact and resumed:
+                triggered_mode = f"HL顺势回调企稳接力(HL={pullback_low:.2f})"
+        # Mode B: Trend Acceleration Breakout (fresh 10-bar high breakout above MA20)
+        if not triggered_mode and close_v > hh10 and close_v > open_v and close_v > ma20_v:
+            triggered_mode = f"趋势加速突破10周期高点({hh10:.2f})"
+    else:
+        if close_v >= prev_entry_price - 0.5 * atr_v:
+            return None
+        if peak_since_prev > prev_entry_price - 0.8 * atr_v:
+            return None
+        if fw.pyramid_allow_pullback_relay:
+            pullback_high = float(recent_5["high"].max())
+            had_pullback = (pullback_high - peak_since_prev) >= 0.5 * atr_v or pullback_high >= ma20_v * 0.99
+            lower_high_intact = pullback_high < prev_entry_price + 0.25 * atr_v
+            resumed = close_v < open_v and close_v < ma20_v and close_v < prev_low
+            if had_pullback and lower_high_intact and resumed:
+                triggered_mode = f"LH顺势反弹遇阻接力(LH={pullback_high:.2f})"
+        if not triggered_mode and close_v < ll10 and close_v < open_v and close_v < ma20_v:
+            triggered_mode = f"趋势加速跌破10周期低点({ll10:.2f})"
+
+    if not triggered_mode:
+        return None
+
+    return FrameworkEntrySignal(
+        timestamp=ts,
+        market=market,
+        symbol=symbol,
+        timeframe=timeframe,
+        module="TONY_PYRAMID_ADDON",
+        direction=direction,
+        signal_close=close_v,
+        signal_bar_low=low_v,
+        signal_bar_high=high_v,
+        signal_atr=atr_v,
+        ma20=ma20_v,
+        bb_width=bbw_v,
+        trend_state=dir_state,
+        market_regime=m_regime,
+        volatility_regime=v_regime,
+        reason=f"Tony滚仓{stage_label}：{triggered_mode}",
+        conviction_tier="HIGH",
+        conviction_score=80.0,
+        risk_multiplier=1.0,
+    )
+
+
 def scan_series_signals(
     market: Market,
     symbol: str,

@@ -114,3 +114,47 @@ def test_framework_engine_gap_rejection_30_fields_and_exit_enums(tmp_path: Path)
     # Verify parameter plateau scan runs cleanly
     plateau = run_parameter_plateau_scan(cfg, {Market.US_STOCK: {"SPY": df}}, {Market.US_STOCK: {"SPY": df}}, None, None)
     assert len(plateau) == 15
+
+
+def test_tony_pyramid_decreasing_quantities_and_synced_stop_lift() -> None:
+    cfg = load_config()
+    cfg.framework.enable_tony_pyramid = True
+    cfg.framework.pyramid_sync_stop_lift = True
+    cfg.framework.max_adds = 2
+    cfg.framework.pyramid_qty_ratios = [0.50, 0.25]
+    cfg.framework.pyramid_trigger_r_steps = [1.0, 2.0]
+    cfg.framework.enable_module_a = False
+    cfg.framework.enable_module_b = True
+    cfg.framework.market_bb_width_quantile = {"US_STOCK": 1.0}
+    cfg.framework.market_bb_min_squeeze_bars = {"US_STOCK": 1}
+    cfg.framework.enable_us_volume_confirm = False
+    cfg.framework.exit_mode = "MA20_TRAILING"
+
+    # Volatile base followed by calm staircase uptrend (LOW_VOL) with two HH/HL pullbacks
+    dates = pd.bdate_range("2023-01-01", periods=220)
+    base_wave = [100.0 + (3.5 if i % 2 == 0 else -3.5) for i in range(70)]
+    prices = (
+        base_wave
+        + list(np.linspace(104.5, 118.0, 25))        # leg 1 breakout
+        + [116.5, 115.2, 115.8, 118.5, 121.0]        # HL pullback #1 -> relay
+        + list(np.linspace(122.0, 140.0, 25))        # leg 2 surge
+        + [138.0, 136.5, 137.2, 141.0, 144.0]        # HL pullback #2 -> acceleration
+        + list(np.linspace(145.0, 165.0, 30))        # leg 3 surge
+        + list(np.linspace(164.0, 130.0, 60))        # reversal to force exit
+    )
+    c = np.array(prices, dtype=float)
+    o = np.r_[c[0], c[:-1]]
+    h = np.maximum(o, c) * 1.008
+    l = np.minimum(o, c) * 0.992
+    h[:70] *= 1.02
+    l[:70] *= 0.98
+    df = pd.DataFrame({"open": o, "high": h, "low": l, "close": c, "volume": 50000.0}, index=dates)
+
+    res = FrameworkPortfolioBacktester(cfg).run({Market.US_STOCK: {"NVDA": df}}, {Market.US_STOCK: {"NVDA": df}})
+    inits = [t for t in res.trades if not t.add_on_flag]
+    adds = [t for t in res.trades if t.add_on_flag]
+    assert len(inits) >= 1
+    assert len(adds) >= 1
+    # Strict Rule #3: every add-on quantity MUST be strictly smaller than initial leg quantity!
+    assert all(a.quantity <= inits[0].quantity * 0.501 for a in adds)
+

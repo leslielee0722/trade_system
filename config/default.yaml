@@ -9,9 +9,9 @@ system:
   data_dir: "data_store"
   reports_dir: "reports"
 
-# ===== 权威交易系统框架 v2.0（分市场突破 + 高确定性果断重仓 + 阶梯降仓防爆，经 2021-2026 IS/OOS 校准） =====
+# ===== 权威交易系统框架 v2.1（分市场突破 + A级2x重仓 + 法师Tony正金字塔4:2:1滚仓同步上移止损 + 三档阶梯降仓） =====
 framework:
-  rule_version: "v2.0-conviction"
+  rule_version: "v2.1-tony-pyramid"
   # 日线 MA60 纯净方向过滤器（Sec. 6）
   direction_ma_period: 60
   direction_confirm_bars: 2
@@ -46,18 +46,23 @@ framework:
   # 止损、止盈、保本、依据消失与时间止损（Sec. 9）
   atr_period: 14
   initial_stop_atr_mult: 2.0
-  exit_mode: "MA20_TRAILING"      # "MA20_TRAILING"（让利润奔跑，主方案，盈亏比 3.14:1）或 "FIXED_2R"
+  exit_mode: "MA20_TRAILING"      # "MA20_TRAILING"（让利润奔跑，主方案，盈亏比 2.95~3.08:1）或 "FIXED_2R"
   fixed_tp_r_mult: 2.0
   breakeven_trigger_r: 1.0
   time_stop_bars: 10
   max_entry_gap_atr: 0.5          # 下一根开盘不利跳空 > 0.5 ATR 自动拒单
-  # 资金管理、分批浮盈加仓与三档阶梯降仓防爆（IS +15.5%/年 · OOS +16.6%/年 · 蒙特卡洛 100% 盈利）
-  idea_max_risk_pct: 0.0200       # 单交易想法最大风险（含A级重仓+浮盈加仓）
-  initial_risk_pct: 0.0080        # 标准首仓 0.80%（A级重仓自动 2.0x -> 1.60%，高波防守自动 0.5x -> 0.40%）
-  addon_risk_pct: 0.0040          # 浮盈加仓基础预算 0.40%（+1R 保本后最多 1 次）
+  # 资金管理、法师Tony正金字塔4:2:1滚仓（同步上移全仓止损）与三档阶梯降仓防爆
+  idea_max_risk_pct: 0.0200       # 单交易想法最大风险
+  initial_risk_pct: 0.0080        # ①首仓(57.1%): 标准 0.80%（A级重仓自动 2.0x -> 1.60%，高波防守 0.5x -> 0.40%）
+  addon_risk_pct: 0.0040          # ②浮盈加仓(28.6%): 0.40% | ③加速再加(14.3%): 0.20%
   max_sub_account_trade_risk_pct: 0.04
   enable_pyramiding: true
-  max_adds: 1
+  max_adds: 2                     # 最多滚仓 2 次（①首仓 → ②浮盈加仓 → ③加速再加，严格 4:2:1 递减）
+  enable_tony_pyramid: true       # 纯价格结构 HH/HL 回调接力 + 趋势加速滚仓
+  pyramid_qty_ratios: [0.50, 0.25]       # 张数硬递减锁：②仓 ≤ 50%首仓，③仓 ≤ 25%首仓
+  pyramid_trigger_r_steps: [1.25, 2.50]  # 利润垫硬前提：+1.25R开②仓，+2.50R趋势加速开③仓
+  pyramid_allow_pullback_relay: true     # 允许回调企稳(HL/LH)顺势接力与加速突破
+  pyramid_sync_stop_lift: true           # 每次加仓同步上移全仓止损（①利润兜底不伤本金 / ②锁定正盈利）
   max_portfolio_risk_pct: 0.08    # 全组合同时在途风险上限 8.0%（A级重仓可上浮至 10%）
   enable_correlated_us_cap: true
   max_correlated_us_risk_pct: 0.045 # 同向高相关美股风险上限 4.5%

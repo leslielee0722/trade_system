@@ -318,4 +318,46 @@ def test_oms_retry_after_rejected_issues_fresh_cl_ord_id(tmp_path: Path) -> None
     assert res2["status"] == "FILLED"
 
 
+def test_okx_replace_position_stop_loss_cancels_old_and_sets_unified_sl(monkeypatch: pytest.MonkeyPatch) -> None:
+    creds = OKXCredentials(api_key="k", api_secret="s", passphrase="p", simulated=True, td_mode="cross")
+    adapter = OKXExecutionAdapter(creds)
+    calls: list[tuple[str, str, object]] = []
+
+    def fake_request(method: str, path: str, params=None, body_obj=None, auth=False):
+        calls.append((method, path, body_obj))
+        if path == "/api/v5/account/config":
+            return {"code": "0", "data": [{"posMode": "long_short_mode"}]}
+        if path == "/api/v5/public/instruments":
+            return {"code": "0", "data": [{"ctVal": "0.01", "lotSz": "0.01", "minSz": "0.01", "tickSz": "0.01", "lever": "100"}]}
+        if path == "/api/v5/trade/orders-algo-pending":
+            if params and params.get("ordType") == "conditional":
+                return {"code": "0", "data": [{"algoId": "OLD-ALGO-1", "posSide": "long"}]}
+            return {"code": "0", "data": []}
+        if path == "/api/v5/trade/cancel-algos":
+            return {"code": "0", "data": [{"algoId": "OLD-ALGO-1", "sCode": "0"}]}
+        if path == "/api/v5/trade/order-algo":
+            return {"code": "0", "data": [{"algoId": "NEW-ALGO-2", "sCode": "0"}]}
+        return {"code": "0", "data": []}
+
+    monkeypatch.setattr(adapter, "_request", fake_request)
+
+    res = adapter.replace_position_stop_loss(
+        inst_id="BTC-USDT-SWAP",
+        direction=Direction.LONG,
+        total_size=1.50,
+        new_stop_loss_price=45123.456,
+    )
+    assert res["algo_id"] == "NEW-ALGO-2"
+    assert res["canceled_algos"] == ["OLD-ALGO-1"]
+    assert res["stop_loss_price"] == "45123.46"
+    assert res["total_size"] == "1.5"
+
+    algo_req = [b for _, p, b in calls if p == "/api/v5/trade/order-algo"][0]
+    assert algo_req["side"] == "sell"
+    assert algo_req["posSide"] == "long"
+    assert algo_req["reduceOnly"] is True
+    assert algo_req["slTriggerPx"] == "45123.46"
+
+
+
 

@@ -205,9 +205,14 @@ class FrameworkConfig(BaseModel):
     idea_max_risk_pct: float = 0.0075
     initial_risk_pct: float = 0.0045
     addon_risk_pct: float = 0.0030
-    max_sub_account_trade_risk_pct: float = 0.035  # Cap single-trade risk vs sub-account own equity
+    max_sub_account_trade_risk_pct: float = 0.04  # Cap single-trade risk vs sub-account own equity
     enable_pyramiding: bool = True
-    max_adds: int = 1
+    max_adds: int = 2
+    enable_tony_pyramid: bool = True
+    pyramid_qty_ratios: list[float] = Field(default_factory=lambda: [0.50, 0.25])  # Strict 1 : 0.5 : 0.25 decreasing pyramid
+    pyramid_trigger_r_steps: list[float] = Field(default_factory=lambda: [1.0, 2.0])  # +1R for Add#1, +2R acceleration for Add#2
+    pyramid_allow_pullback_relay: bool = True  # Tony HH/HL pullback relay + breakout acceleration
+    pyramid_sync_stop_lift: bool = True  # Synchronously lift ALL legs' stop-loss on every add-on (profit cushion / lock profit)
     max_portfolio_risk_pct: float = 0.03
     enable_correlated_us_cap: bool = True
     max_correlated_us_risk_pct: float = 0.015

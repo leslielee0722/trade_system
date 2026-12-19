@@ -581,6 +581,88 @@ class OKXExecutionAdapter(ExecutionAdapter):
             body["posSide"] = pos_side
         return self._request("POST", "/api/v5/trade/close-position", body_obj=body, auth=True)
 
+    def replace_position_stop_loss(
+        self,
+        inst_id: str,
+        direction: Direction,
+        total_size: float,
+        new_stop_loss_price: float,
+        mgn_mode: str | None = None,
+        pos_side: str | None = None,
+    ) -> dict[str, Any]:
+        """Synchronously lift/replace exchange-hosted conditional stop-loss for the ENTIRE combined position.
+
+        Enforces Tony Pyramid Rule #2 ('加仓同步上移全仓止损') directly on OKX v5:
+        1. Cancel existing pending conditional/OCO algo stops for this instId (+ posSide).
+        2. Place a single reduce-only conditional stop-loss covering the full combined size at `new_stop_loss_price`.
+        """
+        if total_size <= 0 or new_stop_loss_price <= 0:
+            raise ValueError("全仓止损数量与止损价必须为正数")
+
+        is_swap = inst_id.upper().endswith("-SWAP")
+        mode = mgn_mode or (self.creds.td_mode if is_swap else "cash")
+        eff_pos_side = pos_side
+        if is_swap and not eff_pos_side and self.get_account_pos_mode() == "long_short_mode":
+            eff_pos_side = "long" if direction == Direction.LONG else "short"
+
+        tick_sz_str, lot_sz_str = "0.01", "0.01"
+        try:
+            spec = self.get_instrument_spec(inst_id)
+            tick_sz_str = str(spec.get("tick_sz_str", "0.01"))
+            lot_sz_str = str(spec.get("lot_sz_str", "0.01"))
+        except Exception:
+            pass
+
+        # 1. Cancel existing pending conditional/OCO stop orders on this instrument
+        canceled_ids: list[str] = []
+        for ord_type in ("conditional", "oco"):
+            try:
+                pending = self._request(
+                    "GET",
+                    "/api/v5/trade/orders-algo-pending",
+                    params={"instId": inst_id, "ordType": ord_type},
+                    auth=True,
+                )
+                to_cancel = []
+                for row in pending.get("data", []):
+                    aid = row.get("algoId")
+                    rps = str(row.get("posSide", "")).lower()
+                    if aid and (not eff_pos_side or not rps or rps in {"net", eff_pos_side}):
+                        to_cancel.append({"algoId": str(aid), "instId": inst_id})
+                if to_cancel:
+                    self._request("POST", "/api/v5/trade/cancel-algos", body_obj=to_cancel, auth=True)
+                    canceled_ids.extend([x["algoId"] for x in to_cancel])
+            except Exception as exc:
+                logger.debug("Cancel pending %s algos skipped for %s: %s", ord_type, inst_id, exc)
+
+        # 2. Submit unified full-position conditional stop-loss order
+        sl_str = self.format_to_step(new_stop_loss_price, tick_sz_str, ROUND_HALF_UP)
+        sz_str = self.format_to_step(total_size, lot_sz_str, ROUND_DOWN)
+        close_side = "sell" if direction == Direction.LONG else "buy"
+        body: dict[str, Any] = {
+            "instId": inst_id,
+            "tdMode": mode,
+            "side": close_side,
+            "ordType": "conditional",
+            "sz": sz_str,
+            "slTriggerPx": sl_str,
+            "slOrdPx": "-1",
+            "slTriggerPxType": "last",
+            "reduceOnly": True,
+        }
+        if is_swap and eff_pos_side in {"long", "short"}:
+            body["posSide"] = eff_pos_side
+
+        res = self._request("POST", "/api/v5/trade/order-algo", body_obj=body, auth=True)
+        row = res["data"][0] if res.get("data") else {}
+        return {
+            "algo_id": str(row.get("algoId", "")),
+            "inst_id": inst_id,
+            "stop_loss_price": sl_str,
+            "total_size": sz_str,
+            "canceled_algos": canceled_ids,
+        }
+
     def submit_order(self, intent: OrderIntent) -> OrderAck:
         if intent.market == Market.A_SHARE:
             raise ValueError("OKX 适配器不支持 A 股市场")

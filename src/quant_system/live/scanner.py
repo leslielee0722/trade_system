@@ -26,6 +26,7 @@ from quant_system.policy.retriever import PolicyRetriever
 from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
 from quant_system.strategies.framework_modules import (
     detect_framework_signals_at_bar,
+    detect_tony_pyramid_signal,
     prepare_execution_indicators,
 )
 
@@ -342,19 +343,44 @@ class LiveSignalScanner:
                     if alert:
                         new_alerts.append(alert)
 
-                # Sec. 10.3: Pyramiding add-on check (max 1 add, +1R reached, breakeven active, direction intact, signal re-triggers)
+                # Tony 3-Premise Pyramid Add-on check (4:2:1 strict decreasing + synced stop lift!)
+                adds_cnt = int(p["adds_count"])
+                req_add_r = (
+                    fw.pyramid_trigger_r_steps[adds_cnt]
+                    if adds_cnt < len(fw.pyramid_trigger_r_steps)
+                    else float(adds_cnt + 1)
+                )
                 if (
                     fw.enable_pyramiding
-                    and int(p["adds_count"]) < fw.max_adds
+                    and adds_cnt < fw.max_adds
                     and int(p["breakeven_activated"]) == 1
-                    and u_r >= fw.breakeven_trigger_r
+                    and u_r >= req_add_r
                     and not premise_invalid
                 ):
-                    re_sig = detect_framework_signals_at_bar(
-                        len(e_df) - 1, m, sym, tf, m_cfg.allow_short, e_df, ind_df, aligned, fw
+                    peak_px = float(e_df["high"].tail(15).max()) if direction == Direction.LONG else float(e_df["low"].tail(15).min())
+                    re_sig = (
+                        detect_tony_pyramid_signal(
+                            i=len(e_df) - 1,
+                            market=m,
+                            symbol=sym,
+                            timeframe=tf,
+                            direction=direction,
+                            add_index=adds_cnt,
+                            prev_entry_price=avg_entry,
+                            peak_since_prev=peak_px,
+                            exec_df=e_df,
+                            ind_df=ind_df,
+                            aligned_dir_df=aligned,
+                            fw=fw,
+                        )
+                        if fw.enable_tony_pyramid
+                        else detect_framework_signals_at_bar(
+                            len(e_df) - 1, m, sym, tf, m_cfg.allow_short, e_df, ind_df, aligned, fw
+                        )
                     )
                     if re_sig is not None and re_sig.direction == direction:
-                        status_flags.append(f"ADDON_READY:{re_sig.module}")
+                        step_lbl = "②50%加仓+利润兜底" if adds_cnt == 0 else "③25%加速再加+锁盈"
+                        status_flags.append(f"TONY_PYRAMID_READY:{step_lbl}")
 
                 position_monitors.append(
                     {

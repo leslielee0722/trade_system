@@ -37,6 +37,7 @@ from quant_system.regime.ma60_filter import align_daily_direction_to_execution, 
 from quant_system.strategies.framework_modules import (
     FrameworkEntrySignal,
     detect_framework_signals_at_bar,
+    detect_tony_pyramid_signal,
     prepare_execution_indicators,
 )
 
@@ -76,6 +77,8 @@ class _OpenLeg:
     direction_ever_flipped: bool = False
     funding_or_borrow_cost: float = 0.0
     pending_exit_reason: str | None = None
+    peak_favorable_price: float = 0.0
+    add_step: int = 0  # 0 = initial, 1 = Add#1 (②), 2 = Add#2 (③)
 
     def open_risk_ccy(self) -> float:
         """Max loss from entry/current risk to current_stop (0 once at breakeven or better)."""
@@ -96,6 +99,9 @@ class _PendingEntry:
     signal: FrameworkEntrySignal
     is_addon: bool
     risk_pct: float
+    add_step: int = 0
+    max_qty_cap: float | None = None
+    structural_stop_ref: float | None = None
 
 
 @dataclass
@@ -470,10 +476,20 @@ class FrameworkPortfolioBacktester:
                         continue
                     raw_qty = min(raw_qty, cap_notional / max(entry_px * contract_mult, 1e-9))
 
+                    # Tony Pyramid Rule #3 (HARD DECREASING PYRAMID): enforce qty_add <= ratio * qty_1 and < prev_qty!
+                    if pend.is_addon and pend.max_qty_cap is not None:
+                        raw_qty = min(raw_qty, pend.max_qty_cap)
+
                     # Floor strictly to AssetMaster lot_size (A-share 100 shares, US/BTC 0.01)
                     qty = self.assets.round_lot_quantity(m, sym, raw_qty)
                     if qty <= 0:
                         continue
+                    if pend.is_addon and open_legs[key]:
+                        # Never allow equal or larger add-on than previous leg (anti-inverted-pyramid lock!)
+                        if qty >= open_legs[key][-1].quantity * 0.999:
+                            qty = self.assets.round_lot_quantity(m, sym, open_legs[key][-1].quantity * 0.5)
+                            if qty <= 0:
+                                continue
 
                     actual_risk_base = abs(entry_px - init_stop) * qty * contract_mult * fx
                     # Portfolio simultaneous risk cap (scales slightly for verified HIGH conviction opportunities)
@@ -527,8 +543,37 @@ class FrameworkPortfolioBacktester:
                         market_regime=sig.market_regime,
                         volatility_regime=sig.volatility_regime,
                         currency=mc.currency,
+                        peak_favorable_price=entry_px,
+                        add_step=pend.add_step,
                     )
                     open_legs[key].append(leg)
+
+                    # Tony Pyramid Rule #2 (SYNCHRONIZED FULL-POSITION STOP-LIFT with breathing room):
+                    # Add #1 (止损上移① · 利润兜底): lift ALL legs' stop to combined breakeven (zero principal loss),
+                    #   always preserving >= 1.25 ATR breathing room below entry_px so normal noise never chokes the heavy initial leg!
+                    # Add #2 (止损上移② · 锁定盈利): lift ALL legs' stop ABOVE combined average (lock guaranteed net profit),
+                    #   also preserving >= 1.25 ATR breathing room.
+                    if pend.is_addon and fw.pyramid_sync_stop_lift and len(open_legs[key]) >= 2:
+                        all_legs = open_legs[key]
+                        tot_q = sum(x.quantity for x in all_legs)
+                        comb_avg = sum(x.entry_price * x.quantity for x in all_legs) / max(tot_q, 1e-9)
+                        init_r_dist = max(abs(all_legs[0].entry_price - all_legs[0].initial_stop), sig.signal_atr)
+                        if sig.direction == Direction.LONG:
+                            max_allowed_stop = entry_px - 1.25 * sig.signal_atr
+                            target_stop = comb_avg if pend.add_step == 1 else (comb_avg + 0.30 * init_r_dist)
+                            unified_stop = min(target_stop, max_allowed_stop)
+                            for x in all_legs:
+                                if unified_stop > x.current_stop:
+                                    x.current_stop = unified_stop
+                                    x.breakeven_activated = True
+                        else:
+                            min_allowed_stop = entry_px + 1.25 * sig.signal_atr
+                            target_stop = comb_avg if pend.add_step == 1 else (comb_avg - 0.30 * init_r_dist)
+                            unified_stop = max(target_stop, min_allowed_stop)
+                            for x in all_legs:
+                                if unified_stop < x.current_stop:
+                                    x.current_stop = unified_stop
+                                    x.breakeven_activated = True
 
             # --- PHASE B: Intrabar Exchange-Hosted Stop Loss & Fixed 2R Take Profit ---
             for key in step_keys:
@@ -619,6 +664,10 @@ class FrameworkPortfolioBacktester:
                         # Update each leg on bar close
                         for lg in legs:
                             lg.bars_held += 1
+                            if lg.direction == Direction.LONG:
+                                lg.peak_favorable_price = max(lg.peak_favorable_price, high_px)
+                            else:
+                                lg.peak_favorable_price = min(lg.peak_favorable_price, low_px) if lg.peak_favorable_price > 0 else low_px
                             r_dist = max(abs(lg.entry_price - lg.initial_stop), 1e-9)
                             favorable_r = (
                                 (high_px - lg.entry_price) / r_dist
@@ -669,24 +718,71 @@ class FrameworkPortfolioBacktester:
                                     )
                                     continue
 
-                        # Check Pyramiding Add-on (Sec. 10.3): max 1 add, ONLY when initial reached +1R, breakeven active, never flipped!
-                        if fw.enable_pyramiding and len(legs) == 1 and fw.max_adds >= 1:
+                        # Check Pyramiding Add-on (Tony 3-Premise Positive Pyramid Rolling: 1 -> 0.5 -> 0.25 + Synced Stop Lift!)
+                        current_adds = len(legs) - 1
+                        if fw.enable_pyramiding and current_adds < fw.max_adds and len(legs) >= 1:
                             init_leg = legs[0]
+                            last_leg = legs[-1]
+                            init_r_dist = max(abs(init_leg.entry_price - init_leg.initial_stop), 1e-9)
+                            cur_init_r = (
+                                (close_px - init_leg.entry_price) / init_r_dist
+                                if init_leg.direction == Direction.LONG
+                                else (init_leg.entry_price - close_px) / init_r_dist
+                            )
+                            req_r = (
+                                fw.pyramid_trigger_r_steps[current_adds]
+                                if current_adds < len(fw.pyramid_trigger_r_steps)
+                                else float(current_adds + 1)
+                            )
+                            qty_ratio = (
+                                fw.pyramid_qty_ratios[current_adds]
+                                if current_adds < len(fw.pyramid_qty_ratios)
+                                else (0.5 ** (current_adds + 1))
+                            )
+                            all_healthy = all(not x.direction_ever_flipped and x.pending_exit_reason is None for x in legs)
                             if (
                                 not init_leg.is_addon
                                 and init_leg.reached_1r
                                 and init_leg.breakeven_activated
-                                and not init_leg.direction_ever_flipped
-                                and init_leg.pending_exit_reason is None
+                                and all_healthy
+                                and cur_init_r >= req_r
                             ):
-                                sig = detect_framework_signals_at_bar(
-                                    i, m, sym, p["timeframe"], mc.allow_short, p["exec_df"], p["ind_df"], p["aligned"], fw
-                                )
+                                if fw.enable_tony_pyramid:
+                                    sig = detect_tony_pyramid_signal(
+                                        i=i,
+                                        market=m,
+                                        symbol=sym,
+                                        timeframe=p["timeframe"],
+                                        direction=init_leg.direction,
+                                        add_index=current_adds,
+                                        prev_entry_price=last_leg.entry_price,
+                                        peak_since_prev=last_leg.peak_favorable_price,
+                                        exec_df=p["exec_df"],
+                                        ind_df=p["ind_df"],
+                                        aligned_dir_df=p["aligned"],
+                                        fw=fw,
+                                    )
+                                else:
+                                    sig = detect_framework_signals_at_bar(
+                                        i, m, sym, p["timeframe"], mc.allow_short, p["exec_df"], p["ind_df"], p["aligned"], fw
+                                    )
                                 if sig is not None and sig.direction == init_leg.direction:
+                                    # Compute recent structural Higher Low / Lower High for synced stop lift
+                                    win_df = p["exec_df"].iloc[max(0, i - 8) : i + 1]
+                                    struct_stop = (
+                                        float(win_df["low"].min()) - 0.20 * sig.signal_atr
+                                        if init_leg.direction == Direction.LONG
+                                        else float(win_df["high"].max()) + 0.20 * sig.signal_atr
+                                    )
+                                    # Decreasing risk & strict decreasing qty cap relative to initial leg
+                                    add_risk = fw.initial_risk_pct * qty_ratio
                                     pending_entries[key] = _PendingEntry(
                                         signal=sig,
                                         is_addon=True,
-                                        risk_pct=fw.addon_risk_pct,
+                                        risk_pct=add_risk,
+                                        add_step=current_adds + 1,
+                                        max_qty_cap=init_leg.quantity * qty_ratio,
+                                        structural_stop_ref=struct_stop,
                                     )
                     else:
                         # FLAT -> look for new initial signal (Sec. 7 & 8)

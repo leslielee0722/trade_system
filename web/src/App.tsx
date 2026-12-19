@@ -818,7 +818,7 @@ export function App() {
           <div className="brand-badge">YC</div>
           <div>
             <h1>YC_Trading</h1>
-            <span>A股(1D) · OKX美股科技(1D) · BTC(4H) ｜ 分市场突破 + A级2x重仓 + 10/15/25%阶梯降仓</span>
+            <span>A股(1D) · OKX美股科技(1D) · BTC(4H) ｜ 分市场突破 + A级2x重仓 + Tony 4:2:1滚仓同步移止损</span>
           </div>
         </div>
 
@@ -2025,7 +2025,7 @@ export function App() {
                     <Activity size={16} color={okxCfg?.simulated !== false ? "#10b981" : "#ef4444"} /> 触发交易 · OKX 模拟盘全自动交易引擎（实盘物理隔离）
                   </div>
                   <div className="card-subtitle">
-                    仅在 OKX 虚拟盘（`simulated=true`）允许定时自动建仓（强制附带 OCO 止损止盈）、单次浮盈加仓与依据消失平仓；切回实盘时代码层自动锁定禁用
+                    仅在 OKX 虚拟盘（`simulated=true`）允许自动建仓、Tony 4:2:1 正金字塔递减滚仓（同步上移 OKX 全仓止损）与趋势破位平仓；切回实盘时代码层自动锁定禁用
                   </div>
                 </div>
                 <span className={`badge ${okxCfg?.simulated !== false ? (okxAutoForm.enabled ? "badge-bull" : "badge-accent") : "badge-critical"}`}>
@@ -2093,12 +2093,12 @@ export function App() {
                     />
                   </div>
                   <div className="field">
-                    <label>单次浮盈加仓 (+1R保本后 0.40%)</label>
+                    <label>Tony 正金字塔滚仓 (4:2:1 同步上移全仓止损)</label>
                     <select
                       value={okxAutoForm.auto_pyramiding ? "YES" : "NO"}
                       onChange={(e) => setOkxAutoForm({ ...okxAutoForm, auto_pyramiding: e.target.value === "YES" })}
                     >
-                      <option value="YES">开启（+1R保本后再触发）</option>
+                      <option value="YES">开启（+1.25R加50%兜底 / +2.5R加25%锁盈）</option>
                       <option value="NO">关闭（仅首仓）</option>
                     </select>
                   </div>

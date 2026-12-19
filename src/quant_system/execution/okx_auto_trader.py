@@ -26,6 +26,7 @@ from quant_system.live.scanner import LiveSignalScanner
 from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
 from quant_system.strategies.framework_modules import (
     detect_framework_signals_at_bar,
+    detect_tony_pyramid_signal,
     prepare_execution_indicators,
 )
 
@@ -206,68 +207,144 @@ class OKXDemoAutoTrader:
                     actions.append(act)
                 continue
 
-            # Single pyramid add-on (0.30% risk) ONLY when initial reached >= +1R (~2*ATR) & signal re-triggers!
-            u_r = ((mark - avg_px) / max(self.fw.initial_stop_atr_mult * cur_atr, 1e-6)) if direction == Direction.LONG else ((avg_px - mark) / max(self.fw.initial_stop_atr_mult * cur_atr, 1e-6))
-            if auto_pyramiding and u_r >= self.fw.breakeven_trigger_r and daily_sent + orders_sent < max_daily_orders:
-                re_sig = detect_framework_signals_at_bar(
-                    len(e_df) - 1, m_guess, sym_guess, tf, self.config.markets[m_guess].allow_short, e_df, ind_df, aligned, self.fw
+            # Tony Positive Pyramid Rolling (4:2:1 strict decreasing + synced full-position stop-loss lift!)
+            local_open = [
+                lp for lp in self.ledger.list_positions(status="OPEN", market=m_guess)
+                if lp["symbol"] == sym_guess and lp["direction"] == direction.value
+            ]
+            local_pos = local_open[0] if local_open else None
+            adds_done = int(local_pos["adds_count"]) if local_pos else 0
+            if auto_pyramiding and adds_done < self.fw.max_adds and daily_sent + orders_sent < max_daily_orders:
+                req_r = (
+                    self.fw.pyramid_trigger_r_steps[adds_done]
+                    if adds_done < len(self.fw.pyramid_trigger_r_steps)
+                    else float(adds_done + 1)
                 )
-                if re_sig is not None and re_sig.direction == direction:
-                    dedup = f"OKX_AUTO_PYRAMID:{inst_id}:{today_str}"
-                    if not self.ledger.has_alert_dedup(dedup):
-                        stop_dist = self.fw.initial_stop_atr_mult * re_sig.signal_atr
-                        add_stop = mark - stop_dist if direction == Direction.LONG else mark + stop_dist
-                        add_tp = (mark + self.fw.fixed_tp_r_mult * stop_dist if direction == Direction.LONG else mark - self.fw.fixed_tp_r_mult * stop_dist) if self.fw.exit_mode == "FIXED_2R" else None
-                        add_risk_usd = okx_equity * self.fw.addon_risk_pct
-                        base_add_qty = add_risk_usd / max(stop_dist, 1e-6)
-                        ct_val, lot_sz, min_sz = 1.0, 0.01, 0.01
-                        try:
-                            sp = self.adapter.get_instrument_spec(inst_id)
-                            ct_val, lot_sz, min_sz = sp["ct_val"], sp["lot_sz"], sp["min_sz"]
-                        except Exception:
-                            pass
-                        add_sz = self.adapter.convert_base_qty_to_okx_sz(base_add_qty, ct_val, lot_sz, min_sz)
-                        lev = min(max_leverage, float(pos.get("leverage", 1.0)))
-                        if add_sz > 0:
-                            act = {
-                                "action": "AUTO_PYRAMID",
-                                "inst_id": inst_id,
-                                "direction": direction.value,
-                                "size": add_sz,
-                                "leverage": lev,
-                                "stop_loss": round(add_stop, 4),
-                                "take_profit": round(add_tp, 4) if add_tp else None,
-                                "reason": f"首仓达+{u_r:.1f}R触发 0.30% 单次浮盈加仓 ({re_sig.module})",
-                                "status": "EXECUTED",
-                            }
-                            res_oms = self.oms.submit_okx_order(
-                                market=m_guess,
-                                symbol=sym_guess,
-                                inst_id=inst_id,
-                                direction=direction,
-                                size=add_sz,
-                                stop_loss_price=add_stop,
-                                take_profit_price=add_tp,
-                                leverage=lev,
-                                order_type="market",
-                                ref_price=mark,
-                                ct_val=ct_val,
-                                source="OKX_AUTO_PYRAMID",
-                                idempotency_nonce=dedup,
-                                strategy_name=re_sig.module,
-                                mirror_to_ledger=True,
-                            )
-                            act["status"] = res_oms.get("status", "EXECUTED")
-                            act["order_id"] = res_oms.get("order_id")
-                            orders_sent += 1
-                            self._record_and_notify(
-                                dispatcher, push_webhooks, dedup, m_guess.value, inst_id,
-                                "OKX_AUTO_PYRAMID", "HIGH",
-                                f"[虚拟盘 0.30% 浮盈加仓] {inst_id} {direction.value}",
-                                f"- **触发**: `{re_sig.reason}`\n- **加仓**: `{add_sz}` 张 | **SL**: `{add_stop:.4f}` | **TP**: `{add_tp or 'MA20'}`",
-                                act,
-                            )
-                            actions.append(act)
+                qty_ratio = (
+                    self.fw.pyramid_qty_ratios[adds_done]
+                    if adds_done < len(self.fw.pyramid_qty_ratios)
+                    else (0.5 ** (adds_done + 1))
+                )
+                r_unit = max(self.fw.initial_stop_atr_mult * cur_atr, 1e-6)
+                u_r = ((mark - avg_px) / r_unit) if direction == Direction.LONG else ((avg_px - mark) / r_unit)
+                if u_r >= req_r:
+                    peak_px = float(e_df["high"].tail(15).max()) if direction == Direction.LONG else float(e_df["low"].tail(15).min())
+                    re_sig = (
+                        detect_tony_pyramid_signal(
+                            i=len(e_df) - 1,
+                            market=m_guess,
+                            symbol=sym_guess,
+                            timeframe=tf,
+                            direction=direction,
+                            add_index=adds_done,
+                            prev_entry_price=avg_px,
+                            peak_since_prev=peak_px,
+                            exec_df=e_df,
+                            ind_df=ind_df,
+                            aligned_dir_df=aligned,
+                            fw=self.fw,
+                        )
+                        if self.fw.enable_tony_pyramid
+                        else detect_framework_signals_at_bar(
+                            len(e_df) - 1, m_guess, sym_guess, tf, self.config.markets[m_guess].allow_short, e_df, ind_df, aligned, self.fw
+                        )
+                    )
+                    if re_sig is not None and re_sig.direction == direction:
+                        dedup = f"OKX_AUTO_PYRAMID:{inst_id}:STEP{adds_done + 1}:{today_str}"
+                        if not self.ledger.has_alert_dedup(dedup):
+                            stop_dist = self.fw.initial_stop_atr_mult * re_sig.signal_atr
+                            add_stop = mark - stop_dist if direction == Direction.LONG else mark + stop_dist
+                            add_tp = (mark + self.fw.fixed_tp_r_mult * stop_dist if direction == Direction.LONG else mark - self.fw.fixed_tp_r_mult * stop_dist) if self.fw.exit_mode == "FIXED_2R" else None
+                            add_risk_usd = okx_equity * (initial_risk_pct * qty_ratio)
+                            base_add_qty = add_risk_usd / max(stop_dist, 1e-6)
+                            ct_val, lot_sz, min_sz = 1.0, 0.01, 0.01
+                            try:
+                                sp = self.adapter.get_instrument_spec(inst_id)
+                                ct_val, lot_sz, min_sz = sp["ct_val"], sp["lot_sz"], sp["min_sz"]
+                            except Exception:
+                                pass
+                            # HARD RULE #3: strictly decreasing pyramid quantity (<= ratio * initial_qty AND < current_pos_qty)
+                            cur_okx_sz = float(pos.get("quantity", 0.0) or 0.0)
+                            init_base_qty = float(local_pos["initial_quantity"]) if local_pos else (cur_okx_sz * ct_val)
+                            base_add_qty = min(base_add_qty, init_base_qty * qty_ratio)
+                            add_sz = self.adapter.convert_base_qty_to_okx_sz(base_add_qty, ct_val, lot_sz, min_sz)
+                            if cur_okx_sz > 0 and add_sz >= cur_okx_sz * 0.99:
+                                add_sz = self.adapter.convert_base_qty_to_okx_sz((cur_okx_sz * ct_val) * 0.5, ct_val, lot_sz, min_sz)
+                            lev = min(max_leverage, self.config.markets[m_guess].max_leverage, float(pos.get("leverage", 1.0)))
+                            if add_sz > 0:
+                                # HARD RULE #2: compute synchronized full-position stop-loss lift (①profit cushion / ②lock profit)
+                                new_total_sz = cur_okx_sz + add_sz
+                                comb_avg = (avg_px * cur_okx_sz + mark * add_sz) / max(new_total_sz, 1e-9)
+                                if direction == Direction.LONG:
+                                    target_sl = comb_avg if adds_done == 0 else (comb_avg + 0.30 * r_unit)
+                                    lifted_sl = min(target_sl, mark - 1.25 * re_sig.signal_atr)
+                                else:
+                                    target_sl = comb_avg if adds_done == 0 else (comb_avg - 0.30 * r_unit)
+                                    lifted_sl = max(target_sl, mark + 1.25 * re_sig.signal_atr)
+
+                                stage_tag = "②浮盈加仓(50%·利润兜底)" if adds_done == 0 else "③加速再加(25%·锁定盈利)"
+                                act = {
+                                    "action": "AUTO_PYRAMID",
+                                    "inst_id": inst_id,
+                                    "direction": direction.value,
+                                    "size": add_sz,
+                                    "leverage": lev,
+                                    "stop_loss": round(lifted_sl, 4),
+                                    "take_profit": round(add_tp, 4) if add_tp else None,
+                                    "reason": f"Tony滚仓{stage_tag} · 首仓达+{u_r:.1f}R · 全仓止损同步上移至 {lifted_sl:.2f}",
+                                    "status": "EXECUTED",
+                                }
+                                res_oms = self.oms.submit_okx_order(
+                                    market=m_guess,
+                                    symbol=sym_guess,
+                                    inst_id=inst_id,
+                                    direction=direction,
+                                    size=add_sz,
+                                    stop_loss_price=lifted_sl,
+                                    take_profit_price=add_tp,
+                                    leverage=lev,
+                                    order_type="market",
+                                    ref_price=mark,
+                                    ct_val=ct_val,
+                                    source="OKX_AUTO_PYRAMID",
+                                    idempotency_nonce=dedup,
+                                    strategy_name=re_sig.module,
+                                    mirror_to_ledger=False,
+                                )
+                                # Synchronously replace OKX exchange stop-loss for the ENTIRE combined position!
+                                if self.fw.pyramid_sync_stop_lift:
+                                    try:
+                                        self.adapter.replace_position_stop_loss(
+                                            inst_id=inst_id,
+                                            direction=direction,
+                                            total_size=new_total_sz,
+                                            new_stop_loss_price=lifted_sl,
+                                            mgn_mode=pos.get("mgn_mode", "cross"),
+                                            pos_side=pos.get("pos_side"),
+                                        )
+                                    except Exception as sl_exc:
+                                        logger.warning("Failed to replace unified OKX SL for %s: %s", inst_id, sl_exc)
+                                if local_pos is not None:
+                                    try:
+                                        self.ledger.pyramid_add_position(
+                                            local_pos["position_id"],
+                                            add_price=float(res_oms.get("avg_fill_price") or mark),
+                                            add_quantity=round(add_sz * ct_val, 6),
+                                            new_stop_price=lifted_sl,
+                                        )
+                                    except Exception as lp_exc:
+                                        logger.debug("Local ledger pyramid mirror skipped for %s: %s", inst_id, lp_exc)
+                                act["status"] = res_oms.get("status", "EXECUTED")
+                                act["order_id"] = res_oms.get("order_id")
+                                orders_sent += 1
+                                self._record_and_notify(
+                                    dispatcher, push_webhooks, dedup, m_guess.value, inst_id,
+                                    "OKX_AUTO_PYRAMID", "HIGH",
+                                    f"[虚拟盘 Tony {stage_tag}] {inst_id} {direction.value}",
+                                    f"- **触发**: `{re_sig.reason}`\n- **递增加仓**: `{add_sz}` 张 (总 `{new_total_sz:.2f}` 张)\n- **全仓止损同步上移**: `{lifted_sl:.4f}` (合并均价 `{comb_avg:.4f}`)",
+                                    act,
+                                )
+                                actions.append(act)
 
         # --- Phase 2: Auto-Entry on Approved Framework v1.0 Signals (0.45% Risk + Mandatory OCO SL/TP) ---
         current_open_count = len(open_inst_map)

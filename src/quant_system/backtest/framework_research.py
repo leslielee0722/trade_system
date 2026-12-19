@@ -54,13 +54,28 @@ def run_variant_comparison(
         return c
 
     scenarios: list[tuple[str, AppConfig]] = [
-        ("v2.1 核心主策略 (分市场突破 + A级2x重仓 + Tony 4:2:1滚仓)", _cfg()),
+        ("v2.2 核心主策略 (分市场突破 + A级2x重仓 + Tony 4:2:1滚仓 · 无时间止损)", _cfg()),
+        ("消融 · 开启 10 根时间止损 (v2.1 旧版)", _cfg(enable_time_stop=True)),
         ("对比 · 固定 2R 止盈 (vs MA20 趋势跟踪)", _cfg(exit_mode="FIXED_2R")),
+        ("消融 · 结构止损 (±0.1ATR, ≤3ATR) 替代 2×ATR", _cfg(use_structural_stop=True)),
         ("消融 · 关闭 A级2x重仓 / 高波0.5x防守", _cfg(enable_conviction_sizing=False)),
         ("消融 · 关闭 Tony 4:2:1 滚仓 (仅首仓)", _cfg(enable_pyramiding=False)),
         ("消融 · 关闭 10/15% 阶梯降仓防爆", _cfg(enable_tiered_dd_throttle=False)),
-        ("消融 · 关闭美股 1.2x 放量确认", _cfg(enable_us_volume_confirm=False)),
-        ("消融 · 关闭 0.5 ATR 跳空拒单", _cfg(max_entry_gap_atr=0.0)),
+        (
+            "独立对照 · Tony 原典安全版 (MA20+EMA21+结构止损)",
+            _cfg(
+                tony_canonical_mode=True,
+                tony_ma_max_crosses_10=4,
+                tony_trial_margin_pct=0.30,
+                tony_trial_loss_cap_pct=0.0045,
+                tony_account_halt_drawdown_pct=0.15,
+                initial_risk_pct=0.0045,
+                addon_risk_pct=0.0030,
+                idea_max_risk_pct=0.0075,
+                max_portfolio_risk_pct=0.03,
+                enable_conviction_sizing=False,
+            ),
+        ),
     ]
 
     rows: list[dict[str, Any]] = []

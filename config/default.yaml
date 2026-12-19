@@ -11,7 +11,7 @@ system:
   reports_dir: "reports"
 
 framework:
-  rule_version: "v2.1-tony-pyramid"
+  rule_version: "v2.2-tony-fusion"
   # 1. 日线 MA60 纯净方向过滤器
   direction_ma_period: 60
   direction_confirm_bars: 2
@@ -45,14 +45,17 @@ framework:
   high_conviction_score_threshold: 65.0
   high_conviction_risk_mult: 2.0
 
-  # 5. 止损、止盈、保本、依据消失与时间止损
+  # 5. 止损、止盈、保本与依据消失（经双标的池实证：关闭 10 根时间止损让慢趋势奔跑，2 倍成本抗压收益 +31%）
   atr_period: 14
   initial_stop_atr_mult: 2.0
   exit_mode: "MA20_TRAILING"       # "MA20_TRAILING"（让利润奔跑，主方案）或 "FIXED_2R"
   fixed_tp_r_mult: 2.0
   breakeven_trigger_r: 1.0
+  enable_time_stop: false          # 关闭短周期时间止损，避免提前洗出慢趋势主升浪
   time_stop_bars: 10
   max_entry_gap_atr: 0.5           # 下一根开盘不利跳空 > 0.5 ATR 自动拒单
+  enforce_idea_risk_cap: true      # 交易想法累计风险硬上限（推保本不误释放想法预算）
+  breakeven_cost_buffer_mult: 1.0  # 加仓①保本止损同步覆盖双边手续费与滑点缓冲
 
   # 6. 资金管理、法师 Tony 正金字塔 4:2:1 滚仓（同步上移全仓止损）与三档阶梯降仓防爆
   idea_max_risk_pct: 0.0200        # 单交易想法最大风险

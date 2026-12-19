@@ -417,10 +417,17 @@ class PortfolioLedger:
             if not in_profit:
                 raise ValueError("Constitutional violation: NEVER add to a losing position (严禁浮亏摊平)")
 
+            adds_count = int(row["adds_count"])
+            max_adds = int(self.config.framework.max_adds)
+            if adds_count >= max_adds:
+                raise ValueError(f"Tony 正金字塔护栏：已达最大加仓次数 ({max_adds} 次，严格 4:2:1 封顶)")
+
             init_qty = float(row["initial_quantity"])
-            if add_quantity > init_qty * self.config.risk.pyramiding_max_add_ratio + 1e-9:
+            ratios = list(self.config.framework.pyramid_qty_ratios) if self.config.framework.pyramid_qty_ratios else [0.50, 0.25]
+            step_ratio = float(ratios[adds_count]) if adds_count < len(ratios) else float(self.config.risk.pyramiding_max_add_ratio)
+            if add_quantity > init_qty * step_ratio + 1e-9:
                 raise ValueError(
-                    f"Tony 正金字塔护栏：单次加仓数量不得超过首仓的 {self.config.risk.pyramiding_max_add_ratio:.2f}x"
+                    f"Tony 正金字塔护栏（第 {adds_count + 1} 次加仓）：单次加仓数量不得超过首仓的 {step_ratio:.2f}x（当前上限 {init_qty * step_ratio:.4f}）"
                 )
 
             market = Market(row["market"])

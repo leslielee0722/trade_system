@@ -62,6 +62,27 @@ class FrameworkConfig(BaseModel):
 
     rule_version: str = "v2.1-tony-pyramid"
 
+    # Independent Tony Canonical strategy controls
+    tony_canonical_mode: bool = False
+    tony_trend_ma_period: int = 20
+    tony_support_ema_period: int = 21
+    tony_breakout_lookback: int = 20
+    tony_entry_modes: list[str] = Field(default_factory=lambda: ["BREAKOUT", "EMA21_PULLBACK"])
+    tony_stop_buffer_atr: float = 0.10
+    tony_max_stop_atr: float = 3.0
+    tony_ma_max_crosses_10: int = 0  # 0 = disabled (pure close vs MA20); >0 adds chop guard
+    tony_ma_deadzone_atr: float = 0.0
+    tony_trial_margin_pct: float = 0.10
+    tony_trial_loss_cap_pct: float = 0.05
+    tony_account_halt_drawdown_pct: float = 0.30
+
+    # Optional structural stop & EMA21 pullback fusion knobs for v2.1 ablation
+    use_structural_stop: bool = False
+    enable_ema21_pullback_addon_entry: bool = False
+    enable_time_stop: bool = True
+    enforce_idea_risk_cap: bool = True
+    breakeven_cost_buffer_mult: float = 1.0  # Add fee+slippage buffer when moving Add#1 stop to breakeven
+
     # Pure Daily MA60 Direction Filter
     direction_ma_period: int = 60
     direction_confirm_bars: int = 2
@@ -151,4 +172,22 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         path = Path(path)
     with path.open("r", encoding="utf-8") as f:
         raw: dict[str, Any] = yaml.safe_load(f) or {}
+    # Custom profiles may contain only the intentional overrides. Merge them
+    # over the repository default so a small profile cannot accidentally omit
+    # a market, fee, or risk guardrail.
+    root = Path(__file__).resolve().parents[3]
+    default_path = root / "config" / "default.yaml"
+    if path.resolve() != default_path.resolve() and default_path.exists():
+        with default_path.open("r", encoding="utf-8") as f:
+            base: dict[str, Any] = yaml.safe_load(f) or {}
+
+        def _deep_merge(dst: dict[str, Any], src: dict[str, Any]) -> dict[str, Any]:
+            for key, value in src.items():
+                if isinstance(value, dict) and isinstance(dst.get(key), dict):
+                    _deep_merge(dst[key], value)
+                else:
+                    dst[key] = value
+            return dst
+
+        raw = _deep_merge(base, raw)
     return AppConfig.model_validate(raw)

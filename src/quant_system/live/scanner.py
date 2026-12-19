@@ -289,7 +289,7 @@ class LiveSignalScanner:
                     (fw.exit_mode == "FIXED_2R" and ((direction == Direction.LONG and mark >= tp_2r) or (direction == Direction.SHORT and mark <= tp_2r)))
                 )
                 premise_invalid = sym_dir_state != expected_dir
-                time_stop_due = bars_held >= fw.time_stop_bars and u_r < fw.breakeven_trigger_r and not int(p["breakeven_activated"])
+                time_stop_due = fw.enable_time_stop and bars_held >= fw.time_stop_bars and u_r < fw.breakeven_trigger_r and not int(p["breakeven_activated"])
                 ma20_trail_exit = fw.exit_mode == "MA20_TRAILING" and (
                     (direction == Direction.LONG and mark < cur_ma20) or (direction == Direction.SHORT and mark > cur_ma20)
                 )

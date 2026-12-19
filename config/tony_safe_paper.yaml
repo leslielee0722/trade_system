@@ -1,0 +1,31 @@
+# Safe Paper / Low-Risk Tony Canonical profile (merged over config/default.yaml by load_config()).
+# For isolated paper-trading & benchmark comparison against YC_Trading v2.2.
+framework:
+  rule_version: "tony-safe-v1"
+  tony_canonical_mode: true
+  tony_trend_ma_period: 20
+  tony_support_ema_period: 21
+  tony_breakout_lookback: 20
+  tony_entry_modes: ["BREAKOUT", "EMA21_PULLBACK"]
+  tony_stop_buffer_atr: 0.10
+  tony_max_stop_atr: 3.0
+  tony_ma_max_crosses_10: 4
+  tony_trial_margin_pct: 0.30
+  tony_trial_loss_cap_pct: 0.0045
+  tony_account_halt_drawdown_pct: 0.15
+  initial_risk_pct: 0.0045
+  addon_risk_pct: 0.0030
+  idea_max_risk_pct: 0.0075
+  max_portfolio_risk_pct: 0.03
+  max_adds: 2
+  pyramid_qty_ratios: [0.50, 0.25]
+  pyramid_trigger_r_steps: [1.0, 2.0]
+  exit_mode: "MA20_TRAILING"
+  enable_time_stop: false
+  enable_conviction_sizing: false
+  enable_tiered_dd_throttle: true
+  dd_tier1_pct: 0.08
+  dd_tier1_mult: 0.60
+  dd_tier2_pct: 0.12
+  dd_tier2_mult: 0.35
+  drawdown_halt_pct: 0.15

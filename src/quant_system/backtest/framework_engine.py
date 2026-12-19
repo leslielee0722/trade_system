@@ -39,6 +39,7 @@ from quant_system.strategies.framework_modules import (
     detect_tony_pyramid_signal,
     prepare_execution_indicators,
 )
+from quant_system.strategies.tony_canonical import TonyCanonicalStrategy, can_add_on
 
 
 @dataclass
@@ -422,9 +423,29 @@ class FrameworkPortfolioBacktester:
 
                     slip_rate = mc.slippage_bps / 10000.0
                     entry_px = open_px * (1.0 + slip_rate) if sig.direction == Direction.LONG else open_px * (1.0 - slip_rate)
-                    stop_dist = fw.initial_stop_atr_mult * sig.signal_atr
-                    init_stop = entry_px - stop_dist if sig.direction == Direction.LONG else entry_px + stop_dist
-                    if init_stop <= 0:
+                    if (fw.tony_canonical_mode and sig.module == "TONY_CANONICAL") or (fw.use_structural_stop and not pend.is_addon):
+                        # Structural stop: signal bar low/high +/- ATR buffer, capped at max_stop_atr * ATR
+                        init_stop = TonyCanonicalStrategy.initial_stop(
+                            sig.direction,
+                            sig.signal_bar_low,
+                            sig.signal_bar_high,
+                            sig.signal_atr,
+                            buffer_atr=fw.tony_stop_buffer_atr,
+                        )
+                        if not TonyCanonicalStrategy.validate_stop_distance(
+                            entry_px, init_stop, sig.signal_atr, max_stop_atr=fw.tony_max_stop_atr
+                        ):
+                            continue
+                        # Ensure stop is strictly on the protective side of actual next-bar entry
+                        if (sig.direction == Direction.LONG and init_stop >= entry_px) or (
+                            sig.direction == Direction.SHORT and init_stop <= entry_px
+                        ):
+                            continue
+                        stop_dist = abs(entry_px - init_stop)
+                    else:
+                        stop_dist = fw.initial_stop_atr_mult * sig.signal_atr
+                        init_stop = entry_px - stop_dist if sig.direction == Direction.LONG else entry_px + stop_dist
+                    if init_stop <= 0 or stop_dist <= 0:
                         continue
 
                     target_px: float | None = None
@@ -448,7 +469,10 @@ class FrameworkPortfolioBacktester:
                             allow_heavy = False
 
                     conv_mult = sig.risk_multiplier if (fw.enable_conviction_sizing and allow_heavy) else 1.0
-                    eff_risk_pct = pend.risk_pct * conv_mult * dd_mult
+                    base_risk_pct = pend.risk_pct
+                    if fw.tony_canonical_mode and not pend.is_addon:
+                        base_risk_pct = min(base_risk_pct, fw.tony_trial_loss_cap_pct)
+                    eff_risk_pct = base_risk_pct * conv_mult * dd_mult
 
                     # Risk-based sizing formula (strictly floored + sub-account own-equity protection)
                     global_eq = _global_equity_base()
@@ -471,6 +495,15 @@ class FrameworkPortfolioBacktester:
                     max_notional_by_lev = sub_eq_ccy * max_lev * 0.90
                     max_notional_by_cash = max(market_cash[m], 0.0) * max_lev * 0.95
                     cap_notional = min(max_notional_by_lev, max_notional_by_cash)
+                    if fw.tony_canonical_mode and sig.module == "TONY_CANONICAL":
+                        # Canonical trial position cap: at most 10% of account
+                        # equity as isolated margin, with the configured
+                        # leverage ceiling. Risk sizing remains the tighter cap
+                        # whenever the structural stop is wider.
+                        cap_notional = min(
+                            cap_notional,
+                            sub_eq_ccy * fw.tony_trial_margin_pct * max(mc.max_leverage, 1.0),
+                        )
                     if cap_notional <= 0:
                         continue
                     raw_qty = min(raw_qty, cap_notional / max(entry_px * contract_mult, 1e-9))
@@ -491,6 +524,22 @@ class FrameworkPortfolioBacktester:
                                 continue
 
                     actual_risk_base = abs(entry_px - init_stop) * qty * contract_mult * fx
+                    # Idea-level cumulative reserved risk cap (does NOT silently release on breakeven lift)
+                    if fw.enforce_idea_risk_cap and pend.is_addon and open_legs[key]:
+                        used_idea_risk_pct = sum(x.initial_risk_pct for x in open_legs[key])
+                        idea_cap = max(fw.idea_max_risk_pct, open_legs[key][0].initial_risk_pct * 1.75) if fw.enable_conviction_sizing else fw.idea_max_risk_pct
+                        rem_idea_risk_base = max(0.0, (idea_cap - used_idea_risk_pct) * global_eq)
+                        if rem_idea_risk_base <= 1e-6:
+                            continue
+                        if actual_risk_base > rem_idea_risk_base:
+                            capped_qty = self.assets.round_lot_quantity(
+                                m, sym, rem_idea_risk_base / max(abs(entry_px - init_stop) * contract_mult * fx, 1e-9)
+                            )
+                            if capped_qty <= 0:
+                                continue
+                            qty = capped_qty
+                            actual_risk_base = abs(entry_px - init_stop) * qty * contract_mult * fx
+
                     # Portfolio simultaneous risk cap (scales slightly for verified HIGH conviction opportunities)
                     port_cap_mult = 1.25 if (sig.conviction_tier == "HIGH" and allow_heavy) else 1.0
                     if _current_portfolio_risk_base() + actual_risk_base > global_eq * fw.max_portfolio_risk_pct * port_cap_mult + 1e-6:
@@ -505,7 +554,12 @@ class FrameworkPortfolioBacktester:
                         continue
 
                     notional = entry_px * qty * contract_mult
-                    eff_lev = min(max_lev, max(1.0, notional / max(market_cash[m] * 0.85, 1e-6))) if notional > market_cash[m] else 1.0
+                    if fw.tony_canonical_mode and sig.module == "TONY_CANONICAL":
+                        # The canonical profile explicitly models the source
+                        # material's isolated 10x trial position.
+                        eff_lev = max(max_lev, 1.0)
+                    else:
+                        eff_lev = min(max_lev, max(1.0, notional / max(market_cash[m] * 0.85, 1e-6))) if notional > market_cash[m] else 1.0
                     margin_needed = notional / max(eff_lev, 1.0)
                     entry_fee = notional * mc.commission_rate
                     if margin_needed + entry_fee > market_cash[m]:
@@ -557,9 +611,10 @@ class FrameworkPortfolioBacktester:
                         tot_q = sum(x.quantity for x in all_legs)
                         comb_avg = sum(x.entry_price * x.quantity for x in all_legs) / max(tot_q, 1e-9)
                         init_r_dist = max(abs(all_legs[0].entry_price - all_legs[0].initial_stop), sig.signal_atr)
+                        cost_buf = comb_avg * (2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * slip_rate) * fw.breakeven_cost_buffer_mult
                         if sig.direction == Direction.LONG:
                             max_allowed_stop = entry_px - 1.25 * sig.signal_atr
-                            target_stop = comb_avg if pend.add_step == 1 else (comb_avg + 0.30 * init_r_dist)
+                            target_stop = (comb_avg + cost_buf) if pend.add_step == 1 else (comb_avg + 0.30 * init_r_dist)
                             unified_stop = min(target_stop, max_allowed_stop)
                             for x in all_legs:
                                 if unified_stop > x.current_stop:
@@ -567,7 +622,7 @@ class FrameworkPortfolioBacktester:
                                     x.breakeven_activated = True
                         else:
                             min_allowed_stop = entry_px + 1.25 * sig.signal_atr
-                            target_stop = comb_avg if pend.add_step == 1 else (comb_avg - 0.30 * init_r_dist)
+                            target_stop = (comb_avg - cost_buf) if pend.add_step == 1 else (comb_avg - 0.30 * init_r_dist)
                             unified_stop = max(target_stop, min_allowed_stop)
                             for x in all_legs:
                                 if unified_stop < x.current_stop:
@@ -629,7 +684,8 @@ class FrameworkPortfolioBacktester:
             dd_now = 1.0 - (global_eq_now / max(high_water_mark, 1e-9))
             cur_dd_ratio = dd_now
 
-            if not risk_halted and dd_now >= fw.drawdown_halt_pct:
+            halt_drawdown = fw.tony_account_halt_drawdown_pct if fw.tony_canonical_mode else fw.drawdown_halt_pct
+            if not risk_halted and dd_now >= halt_drawdown:
                 risk_halted = True
                 risk_halt_time = str(ts)
                 # Flatten ALL open positions immediately with exit_reason = RISK_HALT
@@ -638,7 +694,7 @@ class FrameworkPortfolioBacktester:
                         continue
                     px_flat = last_close_price.get(k_all, legs_all[0].entry_price)
                     for lg in list(legs_all):
-                        _close_leg(k_all, lg, ts, px_flat, FrameworkExitReason.RISK_HALT.value, f"{fw.drawdown_halt_pct*100:.0f}%极限回撤强平停机")
+                        _close_leg(k_all, lg, ts, px_flat, FrameworkExitReason.RISK_HALT.value, f"{halt_drawdown*100:.0f}%极限回撤强平停机")
                     open_legs[k_all] = []
                     pending_entries[k_all] = None
                 global_eq_now = _global_equity_base()
@@ -650,11 +706,30 @@ class FrameworkPortfolioBacktester:
                     i = p["ts_to_idx"][ts]
                     bar = p["exec_df"].iloc[i]
                     ind = p["ind_df"].iloc[i]
-                    dir_state = str(p["aligned"]["direction_state"].iloc[i])
                     high_px = float(bar["high"])
                     low_px = float(bar["low"])
                     close_px = float(bar["close"])
-                    ma20_val = float(ind["ma20"]) if pd.notna(ind["ma20"]) else np.nan
+                    if fw.tony_canonical_mode:
+                        trend_ma = p["ind_df"]["tony_trend_ma"].iloc[i]
+                        t_state = TonyCanonicalStrategy.trend_state(
+                            close_v=close_px,
+                            trend_ma_v=float(trend_ma) if pd.notna(trend_ma) else np.nan,
+                            atr_v=float(ind["atr14"]) if pd.notna(ind["atr14"]) else 0.0,
+                            ma_crosses_10=int(ind.get("tony_ma_crosses_10", 0)),
+                            max_crosses_10=fw.tony_ma_max_crosses_10,
+                            deadzone_atr=fw.tony_ma_deadzone_atr,
+                        )
+                        dir_state = (
+                            DirectionState.LONG_ONLY.value
+                            if t_state == "TREND_LONG"
+                            else DirectionState.SHORT_ONLY.value
+                            if t_state == "TREND_SHORT"
+                            else DirectionState.NO_TRADE.value
+                        )
+                        exit_ma_val = float(trend_ma) if pd.notna(trend_ma) else np.nan
+                    else:
+                        dir_state = str(p["aligned"]["direction_state"].iloc[i])
+                        exit_ma_val = float(ind["ma20"]) if pd.notna(ind["ma20"]) else np.nan
                     m, sym = key
                     mc = self.config.markets[m]
 
@@ -699,19 +774,19 @@ class FrameworkPortfolioBacktester:
                                 lg.pending_exit_reason = FrameworkExitReason.PREMISE_INVALIDATED.value
                                 continue
 
-                            # Check 10-bar Time Stop (Sec. 9.3: 10 consecutive bars without +1R)
-                            if lg.bars_held >= fw.time_stop_bars and not lg.reached_1r:
+                            # Check 10-bar Time Stop (Sec. 9.3: 10 consecutive bars without +1R; optional toggle)
+                            if fw.enable_time_stop and lg.bars_held >= fw.time_stop_bars and not lg.reached_1r:
                                 lg.pending_exit_reason = FrameworkExitReason.TIME_STOP.value
                                 continue
 
-                            # Check v2 MA20 Close Trailing Exit (Sec. 9.5)
-                            if fw.exit_mode == "MA20_TRAILING" and not np.isnan(ma20_val):
-                                if lg.direction == Direction.LONG and close_px < ma20_val:
+                            # Check Trend MA Close Trailing Exit (uses consistent tony_trend_ma in canonical mode!)
+                            if fw.exit_mode == "MA20_TRAILING" and not np.isnan(exit_ma_val):
+                                if lg.direction == Direction.LONG and close_px < exit_ma_val:
                                     lg.pending_exit_reason = (
                                         FrameworkExitReason.TAKE_PROFIT.value if close_px > lg.entry_price else FrameworkExitReason.PREMISE_INVALIDATED.value
                                     )
                                     continue
-                                if lg.direction == Direction.SHORT and close_px > ma20_val:
+                                if lg.direction == Direction.SHORT and close_px > exit_ma_val:
                                     lg.pending_exit_reason = (
                                         FrameworkExitReason.TAKE_PROFIT.value if close_px < lg.entry_price else FrameworkExitReason.PREMISE_INVALIDATED.value
                                     )
@@ -739,12 +814,20 @@ class FrameworkPortfolioBacktester:
                                 else (0.5 ** (current_adds + 1))
                             )
                             all_healthy = all(not x.direction_ever_flipped and x.pending_exit_reason is None for x in legs)
-                            if (
-                                not init_leg.is_addon
-                                and init_leg.reached_1r
-                                and init_leg.breakeven_activated
-                                and all_healthy
-                                and cur_init_r >= req_r
+                            v_reg_now = str(p["aligned"]["volatility_regime"].iloc[i])
+                            global_eq_now_chk = _global_equity_base()
+                            risk_avail = _current_portfolio_risk_base() < global_eq_now_chk * fw.max_portfolio_risk_pct
+                            if can_add_on(
+                                entry_price=init_leg.entry_price,
+                                mark_price=close_px,
+                                direction=init_leg.direction.value,
+                                current_r=cur_init_r,
+                                min_required_r=req_r,
+                                stop_is_breakeven=bool(init_leg.reached_1r and init_leg.breakeven_activated),
+                                direction_is_valid=all_healthy,
+                                structure_confirmed=not init_leg.is_addon,
+                                portfolio_risk_available=risk_avail,
+                                volatility_allowed=(v_reg_now != "HIGH_VOL"),
                             ):
                                 if fw.enable_tony_pyramid:
                                     sig = detect_tony_pyramid_signal(

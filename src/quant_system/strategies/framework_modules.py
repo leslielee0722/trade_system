@@ -22,6 +22,7 @@ import pandas as pd
 from quant_system.core.config import FrameworkConfig
 from quant_system.core.models import Direction, DirectionState, Market, Timeframe
 from quant_system.indicators.core import atr, sma
+from quant_system.strategies.tony_canonical import TonyCanonicalStrategy
 
 
 @dataclass(frozen=True)
@@ -30,7 +31,7 @@ class FrameworkEntrySignal:
     market: Market
     symbol: str
     timeframe: Timeframe
-    module: str  # "TREND_BREAKOUT" or "TONY_PYRAMID_ADDON"
+    module: str  # "TREND_BREAKOUT", "TONY_CANONICAL", or "TONY_PYRAMID_ADDON"
     direction: Direction
     signal_close: float
     signal_bar_low: float
@@ -42,9 +43,10 @@ class FrameworkEntrySignal:
     market_regime: str
     volatility_regime: str
     reason: str
-    conviction_tier: str = "MEDIUM"   # "HIGH" (高概率重仓机会) or "MEDIUM" (标准仓位)
+    conviction_tier: str = "MEDIUM"
     conviction_score: float = 65.0
     risk_multiplier: float = 1.0
+    setup_type: str = "BREAKOUT"  # "BREAKOUT" or "EMA21_PULLBACK"
 
 
 def prepare_execution_indicators(
@@ -59,6 +61,7 @@ def prepare_execution_indicators(
     vol = exec_df["volume"].astype(float)
 
     ma20 = sma(close, fw.pullback_ma_period)
+    tony_ind = TonyCanonicalStrategy.prepare_indicators(exec_df, fw)
     atr14 = atr(exec_df, fw.atr_period)
 
     bb_mid = sma(close, fw.bb_period)
@@ -96,6 +99,11 @@ def prepare_execution_indicators(
     return pd.DataFrame(
         {
             "ma20": ma20,
+            "tony_trend_ma": tony_ind["tony_trend_ma"],
+            "ema21": tony_ind["ema21"],
+            "tony_prior_high": tony_ind["tony_prior_high"],
+            "tony_prior_low": tony_ind["tony_prior_low"],
+            "tony_ma_crosses_10": tony_ind["tony_ma_crosses_10"],
             "atr14": atr14,
             "bb_width": bb_width,
             "bb_q": bb_q,
@@ -182,12 +190,6 @@ def detect_framework_signals_at_bar(
     fw: FrameworkConfig,
 ) -> FrameworkEntrySignal | None:
     """Evaluate core Per-Market Trend Breakout entry on execution bar `i` close."""
-    dir_state = str(aligned_dir_df["direction_state"].iloc[i])
-    if dir_state == DirectionState.NO_TRADE.value:
-        return None
-    if dir_state == DirectionState.SHORT_ONLY.value and not allow_short:
-        return None
-
     row = exec_df.iloc[i]
     ind = ind_df.iloc[i]
     ma20 = ind["ma20"]
@@ -196,6 +198,7 @@ def detect_framework_signals_at_bar(
         return None
 
     ts = exec_df.index[i]
+    open_v = float(row["open"])
     low_v = float(row["low"])
     high_v = float(row["high"])
     close_v = float(row["close"])
@@ -205,6 +208,49 @@ def detect_framework_signals_at_bar(
     bbw_v = float(ind["bb_width"]) if pd.notna(ind["bb_width"]) else None
     m_regime = str(aligned_dir_df["market_regime"].iloc[i])
     v_regime = str(aligned_dir_df["volatility_regime"].iloc[i])
+
+    # Independent Tony Canonical Strategy delegation
+    if fw.tony_canonical_mode:
+        t_sig = TonyCanonicalStrategy.detect_entry_at_bar(
+            i=i,
+            market=market,
+            symbol=symbol,
+            timeframe=timeframe,
+            allow_short=allow_short,
+            exec_df=exec_df,
+            ind_df=ind_df,
+            fw=fw,
+        )
+        if t_sig is None:
+            return None
+        return FrameworkEntrySignal(
+            timestamp=t_sig.timestamp,
+            market=t_sig.market,
+            symbol=t_sig.symbol,
+            timeframe=t_sig.timeframe,
+            module="TONY_CANONICAL",
+            direction=t_sig.direction,
+            signal_close=t_sig.signal_close,
+            signal_bar_low=t_sig.signal_bar_low,
+            signal_bar_high=t_sig.signal_bar_high,
+            signal_atr=t_sig.signal_atr,
+            ma20=t_sig.trend_ma,
+            bb_width=bbw_v,
+            trend_state=t_sig.trend_state,
+            market_regime=m_regime,
+            volatility_regime=v_regime,
+            reason=t_sig.reason,
+            conviction_tier="MEDIUM",
+            conviction_score=65.0,
+            risk_multiplier=1.0,
+            setup_type=t_sig.setup_type,
+        )
+
+    dir_state = str(aligned_dir_df["direction_state"].iloc[i])
+    if dir_state == DirectionState.NO_TRADE.value:
+        return None
+    if dir_state == DirectionState.SHORT_ONLY.value and not allow_short:
+        return None
 
     # Core Entry: Per-Market Trend Breakout (A-share strict BBWidth squeeze; US Tech & BTC 20-bar breakout)
     hh20 = ind["hh20"]
@@ -245,6 +291,7 @@ def detect_framework_signals_at_bar(
                 conviction_tier=tier,
                 conviction_score=score,
                 risk_multiplier=r_mult,
+                setup_type="BREAKOUT",
             )
         if vol_ok and dir_state == DirectionState.SHORT_ONLY.value and allow_short and close_v < float(ll20):
             tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw)
@@ -270,7 +317,66 @@ def detect_framework_signals_at_bar(
                 conviction_tier=tier,
                 conviction_score=score,
                 risk_multiplier=r_mult,
+                setup_type="BREAKOUT",
             )
+
+    # Optional EMA21 pullback supplementary entry under Daily MA60 direction (for fusion ablation)
+    if fw.enable_ema21_pullback_addon_entry:
+        ema21 = ind.get("ema21")
+        if pd.notna(ema21):
+            ema21_v = float(ema21)
+            if dir_state == DirectionState.LONG_ONLY.value and TonyCanonicalStrategy.detect_pullback(
+                Direction.LONG, open_v, high_v, low_v, close_v, ema21_v
+            ):
+                tier, score, r_mult = _score_high_conviction(i, Direction.LONG, row, ind, ind_df, aligned_dir_df, fw)
+                return FrameworkEntrySignal(
+                    timestamp=ts,
+                    market=market,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    module="TREND_BREAKOUT",
+                    direction=Direction.LONG,
+                    signal_close=close_v,
+                    signal_bar_low=low_v,
+                    signal_bar_high=high_v,
+                    signal_atr=atr_v,
+                    ma20=ma20_v,
+                    bb_width=bbw_v,
+                    trend_state=dir_state,
+                    market_regime=m_regime,
+                    volatility_regime=v_regime,
+                    reason=f"MA60顺势+EMA21回调多({score:.0f}分/{r_mult:g}x)：最低({low_v:.2f})回踩EMA21({ema21_v:.2f})收阳",
+                    conviction_tier=tier,
+                    conviction_score=score,
+                    risk_multiplier=r_mult,
+                    setup_type="EMA21_PULLBACK",
+                )
+            if dir_state == DirectionState.SHORT_ONLY.value and allow_short and TonyCanonicalStrategy.detect_pullback(
+                Direction.SHORT, open_v, high_v, low_v, close_v, ema21_v
+            ):
+                tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw)
+                return FrameworkEntrySignal(
+                    timestamp=ts,
+                    market=market,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    module="TREND_BREAKOUT",
+                    direction=Direction.SHORT,
+                    signal_close=close_v,
+                    signal_bar_low=low_v,
+                    signal_bar_high=high_v,
+                    signal_atr=atr_v,
+                    ma20=ma20_v,
+                    bb_width=bbw_v,
+                    trend_state=dir_state,
+                    market_regime=m_regime,
+                    volatility_regime=v_regime,
+                    reason=f"MA60顺势+EMA21反抽空({score:.0f}分/{r_mult:g}x)：最高({high_v:.2f})反抽EMA21({ema21_v:.2f})收阴",
+                    conviction_tier=tier,
+                    conviction_score=score,
+                    risk_multiplier=r_mult,
+                    setup_type="EMA21_PULLBACK",
+                )
 
     return None
 
@@ -303,7 +409,20 @@ def detect_tony_pyramid_signal(
     """
     if i < 12:
         return None
-    dir_state = str(aligned_dir_df["direction_state"].iloc[i])
+    if fw.tony_canonical_mode:
+        trend_ma = ind_df["tony_trend_ma"].iloc[i]
+        if pd.isna(trend_ma):
+            return None
+        current_close = float(exec_df["close"].iloc[i])
+        dir_state = (
+            DirectionState.LONG_ONLY.value
+            if current_close > float(trend_ma)
+            else DirectionState.SHORT_ONLY.value
+            if current_close < float(trend_ma)
+            else DirectionState.NO_TRADE.value
+        )
+    else:
+        dir_state = str(aligned_dir_df["direction_state"].iloc[i])
     expected_dir = DirectionState.LONG_ONLY.value if direction == Direction.LONG else DirectionState.SHORT_ONLY.value
     if dir_state != expected_dir:
         return None

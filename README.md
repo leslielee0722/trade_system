@@ -20,6 +20,9 @@ uv run pytest
 # 2. 运行三市场历史回测与 Kaufman 消融研究报告
 uv run qsys research --start 2021-01-01 --end 2026-12-01
 
+# 使用 Tony 原典规则模式进行回测
+uv run qsys backtest --config-path config/tony_canonical.yaml --start 2021-01-01 --end 2026-12-01
+
 # 3. 一键启动 Web 看板与后台定时扫描（http://127.0.0.1:8000）
 ./scripts/start_local.sh
 ```

@@ -273,14 +273,16 @@ class OKXDemoAutoTrader:
                                 add_sz = self.adapter.convert_base_qty_to_okx_sz((cur_okx_sz * ct_val) * 0.5, ct_val, lot_sz, min_sz)
                             lev = min(max_leverage, self.config.markets[m_guess].max_leverage, float(pos.get("leverage", 1.0)))
                             if add_sz > 0:
-                                # HARD RULE #2: compute synchronized full-position stop-loss lift (①profit cushion / ②lock profit)
+                                # HARD RULE #2: compute synchronized full-position stop-loss lift (①profit cushion+cost buffer / ②lock profit)
                                 new_total_sz = cur_okx_sz + add_sz
                                 comb_avg = (avg_px * cur_okx_sz + mark * add_sz) / max(new_total_sz, 1e-9)
+                                mc_m = self.config.markets[m_guess]
+                                cost_buf = comb_avg * (2.0 * mc_m.commission_rate + 2.0 * mc_m.slippage_bps / 10000.0) * self.fw.breakeven_cost_buffer_mult
                                 if direction == Direction.LONG:
-                                    target_sl = comb_avg if adds_done == 0 else (comb_avg + 0.30 * r_unit)
+                                    target_sl = (comb_avg + cost_buf) if adds_done == 0 else (comb_avg + 0.30 * r_unit)
                                     lifted_sl = min(target_sl, mark - 1.25 * re_sig.signal_atr)
                                 else:
-                                    target_sl = comb_avg if adds_done == 0 else (comb_avg - 0.30 * r_unit)
+                                    target_sl = (comb_avg - cost_buf) if adds_done == 0 else (comb_avg - 0.30 * r_unit)
                                     lifted_sl = max(target_sl, mark + 1.25 * re_sig.signal_atr)
 
                                 stage_tag = "②浮盈加仓(50%·利润兜底)" if adds_done == 0 else "③加速再加(25%·锁定盈利)"
@@ -313,6 +315,7 @@ class OKXDemoAutoTrader:
                                     mirror_to_ledger=False,
                                 )
                                 # Synchronously replace OKX exchange stop-loss for the ENTIRE combined position!
+                                # SAFETY HARD LOCK: if SL replacement fails, immediately freeze auto-trading, trigger Kill Switch, and emit CRITICAL alert!
                                 if self.fw.pyramid_sync_stop_lift:
                                     try:
                                         self.adapter.replace_position_stop_loss(
@@ -324,7 +327,31 @@ class OKXDemoAutoTrader:
                                             pos_side=pos.get("pos_side"),
                                         )
                                     except Exception as sl_exc:
-                                        logger.warning("Failed to replace unified OKX SL for %s: %s", inst_id, sl_exc)
+                                        logger.error("CRITICAL: Failed to replace unified OKX SL for %s: %s", inst_id, sl_exc)
+                                        freeze_reason = f"严重执行异常：{inst_id} 加仓后全仓止损替换失败 ({sl_exc})，已自动冻结交易！"
+                                        self.ledger.save_okx_auto_config({"enabled": False})
+                                        self.ledger.set_kill_switch(True, freeze_reason)
+                                        self._record_and_notify(
+                                            dispatcher,
+                                            push_webhooks,
+                                            f"SL_FAIL:{inst_id}:{today_str}",
+                                            m_guess.value,
+                                            inst_id,
+                                            "OKX_AUTO_SL_REPLACE_FAIL",
+                                            "CRITICAL",
+                                            f"🔴 严重异常：OKX 全仓止损同步失败并已冻结 | {inst_id}",
+                                            f"- **原因**: 加仓后尝试将全仓 `{new_total_sz}` 张止损同步抬升至 `{lifted_sl:.4f}` 失败：`{sl_exc}`\n- **系统动作**: 已自动关闭模拟盘自动交易并触发全局急停开关，请立即手动检查交易所止损单！",
+                                            {"inst_id": inst_id, "target_sl": lifted_sl, "error": str(sl_exc)},
+                                        )
+                                        actions.append({"action": "SL_REPLACE_FAIL_FREEZE", "inst_id": inst_id, "error": str(sl_exc), "status": "HALTED"})
+                                        return {
+                                            "executed_at": now_str,
+                                            "status": "EXECUTION_ERROR_HALTED",
+                                            "okx_demo_equity_usd": round(okx_equity, 2),
+                                            "orders_sent": orders_sent + 1,
+                                            "message": freeze_reason,
+                                            "actions": actions,
+                                        }
                                 if local_pos is not None:
                                     try:
                                         self.ledger.pyramid_add_position(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -148,6 +150,7 @@ class FrameworkConfig(BaseModel):
 
 
 class SystemSectionConfig(BaseModel):
+    environment: Literal["research", "paper", "shadow", "live"] = "paper"
     base_currency: str = "CNY"
     fx_rates: dict[str, float] = Field(default_factory=lambda: {"CNY": 1.0, "USD": 7.2, "USDT": 7.2})
     data_dir: str = "data_store"
@@ -162,6 +165,29 @@ class AppConfig(BaseModel):
 
     def fx_to_base(self, currency: str) -> float:
         return self.system.fx_rates.get(currency, 1.0)
+
+    def config_hash(self) -> str:
+        raw = json.dumps(self.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+    def assert_exchange_allowed(self, *, simulated: bool) -> None:
+        """P0-8 Environment Guardrail: block research profiles from exchange execution & block unsafe params in live."""
+        env = self.system.environment
+        if env == "research":
+            raise ValueError(
+                f"环境安全拦截：当前配置为 research 研究专用配置 ({self.framework.rule_version})，严禁连接交易所下单接口！"
+            )
+        if not simulated:
+            if env != "live":
+                raise ValueError(
+                    f"环境安全拦截：实盘下单要求 system.environment == 'live'（当前为 '{env}'），已阻止发单！"
+                )
+            fw = self.framework
+            if fw.initial_risk_pct > 0.015 or fw.max_portfolio_risk_pct > 0.10 or fw.drawdown_halt_pct > 0.25:
+                raise ValueError(
+                    f"实盘风控白名单拦截：当前风险参数超出实盘安全上限 (initial={fw.initial_risk_pct:.3f}, "
+                    f"portfolio={fw.max_portfolio_risk_pct:.3f}, halt={fw.drawdown_halt_pct:.2f})！"
+                )
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:

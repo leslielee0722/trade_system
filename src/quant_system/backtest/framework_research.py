@@ -250,13 +250,39 @@ def run_framework_monte_carlo(
     n = len(arr)
     final_rets = np.zeros(n_sims, dtype=float)
     max_dds = np.zeros(n_sims, dtype=float)
+    max_consec_losses = np.zeros(n_sims, dtype=int)
+    max_underwater_trades = np.zeros(n_sims, dtype=int)
+    halt_thresh = -abs(config.framework.drawdown_halt_pct)
+
     for s in range(n_sims):
+        # Path-dependent bootstrap with trade-order permutation + drawdown halt tracking (P1-6)
         sample = rng.choice(arr, size=n, replace=True)
         equity = np.maximum(1.0 + np.cumsum(sample), 0.05)
         peak = np.maximum.accumulate(np.r_[1.0, equity])[1:]
         dd = (equity - peak) / peak
         final_rets[s] = (equity[-1] - 1.0) * 100.0
         max_dds[s] = float(np.min(dd)) * 100.0
+
+        # Consecutive loss streak & underwater recovery length
+        cur_loss = 0
+        best_loss = 0
+        cur_uw = 0
+        best_uw = 0
+        for idx_t in range(n):
+            if sample[idx_t] < 0:
+                cur_loss += 1
+                if cur_loss > best_loss:
+                    best_loss = cur_loss
+            else:
+                cur_loss = 0
+            if dd[idx_t] < -1e-9:
+                cur_uw += 1
+                if cur_uw > best_uw:
+                    best_uw = cur_uw
+            else:
+                cur_uw = 0
+        max_consec_losses[s] = best_loss
+        max_underwater_trades[s] = best_uw
 
     return {
         "iterations": n_sims,
@@ -268,6 +294,9 @@ def run_framework_monte_carlo(
         "p95_worst_dd_pct": round(float(np.percentile(max_dds, 5)), 2),
         "p99_worst_dd_pct": round(float(np.percentile(max_dds, 1)), 2),
         "prob_profitable_pct": round(float(np.mean(final_rets > 0) * 100.0), 2),
+        "p95_max_consec_losses": int(np.percentile(max_consec_losses, 95)),
+        "prob_halt_dd_pct": round(float(np.mean(max_dds <= halt_thresh * 100.0) * 100.0), 2),
+        "median_recovery_trades": int(np.percentile(max_underwater_trades, 50)),
     }
 
 
@@ -276,13 +305,22 @@ def evaluate_pass_criteria(
     baseline: FrameworkBacktestResult,
     wfa: list[dict[str, Any]],
     plateau: list[dict[str, Any]],
+    stress_tests: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Automated Sec. 14.5 verification checklist."""
+    """Strict OOS per-fold, sample-size, cost-stress & plateau verification checklist (P1-4)."""
     gs = baseline.global_summary
-    oos_pos = all(w["oos_expectancy_r"] > 0 for w in wfa) if wfa else False
+    oos_all_pos = all(w["oos_expectancy_r"] > 0 for w in wfa) if wfa else False
+    oos_no_catastrophic_fold = (
+        all(w["oos_expectancy_r"] > -0.10 and w["oos_return_pct"] > -8.0 and w["oos_trades"] >= 5 for w in wfa)
+        if wfa
+        else False
+    )
     oos_avg_r = float(np.mean([w["oos_expectancy_r"] for w in wfa])) if wfa else 0.0
+    worst_fold_ret = min((w["oos_return_pct"] for w in wfa), default=0.0)
+    stress_2x_ret = next((s["return_pct"] for s in (stress_tests or []) if s.get("multiplier") == 2.0), None)
+    stress_ok = True if stress_2x_ret is None else (stress_2x_ret > 0)
 
-    # Check if top 2 winning trades dominate > 60% of net profit
+    # Check if top 2 winning trades dominate > 65% of net profit
     pnls = sorted([t.realized_pnl * config.fx_to_base(t.currency) for t in baseline.trades], reverse=True)
     net_sum = sum(pnls)
     top2_share = (sum(pnls[:2]) / net_sum * 100.0) if net_sum > 1e-6 and len(pnls) >= 2 else 0.0
@@ -294,9 +332,12 @@ def evaluate_pass_criteria(
 
     return [
         {
-            "criterion": "1. 扣除交易成本后样本外保持正期望",
-            "passed": gs.expectancy_r > 0 and oos_avg_r > 0,
-            "detail": f"全局期望 {gs.expectancy_r:+.3f}R，OOS 均值 {oos_avg_r:+.3f}R（全部 OOS 正期望: {'是' if oos_pos else '否'}）",
+            "criterion": "1. 严格样本外逐折校验 + 2x 交易成本抗压",
+            "passed": gs.expectancy_r > 0 and oos_avg_r > 0 and oos_no_catastrophic_fold and stress_ok,
+            "detail": (
+                f"全局期望 {gs.expectancy_r:+.3f}R，OOS均值 {oos_avg_r:+.3f}R（最差折 {worst_fold_ret:+.1f}%，全部正期望: {'是' if oos_all_pos else '否'}）"
+                + (f"，2x摩擦 {stress_2x_ret:+.1f}%" if stress_2x_ret is not None else "")
+            ),
         },
         {
             "criterion": "2. 最大回撤未突破 15% 警戒线",
@@ -304,14 +345,14 @@ def evaluate_pass_criteria(
             "detail": f"历史最大回撤 {gs.max_drawdown_pct:.2f}%，触发 RISK_HALT: {'是' if gs.risk_halt_triggered else '否'}",
         },
         {
-            "criterion": "3. 表现不依赖极少数交易 (Top2占比<65%)",
-            "passed": not_top2_dependent,
+            "criterion": "3. 表现不依赖极少数交易 (Top2占比<65% 且样本≥30)",
+            "passed": not_top2_dependent and gs.trade_count >= 30,
             "detail": f"共 {gs.trade_count} 笔交易，前2大盈利单占净收益 {top2_share:.1f}%",
         },
         {
             "criterion": "4. 参数邻域平台稳健（非孤立尖峰）",
             "passed": plateau_ratio >= 75.0,
-            "detail": f"Sec.15 全网格 {len(plateau)} 个参数点中 {pos_pts} 个正收益（稳定度 {plateau_ratio:.1f}%）",
+            "detail": f"全网格 {len(plateau)} 个参数点中 {pos_pts} 个正收益（稳定度 {plateau_ratio:.1f}%）",
         },
         {
             "criterion": "5. 多空与多资产贡献平衡",
@@ -396,7 +437,7 @@ def run_framework_research(
     plateau = run_parameter_plateau_scan(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
     stress = run_framework_cost_stress(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
     mc = run_framework_monte_carlo(config, baseline, n_sims=1000)
-    checklist = evaluate_pass_criteria(config, baseline, wfa, plateau)
+    checklist = evaluate_pass_criteria(config, baseline, wfa, plateau, stress_tests=stress)
     export_trades_csv(baseline.trades, Path(config.system.reports_dir) / "framework_trades.csv")
     exp_rec = record_framework_experiment(config, baseline, stress, mc, eval_start, eval_end)
     return FrameworkResearchReport(

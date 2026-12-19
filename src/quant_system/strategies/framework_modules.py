@@ -46,7 +46,51 @@ class FrameworkEntrySignal:
     conviction_tier: str = "MEDIUM"
     conviction_score: float = 65.0
     risk_multiplier: float = 1.0
-    setup_type: str = "BREAKOUT"  # "BREAKOUT" or "EMA21_PULLBACK"
+    setup_type: str = "BREAKOUT"  # "BREAKOUT", "EMA21_PULLBACK", or "TONY_PYRAMID"
+    stop_price: float = 0.0
+    stop_distance: float = 0.0
+    strategy_version: str = ""
+
+
+def compute_signal_stop(
+    *,
+    direction: Direction,
+    entry_price: float,
+    signal_bar_low: float,
+    signal_bar_high: float,
+    signal_atr: float,
+    fw: FrameworkConfig,
+    module: str = "TREND_BREAKOUT",
+    is_addon: bool = False,
+) -> tuple[float, float] | None:
+    """Single authoritative stop-loss calculation shared by backtest, scanner, chart, and auto-trader (P0-2).
+
+    Returns `(stop_price, stop_distance)` or `None` if stop is invalid / violates max_stop_atr.
+    """
+    if entry_price <= 0 or signal_atr <= 0:
+        return None
+    use_struct = (fw.tony_canonical_mode and module == "TONY_CANONICAL") or (fw.use_structural_stop and not is_addon)
+    if use_struct:
+        stop_px = TonyCanonicalStrategy.initial_stop(
+            direction,
+            signal_bar_low,
+            signal_bar_high,
+            signal_atr,
+            buffer_atr=fw.tony_stop_buffer_atr,
+        )
+        if not TonyCanonicalStrategy.validate_stop_distance(entry_price, stop_px, signal_atr, max_stop_atr=fw.tony_max_stop_atr):
+            return None
+        if (direction == Direction.LONG and stop_px >= entry_price) or (
+            direction == Direction.SHORT and stop_px <= entry_price
+        ):
+            return None
+        return stop_px, abs(entry_price - stop_px)
+
+    stop_dist = fw.initial_stop_atr_mult * signal_atr
+    stop_px = entry_price - stop_dist if direction == Direction.LONG else entry_price + stop_dist
+    if stop_px <= 0 or stop_dist <= 0:
+        return None
+    return stop_px, stop_dist
 
 
 def prepare_execution_indicators(
@@ -244,6 +288,9 @@ def detect_framework_signals_at_bar(
             conviction_score=65.0,
             risk_multiplier=1.0,
             setup_type=t_sig.setup_type,
+            stop_price=t_sig.stop_price,
+            stop_distance=abs(t_sig.signal_close - t_sig.stop_price),
+            strategy_version=fw.rule_version,
         )
 
     dir_state = str(aligned_dir_df["direction_state"].iloc[i])
@@ -268,6 +315,18 @@ def detect_framework_signals_at_bar(
                 vol_ok = vol_v >= float(vol_ma) * fw.volume_confirm_mult
 
         if vol_ok and dir_state == DirectionState.LONG_ONLY.value and close_v > float(hh20):
+            stop_res = compute_signal_stop(
+                direction=Direction.LONG,
+                entry_price=close_v,
+                signal_bar_low=low_v,
+                signal_bar_high=high_v,
+                signal_atr=atr_v,
+                fw=fw,
+                module="TREND_BREAKOUT",
+            )
+            if stop_res is None:
+                return None
+            stop_px, stop_dist = stop_res
             tier, score, r_mult = _score_high_conviction(i, Direction.LONG, row, ind, ind_df, aligned_dir_df, fw)
             tag = "【A级重仓机会】" if tier == "HIGH" else ""
             sq_desc = "20周期趋势突破" if eff_q >= 0.999 else f"BBWidth连续收敛≥{min_sq}根+突破20周期高点"
@@ -292,8 +351,23 @@ def detect_framework_signals_at_bar(
                 conviction_score=score,
                 risk_multiplier=r_mult,
                 setup_type="BREAKOUT",
+                stop_price=stop_px,
+                stop_distance=stop_dist,
+                strategy_version=fw.rule_version,
             )
         if vol_ok and dir_state == DirectionState.SHORT_ONLY.value and allow_short and close_v < float(ll20):
+            stop_res = compute_signal_stop(
+                direction=Direction.SHORT,
+                entry_price=close_v,
+                signal_bar_low=low_v,
+                signal_bar_high=high_v,
+                signal_atr=atr_v,
+                fw=fw,
+                module="TREND_BREAKOUT",
+            )
+            if stop_res is None:
+                return None
+            stop_px, stop_dist = stop_res
             tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw)
             tag = "【A级重仓机会】" if tier == "HIGH" else ""
             sq_desc = "20周期趋势跌破" if eff_q >= 0.999 else f"BBWidth连续收敛≥{min_sq}根+跌破20周期低点"
@@ -318,6 +392,9 @@ def detect_framework_signals_at_bar(
                 conviction_score=score,
                 risk_multiplier=r_mult,
                 setup_type="BREAKOUT",
+                stop_price=stop_px,
+                stop_distance=stop_dist,
+                strategy_version=fw.rule_version,
             )
 
     # Optional EMA21 pullback supplementary entry under Daily MA60 direction (for fusion ablation)
@@ -328,6 +405,12 @@ def detect_framework_signals_at_bar(
             if dir_state == DirectionState.LONG_ONLY.value and TonyCanonicalStrategy.detect_pullback(
                 Direction.LONG, open_v, high_v, low_v, close_v, ema21_v
             ):
+                stop_res = compute_signal_stop(
+                    direction=Direction.LONG, entry_price=close_v, signal_bar_low=low_v, signal_bar_high=high_v, signal_atr=atr_v, fw=fw
+                )
+                if stop_res is None:
+                    return None
+                stop_px, stop_dist = stop_res
                 tier, score, r_mult = _score_high_conviction(i, Direction.LONG, row, ind, ind_df, aligned_dir_df, fw)
                 return FrameworkEntrySignal(
                     timestamp=ts,
@@ -350,10 +433,19 @@ def detect_framework_signals_at_bar(
                     conviction_score=score,
                     risk_multiplier=r_mult,
                     setup_type="EMA21_PULLBACK",
+                    stop_price=stop_px,
+                    stop_distance=stop_dist,
+                    strategy_version=fw.rule_version,
                 )
             if dir_state == DirectionState.SHORT_ONLY.value and allow_short and TonyCanonicalStrategy.detect_pullback(
                 Direction.SHORT, open_v, high_v, low_v, close_v, ema21_v
             ):
+                stop_res = compute_signal_stop(
+                    direction=Direction.SHORT, entry_price=close_v, signal_bar_low=low_v, signal_bar_high=high_v, signal_atr=atr_v, fw=fw
+                )
+                if stop_res is None:
+                    return None
+                stop_px, stop_dist = stop_res
                 tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw)
                 return FrameworkEntrySignal(
                     timestamp=ts,
@@ -376,6 +468,9 @@ def detect_framework_signals_at_bar(
                     conviction_score=score,
                     risk_multiplier=r_mult,
                     setup_type="EMA21_PULLBACK",
+                    stop_price=stop_px,
+                    stop_distance=stop_dist,
+                    strategy_version=fw.rule_version,
                 )
 
     return None
@@ -395,126 +490,51 @@ def detect_tony_pyramid_signal(
     aligned_dir_df: pd.DataFrame,
     fw: FrameworkConfig,
 ) -> FrameworkEntrySignal | None:
-    """Tony Pyramid Rolling Add-on Detector (HH/HL price structure + pullback relay OR trend acceleration).
-
-    Rules enforced:
-    1. Daily MA60 direction intact & matches existing position direction.
-    2. Confirmed structural continuation: price printed a new Higher High (LONG) / Lower Low (SHORT)
-       beyond prev_entry_price by at least 0.8 ATR before triggering add-on.
-    3. Trigger either on:
-       (a) Pullback Relay (HL / LH bounce): pulled back near MA20 or >= 0.5 ATR from peak while holding
-           higher low above prev_entry_price, then prints strong directional resumption bar breaking prior bar extreme; OR
-       (b) Trend Acceleration Breakout: closes above prior 10-bar high (LONG) / below prior 10-bar low (SHORT)
-           with strong directional close.
-    """
-    if i < 12:
-        return None
-    if fw.tony_canonical_mode:
-        trend_ma = ind_df["tony_trend_ma"].iloc[i]
-        if pd.isna(trend_ma):
-            return None
-        current_close = float(exec_df["close"].iloc[i])
-        dir_state = (
-            DirectionState.LONG_ONLY.value
-            if current_close > float(trend_ma)
-            else DirectionState.SHORT_ONLY.value
-            if current_close < float(trend_ma)
-            else DirectionState.NO_TRADE.value
-        )
-    else:
-        dir_state = str(aligned_dir_df["direction_state"].iloc[i])
-    expected_dir = DirectionState.LONG_ONLY.value if direction == Direction.LONG else DirectionState.SHORT_ONLY.value
-    if dir_state != expected_dir:
-        return None
-
-    row = exec_df.iloc[i]
-    prev_row = exec_df.iloc[i - 1]
-    ind = ind_df.iloc[i]
-    ma20 = ind["ma20"]
-    atr_val = ind["atr14"]
-    if pd.isna(ma20) or pd.isna(atr_val) or float(atr_val) <= 0:
-        return None
-
-    open_v = float(row["open"])
-    high_v = float(row["high"])
-    low_v = float(row["low"])
-    close_v = float(row["close"])
-    prev_high = float(prev_row["high"])
-    prev_low = float(prev_row["low"])
-    ma20_v = float(ma20)
-    atr_v = float(atr_val)
-    bbw_v = float(ind["bb_width"]) if pd.notna(ind["bb_width"]) else None
-    m_regime = str(aligned_dir_df["market_regime"].iloc[i])
-    v_regime = str(aligned_dir_df["volatility_regime"].iloc[i])
-    ts = exec_df.index[i]
-
-    # Do not pyramid into erratic HIGH_VOL whipsaw spikes
-    if v_regime == "HIGH_VOL":
-        return None
-
-    recent_slice = exec_df.iloc[max(0, i - 10) : i]
-    hh10 = float(recent_slice["high"].max())
-    ll10 = float(recent_slice["low"].min())
-    recent_5 = exec_df.iloc[max(0, i - 5) : i + 1]
-
-    stage_label = "②浮盈加仓(递减)" if add_index == 0 else "③加速再加(最轻)"
-    triggered_mode = ""
-
-    if direction == Direction.LONG:
-        # Must be strictly profitable above previous entry AND have printed a Higher High extension
-        if close_v <= prev_entry_price + 0.5 * atr_v:
-            return None
-        if peak_since_prev < prev_entry_price + 0.8 * atr_v:
-            return None
-        # Mode A: Tony Pullback Relay (HH -> pullback holding HL -> bullish resumption above prev bar high & MA20)
-        if fw.pyramid_allow_pullback_relay:
-            pullback_low = float(recent_5["low"].min())
-            had_pullback = (peak_since_prev - pullback_low) >= 0.5 * atr_v or pullback_low <= ma20_v * 1.01
-            higher_low_intact = pullback_low > prev_entry_price - 0.25 * atr_v
-            resumed = close_v > open_v and close_v > ma20_v and close_v > prev_high
-            if had_pullback and higher_low_intact and resumed:
-                triggered_mode = f"HL顺势回调企稳接力(HL={pullback_low:.2f})"
-        # Mode B: Trend Acceleration Breakout (fresh 10-bar high breakout above MA20)
-        if not triggered_mode and close_v > hh10 and close_v > open_v and close_v > ma20_v:
-            triggered_mode = f"趋势加速突破10周期高点({hh10:.2f})"
-    else:
-        if close_v >= prev_entry_price - 0.5 * atr_v:
-            return None
-        if peak_since_prev > prev_entry_price - 0.8 * atr_v:
-            return None
-        if fw.pyramid_allow_pullback_relay:
-            pullback_high = float(recent_5["high"].max())
-            had_pullback = (pullback_high - peak_since_prev) >= 0.5 * atr_v or pullback_high >= ma20_v * 0.99
-            lower_high_intact = pullback_high < prev_entry_price + 0.25 * atr_v
-            resumed = close_v < open_v and close_v < ma20_v and close_v < prev_low
-            if had_pullback and lower_high_intact and resumed:
-                triggered_mode = f"LH顺势反弹遇阻接力(LH={pullback_high:.2f})"
-        if not triggered_mode and close_v < ll10 and close_v < open_v and close_v < ma20_v:
-            triggered_mode = f"趋势加速跌破10周期低点({ll10:.2f})"
-
-    if not triggered_mode:
-        return None
-
-    return FrameworkEntrySignal(
-        timestamp=ts,
+    """Unified wrapper delegating directly to TonyCanonicalStrategy.detect_pyramid_entry (P1-2/P1-3)."""
+    p_sig = TonyCanonicalStrategy.detect_pyramid_entry(
+        i=i,
         market=market,
         symbol=symbol,
         timeframe=timeframe,
-        module="TONY_PYRAMID_ADDON",
         direction=direction,
-        signal_close=close_v,
-        signal_bar_low=low_v,
-        signal_bar_high=high_v,
-        signal_atr=atr_v,
-        ma20=ma20_v,
+        add_index=add_index,
+        prev_entry_price=prev_entry_price,
+        peak_since_prev=peak_since_prev,
+        exec_df=exec_df,
+        ind_df=ind_df,
+        aligned_dir_df=aligned_dir_df,
+        fw=fw,
+    )
+    if p_sig is None or not (p_sig.trend_confirmed and p_sig.structure_confirmed):
+        return None
+
+    ind = ind_df.iloc[i]
+    ma_ref = float(ind["tony_trend_ma"]) if fw.tony_canonical_mode and pd.notna(ind.get("tony_trend_ma")) else float(ind["ma20"])
+    bbw_v = float(ind["bb_width"]) if pd.notna(ind.get("bb_width")) else None
+    return FrameworkEntrySignal(
+        timestamp=p_sig.timestamp,
+        market=p_sig.market,
+        symbol=p_sig.symbol,
+        timeframe=p_sig.timeframe,
+        module="TONY_PYRAMID_ADDON",
+        direction=p_sig.direction,
+        signal_close=p_sig.signal_close,
+        signal_bar_low=p_sig.signal_bar_low,
+        signal_bar_high=p_sig.signal_bar_high,
+        signal_atr=p_sig.signal_atr,
+        ma20=ma_ref,
         bb_width=bbw_v,
-        trend_state=dir_state,
-        market_regime=m_regime,
-        volatility_regime=v_regime,
-        reason=f"Tony滚仓{stage_label}：{triggered_mode}",
+        trend_state=DirectionState.LONG_ONLY.value if p_sig.direction == Direction.LONG else DirectionState.SHORT_ONLY.value,
+        market_regime=str(aligned_dir_df["market_regime"].iloc[i]),
+        volatility_regime=str(aligned_dir_df["volatility_regime"].iloc[i]),
+        reason=p_sig.reason,
         conviction_tier="HIGH",
         conviction_score=80.0,
         risk_multiplier=1.0,
+        setup_type="TONY_PYRAMID",
+        stop_price=p_sig.stop_price,
+        stop_distance=abs(p_sig.signal_close - p_sig.stop_price),
+        strategy_version=fw.rule_version,
     )
 
 

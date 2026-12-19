@@ -1,5 +1,7 @@
 # RESEARCH-ONLY Canonical Tony profile (NEVER use 5% risk / 30% DD directly for live capital!).
 # Merged over config/default.yaml by load_config(). For safe paper profile see config/tony_safe_paper.yaml.
+system:
+  environment: "research"
 framework:
   rule_version: "tony-canonical-research-v1"
   tony_canonical_mode: true

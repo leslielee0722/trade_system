@@ -23,7 +23,9 @@ from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.policy.retriever import PolicyRetriever
 from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
+from quant_system.risk.allocator import RiskReservationBook
 from quant_system.strategies.framework_modules import (
+    compute_signal_stop,
     detect_framework_signals_at_bar,
     detect_tony_pyramid_signal,
     prepare_execution_indicators,
@@ -167,15 +169,23 @@ class LiveSignalScanner:
 
             global_init_base += init_cap * fx
             global_eq_base += m_eq * fx
-            hwm_m = max(float(acct.get("high_water_mark", init_cap)), m_eq)
-            global_hwm_base += hwm_m * fx
+            hwm_info = self.ledger.update_market_equity_hwm(m, m_eq)
+            global_hwm_base += float(hwm_info["high_water_mark"]) * fx
 
-        global_hwm_base = max(global_hwm_base, global_init_base, global_eq_base, 1.0)
+        # P0-7: Persist consolidated global HWM across restarts so drawdown never resets
+        prev_global_hwm = float(self.ledger.get_global_hwm().get("high_water_mark", 0.0))
+        global_hwm_base = max(prev_global_hwm, global_hwm_base, global_init_base, global_eq_base, 1.0)
+        global_hwm_rec = self.ledger.update_global_hwm(global_eq_base)
+        global_hwm_base = max(global_hwm_base, float(global_hwm_rec["high_water_mark"]))
         current_dd_pct = max(0.0, (1.0 - global_eq_base / global_hwm_base) * 100.0)
         dd_halt_triggered = (current_dd_pct / 100.0) >= fw.drawdown_halt_pct
-        if dd_halt_triggered and not ks.get("active", False):
-            # Sec. 11.4: 15% drawdown triggers immediate RISK_HALT Kill Switch!
-            self.ledger.set_kill_switch(True, f"回撤警戒线触发 ({current_dd_pct:.2f}% >= {fw.drawdown_halt_pct*100:.0f}%) — RISK_HALT")
+        if dd_halt_triggered and (not ks.get("active", False) or ks.get("mode") != "EMERGENCY_FLATTEN"):
+            # P0-3: Set EMERGENCY_FLATTEN mode so independent flatten handler cancels orders & flattens exchange!
+            self.ledger.set_kill_switch(
+                True,
+                f"回撤警戒线触发 ({current_dd_pct:.2f}% >= {fw.drawdown_halt_pct*100:.0f}%) — EMERGENCY_FLATTEN",
+                mode="EMERGENCY_FLATTEN",
+            )
             self.ledger.save_okx_auto_config({"enabled": False})
             ks = self.ledger.get_kill_switch()
             self._emit_alert(
@@ -186,12 +196,34 @@ class LiveSignalScanner:
                 "PORTFOLIO",
                 "RISK_HALT",
                 "CRITICAL",
-                f"🔴 触发 {fw.drawdown_halt_pct*100:.0f}% 回撤强平警戒线 (RISK_HALT)",
-                f"- **当前全局回撤**: `-{current_dd_pct:.2f}%`（阈值 `-{fw.drawdown_halt_pct*100:.0f}%`）\n- **系统动作**: 已自动激活全局急停开关并暂停自动交易，请立即平仓并复核系统稳定性！",
-                {"drawdown_pct": round(current_dd_pct, 2)},
+                f"🔴 触发 {fw.drawdown_halt_pct*100:.0f}% 回撤强平警戒线 (EMERGENCY_FLATTEN)",
+                f"- **当前全局回撤**: `-{current_dd_pct:.2f}%`（阈值 `-{fw.drawdown_halt_pct*100:.0f}%`）\n- **系统动作**: 已切换至 EMERGENCY_FLATTEN 模式，触发独立强平流程并锁定新开仓！",
+                {"drawdown_pct": round(current_dd_pct, 2), "mode": "EMERGENCY_FLATTEN"},
             )
 
-        current_open_risk_pct = (current_open_risk_base / max(global_eq_base, 1e-9)) * 100.0
+        # P0-5: Include pending/unconfirmed OMS order risk in real-time RiskReservationBook!
+        pending_order_risk_base = 0.0
+        for po in self.ledger.list_pending_oms_orders():
+            pm = Market(po["market"]) if po["market"] in {x.value for x in Market} else Market.BTC
+            p_fx = self.config.fx_to_base(self.config.markets[pm].currency)
+            p_ref = float(po.get("avg_fill_price") or 0.0)
+            p_sl = float(po.get("stop_loss_price") or 0.0)
+            p_sz = float(po.get("requested_sz") or 0.0)
+            if p_ref > 0 and p_sl > 0 and p_sz > 0:
+                pending_order_risk_base += abs(p_ref - p_sl) * p_sz * p_fx
+
+        risk_book = RiskReservationBook(
+            total_equity_base=global_eq_base,
+            max_portfolio_risk_pct=fw.max_portfolio_risk_pct,
+            max_correlated_us_risk_pct=fw.max_correlated_us_risk_pct,
+            enable_correlated_us_cap=fw.enable_correlated_us_cap,
+            open_position_risk_base=current_open_risk_base,
+            pending_order_risk_base=pending_order_risk_base,
+            us_long_risk_base=us_long_risk_base,
+            us_short_risk_base=us_short_risk_base,
+        )
+
+        current_open_risk_pct = risk_book.total_committed_risk_pct
         us_long_risk_pct = (us_long_risk_base / max(global_eq_base, 1e-9)) * 100.0
         us_short_risk_pct = (us_short_risk_base / max(global_eq_base, 1e-9)) * 100.0
 
@@ -418,15 +450,30 @@ class LiveSignalScanner:
                     continue
                 sig = recent_hits[-1]
                 entry_ref = sig.signal_close
-                stop_dist = fw.initial_stop_atr_mult * sig.signal_atr
-                stop_px = entry_ref - stop_dist if sig.direction == Direction.LONG else entry_ref + stop_dist
+                # P0-2: Consume the single authoritative stop_price from the strategy signal!
+                if sig.stop_price > 0 and sig.stop_distance > 0:
+                    stop_px = sig.stop_price
+                    stop_dist = sig.stop_distance
+                else:
+                    s_res = compute_signal_stop(
+                        direction=sig.direction,
+                        entry_price=entry_ref,
+                        signal_bar_low=sig.signal_bar_low,
+                        signal_bar_high=sig.signal_bar_high,
+                        signal_atr=sig.signal_atr,
+                        fw=fw,
+                        module=sig.module,
+                    )
+                    if s_res is None:
+                        continue
+                    stop_px, stop_dist = s_res
                 target_px = (
                     (entry_ref + fw.fixed_tp_r_mult * stop_dist if sig.direction == Direction.LONG else entry_ref - fw.fixed_tp_r_mult * stop_dist)
                     if fw.exit_mode == "FIXED_2R"
                     else None
                 )
 
-                # Tiered drawdown anti-blowup throttle + High-Conviction heavy sizing (v2.0)
+                # Tiered drawdown anti-blowup throttle + High-Conviction heavy sizing
                 dd_ratio = current_dd_pct / 100.0
                 dd_mult = 1.0
                 allow_heavy = True
@@ -457,27 +504,33 @@ class LiveSignalScanner:
                 qty = self.assets.round_lot_quantity(m, sym, raw_qty)
 
                 actual_risk_base = stop_dist * qty * fx
-                actual_risk_pct = (actual_risk_base / max(global_eq_base, 1e-9)) * 100.0
+                est_cost_base = est_unit_cost * qty * fx
+                actual_risk_pct = ((actual_risk_base + est_cost_base) / max(global_eq_base, 1e-9)) * 100.0
                 notional = entry_ref * qty
                 lev = round(min(m_cfg.max_leverage, max(1.0, notional / max(m_cash * 0.85, 1e-6))), 2) if notional > m_cash else 1.0
                 margin_req = notional / max(lev, 1.0)
 
-                port_cap_pct = fw.max_portfolio_risk_pct * 100.0 * (1.25 if (sig.conviction_tier == "HIGH" and allow_heavy) else 1.0)
-                us_cap_pct = fw.max_correlated_us_risk_pct * 100.0 * (1.25 if (sig.conviction_tier == "HIGH" and allow_heavy) else 1.0)
-
                 block_reason = ""
-                if ks.get("active"):
+                if self.ledger.get_safe_mode().get("safe_mode"):
+                    block_reason = "SAFE_MODE_VERSION_MISMATCH"
+                elif ks.get("active"):
                     block_reason = "KILL_SWITCH_OR_RISK_HALT"
                 elif dd_block:
                     block_reason = dd_block
                 elif qty <= 0:
                     block_reason = "QTY_BELOW_MIN_LOT"
-                elif current_open_risk_pct + actual_risk_pct > port_cap_pct + 1e-6:
-                    block_reason = f"PORTFOLIO_RISK_CAP ({current_open_risk_pct:.2f}%+{actual_risk_pct:.2f}%>{port_cap_pct:.1f}%)"
-                elif m == Market.US_STOCK and fw.enable_correlated_us_cap:
-                    dir_risk = us_long_risk_pct if sig.direction == Direction.LONG else us_short_risk_pct
-                    if dir_risk + actual_risk_pct > us_cap_pct + 1e-6:
-                        block_reason = f"US_CORR_RISK_CAP ({dir_risk:.2f}%+{actual_risk_pct:.2f}%>{us_cap_pct:.1f}%)"
+                else:
+                    # P0-5: Real-time sequential risk reservation across concurrent multi-symbol signals!
+                    alloc = risk_book.try_reserve(
+                        market=m,
+                        symbol=sym,
+                        direction=sig.direction,
+                        risk_base=actual_risk_base,
+                        estimated_cost_base=est_cost_base,
+                        high_conviction_boost=(sig.conviction_tier == "HIGH" and allow_heavy),
+                    )
+                    if not alloc.approved:
+                        block_reason = alloc.reason
 
                 approved = block_reason == ""
                 sig_item = {
@@ -487,11 +540,14 @@ class LiveSignalScanner:
                     "direction": sig.direction.value,
                     "timeframe": tf.value,
                     "strategy": sig.module,
+                    "setup_type": sig.setup_type,
+                    "strategy_version": sig.strategy_version or fw.rule_version,
                     "supporting_strategies": [sig.module],
                     "conviction_tier": sig.conviction_tier,
                     "conviction_score": sig.conviction_score,
                     "risk_multiplier": round(conv_mult * dd_mult, 2),
                     "risk_budget_pct": round(actual_risk_pct, 3),
+                    "reserved_portfolio_risk_pct": round(risk_book.total_committed_risk_pct, 3),
                     "score_breakdown": {
                         "conviction_score": sig.conviction_score,
                         "conviction_mult": round(conv_mult, 2),
@@ -501,6 +557,7 @@ class LiveSignalScanner:
                     },
                     "entry_price": round(entry_ref, 4),
                     "stop_price": round(stop_px, 4),
+                    "stop_distance": round(stop_dist, 4),
                     "target_price": round(target_px, 4) if target_px is not None else None,
                     "signal_bar_low": round(sig.signal_bar_low, 4),
                     "signal_bar_high": round(sig.signal_bar_high, 4),
@@ -548,11 +605,14 @@ class LiveSignalScanner:
                 "rule_version": fw.rule_version,
                 "exit_mode": fw.exit_mode,
                 "current_open_risk_pct": round(current_open_risk_pct, 3),
+                "reserved_total_risk_pct": round(risk_book.total_committed_risk_pct, 3),
+                "available_risk_pct": round(risk_book.available_risk_pct, 3),
                 "max_portfolio_risk_pct": round(fw.max_portfolio_risk_pct * 100.0, 2),
                 "us_long_risk_pct": round(us_long_risk_pct, 3),
                 "us_short_risk_pct": round(us_short_risk_pct, 3),
                 "max_correlated_us_risk_pct": round(fw.max_correlated_us_risk_pct * 100.0, 2),
                 "current_drawdown_pct": round(current_dd_pct, 2),
+                "global_high_water_mark": round(global_hwm_base, 2),
                 "drawdown_halt_pct": round(fw.drawdown_halt_pct * 100.0, 1),
                 "risk_halt_triggered": dd_halt_triggered,
                 "initial_risk_pct": round(fw.initial_risk_pct * 100.0, 2),

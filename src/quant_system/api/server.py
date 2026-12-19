@@ -38,6 +38,7 @@ from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.live.scanner import LiveSignalScanner
 from quant_system.regime.ma60_filter import compute_daily_direction_series
+from quant_system.risk.pre_trade import PreTradeRiskGate
 from quant_system.strategies.framework_modules import scan_series_signals
 
 logger = logging.getLogger(__name__)
@@ -306,6 +307,24 @@ def create_app(
     env_store = EnvSecretStore(resolved_env_path)
     research_cache_path = Path(cfg.system.reports_dir) / "research_cache.json"
     experiments_log_path = Path(cfg.system.reports_dir) / "experiments_log.json"
+    risk_gate = PreTradeRiskGate(cfg, ledger)
+
+    # P0-1: Startup version & config drift guard (auto-enters SAFE_MODE_VERSION_MISMATCH on drift)
+    deploy_commit = (os.environ.get("DEPLOYMENT_COMMIT") or "").strip() or "local"
+    if deploy_commit == "local":
+        try:
+            import subprocess
+            deploy_commit = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, timeout=2
+            ).decode().strip()
+        except Exception:
+            deploy_commit = "local"
+    cfg_hash = cfg.config_hash()
+    ledger.check_and_record_runtime_version(
+        rule_version=cfg.framework.rule_version,
+        config_hash=cfg_hash,
+        deployment_commit=deploy_commit,
+    )
 
     state: dict[str, Any] = {"last_scan": None, "scheduler": None, "okx_funds_cache": None}
 
@@ -329,11 +348,32 @@ def create_app(
             scan_res = scanner.scan_all(refresh=True, push_webhooks=True)
             state["last_scan"] = scan_res
             logger.info("Scheduled live scan completed.")
-            # Respect Global Kill Switch before any automated execution
-            if ledger.get_kill_switch().get("active", False):
+            creds = env_store.load_okx()
+            ks = ledger.get_kill_switch()
+            p_risk = scan_res.get("portfolio_risk", {})
+
+            # P0-3: Independent EMERGENCY_FLATTEN MUST run BEFORE Kill Switch early return!
+            if (ks.get("active") and ks.get("mode") == "EMERGENCY_FLATTEN") or p_risk.get("risk_halt_triggered"):
+                if creds.simulated and creds.is_configured:
+                    adapter = OKXExecutionAdapter(creds)
+                    trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
+                    flat_res = trader.emergency_flatten_all(
+                        ks.get("reason") or "触发回撤强平警戒线",
+                        push_webhooks=True,
+                    )
+                    logger.warning("Independent emergency flatten completed: %s", flat_res.get("message"))
+                return
+
+            # P0-1: Block automated execution in SAFE_MODE_VERSION_MISMATCH
+            if ledger.get_safe_mode().get("safe_mode"):
+                logger.warning("SAFE_MODE_VERSION_MISMATCH active: skipping scheduled OKX Demo Auto-Trader.")
+                return
+
+            # Respect BLOCK_NEW_ORDERS Kill Switch before any automated execution
+            if ks.get("active", False):
                 logger.warning("Global Kill Switch active: skipping scheduled OKX Demo Auto-Trader.")
                 return
-            creds = env_store.load_okx()
+
             auto_cfg = ledger.get_okx_auto_config()
             if creds.simulated and auto_cfg.get("enabled", False):
                 adapter = OKXExecutionAdapter(creds)
@@ -807,7 +847,12 @@ def create_app(
                 return {"status": "ok"}
         return {
             "status": "ok",
-            "version": "2.1.0",
+            "version": "2.2.0",
+            "rule_version": cfg.framework.rule_version,
+            "config_hash": cfg_hash,
+            "deployment_commit": deploy_commit,
+            "environment": cfg.system.environment,
+            "safe_mode": ledger.get_safe_mode(),
             "markets": [m.value for m, mc in cfg.markets.items() if mc.enabled],
             "active_modules": ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if cfg.framework.enable_pyramiding else ["TREND_BREAKOUT"],
         }
@@ -1038,6 +1083,7 @@ def create_app(
             "alerts": ledger.list_alerts(limit=30),
             "webhooks": ledger.get_webhook_config(),
             "kill_switch": ledger.get_kill_switch(),
+            "safe_mode": ledger.get_safe_mode(),
             "last_reconcile": ledger.get_last_reconcile_report(),
             "portfolio_risk": scan.get("portfolio_risk", {}),
             "framework_config": cfg.framework.model_dump(),
@@ -1068,6 +1114,18 @@ def create_app(
     @app.get("/api/kill-switch")
     def get_kill_switch() -> dict[str, Any]:
         return ledger.get_kill_switch()
+
+    @app.get("/api/safe-mode")
+    def get_safe_mode() -> dict[str, Any]:
+        return ledger.get_safe_mode()
+
+    @app.post("/api/safe-mode/ack")
+    def acknowledge_safe_mode() -> dict[str, Any]:
+        return ledger.acknowledge_safe_mode(
+            rule_version=cfg.framework.rule_version,
+            config_hash=cfg_hash,
+            deployment_commit=deploy_commit,
+        )
 
     @app.post("/api/kill-switch")
     def set_kill_switch(req: KillSwitchReq) -> dict[str, Any]:
@@ -1193,7 +1251,12 @@ def create_app(
             if sig.timestamp < cutoff:
                 continue
             is_long = sig.direction == Direction.LONG
-            stop_px = sig.signal_close - fw.initial_stop_atr_mult * sig.signal_atr if is_long else sig.signal_close + fw.initial_stop_atr_mult * sig.signal_atr
+            # P0-2: Consume the single authoritative stop_price from the strategy signal!
+            stop_px = sig.stop_price if sig.stop_price > 0 else (
+                sig.signal_close - fw.initial_stop_atr_mult * sig.signal_atr
+                if is_long
+                else sig.signal_close + fw.initial_stop_atr_mult * sig.signal_atr
+            )
             tier_tag = "A级" if sig.conviction_tier == "HIGH" else ""
             markers.append(
                 {
@@ -1260,12 +1323,22 @@ def create_app(
 
     @app.post("/api/positions")
     def open_position(req: OpenPositionReq) -> dict[str, Any]:
-        ks = ledger.get_kill_switch()
-        if ks.get("active", False):
-            raise HTTPException(
-                status_code=400,
-                detail=f"全局急停开关已激活（{ks.get('reason', '紧急停机')}），禁止开新仓！请先解除急停。",
-            )
+        # P0-6: Route manual open through the EXACT same PreTradeRiskGate as automated orders!
+        gate = risk_gate.check_order(
+            market=req.market,
+            inst_id=req.symbol,
+            symbol=req.symbol,
+            direction=req.direction,
+            size=req.quantity,
+            leverage=req.leverage,
+            stop_loss_price=req.stop_price,
+            ref_price=req.entry_price,
+            is_addon=False,
+            check_exchange_env=False,
+            check_duplicate=False,
+        )
+        if not gate.passed:
+            raise HTTPException(status_code=400, detail=gate.reason)
         try:
             return ledger.open_manual_position(
                 market=req.market,
@@ -1286,6 +1359,26 @@ def create_app(
 
     @app.post("/api/positions/{position_id}/add")
     def pyramid_add(position_id: str, req: PyramidAddReq) -> dict[str, Any]:
+        # P0-6: Route manual pyramid add through PreTradeRiskGate (Safe Mode, Kill Switch, Pending Rec Lock, Stop Geometry)!
+        open_pos = next((p for p in ledger.list_positions(status="OPEN") if p["position_id"] == position_id), None)
+        if open_pos is None:
+            raise HTTPException(status_code=404, detail=f"Open position {position_id} not found")
+        eff_stop = req.new_stop_price if req.new_stop_price is not None else float(open_pos["current_stop_price"])
+        gate = risk_gate.check_order(
+            market=Market(open_pos["market"]),
+            inst_id=str(open_pos["symbol"]),
+            symbol=str(open_pos["symbol"]),
+            direction=Direction(open_pos["direction"]),
+            size=req.add_quantity,
+            leverage=float(open_pos["leverage"]),
+            stop_loss_price=eff_stop,
+            ref_price=req.add_price,
+            is_addon=True,
+            check_exchange_env=False,
+            check_duplicate=False,
+        )
+        if not gate.passed:
+            raise HTTPException(status_code=400, detail=gate.reason)
         try:
             return ledger.pyramid_add_position(position_id, req.add_price, req.add_quantity, req.new_stop_price)
         except KeyError as exc:

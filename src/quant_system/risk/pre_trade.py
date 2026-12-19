@@ -1,4 +1,4 @@
-"""Pre-Trade Order-Level Risk Gate (SEC Market Access style) + Global Kill Switch."""
+"""Pre-Trade Order-Level Risk Gate (SEC Market Access style) + Global Kill Switch + Safe Mode."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ class PreTradeCheckResult:
 
 
 class PreTradeRiskGate:
-    """Mandatory order-level gate evaluated before ANY exchange order submission."""
+    """Mandatory order-level gate evaluated before ANY exchange OR manual order submission (P0-6)."""
 
     def __init__(
         self,
@@ -41,29 +41,68 @@ class PreTradeRiskGate:
         ref_price: float | None = None,
         limit_price: float | None = None,
         ct_val: float = 1.0,
+        *,
+        symbol: str | None = None,
+        is_addon: bool = False,
+        check_exchange_env: bool = False,
+        simulated: bool = True,
+        check_duplicate: bool = True,
     ) -> PreTradeCheckResult:
-        # 1. Global Kill Switch
+        # 0. P0-8 Environment Guardrail (blocks research profiles from touching exchanges / unsafe live params)
+        if check_exchange_env:
+            try:
+                self.config.assert_exchange_allowed(simulated=simulated)
+            except ValueError as exc:
+                return PreTradeCheckResult(False, str(exc))
+
+        # 1. P0-1 Safe Mode Version Drift Guard
+        sm = self.ledger.get_safe_mode()
+        if sm.get("safe_mode"):
+            return PreTradeCheckResult(False, f"安全模式拦截 ({sm.get('status')}): {sm.get('reason') or '请先完成对账并确认版本迁移'}")
+
+        # 2. P0-3 Global Kill Switch
         ks = self.ledger.get_kill_switch()
         if ks.get("active"):
-            return PreTradeCheckResult(False, f"全局急停开关 (Kill Switch) 已开启: {ks.get('reason') or '禁止一切发单'}")
+            return PreTradeCheckResult(
+                False,
+                f"全局急停开关 (Kill Switch / {ks.get('mode', 'BLOCK_NEW_ORDERS')}) 已开启: {ks.get('reason') or '禁止一切发单'}",
+            )
 
-        # 2. Market eligibility & direction constraint
+        # 3. P0-4 Pending Reconciliation Lock on same symbol/inst_id
+        for key in {k for k in (inst_id, symbol) if k}:
+            if self.ledger.has_pending_reconciliation_order(key):
+                return PreTradeCheckResult(
+                    False,
+                    f"{key} 存在待确认/未对账订单 (PENDING_RECONCILIATION)，对账完成前冻结该标的新发单！",
+                )
+
+        # 4. Market eligibility & direction constraint
         m_cfg = self.config.markets[market]
         if direction == Direction.SHORT and not m_cfg.allow_short:
             return PreTradeCheckResult(False, f"{market.value} 严格禁止做空")
 
-        # 3. Cooldown circuit breaker
+        # 5. Cooldown circuit breaker & max_open_positions market constraint (P1-8)
         accts = {a["market"]: a for a in self.ledger.get_market_accounts()}
-        if accts.get(market.value, {}).get("cooldown_until"):
+        if not is_addon and accts.get(market.value, {}).get("cooldown_until"):
             return PreTradeCheckResult(False, f"{market.value} 处于冷静期锁定 ({accts[market.value]['cooldown_until']})，禁止开新仓")
 
-        # 4. Hard leverage ceiling & positive size/stop
+        if not is_addon:
+            open_in_mkt = self.ledger.list_positions(status="OPEN", market=market)
+            existing_syms = {str(p["symbol"]).upper() for p in open_in_mkt}
+            sym_check = (symbol or inst_id).upper()
+            if sym_check not in existing_syms and len(open_in_mkt) >= m_cfg.max_open_positions:
+                return PreTradeCheckResult(
+                    False,
+                    f"{market.value} 已达最大同时持仓数上限 ({len(open_in_mkt)} / {m_cfg.max_open_positions})",
+                )
+
+        # 6. Hard leverage ceiling & positive size/stop
         if leverage < 1.0 or leverage > m_cfg.max_leverage:
             return PreTradeCheckResult(False, f"杠杆 {leverage}x 超出 {market.value} 硬上限 {m_cfg.max_leverage}x")
         if size <= 0 or stop_loss_price <= 0:
-            return PreTradeCheckResult(False, "下单数量与交易所止损价必须 > 0（禁止裸奔无止损下单）")
+            return PreTradeCheckResult(False, "下单数量与止损价必须 > 0（禁止裸奔无止损下单）")
 
-        # 5. Stop-loss directional geometry & fat-finger price deviation check
+        # 7. Stop-loss directional geometry & fat-finger price deviation check
         anchor_px = limit_price or ref_price
         if anchor_px and anchor_px > 0:
             if direction == Direction.LONG and stop_loss_price >= anchor_px:
@@ -79,16 +118,17 @@ class PreTradeRiskGate:
                         f"限价偏离市价 {dev * 100:.1f}% 超过胖手指上限 {self.max_price_deviation_pct * 100:.0f}%",
                     )
 
-            # 6. Single-order notional hard cap
-            est_notional = size * ct_val * anchor_px
-            if est_notional > self.max_single_order_notional_usd:
+            # 8. Single-order notional hard cap (USD equivalent)
+            fx_to_usd = 1.0 / max(self.config.fx_to_base("USD"), 1e-6) if m_cfg.currency == "CNY" else 1.0
+            est_notional_usd = size * ct_val * anchor_px * fx_to_usd
+            if est_notional_usd > self.max_single_order_notional_usd:
                 return PreTradeCheckResult(
                     False,
-                    f"单笔名义金额 ${est_notional:,.0f} 超出事前风控上限 ${self.max_single_order_notional_usd:,.0f}",
+                    f"单笔名义金额 ${est_notional_usd:,.0f} 超出事前风控上限 ${self.max_single_order_notional_usd:,.0f}",
                 )
 
-        # 7. Duplicate-order throttle (prevent double-click / retry spam within 60s)
-        if self.ledger.has_recent_duplicate_oms_order(inst_id, direction.value, size, window_seconds=60):
+        # 9. Duplicate-order throttle (prevent double-click / retry spam within 60s)
+        if check_duplicate and self.ledger.has_recent_duplicate_oms_order(inst_id, direction.value, size, window_seconds=60):
             return PreTradeCheckResult(False, f"60 秒内检测到相同订单 ({inst_id} {direction.value} sz={size})，已防重拦截")
 
         return PreTradeCheckResult(True, "Pre-trade risk checks passed")

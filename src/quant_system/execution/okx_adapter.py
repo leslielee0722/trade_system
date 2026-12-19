@@ -663,6 +663,54 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "canceled_algos": canceled_ids,
         }
 
+    def get_pending_algo_orders(self, inst_id: str | None = None) -> list[dict[str, Any]]:
+        """P1-9: Fetch active conditional/OCO stop-loss algo orders from OKX."""
+        if not self.creds.is_configured:
+            return []
+        out: list[dict[str, Any]] = []
+        any_succeeded = False
+        last_exc: Exception | None = None
+        for ord_type in ("conditional", "oco"):
+            params: dict[str, Any] = {"ordType": ord_type}
+            if inst_id:
+                params["instId"] = inst_id
+            try:
+                res = self._request("GET", "/api/v5/trade/orders-algo-pending", params=params, auth=True)
+                any_succeeded = True
+                for row in res.get("data", []):
+                    out.append(row)
+            except Exception as exc:
+                last_exc = exc
+                logger.debug("Pending algo query (%s) failed: %s", ord_type, exc)
+        if not any_succeeded and last_exc is not None:
+            raise last_exc
+        return out
+
+    def cancel_all_pending_orders(self, inst_id: str | None = None) -> dict[str, Any]:
+        """P0-3: Cancel all pending regular and conditional/OCO algo orders before emergency flatten."""
+        canceled_regular: list[str] = []
+        canceled_algos: list[str] = []
+        if not self.creds.is_configured:
+            return {"canceled_regular": canceled_regular, "canceled_algos": canceled_algos}
+        try:
+            params = {"instId": inst_id} if inst_id else {}
+            pending = self._request("GET", "/api/v5/trade/orders-pending", params=params, auth=True)
+            batch = [{"instId": r["instId"], "ordId": r["ordId"]} for r in pending.get("data", []) if r.get("ordId")]
+            if batch:
+                self._request("POST", "/api/v5/trade/cancel-batch-orders", body_obj=batch[:20], auth=True)
+                canceled_regular = [b["ordId"] for b in batch[:20]]
+        except Exception as exc:
+            logger.warning("Cancel pending regular orders failed: %s", exc)
+        try:
+            algos = self.get_pending_algo_orders(inst_id=inst_id)
+            batch_a = [{"instId": r["instId"], "algoId": r["algoId"]} for r in algos if r.get("algoId")]
+            if batch_a:
+                self._request("POST", "/api/v5/trade/cancel-algos", body_obj=batch_a[:20], auth=True)
+                canceled_algos = [b["algoId"] for b in batch_a[:20]]
+        except Exception as exc:
+            logger.warning("Cancel pending algo orders failed: %s", exc)
+        return {"canceled_regular": canceled_regular, "canceled_algos": canceled_algos}
+
     def submit_order(self, intent: OrderIntent) -> OrderAck:
         if intent.market == Market.A_SHARE:
             raise ValueError("OKX 适配器不支持 A 股市场")

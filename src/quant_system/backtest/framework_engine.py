@@ -35,6 +35,7 @@ from quant_system.core.models import (
 from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
 from quant_system.strategies.framework_modules import (
     FrameworkEntrySignal,
+    compute_signal_stop,
     detect_framework_signals_at_bar,
     detect_tony_pyramid_signal,
     prepare_execution_indicators,
@@ -423,30 +424,19 @@ class FrameworkPortfolioBacktester:
 
                     slip_rate = mc.slippage_bps / 10000.0
                     entry_px = open_px * (1.0 + slip_rate) if sig.direction == Direction.LONG else open_px * (1.0 - slip_rate)
-                    if (fw.tony_canonical_mode and sig.module == "TONY_CANONICAL") or (fw.use_structural_stop and not pend.is_addon):
-                        # Structural stop: signal bar low/high +/- ATR buffer, capped at max_stop_atr * ATR
-                        init_stop = TonyCanonicalStrategy.initial_stop(
-                            sig.direction,
-                            sig.signal_bar_low,
-                            sig.signal_bar_high,
-                            sig.signal_atr,
-                            buffer_atr=fw.tony_stop_buffer_atr,
-                        )
-                        if not TonyCanonicalStrategy.validate_stop_distance(
-                            entry_px, init_stop, sig.signal_atr, max_stop_atr=fw.tony_max_stop_atr
-                        ):
-                            continue
-                        # Ensure stop is strictly on the protective side of actual next-bar entry
-                        if (sig.direction == Direction.LONG and init_stop >= entry_px) or (
-                            sig.direction == Direction.SHORT and init_stop <= entry_px
-                        ):
-                            continue
-                        stop_dist = abs(entry_px - init_stop)
-                    else:
-                        stop_dist = fw.initial_stop_atr_mult * sig.signal_atr
-                        init_stop = entry_px - stop_dist if sig.direction == Direction.LONG else entry_px + stop_dist
-                    if init_stop <= 0 or stop_dist <= 0:
+                    stop_res = compute_signal_stop(
+                        direction=sig.direction,
+                        entry_price=entry_px,
+                        signal_bar_low=sig.signal_bar_low,
+                        signal_bar_high=sig.signal_bar_high,
+                        signal_atr=sig.signal_atr,
+                        fw=fw,
+                        module=sig.module,
+                        is_addon=pend.is_addon,
+                    )
+                    if stop_res is None:
                         continue
+                    init_stop, stop_dist = stop_res
 
                     target_px: float | None = None
                     if fw.exit_mode == "FIXED_2R":

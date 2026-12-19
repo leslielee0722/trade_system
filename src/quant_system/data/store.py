@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -50,10 +51,16 @@ class DataWarehouse:
         folder.mkdir(parents=True, exist_ok=True)
         return folder / f"{_safe_symbol(symbol)}.parquet"
 
+    def _atomic_write_parquet(self, df: pd.DataFrame, path: Path) -> None:
+        """P1-10: Write Parquet atomically via tmp file + os.replace to prevent partial reads/corruption."""
+        tmp_path = path.with_suffix(f".tmp.{os.getpid()}.parquet")
+        df.to_parquet(tmp_path)
+        os.replace(tmp_path, path)
+
     def save_ohlcv(self, market: Market, symbol: str, df: pd.DataFrame, timeframe: Timeframe = Timeframe.D1) -> Path:
         norm = normalize_ohlcv(df)
         path = self._parquet_path(market, symbol, timeframe)
-        norm.to_parquet(path)
+        self._atomic_write_parquet(norm, path)
         return path
 
     def load_ohlcv(
@@ -85,7 +92,7 @@ class DataWarehouse:
         fetched = provider.fetch_ohlcv(symbol=symbol, start=start_dt, end=end_dt, timeframe=timeframe)
         if not fetched.empty:
             merged = normalize_ohlcv(pd.concat([cached, fetched])) if not cached.empty else fetched
-            merged.to_parquet(path)
+            self._atomic_write_parquet(merged, path)
             self.lineage.record(market, symbol, type(provider).__name__, merged)
             return merged.loc[(merged.index >= start_dt) & (merged.index <= end_dt)]
         if not cached.empty:

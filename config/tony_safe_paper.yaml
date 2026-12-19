@@ -1,5 +1,7 @@
 # Safe Paper / Low-Risk Tony Canonical profile (merged over config/default.yaml by load_config()).
 # For isolated paper-trading & benchmark comparison against YC_Trading v2.2.
+system:
+  environment: "paper"
 framework:
   rule_version: "tony-safe-v1"
   tony_canonical_mode: true

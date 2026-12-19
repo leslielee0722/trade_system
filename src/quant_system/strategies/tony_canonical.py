@@ -49,6 +49,29 @@ class TonySignal:
     reason: str
 
 
+@dataclass(frozen=True)
+class TonyPyramidSignal:
+    """Explicit structured pyramid add-on confirmation (P1-2 / P1-3)."""
+
+    timestamp: pd.Timestamp
+    market: Market
+    symbol: str
+    timeframe: Timeframe
+    direction: Direction
+    add_index: int
+    signal_close: float
+    signal_bar_low: float
+    signal_bar_high: float
+    signal_atr: float
+    stop_price: float
+    trend_confirmed: bool
+    structure_confirmed: bool
+    pullback_confirmed: bool
+    acceleration_confirmed: bool
+    trigger_mode: str
+    reason: str
+
+
 def size_trial_position(
     equity: float,
     entry_price: float,
@@ -131,6 +154,7 @@ class TonyCanonicalStrategy:
 
     @staticmethod
     def prepare_indicators(exec_df: pd.DataFrame, fw: FrameworkConfig) -> pd.DataFrame:
+        """Compute Tony indicators with strict full warmup periods (P1-1: zero early-bar artifacts)."""
         close = exec_df["close"].astype(float)
         high = exec_df["high"].astype(float)
         low = exec_df["low"].astype(float)
@@ -139,13 +163,16 @@ class TonyCanonicalStrategy:
         ema_p = max(2, int(fw.tony_support_ema_period))
         lb = max(2, int(fw.tony_breakout_lookback))
 
-        trend_ma = close.rolling(ma_p, min_periods=max(1, ma_p // 2)).mean()
-        ema21 = close.ewm(span=ema_p, adjust=False, min_periods=1).mean()
+        # Strict full warmup: MA20 needs 20 bars, EMA21 needs 21 bars, breakout needs lb+1 bars
+        trend_ma = close.rolling(ma_p, min_periods=ma_p).mean()
+        ema21 = close.ewm(span=ema_p, adjust=False, min_periods=ema_p).mean()
+        if len(ema21) > 0:
+            ema21.iloc[: min(ema_p - 1, len(ema21))] = np.nan
         prior_high = high.rolling(lb, min_periods=lb).max().shift(1)
         prior_low = low.rolling(lb, min_periods=lb).min().shift(1)
 
         # Count recent MA20 crosses over last 10 bars to detect MA-hugging chop -> NO_TRADE
-        sign = np.where(close > trend_ma, 1, np.where(close < trend_ma, -1, 0))
+        sign = np.where(trend_ma.isna(), 0, np.where(close > trend_ma, 1, np.where(close < trend_ma, -1, 0)))
         sign_s = pd.Series(sign, index=exec_df.index)
         crosses = (sign_s != sign_s.shift(1)) & (sign_s != 0) & (sign_s.shift(1).fillna(0) != 0)
         cross_cnt_10 = crosses.rolling(10, min_periods=1).sum().astype(int)
@@ -316,4 +343,141 @@ class TonyCanonicalStrategy:
             stop_price=stop_px,
             trend_state=dir_state,
             reason=f"Tony原典[{setup_type}]：{trigger}，顺势{'做多' if direction == Direction.LONG else '做空'}",
+        )
+
+    @classmethod
+    def detect_pyramid_entry(
+        cls,
+        *,
+        i: int,
+        market: Market,
+        symbol: str,
+        timeframe: Timeframe,
+        direction: Direction,
+        add_index: int,
+        prev_entry_price: float,
+        peak_since_prev: float,
+        exec_df: pd.DataFrame,
+        ind_df: pd.DataFrame,
+        aligned_dir_df: pd.DataFrame,
+        fw: FrameworkConfig,
+    ) -> TonyPyramidSignal | None:
+        """Unified backtest + live Tony pyramid add-on detector (P1-2 & P1-3).
+
+        Explicitly checks and returns:
+        - trend_confirmed: active direction filter matches position direction
+        - structure_confirmed: new HH/LL extension >= 0.8 ATR beyond prev entry & close profitable >= 0.5 ATR
+        - pullback_confirmed: HL/LH pullback near MA20/EMA21 holding above prev entry + directional resumption
+        - acceleration_confirmed: 10-bar trend acceleration breakout on trend side of MA20
+        """
+        if i < 12:
+            return None
+
+        row = exec_df.iloc[i]
+        prev_row = exec_df.iloc[i - 1]
+        ind = ind_df.iloc[i]
+        atr_val = ind.get("atr14")
+        ma_ref = ind.get("tony_trend_ma") if fw.tony_canonical_mode else ind.get("ma20")
+        if pd.isna(ma_ref) or pd.isna(atr_val) or float(atr_val) <= 0:
+            return None
+
+        open_v = float(row["open"])
+        high_v = float(row["high"])
+        low_v = float(row["low"])
+        close_v = float(row["close"])
+        prev_high = float(prev_row["high"])
+        prev_low = float(prev_row["low"])
+        ma_v = float(ma_ref)
+        atr_v = float(atr_val)
+        v_regime = str(aligned_dir_df["volatility_regime"].iloc[i])
+
+        if v_regime == "HIGH_VOL":
+            return None
+
+        if fw.tony_canonical_mode:
+            t_state = cls.trend_state(
+                close_v=close_v,
+                trend_ma_v=ma_v,
+                atr_v=atr_v,
+                ma_crosses_10=int(ind.get("tony_ma_crosses_10", 0)),
+                max_crosses_10=fw.tony_ma_max_crosses_10,
+                deadzone_atr=fw.tony_ma_deadzone_atr,
+            )
+            trend_ok = (t_state == "TREND_LONG" and direction == Direction.LONG) or (
+                t_state == "TREND_SHORT" and direction == Direction.SHORT
+            )
+        else:
+            dir_state = str(aligned_dir_df["direction_state"].iloc[i])
+            expected = DirectionState.LONG_ONLY.value if direction == Direction.LONG else DirectionState.SHORT_ONLY.value
+            trend_ok = dir_state == expected
+
+        if not trend_ok:
+            return None
+
+        recent_slice = exec_df.iloc[max(0, i - 10) : i]
+        hh10 = float(recent_slice["high"].max())
+        ll10 = float(recent_slice["low"].min())
+        recent_5 = exec_df.iloc[max(0, i - 5) : i + 1]
+
+        pullback_ok = False
+        accel_ok = False
+        trigger_mode = ""
+
+        if direction == Direction.LONG:
+            structure_ok = (close_v > prev_entry_price + 0.5 * atr_v) and (peak_since_prev >= prev_entry_price + 0.8 * atr_v)
+            if not structure_ok:
+                return None
+            if fw.pyramid_allow_pullback_relay:
+                pullback_low = float(recent_5["low"].min())
+                had_pullback = (peak_since_prev - pullback_low) >= 0.5 * atr_v or pullback_low <= ma_v * 1.01
+                higher_low_intact = pullback_low > prev_entry_price - 0.25 * atr_v
+                resumed = close_v > open_v and close_v > ma_v and close_v > prev_high
+                if had_pullback and higher_low_intact and resumed:
+                    pullback_ok = True
+                    trigger_mode = f"HL顺势回调企稳接力(HL={pullback_low:.2f})"
+            if close_v > hh10 and close_v > open_v and close_v > ma_v:
+                accel_ok = True
+                if not trigger_mode:
+                    trigger_mode = f"趋势加速突破10周期高点({hh10:.2f})"
+            stop_px = close_v - fw.initial_stop_atr_mult * atr_v
+        else:
+            structure_ok = (close_v < prev_entry_price - 0.5 * atr_v) and (peak_since_prev <= prev_entry_price - 0.8 * atr_v)
+            if not structure_ok:
+                return None
+            if fw.pyramid_allow_pullback_relay:
+                pullback_high = float(recent_5["high"].max())
+                had_pullback = (pullback_high - peak_since_prev) >= 0.5 * atr_v or pullback_high >= ma_v * 0.99
+                lower_high_intact = pullback_high < prev_entry_price + 0.25 * atr_v
+                resumed = close_v < open_v and close_v < ma_v and close_v < prev_low
+                if had_pullback and lower_high_intact and resumed:
+                    pullback_ok = True
+                    trigger_mode = f"LH顺势反弹遇阻接力(LH={pullback_high:.2f})"
+            if close_v < ll10 and close_v < open_v and close_v < ma_v:
+                accel_ok = True
+                if not trigger_mode:
+                    trigger_mode = f"趋势加速跌破10周期低点({ll10:.2f})"
+            stop_px = close_v + fw.initial_stop_atr_mult * atr_v
+
+        if not (pullback_ok or accel_ok):
+            return None
+
+        stage_label = "②浮盈加仓(递减)" if add_index == 0 else "③加速再加(最轻)"
+        return TonyPyramidSignal(
+            timestamp=exec_df.index[i],
+            market=market,
+            symbol=symbol,
+            timeframe=timeframe,
+            direction=direction,
+            add_index=add_index,
+            signal_close=close_v,
+            signal_bar_low=low_v,
+            signal_bar_high=high_v,
+            signal_atr=atr_v,
+            stop_price=max(1e-9, stop_px),
+            trend_confirmed=True,
+            structure_confirmed=True,
+            pullback_confirmed=pullback_ok,
+            acceleration_confirmed=accel_ok,
+            trigger_mode=trigger_mode,
+            reason=f"Tony滚仓{stage_label}：{trigger_mode}",
         )

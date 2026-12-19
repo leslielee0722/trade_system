@@ -2,6 +2,7 @@
 # 核心架构：纯日线 MA60 方向过滤 + 分市场趋势突破 + A级高确定性2x重仓/高波0.5x防守 + 法师Tony正金字塔4:2:1滚仓同步上移止损 + 三档阶梯降仓防爆
 
 system:
+  environment: "paper"
   base_currency: "CNY"
   fx_rates:
     CNY: 1.0

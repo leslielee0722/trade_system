@@ -50,6 +50,9 @@ class _MockOKXAdapter(OKXExecutionAdapter):
     def get_open_positions(self) -> list[dict]:
         return self._open_positions
 
+    def get_pending_algo_orders(self, inst_id: str | None = None) -> list[dict]:
+        return [{"instId": p["inst_id"], "algoId": "ALGO-SL-1", "slTriggerPx": "48000"} for p in self._open_positions]
+
     def get_instrument_spec(self, inst_id: str) -> dict[str, float]:
         if inst_id == "BTC-USDT-SWAP":
             return {"ct_val": 0.01, "lot_sz": 0.01, "min_sz": 0.01}

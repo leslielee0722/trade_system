@@ -19,7 +19,7 @@ from quant_system.core.config import AppConfig
 from quant_system.core.models import ConvictionTier, Direction, DirectionState, Market, Timeframe
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import OKXExecutionAdapter, resolve_okx_inst_id
-from quant_system.execution.oms import OrderManagementSystem
+from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.live.scanner import LiveSignalScanner
@@ -52,6 +52,92 @@ class OKXDemoAutoTrader:
         self.adapter = adapter
         self.oms = OrderManagementSystem(config, ledger, adapter)
 
+    def emergency_flatten_all(self, reason: str, push_webhooks: bool = True) -> dict[str, Any]:
+        """P0-3: Independent emergency flatten handler (NEVER skipped by Kill Switch early return!).
+
+        Order of operations:
+        1. Freeze new orders immediately (`EMERGENCY_FLATTEN` mode + disable auto-trading)
+        2. Cancel all pending regular & conditional/OCO algo orders
+        3. Close all open OKX Demo positions
+        4. Run PositionReconciler to verify flat state
+        5. Transition Kill Switch to frozen `BLOCK_NEW_ORDERS` awaiting manual unlock
+        """
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.ledger.set_kill_switch(True, reason, mode="EMERGENCY_FLATTEN")
+        self.ledger.save_okx_auto_config({"enabled": False})
+
+        if not self.adapter.creds.simulated or not self.adapter.creds.is_configured:
+            return {
+                "executed_at": now_str,
+                "status": "EMERGENCY_FLATTEN_SKIPPED",
+                "orders_sent": 0,
+                "message": "未连接 OKX 模拟盘密钥，已锁定本地急停开关。",
+                "actions": [],
+            }
+
+        actions: list[dict[str, Any]] = []
+        orders_sent = 0
+        cancel_res: dict[str, Any] = {}
+        try:
+            cancel_res = self.adapter.cancel_all_pending_orders()
+            actions.append({"action": "CANCEL_ALL_PENDING", "detail": cancel_res, "status": "EXECUTED"})
+        except Exception as exc:
+            logger.error("Emergency cancel pending orders failed: %s", exc)
+            actions.append({"action": "CANCEL_ALL_PENDING", "error": str(exc), "status": "FAILED"})
+
+        try:
+            open_pos = self.adapter.get_open_positions()
+        except Exception as exc:
+            logger.error("Emergency flatten failed to fetch positions: %s", exc)
+            return {
+                "executed_at": now_str,
+                "status": "EMERGENCY_FLATTEN_ERROR",
+                "orders_sent": orders_sent,
+                "message": f"紧急强平拉取 OKX 持仓失败: {exc}",
+                "actions": actions,
+            }
+
+        for pos in open_pos:
+            inst_id = pos["inst_id"]
+            try:
+                self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
+                orders_sent += 1
+                actions.append({"action": "EMERGENCY_FLATTEN", "inst_id": inst_id, "reason": reason, "status": "EXECUTED"})
+            except Exception as exc:
+                logger.error("Emergency close failed for %s: %s", inst_id, exc)
+                actions.append({"action": "EMERGENCY_FLATTEN", "inst_id": inst_id, "error": str(exc), "status": "FAILED"})
+
+        # Reconcile after flatten and lock into BLOCK_NEW_ORDERS awaiting human unlock
+        rec_status = "SKIPPED"
+        try:
+            rec = PositionReconciler(self.config, self.ledger, self.adapter).reconcile(push_wechat=False)
+            rec_status = rec.get("status", "UNKNOWN")
+        except Exception as exc:
+            logger.warning("Post-flatten reconcile failed: %s", exc)
+
+        self.ledger.set_kill_switch(True, f"{reason}（已完成紧急撤单强平，对账={rec_status}，等待人工解锁）", mode="BLOCK_NEW_ORDERS")
+        dispatcher = NotificationDispatcher(self.ledger.get_webhook_config())
+        self._record_and_notify(
+            dispatcher,
+            push_webhooks,
+            f"EMERGENCY_FLATTEN:{datetime.now(timezone.utc).strftime('%Y-%m-%d-%H')}",
+            "GLOBAL",
+            "PORTFOLIO",
+            "OKX_AUTO_EMERGENCY_FLATTEN",
+            "CRITICAL",
+            "🔴 已执行独立紧急强平 (EMERGENCY_FLATTEN)",
+            f"- **触发原因**: {reason}\n- **已强平仓位数**: `{orders_sent}` | **对账状态**: `{rec_status}`\n- **当前状态**: 已冻结一切新发单 (`BLOCK_NEW_ORDERS`)，等待人工复核解锁。",
+            {"orders_sent": orders_sent, "reconcile_status": rec_status, "actions": actions},
+        )
+        return {
+            "executed_at": now_str,
+            "status": "EMERGENCY_FLATTENED",
+            "orders_sent": orders_sent,
+            "reconcile_status": rec_status,
+            "message": f"已独立执行紧急撤单与强平（平仓 {orders_sent} 笔，对账 {rec_status}），系统已冻结等待人工解锁。",
+            "actions": actions,
+        }
+
     def run_cycle(
         self,
         scan_result: dict[str, Any] | None = None,
@@ -61,24 +147,48 @@ class OKXDemoAutoTrader:
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        # HARD LOCK 0: Global Kill Switch
-        ks = self.ledger.get_kill_switch()
-        if ks.get("active"):
+        # HARD LOCK -1: P0-1 Safe Mode Version Drift Guard
+        sm = self.ledger.get_safe_mode()
+        if sm.get("safe_mode"):
             return {
                 "executed_at": now_str,
-                "status": "BLOCKED_KILL_SWITCH",
-                "message": f"全局急停开关 (Kill Switch) 已开启：{ks.get('reason') or '禁止自动交易'}",
+                "status": "SAFE_MODE_VERSION_MISMATCH",
+                "message": sm.get("reason") or "版本漂移安全模式已激活，请先对账并确认版本迁移。",
                 "actions": [],
                 "orders_sent": 0,
             }
 
-        # HARD LOCK 1: NEVER auto-trade on LIVE real-money OKX accounts!
+        # HARD LOCK 0: P0-3 Two-State Kill Switch — EMERGENCY_FLATTEN MUST run before blocking!
+        ks = self.ledger.get_kill_switch()
+        if ks.get("active"):
+            if ks.get("mode") == "EMERGENCY_FLATTEN":
+                return self.emergency_flatten_all(ks.get("reason") or "回撤强平触发", push_webhooks=push_webhooks)
+            return {
+                "executed_at": now_str,
+                "status": "BLOCKED_KILL_SWITCH",
+                "message": f"全局急停开关 (Kill Switch / {ks.get('mode', 'BLOCK_NEW_ORDERS')}) 已开启：{ks.get('reason') or '禁止自动交易'}",
+                "actions": [],
+                "orders_sent": 0,
+            }
+
+        # HARD LOCK 1: Simulated-Only Hard Lock + P0-8 Environment Guardrail
         if not self.adapter.creds.simulated:
             msg = "硬风控拦截：自动交易引擎仅允许在 OKX 虚拟盘 (simulated=true) 运行，严禁实盘无人值守自动下单！"
             return {
                 "executed_at": now_str,
                 "status": "BLOCKED_LIVE_MODE",
                 "message": msg,
+                "actions": [],
+                "orders_sent": 0,
+            }
+
+        try:
+            self.config.assert_exchange_allowed(simulated=self.adapter.creds.simulated)
+        except ValueError as env_exc:
+            return {
+                "executed_at": now_str,
+                "status": "BLOCKED_ENVIRONMENT",
+                "message": str(env_exc),
                 "actions": [],
                 "orders_sent": 0,
             }
@@ -139,20 +249,10 @@ class OKXDemoAutoTrader:
         actions: list[dict[str, Any]] = []
         orders_sent = 0
 
-        # HARD LOCK 2: Drawdown RISK_HALT -> flatten all Demo positions immediately!
+        # HARD LOCK 2: Drawdown RISK_HALT -> delegate to independent emergency_flatten_all!
         halt_pct_str = f"{self.fw.drawdown_halt_pct * 100:.0f}%"
         if p_risk.get("risk_halt_triggered"):
-            for inst_id, pos in open_inst_map.items():
-                self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
-                orders_sent += 1
-                actions.append({"action": "RISK_HALT_FLATTEN", "inst_id": inst_id, "reason": f"触发 {halt_pct_str} 回撤警戒线强制全平", "status": "EXECUTED"})
-            return {
-                "executed_at": now_str,
-                "status": "RISK_HALT",
-                "orders_sent": orders_sent,
-                "message": f"{halt_pct_str} 回撤警戒线触发 (RISK_HALT)：已执行虚拟盘强制平仓并锁定新开仓。",
-                "actions": actions,
-            }
+            return self.emergency_flatten_all(f"触发 {halt_pct_str} 回撤警戒线强制全平", push_webhooks=push_webhooks)
 
         # --- Phase 1: Manage existing OKX Demo positions (MA60 Premise Invalidated / MA20 Trailing / Single +1R Pyramid) ---
         end_dt = pd.Timestamp.now().normalize() + pd.Timedelta(days=1)

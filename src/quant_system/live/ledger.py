@@ -21,8 +21,11 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+SCHEMA_VERSION = 2
+
+
 class PortfolioLedger:
-    """Manages persistent live/paper state in SQLite for human-in-the-loop manual trading."""
+    """Manages persistent live/paper state in SQLite (WAL mode) for manual & automated trading."""
 
     def __init__(self, db_path: str | Path, config: AppConfig) -> None:
         self.db_path = Path(db_path)
@@ -32,8 +35,11 @@ class PortfolioLedger:
         self._seed_defaults()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def _init_schema(self) -> None:
@@ -142,11 +148,44 @@ class PortfolioLedger:
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS equity_snapshots (
+                    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recorded_at TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    equity REAL NOT NULL,
+                    high_water_mark REAL NOT NULL,
+                    drawdown_pct REAL NOT NULL
+                );
                 """
             )
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(market_accounts)").fetchall()]
             if "policy_mode" not in cols:
                 conn.execute("ALTER TABLE market_accounts ADD COLUMN policy_mode TEXT NOT NULL DEFAULT 'AUTO'")
+            if "high_water_mark" not in cols:
+                conn.execute("ALTER TABLE market_accounts ADD COLUMN high_water_mark REAL NOT NULL DEFAULT 0.0")
+            if "last_equity" not in cols:
+                conn.execute("ALTER TABLE market_accounts ADD COLUMN last_equity REAL NOT NULL DEFAULT 0.0")
+            if "drawdown_pct" not in cols:
+                conn.execute("ALTER TABLE market_accounts ADD COLUMN drawdown_pct REAL NOT NULL DEFAULT 0.0")
+            if "daily_start_equity" not in cols:
+                conn.execute("ALTER TABLE market_accounts ADD COLUMN daily_start_equity REAL NOT NULL DEFAULT 0.0")
+            if "last_equity_update_at" not in cols:
+                conn.execute("ALTER TABLE market_accounts ADD COLUMN last_equity_update_at TEXT")
+            # Backfill HWM for existing rows where high_water_mark == 0
+            conn.execute(
+                """
+                UPDATE market_accounts
+                SET high_water_mark = MAX(initial_capital, active_cash + vault_locked),
+                    last_equity = active_cash + vault_locked,
+                    daily_start_equity = CASE WHEN daily_start_equity <= 0 THEN active_cash + vault_locked ELSE daily_start_equity END
+                WHERE high_water_mark <= 0
+                """
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('schema_version', ?, ?)",
+                (json.dumps({"version": SCHEMA_VERSION}), _utc_now_iso()),
+            )
 
     def _seed_defaults(self) -> None:
         now = _utc_now_iso()
@@ -514,6 +553,12 @@ class PortfolioLedger:
             release_margin = margin_used * close_ratio
             pnl = (exit_price - avg_entry) * close_qty if direction == Direction.LONG else (avg_entry - exit_price) * close_qty
             market = row["market"]
+            m_cfg = self.config.markets.get(Market(market))
+            if m_cfg is not None and m_cfg.t_plus_one and exit_reason != "RISK_HALT":
+                entry_day = str(row["entry_time"])[:10]
+                today_day = now[:10]
+                if entry_day == today_day:
+                    raise ValueError(f"A股 T+1 限制：{row['symbol']} 当日 ({entry_day}) 开仓，严禁当日平仓卖出！")
 
             conn.execute(
                 "UPDATE market_accounts SET active_cash = active_cash + ?, updated_at = ? WHERE market = ?",
@@ -678,18 +723,195 @@ class PortfolioLedger:
             )
         return cur
 
-    # --- Global Kill Switch, OMS Orders & Reconciliation Storage ---
+    # --- Persistent High Water Mark, Safe Mode Version Guard & Two-State Kill Switch ---
+
+    def update_market_equity_hwm(self, market: Market, current_equity: float) -> dict[str, Any]:
+        """P0-7: Persist market equity, monotonic High Water Mark, and drawdown across restarts."""
+        now = _utc_now_iso()
+        today = now[:10]
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT initial_capital, high_water_mark, daily_start_equity, last_equity_update_at FROM market_accounts WHERE market = ?",
+                (market.value,),
+            ).fetchone()
+            if not row:
+                return {"high_water_mark": current_equity, "drawdown_pct": 0.0}
+            old_hwm = max(float(row["high_water_mark"] or 0.0), float(row["initial_capital"] or 0.0))
+            new_hwm = max(old_hwm, float(current_equity))
+            dd_pct = max(0.0, (1.0 - float(current_equity) / max(new_hwm, 1e-9)) * 100.0)
+            last_upd = str(row["last_equity_update_at"] or "")
+            daily_start = float(row["daily_start_equity"] or 0.0)
+            if daily_start <= 0 or last_upd[:10] != today:
+                daily_start = float(current_equity)
+            conn.execute(
+                """
+                UPDATE market_accounts
+                SET last_equity = ?, high_water_mark = ?, drawdown_pct = ?,
+                    daily_start_equity = ?, last_equity_update_at = ?, updated_at = ?
+                WHERE market = ?
+                """,
+                (float(current_equity), new_hwm, round(dd_pct, 4), daily_start, now, now, market.value),
+            )
+            conn.execute(
+                """
+                INSERT INTO equity_snapshots (recorded_at, scope, equity, high_water_mark, drawdown_pct)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (now, market.value, round(float(current_equity), 2), round(new_hwm, 2), round(dd_pct, 4)),
+            )
+        return {"equity": round(current_equity, 2), "high_water_mark": round(new_hwm, 2), "drawdown_pct": round(dd_pct, 4)}
+
+    def update_global_hwm(self, current_global_equity_base: float) -> dict[str, Any]:
+        """P0-7: Persist consolidated global High Water Mark in app_kv + equity_snapshots."""
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'global_hwm'").fetchone()
+            prev = json.loads(row["value_json"]) if row else {}
+            old_hwm = float(prev.get("high_water_mark", 0.0))
+            new_hwm = max(old_hwm, float(current_global_equity_base), 1e-9)
+            dd_pct = max(0.0, (1.0 - float(current_global_equity_base) / new_hwm) * 100.0)
+            payload = {
+                "equity": round(float(current_global_equity_base), 2),
+                "high_water_mark": round(new_hwm, 2),
+                "drawdown_pct": round(dd_pct, 4),
+                "updated_at": now,
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('global_hwm', ?, ?)",
+                (json.dumps(payload), now),
+            )
+            conn.execute(
+                "INSERT INTO equity_snapshots (recorded_at, scope, equity, high_water_mark, drawdown_pct) VALUES (?, 'GLOBAL', ?, ?, ?)",
+                (now, payload["equity"], payload["high_water_mark"], payload["drawdown_pct"]),
+            )
+        return payload
+
+    def get_global_hwm(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'global_hwm'").fetchone()
+        if not row:
+            return {"equity": 0.0, "high_water_mark": 0.0, "drawdown_pct": 0.0, "updated_at": None}
+        return json.loads(row["value_json"])
+
+    def check_and_record_runtime_version(
+        self,
+        *,
+        rule_version: str,
+        config_hash: str,
+        deployment_commit: str = "local",
+    ) -> dict[str, Any]:
+        """P0-1: Detect strategy/config version drift on startup and enter SAFE_MODE_VERSION_MISMATCH if drifted."""
+        now = _utc_now_iso()
+        current_meta = {
+            "rule_version": rule_version,
+            "config_hash": config_hash,
+            "schema_version": SCHEMA_VERSION,
+            "deployment_commit": deployment_commit,
+            "environment": self.config.system.environment,
+            "updated_at": now,
+        }
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'runtime_version'").fetchone()
+            open_cnt = int(conn.execute("SELECT COUNT(*) FROM positions WHERE status = 'OPEN'").fetchone()[0])
+
+        if not row:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('runtime_version', ?, ?)",
+                    (json.dumps(current_meta, ensure_ascii=False), now),
+                )
+            return {"status": "OK", "safe_mode": False, "reason": "", "current": current_meta, "previous": None}
+
+        prev_meta = json.loads(row["value_json"])
+        version_drifted = (
+            prev_meta.get("rule_version") != rule_version
+            or (open_cnt > 0 and prev_meta.get("config_hash") != config_hash)
+        )
+        if version_drifted:
+            reason = (
+                f"SAFE_MODE_VERSION_MISMATCH: 检测到策略或配置版本漂移 "
+                f"(DB: {prev_meta.get('rule_version')}/{prev_meta.get('config_hash')} -> "
+                f"Code: {rule_version}/{config_hash}, 在途持仓={open_cnt})，已自动暂停自动交易，请对账确认后解锁！"
+            )
+            safe_payload = {
+                "status": "SAFE_MODE_VERSION_MISMATCH",
+                "safe_mode": True,
+                "reason": reason,
+                "previous": prev_meta,
+                "current": current_meta,
+                "updated_at": now,
+            }
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('safe_mode', ?, ?)",
+                    (json.dumps(safe_payload, ensure_ascii=False), now),
+                )
+            self.save_okx_auto_config({"enabled": False})
+            self.record_alert(
+                market="GLOBAL",
+                symbol="VERSION_GUARD",
+                alert_type="SAFE_MODE_VERSION_MISMATCH",
+                severity="CRITICAL",
+                title="⚠️ 启动检测到版本漂移，已进入安全模式 (SAFE_MODE_VERSION_MISMATCH)",
+                message=reason,
+                detail={"previous": prev_meta, "current": current_meta},
+            )
+            return safe_payload
+
+        # Update commit/hash cleanly when no drift
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('runtime_version', ?, ?)",
+                (json.dumps(current_meta, ensure_ascii=False), now),
+            )
+        return self.get_safe_mode()
+
+    def get_safe_mode(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'safe_mode'").fetchone()
+        if not row:
+            return {"status": "OK", "safe_mode": False, "reason": ""}
+        return json.loads(row["value_json"])
+
+    def acknowledge_safe_mode(self, *, rule_version: str, config_hash: str, deployment_commit: str = "local") -> dict[str, Any]:
+        """Explicitly acknowledge version migration after reconciliation and clear SAFE_MODE."""
+        now = _utc_now_iso()
+        meta = {
+            "rule_version": rule_version,
+            "config_hash": config_hash,
+            "schema_version": SCHEMA_VERSION,
+            "deployment_commit": deployment_commit,
+            "environment": self.config.system.environment,
+            "updated_at": now,
+        }
+        cleared = {"status": "OK", "safe_mode": False, "reason": "", "acknowledged_at": now, "current": meta}
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('runtime_version', ?, ?)",
+                (json.dumps(meta, ensure_ascii=False), now),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('safe_mode', ?, ?)",
+                (json.dumps(cleared, ensure_ascii=False), now),
+            )
+        return cleared
 
     def get_kill_switch(self) -> dict[str, Any]:
         with self._connect() as conn:
             row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'kill_switch'").fetchone()
         if not row:
-            return {"active": False, "reason": "", "updated_at": None}
-        return json.loads(row["value_json"])
+            return {"active": False, "mode": "NONE", "reason": "", "updated_at": None}
+        raw = json.loads(row["value_json"])
+        raw.setdefault("mode", "BLOCK_NEW_ORDERS" if raw.get("active") else "NONE")
+        return raw
 
-    def set_kill_switch(self, active: bool, reason: str = "") -> dict[str, Any]:
+    def set_kill_switch(self, active: bool, reason: str = "", mode: str | None = None) -> dict[str, Any]:
+        """P0-3: Two-state Kill Switch supporting BLOCK_NEW_ORDERS vs EMERGENCY_FLATTEN."""
         now = _utc_now_iso()
-        payload = {"active": bool(active), "reason": reason.strip(), "updated_at": now}
+        resolved_mode = mode if mode else ("BLOCK_NEW_ORDERS" if active else "NONE")
+        if resolved_mode not in {"NONE", "BLOCK_NEW_ORDERS", "EMERGENCY_FLATTEN"}:
+            resolved_mode = "BLOCK_NEW_ORDERS" if active else "NONE"
+        payload = {"active": bool(active), "mode": resolved_mode, "reason": reason.strip(), "updated_at": now}
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('kill_switch', ?, ?)",
@@ -786,6 +1008,33 @@ class PortfolioLedger:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM oms_orders ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
+
+    def list_pending_oms_orders(self) -> list[dict[str, Any]]:
+        """P0-4: Return all OMS orders awaiting exchange fill/reconciliation confirmation."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM oms_orders
+                WHERE state IN ('SUBMITTED', 'PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
+                ORDER BY created_at DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_pending_reconciliation_order(self, inst_id_or_symbol: str) -> bool:
+        """P0-4: True if symbol/inst_id has an unconfirmed order requiring reconciliation before new orders."""
+        key = inst_id_or_symbol.strip().upper()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM oms_orders
+                WHERE (UPPER(inst_id) = ? OR UPPER(symbol) = ?)
+                  AND state IN ('PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
+                LIMIT 1
+                """,
+                (key, key),
+            ).fetchone()
+        return row is not None
 
     def save_reconcile_report(self, report: dict[str, Any]) -> None:
         now = _utc_now_iso()

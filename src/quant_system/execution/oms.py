@@ -73,10 +73,11 @@ class OrderManagementSystem:
             retry_nonce = f"{nonce}:retry:{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
             cl_ord_id = make_idempotent_cl_ord_id("QSO", inst_id, direction.value, retry_nonce)
 
-        # 2. Mandatory Pre-Trade Risk Gate
+        # 2. Mandatory Pre-Trade Risk Gate (includes P0-8 environment guardrail & P0-4 reconciliation lock)
         gate_res = self.risk_gate.check_order(
             market=market,
             inst_id=inst_id,
+            symbol=symbol,
             direction=direction,
             size=size,
             leverage=leverage,
@@ -84,6 +85,9 @@ class OrderManagementSystem:
             ref_price=ref_price,
             limit_price=limit_price,
             ct_val=ct_val,
+            is_addon=(source == "OKX_AUTO_PYRAMID"),
+            check_exchange_env=True,
+            simulated=self.adapter.creds.simulated,
         )
         if not gate_res.passed:
             raise ValueError(gate_res.reason)
@@ -124,10 +128,10 @@ class OrderManagementSystem:
             raise
 
         # 5. Query actual fill execution details from OKX (actual fillPx, accFillSz, fee)
-        fill_px = float(limit_price or ref_price or 0.0)
-        filled_sz = size
+        fill_px = 0.0
+        filled_sz = 0.0
         fee_paid = 0.0
-        final_state = "SUBMITTED"
+        final_state = "PENDING_RECONCILIATION"
 
         try:
             for attempt in range(2):
@@ -142,7 +146,7 @@ class OrderManagementSystem:
                 if ex_state == "filled":
                     final_state = "FILLED"
                     break
-                if ex_state == "partially_filled":
+                if ex_state == "partially_filled" and filled_sz > 0:
                     final_state = "PARTIALLY_FILLED"
                     break
                 if ex_state in {"canceled", "mmp_canceled"}:
@@ -151,7 +155,12 @@ class OrderManagementSystem:
                 if attempt == 0 and order_type.lower() == "market":
                     time.sleep(0.35)
         except Exception as poll_exc:
-            logger.debug("Order detail poll skipped/failed for %s: %s", cl_ord_id, poll_exc)
+            logger.warning("Order detail poll failed for %s -> PENDING_RECONCILIATION: %s", cl_ord_id, poll_exc)
+            final_state = "PENDING_RECONCILIATION"
+
+        # P0-4: NEVER treat unconfirmed SUBMITTED/timeout as filled!
+        if final_state in {"FILLED", "PARTIALLY_FILLED"} and (filled_sz <= 0 or fill_px <= 0):
+            final_state = "PENDING_RECONCILIATION"
 
         order_rec = self.ledger.update_oms_order(
             cl_ord_id,
@@ -161,8 +170,15 @@ class OrderManagementSystem:
             fee_paid=fee_paid,
         )
 
-        # 6. Mirror filled (or submitted market) order into local SQLite positions using REAL fill price & qty!
-        if mirror_to_ledger and final_state in {"FILLED", "PARTIALLY_FILLED", "SUBMITTED"} and fill_px > 0:
+        # P0-2 Post-fill actual risk calculation based on real execution price + fees
+        actual_risk_usd = (
+            round(abs(fill_px - stop_loss_price) * filled_sz * ct_val + abs(fee_paid), 4)
+            if final_state in {"FILLED", "PARTIALLY_FILLED"} and fill_px > 0 and filled_sz > 0
+            else 0.0
+        )
+
+        # 6. P0-4 STRICT RULE: ONLY confirmed FILLED / PARTIALLY_FILLED orders may mirror into local positions!
+        if mirror_to_ledger and final_state in {"FILLED", "PARTIALLY_FILLED"} and fill_px > 0 and filled_sz > 0:
             base_qty = round(filled_sz * ct_val, 6)
             try:
                 self.ledger.open_manual_position(
@@ -190,8 +206,13 @@ class OrderManagementSystem:
             "avg_fill_price": fill_px,
             "filled_sz": filled_sz,
             "fee_paid": fee_paid,
+            "actual_risk_usd": actual_risk_usd,
             "order": order_rec,
-            "message": ack.message,
+            "message": (
+                "订单已提交但尚未确认成交，已进入 PENDING_RECONCILIATION 待对账状态（未写入本地持仓）"
+                if final_state == "PENDING_RECONCILIATION"
+                else ack.message
+            ),
         }
 
 
@@ -252,9 +273,33 @@ class PositionReconciler:
         for p in local_positions:
             key = str(p["symbol"]).upper()
             if key not in loc_map:
-                loc_map[key] = {"direction": p["direction"], "base_qty": float(p["quantity"]), "position_id": p["position_id"]}
+                loc_map[key] = {
+                    "direction": p["direction"],
+                    "base_qty": float(p["quantity"]),
+                    "avg_price": float(p["avg_entry_price"]),
+                    "leverage": float(p["leverage"]),
+                    "position_id": p["position_id"],
+                }
             else:
-                loc_map[key]["base_qty"] += float(p["quantity"])
+                prev_q = loc_map[key]["base_qty"]
+                add_q = float(p["quantity"])
+                tot_q = prev_q + add_q
+                loc_map[key]["avg_price"] = (loc_map[key]["avg_price"] * prev_q + float(p["avg_entry_price"]) * add_q) / max(tot_q, 1e-9)
+                loc_map[key]["base_qty"] = tot_q
+
+        # P1-9: Fetch active protective algo stop-loss orders if adapter supports it
+        algo_by_inst: dict[str, list[dict[str, Any]]] | None = None
+        if ex_map and hasattr(self.adapter, "get_pending_algo_orders"):
+            try:
+                algos = self.adapter.get_pending_algo_orders()
+                if isinstance(algos, list):
+                    algo_by_inst = {}
+                    for a in algos:
+                        iid = str(a.get("instId", "")).upper()
+                        if iid and (a.get("slTriggerPx") or a.get("algoId")):
+                            algo_by_inst.setdefault(iid, []).append(a)
+            except Exception:
+                algo_by_inst = None
 
         all_keys = sorted(set(ex_map.keys()) | set(loc_map.keys()))
         discrepancies: list[dict[str, Any]] = []
@@ -285,7 +330,14 @@ class PositionReconciler:
                 )
             elif in_ex and in_loc:
                 qty_diff_pct = abs(in_ex["base_qty"] - in_loc["base_qty"]) / max(in_ex["base_qty"], in_loc["base_qty"], 1e-9)
+                px_diff_pct = (
+                    abs(in_ex["avg_price"] - in_loc["avg_price"]) / max(in_ex["avg_price"], in_loc["avg_price"], 1e-9)
+                    if in_ex["avg_price"] > 0 and in_loc["avg_price"] > 0
+                    else 0.0
+                )
+                has_issue = False
                 if in_ex["direction"] != in_loc["direction"] or qty_diff_pct > 0.03:
+                    has_issue = True
                     discrepancies.append(
                         {
                             "symbol": k,
@@ -295,7 +347,29 @@ class PositionReconciler:
                             "detail": f"持仓不一致：本地 {in_loc['direction']} {in_loc['base_qty']} vs OKX {in_ex['direction']} {in_ex['base_qty']}",
                         }
                     )
-                else:
+                elif px_diff_pct > 0.03:
+                    has_issue = True
+                    discrepancies.append(
+                        {
+                            "symbol": k,
+                            "type": "AVG_PRICE_DRIFT",
+                            "local": in_loc,
+                            "exchange": in_ex,
+                            "detail": f"成交均价漂移 {px_diff_pct*100:.1f}%：本地 {in_loc['avg_price']:.2f} vs OKX {in_ex['avg_price']:.2f}",
+                        }
+                    )
+                if algo_by_inst is not None and not algo_by_inst.get(in_ex["inst_id"].upper()):
+                    has_issue = True
+                    discrepancies.append(
+                        {
+                            "symbol": k,
+                            "type": "MISSING_STOP_LOSS",
+                            "local": in_loc,
+                            "exchange": in_ex,
+                            "detail": f"保护止损单缺失：OKX 在途仓位 {in_ex['inst_id']} 未查到有效条件止损单，禁止裸奔！",
+                        }
+                    )
+                if not has_issue:
                     matched += 1
 
         paused = False

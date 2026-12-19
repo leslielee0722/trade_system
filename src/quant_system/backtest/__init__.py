@@ -1,27 +1,25 @@
-"""Backtest and research exports."""
+"""Multi-timeframe backtest & validation research engine (v2.1)."""
 
-from quant_system.backtest.engine import MarketBacktester, PortfolioBacktester, PortfolioBacktestResult
-from quant_system.backtest.metrics import BacktestSummary, MarketBacktestResult, compute_metrics
-from quant_system.backtest.research import (
-    ResearchReport,
-    export_markdown_report,
-    run_ablation_study,
-    run_full_research,
-    run_strategy_leaderboard,
-    run_walk_forward,
+from quant_system.backtest.framework_engine import (
+    FrameworkBacktestResult,
+    FrameworkPortfolioBacktester,
+    FrameworkSummary,
+)
+from quant_system.backtest.framework_research import (
+    FrameworkResearchReport,
+    export_trades_csv,
+    run_framework_research,
+    run_parameter_plateau_scan,
+    run_variant_comparison,
 )
 
 __all__ = [
-    "BacktestSummary",
-    "MarketBacktestResult",
-    "MarketBacktester",
-    "PortfolioBacktestResult",
-    "PortfolioBacktester",
-    "ResearchReport",
-    "compute_metrics",
-    "export_markdown_report",
-    "run_ablation_study",
-    "run_full_research",
-    "run_strategy_leaderboard",
-    "run_walk_forward",
+    "FrameworkBacktestResult",
+    "FrameworkPortfolioBacktester",
+    "FrameworkResearchReport",
+    "FrameworkSummary",
+    "export_trades_csv",
+    "run_framework_research",
+    "run_parameter_plateau_scan",
+    "run_variant_comparison",
 ]

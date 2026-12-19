@@ -144,7 +144,7 @@ def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) 
                 "symbol": "BTC/USDT",
                 "signal_date": "2026-12-17",
                 "direction": "LONG",
-                "strategy": "s3_kama_adaptive",
+                "strategy": "TREND_BREAKOUT",
                 "conviction_tier": "HIGH",
                 "conviction_score": 82.0,
                 "entry_price": 50000.0,

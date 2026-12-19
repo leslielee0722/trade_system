@@ -1,10 +1,11 @@
-"""Local Parquet + DuckDB data warehouse for fast cached multi-market backtesting."""
+"""Local Parquet + DuckDB data warehouse for fast cached multi-market backtesting & live scanning."""
 
 from __future__ import annotations
 
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pandas as pd
@@ -14,7 +15,6 @@ from quant_system.data.providers import (
     AShareAkShareProvider,
     CryptoCCXTProvider,
     DataProvider,
-    MacroLiquidityProvider,
     USStockYFinanceProvider,
     normalize_ohlcv,
 )
@@ -28,7 +28,7 @@ def _safe_symbol(symbol: str) -> str:
 
 
 class DataWarehouse:
-    """Manages local Parquet caches and incremental fetching across A-share, US, BTC, and Macro."""
+    """Manages local Parquet caches and incremental fetching across A-share, US Stock, and BTC."""
 
     def __init__(
         self,
@@ -42,7 +42,6 @@ class DataWarehouse:
             Market.US_STOCK: USStockYFinanceProvider(),
             Market.BTC: CryptoCCXTProvider(),
         }
-        self.macro_provider = MacroLiquidityProvider()
         self.lineage = DataLineageStore(self.data_dir / "lineage.json")
         self.validator = DataQualityValidator()
 
@@ -92,31 +91,6 @@ class DataWarehouse:
         if not cached.empty:
             return cached.loc[(cached.index >= start_dt) & (cached.index <= end_dt)]
         return normalize_ohlcv(pd.DataFrame())
-
-    def load_macro(
-        self,
-        start: str | datetime,
-        end: str | datetime | None = None,
-        refresh: bool = False,
-    ) -> pd.DataFrame:
-        start_dt = pd.Timestamp(start)
-        end_dt = pd.Timestamp(end) if end is not None else pd.Timestamp.now().normalize()
-        folder = self.data_dir / "macro"
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / "macro_liquidity.parquet"
-
-        if path.exists() and not refresh:
-            try:
-                cached = pd.read_parquet(path)
-                if not cached.empty and cached.index.min() <= start_dt + pd.Timedelta(days=10) and cached.index.max() >= end_dt - pd.Timedelta(days=5):
-                    return cached.loc[(cached.index >= start_dt) & (cached.index <= end_dt)]
-            except Exception:
-                pass
-
-        df = self.macro_provider.fetch_macro_frame(start=start_dt, end=end_dt)
-        if not df.empty:
-            df.to_parquet(path)
-        return df
 
     def query_sql(self, sql: str) -> pd.DataFrame:
         """Run ad-hoc DuckDB analytical SQL directly over cached Parquet files."""

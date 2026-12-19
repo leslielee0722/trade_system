@@ -45,7 +45,7 @@ def run_variant_comparison(
     eval_start: str | None,
     eval_end: str | None,
 ) -> list[dict[str, Any]]:
-    """Compare Doc v1 (Module A, Fixed 2R) vs Module B, A+B, Doc v2 (MA20 trailing), and key ablations."""
+    """Compare YC_Trading v2.1 core baseline against key structural ablations."""
 
     def _cfg(**fw_overrides: Any) -> AppConfig:
         c = copy.deepcopy(config)
@@ -54,15 +54,13 @@ def run_variant_comparison(
         return c
 
     scenarios: list[tuple[str, AppConfig]] = [
-        ("Doc v1 基准 · 模块A (固定2R)", _cfg(enable_module_a=True, enable_module_b=False, exit_mode="FIXED_2R")),
-        ("模块B 独立 · 收敛突破 (固定2R)", _cfg(enable_module_a=False, enable_module_b=True, exit_mode="FIXED_2R")),
-        ("模块A + 模块B 合并 (固定2R)", _cfg(enable_module_a=True, enable_module_b=True, exit_mode="FIXED_2R")),
-        ("Doc v2 扩展 · 模块A (MA20趋势跟踪)", _cfg(enable_module_a=True, enable_module_b=False, exit_mode="MA20_TRAILING")),
-        ("Doc v2 扩展 · 模块A+B (MA20趋势跟踪)", _cfg(enable_module_a=True, enable_module_b=True, exit_mode="MA20_TRAILING")),
-        ("消融 · 模块B 关闭美股1.2x放量", _cfg(enable_module_a=False, enable_module_b=True, enable_us_volume_confirm=False)),
-        ("消融 · 关闭浮盈加仓 (纯首仓0.45%)", _cfg(enable_pyramiding=False)),
-        ("消融 · 关闭美股1.5%相关风险上限", _cfg(enable_correlated_us_cap=False)),
-        ("消融 · 关闭0.5 ATR跳空拒单", _cfg(max_entry_gap_atr=0.0)),
+        ("v2.1 核心主策略 (分市场突破 + A级2x重仓 + Tony 4:2:1滚仓)", _cfg()),
+        ("对比 · 固定 2R 止盈 (vs MA20 趋势跟踪)", _cfg(exit_mode="FIXED_2R")),
+        ("消融 · 关闭 A级2x重仓 / 高波0.5x防守", _cfg(enable_conviction_sizing=False)),
+        ("消融 · 关闭 Tony 4:2:1 滚仓 (仅首仓)", _cfg(enable_pyramiding=False)),
+        ("消融 · 关闭 10/15% 阶梯降仓防爆", _cfg(enable_tiered_dd_throttle=False)),
+        ("消融 · 关闭美股 1.2x 放量确认", _cfg(enable_us_volume_confirm=False)),
+        ("消融 · 关闭 0.5 ATR 跳空拒单", _cfg(max_entry_gap_atr=0.0)),
     ]
 
     rows: list[dict[str, Any]] = []
@@ -148,9 +146,9 @@ def run_parameter_plateau_scan(
     """Coarse 1D neighborhood plateau stability scan across Sec. 15 parameter ranges."""
     grid_defs: list[tuple[str, str, list[Any], Any]] = [
         ("趋势方向均线 (MA60)", "direction_ma_period", [50, 55, 60, 65, 70], config.framework.direction_ma_period),
-        ("回调入场均线 (MA20)", "pullback_ma_period", [15, 20, 25, 30], config.framework.pullback_ma_period),
-        ("ATR 止损倍数", "initial_stop_atr_mult", [1.5, 2.0, 2.5], config.framework.initial_stop_atr_mult),
-        ("固定止盈倍数 (R)", "fixed_tp_r_mult", [1.5, 2.0, 2.5], config.framework.fixed_tp_r_mult),
+        ("跟踪离场均线 (MA20)", "pullback_ma_period", [15, 20, 25, 30], config.framework.pullback_ma_period),
+        ("突破回看周期", "breakout_lookback", [15, 20, 25, 30], config.framework.breakout_lookback),
+        ("ATR 初始止损倍数", "initial_stop_atr_mult", [1.5, 2.0, 2.5], config.framework.initial_stop_atr_mult),
     ]
     rows: list[dict[str, Any]] = []
     for label, field_name, values, default_val in grid_defs:

@@ -1,14 +1,14 @@
-"""Authoritative Entry Modules A & B (docs/trading_system_framework.md Sec. 7 & 8).
+"""Core Entry & Tony Pyramid Rolling Modules (YC_Trading v2.1).
 
-Module A (Primary): MA20 Trend Pullback
-- LONG_ONLY: exec bar low <= MA20 AND close > MA20 -> next bar open LONG
-- SHORT_ONLY: exec bar high >= MA20 AND close < MA20 -> next bar open SHORT
+1. Core Entry (`TREND_BREAKOUT`): Per-Market Trend Breakout under Pure Daily MA60 Filter
+   - A-Share (1D): Strict BBWidth contraction (<= 120-bar 20th percentile for >= 5 bars) + 20-bar breakout + 1.2x volume
+   - US Stock (1D): 20-bar breakout + 1.2x volume (long-only)
+   - BTC (4H): 20-bar breakout (long & short, zero-lookahead previous completed daily MA60)
+   - High-Conviction 3-Tier Sizing: LOW_VOL + 60-bar breakout / early MA60 launch -> 2.0x heavy; HIGH_VOL -> 0.5x defense
 
-Module B (Secondary / Independent Toggle): BBWidth Contraction + 20-bar Breakout
-- BBWidth = (BB_upper - BB_lower) / BB_mid
-- Contraction: BBWidth <= 120-bar 20th percentile for >= 5 consecutive bars (ending on bar i-1 or i)
-- LONG_ONLY: close > prior 20-bar highest high (US/A-share optional volume >= 1.2 * 20-bar avg)
-- SHORT_ONLY: close < prior 20-bar lowest low (US optional volume >= 1.2 * 20-bar avg)
+2. Master Tony Positive Pyramid Rolling (`TONY_PYRAMID_ADDON`):
+   - Pure HH/HL price structure pullback relay OR 10-bar trend acceleration breakout
+   - Strict 4:2:1 decreasing quantities (`1 : 0.50 : 0.25`) + synchronized full-position stop-loss lift
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ class FrameworkEntrySignal:
     market: Market
     symbol: str
     timeframe: Timeframe
-    module: str  # "MODULE_A_PULLBACK" or "MODULE_B_CONTRACTION_BREAKOUT"
+    module: str  # "TREND_BREAKOUT" or "TONY_PYRAMID_ADDON"
     direction: Direction
     signal_close: float
     signal_bar_low: float
@@ -181,7 +181,7 @@ def detect_framework_signals_at_bar(
     aligned_dir_df: pd.DataFrame,
     fw: FrameworkConfig,
 ) -> FrameworkEntrySignal | None:
-    """Evaluate Module A (primary) and Module B (secondary) on execution bar `i` close."""
+    """Evaluate core Per-Market Trend Breakout entry on execution bar `i` close."""
     dir_state = str(aligned_dir_df["direction_state"].iloc[i])
     if dir_state == DirectionState.NO_TRADE.value:
         return None
@@ -206,15 +206,31 @@ def detect_framework_signals_at_bar(
     m_regime = str(aligned_dir_df["market_regime"].iloc[i])
     v_regime = str(aligned_dir_df["volatility_regime"].iloc[i])
 
-    # 1. Module A (Primary): MA20 Trend Pullback (Sec. 7)
-    if fw.enable_module_a:
-        if dir_state == DirectionState.LONG_ONLY.value and low_v <= ma20_v and close_v > ma20_v:
+    # Core Entry: Per-Market Trend Breakout (A-share strict BBWidth squeeze; US Tech & BTC 20-bar breakout)
+    hh20 = ind["hh20"]
+    ll20 = ind["ll20"]
+    min_sq = fw.market_bb_min_squeeze_bars.get(market.value, fw.bb_min_squeeze_bars)
+    eff_q = fw.market_bb_width_quantile.get(market.value, fw.bb_width_quantile)
+    prev_streak = int(ind_df["squeeze_streak"].iloc[i - 1]) if i > 0 else 0
+    curr_streak = int(ind["squeeze_streak"])
+    contracted = True if eff_q >= 0.999 else ((curr_streak >= min_sq) or (prev_streak >= min_sq))
+    if contracted and pd.notna(hh20) and pd.notna(ll20):
+        vol_ok = True
+        if market != Market.BTC and fw.enable_us_volume_confirm:
+            vol_ma = ind["vol_ma20"]
+            if pd.notna(vol_ma) and float(vol_ma) > 0:
+                vol_ok = vol_v >= float(vol_ma) * fw.volume_confirm_mult
+
+        if vol_ok and dir_state == DirectionState.LONG_ONLY.value and close_v > float(hh20):
+            tier, score, r_mult = _score_high_conviction(i, Direction.LONG, row, ind, ind_df, aligned_dir_df, fw)
+            tag = "【A级重仓机会】" if tier == "HIGH" else ""
+            sq_desc = "20周期趋势突破" if eff_q >= 0.999 else f"BBWidth连续收敛≥{min_sq}根+突破20周期高点"
             return FrameworkEntrySignal(
                 timestamp=ts,
                 market=market,
                 symbol=symbol,
                 timeframe=timeframe,
-                module="MODULE_A_PULLBACK",
+                module="TREND_BREAKOUT",
                 direction=Direction.LONG,
                 signal_close=close_v,
                 signal_bar_low=low_v,
@@ -225,15 +241,21 @@ def detect_framework_signals_at_bar(
                 trend_state=dir_state,
                 market_regime=m_regime,
                 volatility_regime=v_regime,
-                reason=f"模块A多头回调：日线MA60多头 + 最低价({low_v:.2f})触及MA20({ma20_v:.2f})且收盘({close_v:.2f})重回上方",
+                reason=f"{tag}突破多({score:.0f}分/{r_mult:g}x)：{sq_desc} · 收盘({close_v:.2f})>{float(hh20):.2f}",
+                conviction_tier=tier,
+                conviction_score=score,
+                risk_multiplier=r_mult,
             )
-        if dir_state == DirectionState.SHORT_ONLY.value and allow_short and high_v >= ma20_v and close_v < ma20_v:
+        if vol_ok and dir_state == DirectionState.SHORT_ONLY.value and allow_short and close_v < float(ll20):
+            tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw)
+            tag = "【A级重仓机会】" if tier == "HIGH" else ""
+            sq_desc = "20周期趋势跌破" if eff_q >= 0.999 else f"BBWidth连续收敛≥{min_sq}根+跌破20周期低点"
             return FrameworkEntrySignal(
                 timestamp=ts,
                 market=market,
                 symbol=symbol,
                 timeframe=timeframe,
-                module="MODULE_A_PULLBACK",
+                module="TREND_BREAKOUT",
                 direction=Direction.SHORT,
                 signal_close=close_v,
                 signal_bar_low=low_v,
@@ -244,76 +266,11 @@ def detect_framework_signals_at_bar(
                 trend_state=dir_state,
                 market_regime=m_regime,
                 volatility_regime=v_regime,
-                reason=f"模块A空头反弹：日线MA60空头 + 最高价({high_v:.2f})触及MA20({ma20_v:.2f})且收盘({close_v:.2f})重回下方",
+                reason=f"{tag}突破空({score:.0f}分/{r_mult:g}x)：{sq_desc} · 收盘({close_v:.2f})<{float(ll20):.2f}",
+                conviction_tier=tier,
+                conviction_score=score,
+                risk_multiplier=r_mult,
             )
-
-    # 2. Module B (Secondary / Primary Breakout): BBWidth Contraction + 20-bar Breakout (per-market thresholds)
-    if fw.enable_module_b:
-        hh20 = ind["hh20"]
-        ll20 = ind["ll20"]
-        min_sq = fw.market_bb_min_squeeze_bars.get(market.value, fw.bb_min_squeeze_bars)
-        eff_q = fw.market_bb_width_quantile.get(market.value, fw.bb_width_quantile)
-        prev_streak = int(ind_df["squeeze_streak"].iloc[i - 1]) if i > 0 else 0
-        curr_streak = int(ind["squeeze_streak"])
-        contracted = True if eff_q >= 0.999 else ((curr_streak >= min_sq) or (prev_streak >= min_sq))
-        if contracted and pd.notna(hh20) and pd.notna(ll20):
-            vol_ok = True
-            # Sec. 8.4: US/A-share optional volume >= 1.2x 20-bar avg; BTC does not require volume filter
-            if market != Market.BTC and fw.enable_us_volume_confirm:
-                vol_ma = ind["vol_ma20"]
-                if pd.notna(vol_ma) and float(vol_ma) > 0:
-                    vol_ok = vol_v >= float(vol_ma) * fw.volume_confirm_mult
-
-            if vol_ok and dir_state == DirectionState.LONG_ONLY.value and close_v > float(hh20):
-                tier, score, r_mult = _score_high_conviction(i, Direction.LONG, row, ind, ind_df, aligned_dir_df, fw)
-                tag = "【A级重仓机会】" if tier == "HIGH" else ""
-                sq_desc = "20周期趋势突破" if eff_q >= 0.999 else f"BBWidth连续收敛≥{min_sq}根+突破20周期高点"
-                return FrameworkEntrySignal(
-                    timestamp=ts,
-                    market=market,
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    module="MODULE_B_CONTRACTION_BREAKOUT",
-                    direction=Direction.LONG,
-                    signal_close=close_v,
-                    signal_bar_low=low_v,
-                    signal_bar_high=high_v,
-                    signal_atr=atr_v,
-                    ma20=ma20_v,
-                    bb_width=bbw_v,
-                    trend_state=dir_state,
-                    market_regime=m_regime,
-                    volatility_regime=v_regime,
-                    reason=f"{tag}突破多({score:.0f}分/{r_mult:g}x)：{sq_desc} · 收盘({close_v:.2f})>{float(hh20):.2f}",
-                    conviction_tier=tier,
-                    conviction_score=score,
-                    risk_multiplier=r_mult,
-                )
-            if vol_ok and dir_state == DirectionState.SHORT_ONLY.value and allow_short and close_v < float(ll20):
-                tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw)
-                tag = "【A级重仓机会】" if tier == "HIGH" else ""
-                sq_desc = "20周期趋势跌破" if eff_q >= 0.999 else f"BBWidth连续收敛≥{min_sq}根+跌破20周期低点"
-                return FrameworkEntrySignal(
-                    timestamp=ts,
-                    market=market,
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    module="MODULE_B_CONTRACTION_BREAKOUT",
-                    direction=Direction.SHORT,
-                    signal_close=close_v,
-                    signal_bar_low=low_v,
-                    signal_bar_high=high_v,
-                    signal_atr=atr_v,
-                    ma20=ma20_v,
-                    bb_width=bbw_v,
-                    trend_state=dir_state,
-                    market_regime=m_regime,
-                    volatility_regime=v_regime,
-                    reason=f"{tag}突破空({score:.0f}分/{r_mult:g}x)：{sq_desc} · 收盘({close_v:.2f})<{float(ll20):.2f}",
-                    conviction_tier=tier,
-                    conviction_score=score,
-                    risk_multiplier=r_mult,
-                )
 
     return None
 

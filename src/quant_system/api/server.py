@@ -25,23 +25,19 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-import quant_system.strategies  # noqa: F401
 from quant_system.backtest.framework_research import run_framework_research
-from quant_system.backtest.research import export_markdown_report, run_full_research
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig, load_config
 from quant_system.core.models import ConvictionTier, Direction, Market, PolicyStance, Timeframe
-from quant_system.core.registry import strategy_registry
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import EnvSecretStore, OKXExecutionAdapter, resolve_okx_inst_id
 from quant_system.execution.okx_auto_trader import OKXDemoAutoTrader
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
-from quant_system.indicators.core import atr, efficiency_ratio, kama, sma, vegas_tunnel
 from quant_system.live.daily_digest import DailyDigestReporter
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.live.scanner import LiveSignalScanner
-from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
+from quant_system.regime.ma60_filter import compute_daily_direction_series
 from quant_system.strategies.framework_modules import scan_series_signals
 
 logger = logging.getLogger(__name__)
@@ -116,14 +112,11 @@ class ResearchRunReq(BaseModel):
     start: str = "2021-01-01"
     end: str = "2026-12-01"
     refresh: bool = False
-    exit_mode: str | None = None          # Optional override: "FIXED_2R" or "MA20_TRAILING"
-    enable_module_b: bool | None = None   # Optional override for Module B
+    exit_mode: str | None = None          # Optional override: "MA20_TRAILING" or "FIXED_2R"
 
 
 class FrameworkConfigReq(BaseModel):
-    enable_module_a: bool = True
-    enable_module_b: bool = False
-    exit_mode: str = "FIXED_2R"           # "FIXED_2R" or "MA20_TRAILING"
+    exit_mode: str = "MA20_TRAILING"      # "MA20_TRAILING" or "FIXED_2R"
     enable_pyramiding: bool = True
     enable_correlated_us_cap: bool = True
     enable_us_volume_confirm: bool = True
@@ -814,21 +807,17 @@ def create_app(
                 return {"status": "ok"}
         return {
             "status": "ok",
-            "version": "0.2.0",
+            "version": "2.1.0",
             "markets": [m.value for m, mc in cfg.markets.items() if mc.enabled],
-            "registered_strategies": strategy_registry.list_names(),
+            "active_modules": ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if cfg.framework.enable_pyramiding else ["TREND_BREAKOUT"],
         }
 
     @app.get("/api/system-logic")
     def get_system_logic() -> dict[str, Any]:
-        """Return live, config-synced Framework v1.0 rulebook (docs/trading_system_framework.md)."""
+        """Return live, config-synced YC_Trading v2.1 core rulebook."""
         fw = cfg.framework
         markets_matrix: list[dict[str, Any]] = []
-        active_mods = []
-        if fw.enable_module_a:
-            active_mods.append("MODULE_A_PULLBACK")
-        if fw.enable_module_b:
-            active_mods.append("MODULE_B_CONTRACTION_BREAKOUT")
+        active_mods = ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if fw.enable_pyramiding else ["TREND_BREAKOUT"]
 
         for m, mc in cfg.markets.items():
             exec_tf = fw.execution_timeframes.get(m.value, "1D")
@@ -852,83 +841,81 @@ def create_app(
 
         strategies_meta = [
             {
-                "id": "MODULE_A_PULLBACK",
-                "title": "模块 A · MA20 趋势回调（第一版主模块）",
-                "origin": "trading_system_framework.md §7 (法师 Tony)",
-                "logic": f"日线 MA{fw.direction_ma_period} 确认方向后，执行周期内最低价触及 MA{fw.pullback_ma_period} 且收盘重回上方做多（空头镜像），下一根 K 线开盘执行。",
-                "stop_rule": f"固定 {fw.initial_stop_atr_mult} × ATR({fw.atr_period}) 初始止损 + {fw.fixed_tp_r_mult}R 固定止盈（或第二版 MA20 破位跟踪）+ 依据消失/10根K线时间止损。",
-                "active_markets": ["A_SHARE", "US_STOCK", "BTC"] if fw.enable_module_a else [],
-                "status": "ACTIVE" if fw.enable_module_a else "TOGGLED_OFF",
+                "id": "TREND_BREAKOUT",
+                "title": "核心入场 · 分市场趋势突破（日线 MA60 顺势）",
+                "origin": "YC_Trading v2.1 主引擎（只赚趋势、不碰震荡）",
+                "logic": f"日线 MA{fw.direction_ma_period} 确认主方向后执行突破入场：A 股保持严苛蓄势收敛（BBWidth ≤ 120日 20%分位持续 ≥ 5根 + 突破20日高点 + ≥{fw.volume_confirm_mult}×放量）；美股科技龙头（1D 仅做多）与 BTC（4H 多空双向）直接采用高效 20 周期趋势突破，下一根开盘执行。",
+                "stop_rule": f"固定 {fw.initial_stop_atr_mult:g} × ATR({fw.atr_period}) 初始硬止损 + {'MA20 收盘破位趋势跟踪（让利润奔跑）' if fw.exit_mode == 'MA20_TRAILING' else f'固定 {fw.fixed_tp_r_mult:g}R 止盈'} + 依据消失/10根时间止损。",
+                "active_markets": ["A_SHARE", "US_STOCK", "BTC"],
+                "status": "ACTIVE",
             },
             {
-                "id": "MODULE_B_CONTRACTION_BREAKOUT",
-                "title": "模块 B · BBWidth 收敛突破（独立扩展模块）",
-                "origin": "trading_system_framework.md §8 (肥宅比特币)",
-                "logic": f"BBWidth ≤ 过去 {fw.bb_width_window} 根 {int(fw.bb_width_quantile*100)}% 分位数持续 ≥ {fw.bb_min_squeeze_bars} 根，收盘突破前 {fw.breakout_lookback} 根高/低点（美股/A股可选成交量 ≥ {fw.volume_confirm_mult}×20均量）。",
-                "stop_rule": f"与模块 A 共享同一套 {fw.initial_stop_atr_mult}×ATR 止损、{fw.fixed_tp_r_mult}R 止盈与 3% 组合风险上限。",
-                "active_markets": ["A_SHARE", "US_STOCK", "BTC"] if fw.enable_module_b else [],
-                "status": "ACTIVE" if fw.enable_module_b else "TOGGLED_OFF",
+                "id": "HIGH_CONVICTION_SIZING",
+                "title": "核心分级定仓 · A级高确定性 2x 重仓 / 高波 0.5x 防守",
+                "origin": "无前视偏差客观结构评分模型（遇到大机会果断重仓）",
+                "logic": f"低波起爆(LOW_VOL) + 60周期大级别突破 / 日线MA60早期启动(≤10%) + 均线零缠绕，综合评分 ≥ {fw.high_conviction_score_threshold:.0f} 分触发 A级 {fw.high_conviction_risk_mult:g}x 重仓（单笔风险 {fw.initial_risk_pct * fw.high_conviction_risk_mult * 100:.2f}%）；B级标准 {fw.initial_risk_pct * 100:.2f}%；HIGH_VOL 高波乱市自动减半至 0.5x 试探防插针。",
+                "stop_rule": "同样严格受 2×ATR 交易所硬止损、组合总风险上限与三档阶梯回撤降仓约束。",
+                "active_markets": ["A_SHARE", "US_STOCK", "BTC"],
+                "status": "ACTIVE",
             },
             {
-                "id": "archived_legacy_plugins",
-                "title": "归档对比插件库 · S1 / S2 Vegas / S3 KAMA / S4 / S5 / S6",
-                "origin": "历史多策略系统（已按文档「一指标一职责、防同源计票」原则归档）",
-                "logic": "保留完整源码于插件注册表供研究消融对比，主交易引擎不再叠加旧策略或五维重复打分。",
-                "stop_rule": "仅用于历史回测对比。",
-                "active_markets": [],
-                "status": "PRUNED_ARCHIVED",
+                "id": "TONY_PYRAMID_ADDON",
+                "title": "核心滚仓 · 法师 Tony 正金字塔 4:2:1（同步上移全仓止损）",
+                "origin": "HH/HL 纯价格结构接力与加速 + 滚仓三大铁律",
+                "logic": f"趋势明确后，首仓浮盈达 +{fw.pyramid_trigger_r_steps[0]:g}R 在 HL/LH 顺势回调企稳接力点或 10 周期加速点开②仓（≤50%首仓），达 +{fw.pyramid_trigger_r_steps[1]:g}R 加速开③仓（≤25%首仓），三仓张数严格呈 4:2:1（57.1% / 28.6% / 14.3%）递减。",
+                "stop_rule": "每次加仓强制同步抬升全仓合并止损：②仓触发「止损上移① · 利润兜底（不伤本金）」；③仓触发「止损上移② · 锁定盈利」；OKX 端自动撤销旧止损并重挂全仓合并新止损单。",
+                "active_markets": ["A_SHARE", "US_STOCK", "BTC"] if fw.enable_pyramiding else [],
+                "status": "ACTIVE" if fw.enable_pyramiding else "TOGGLED_OFF",
             },
         ]
 
         indicator_roles = [
-            {"indicator": f"MA{fw.direction_ma_period} (日线)", "role": "唯一方向过滤器：连续2日收盘站上=LONG_ONLY，跌破=SHORT_ONLY，近20日穿越≥3次=NO_TRADE"},
-            {"indicator": f"MA{fw.pullback_ma_period} (执行周期)", "role": "模块 A 趋势回调入场（及第二版趋势跟踪收盘离场）"},
-            {"indicator": f"ATR({fw.atr_period})", "role": f"唯一波动率标尺：{fw.initial_stop_atr_mult}×ATR 固定初始止损、{fw.max_entry_gap_atr} ATR 跳空拒单与风险定仓"},
-            {"indicator": f"BBWidth ({fw.bb_width_window}根/{int(fw.bb_width_quantile*100)}%分位)", "role": "模块 B 波动率收敛状态识别（持续≥5根）"},
-            {"indicator": f"{fw.breakout_lookback} 周期最高/最低价", "role": "模块 B 价格突破触发"},
-            {"indicator": "成交量 (美股/A股可选)", "role": f"模块 B 放量确认（≥{fw.volume_confirm_mult}×20均量），BTC 第一版不强制"},
-            {"indicator": "账户权益", "role": f"0.45%+0.30%=0.75% 风险定仓、3% 组合风险上限与 15% 回撤强平"},
+            {"indicator": f"MA{fw.direction_ma_period} (日线)", "role": "唯一方向过滤器：连续2日站上=LONG_ONLY，跌破=SHORT_ONLY，近20日穿越≥3次=NO_TRADE"},
+            {"indicator": f"MA{fw.pullback_ma_period} (执行周期)", "role": "主趋势跟踪离场线（收盘破位平仓，让利润奔跑）及 Tony 滚仓回调接力锚"},
+            {"indicator": f"ATR({fw.atr_period})", "role": f"唯一波动率标尺：{fw.initial_stop_atr_mult:g}×ATR 初始止损、{fw.max_entry_gap_atr} ATR 跳空拒单、风险定仓与高低波状态切分"},
+            {"indicator": f"{fw.breakout_lookback}/{60} 周期高低点 (+A股BBWidth)", "role": "核心趋势突破入场（A股叠加 BBWidth 120日20%分位收敛≥5根防震荡）与 60 周期大级别突破高确定性加分"},
+            {"indicator": "成交量 (美股/A股) & 账户权益", "role": f"股票放量确认(≥{fw.volume_confirm_mult}×20均量)；全局风险定仓({fw.initial_risk_pct*100:.2f}%起)、{fw.max_portfolio_risk_pct*100:.0f}%总风险上限与 10/15/25% 阶梯回撤防爆"},
         ]
 
         return {
             "framework_config": fw.model_dump(),
             "indicator_roles": indicator_roles,
             "philosophy": {
-                "core_motto": "顺势筛选方向，等待回调或收敛突破，先用 0.45% 风险试仓，+1R 保本后盈利加仓 0.30%，错误立即止损，15% 回撤强平复核",
+                "core_motto": "只赚趋势的钱，不赚震荡的钱：日线 MA60 定方向，突破顺势入场，高概率大机会果断 2x 重仓，法师 Tony 正金字塔 4:2:1 滚仓同步抬止损，三档阶梯降仓永不爆仓",
                 "constitution": [
                     {
-                        "title": "1. 一指标一职责，拒绝同源指标重复计票",
-                        "detail": f"日线 MA{fw.direction_ma_period} 只管方向，执行周期 MA{fw.pullback_ma_period} 只管回调，ATR({fw.atr_period}) 只管止损与仓位；不引入 RSI/MACD 或多因子叠加评分。",
+                        "title": "1. 极简纯净：一指标一职责，彻底剔除噪音策略",
+                        "detail": f"全系统仅保留日线 MA{fw.direction_ma_period}（方向）、执行周期 MA{fw.pullback_ma_period}（趋势跟踪）、ATR({fw.atr_period})（止损与波动率）与高低点突破结构；已永久删除所有历史冗余策略与多指标重复计票。",
                     },
                     {
-                        "title": "2. 严格的账户硬约束：0.75% / 3% / 15%",
-                        "detail": f"单个想法总风险 ≤ {fw.idea_max_risk_pct*100:.2f}%（首仓 {fw.initial_risk_pct*100:.2f}% + 最多1次浮盈加仓 {fw.addon_risk_pct*100:.2f}%）；全组合同时在途风险 ≤ {fw.max_portfolio_risk_pct*100:.1f}%（美股同向高相关 ≤ {fw.max_correlated_us_risk_pct*100:.1f}%）；从高点回撤 ≥ {fw.drawdown_halt_pct*100:.0f}% 强制全平停机 (RISK_HALT)。",
+                        "title": "2. 亏小钱、赚大钱 + 高确定性果断重仓",
+                        "detail": f"常态首仓以损定仓 {fw.initial_risk_pct*100:.2f}%；遇低波大级别突破/早期起爆（≥{fw.high_conviction_score_threshold:.0f}分）自动 {fw.high_conviction_risk_mult:g}x 重仓至 {fw.initial_risk_pct*fw.high_conviction_risk_mult*100:.2f}%；高波乱市自动减半至 0.5x 防插针；全组合风险上限 {fw.max_portfolio_risk_pct*100:.0f}%（美股同向 ≤ {fw.max_correlated_us_risk_pct*100:.1f}%）。",
                     },
                     {
-                        "title": "3. 严防未来函数与跳空滑点拒单",
-                        "detail": f"所有动态信号均采用收盘确认、下一根 K 线开盘执行；BTC 4H 严格读取前一日已收盘日线 MA60；开盘不利跳空超过 {fw.max_entry_gap_atr} ATR 自动拒单。",
+                        "title": "3. 法师 Tony 正金字塔 4:2:1 滚仓三大铁律",
+                        "detail": "前提一：日线方向未破且价格结构创 HH/HL 回调接力或加速突破才加仓；前提二：每次加仓同步抬升全仓止损（①利润兜底不伤本金 / ②锁定正利润）；前提三：张数严格按 4:2:1（57.1% / 28.6% / 14.3%）递减，严禁浮亏摊平。",
                     },
                     {
-                        "title": "4. 三类机械退出 + +1R 自动保本",
-                        "detail": f"固定 {fw.initial_stop_atr_mult}×ATR 止损 + {'固定 2R 止盈 (OCO)' if fw.exit_mode == 'FIXED_2R' else 'MA20 收盘破位趋势跟踪'} + 依据消失退出（日线方向翻转或收盘破信号K线高低点）+ 连续 {fw.time_stop_bars} 根未达 +1R 时间止损；盈利达 +{fw.breakeven_trigger_r:.0f}R 止损推至成本价且绝不回退。",
+                        "title": "4. 三档阶梯回撤防爆护城河（10% / 15% / 25%）",
+                        "detail": f"回撤达 {fw.dd_tier1_pct*100:.0f}% 自动降仓至 {fw.dd_tier1_mult:.2f}x 并暂停重仓；回撤达 {fw.dd_tier2_pct*100:.0f}% 降至 {fw.dd_tier2_mult:.2f}x 且仅放行 A 级机会修复净值；触及 {fw.drawdown_halt_pct*100:.0f}% 触发 RISK_HALT 强平停机。",
                     },
                     {
-                        "title": "5. 严禁浮亏摊平与临场篡改规则",
-                        "detail": f"默认持仓动作 = 什么都不做。加仓必须同时满足：首仓达 +1R、已推保本、方向未翻转、再次触发入场规则且组合总风险 ≤ {fw.max_portfolio_risk_pct*100:.1f}%。",
+                        "title": "5. 严防未来函数与跳空滑点拒单",
+                        "detail": f"所有信号均采用收盘确认、下一根 K 线开盘执行；BTC 4H 严格读取前一日已收盘日线 MA60；开盘不利跳空超过 {fw.max_entry_gap_atr} ATR 自动拒单。",
                     },
                     {
                         "title": "6. 交易所托管止损 · 实盘物理隔离",
-                        "detail": f"OKX 进场即托管交易所硬止损；杠杆按以损定仓自然派生（美股封顶 {cfg.markets[Market.US_STOCK].max_leverage:.0f}x / BTC 封顶 {cfg.markets[Market.BTC].max_leverage:.0f}x）；自动交易仅限 OKX 官方模拟盘，实盘永需人工二次确认。",
+                        "detail": f"OKX 进场即托管交易所硬止损，滚仓自动撤旧挂新覆盖全仓合并张数；仅交易 BTC（最高 {cfg.markets[Market.BTC].max_leverage:.0f}x 多空）与 OKX 13 只主流美股科技龙头（最高 {cfg.markets[Market.US_STOCK].max_leverage:.0f}x 仅做多）；自动交易物理锁死在 OKX 模拟盘。",
                     },
                 ],
             },
             "pipeline_layers": [
                 {"layer": "部件 1", "name": "方向过滤器", "summary": f"日线 MA{fw.direction_ma_period} 连续 2 日确认 + 近 20 日穿越 ≥ 3 次强制 NO_TRADE（严防震荡磨损）。"},
-                {"layer": "部件 2", "name": "入场规则", "summary": "模块 B（BBWidth 120周期20%分位收敛≥5根 + 20周期突破，主模块）与模块 A（MA20 回调，可选对比）。"},
-                {"layer": "部件 3", "name": "离场规则", "summary": f"{fw.initial_stop_atr_mult:g}×ATR 初始止损 + {'固定 2R 止盈' if fw.exit_mode == 'FIXED_2R' else 'MA20 收盘跟踪（让利润奔跑）'} + 方向翻转/破信号K线依据消失 + {fw.time_stop_bars} 根未达 +1R 时间止损。"},
-                {"layer": "部件 4", "name": "持仓状态机", "summary": f"FLAT → PENDING_ENTRY → INITIAL_POSITION ({fw.initial_risk_pct*100:.2f}%) → BREAKEVEN_POSITION (+{fw.breakeven_trigger_r:g}R保本) → PYRAMID_POSITION (单次 {fw.addon_risk_pct*100:.2f}% 浮盈加仓)。"},
-                {"layer": "部件 5", "name": "资金与组合风控", "summary": f"向下取整风险定仓 + 全组合同时风险 ≤ {fw.max_portfolio_risk_pct*100:.1f}% + 美股同向 ≤ {fw.max_correlated_us_risk_pct*100:.1f}% + {fw.drawdown_halt_pct*100:.0f}% 回撤全平 RISK_HALT。"},
-                {"layer": "部件 6", "name": "执行周期与复盘", "summary": "A股/美股 1D、BTC 4H + OKX 双向持仓/步长对齐托管 + 30 字段标准交易日志 + 7 枚举退出码 + 参数平台防过拟合扫描。"},
+                {"layer": "部件 2", "name": "核心突破入场 & 高确定性分级", "summary": f"A股蓄势收敛突破 / 美股科技与 BTC 20周期突破；客观评分 ≥{fw.high_conviction_score_threshold:.0f} 分自动 {fw.high_conviction_risk_mult:g}x 重仓，高波乱市 0.5x 防守。"},
+                {"layer": "部件 3", "name": "法师 Tony 4:2:1 滚仓", "summary": f"+{fw.pyramid_trigger_r_steps[0]:g}R / +{fw.pyramid_trigger_r_steps[1]:g}R 利润垫下捕捉 HH/HL 回调接力与加速突破，按 4:2:1 递减加仓并同步抬升全仓止损。"},
+                {"layer": "部件 4", "name": "趋势跟踪与机械离场", "summary": f"{fw.initial_stop_atr_mult:g}×ATR 初始止损 + {'MA20 收盘破位跟踪（让利润奔跑）' if fw.exit_mode == 'MA20_TRAILING' else f'固定 {fw.fixed_tp_r_mult:g}R 止盈'} + 依据消失 + {fw.time_stop_bars} 根时间止损。"},
+                {"layer": "部件 5", "name": "三档阶梯降仓风控", "summary": f"组合风险 ≤ {fw.max_portfolio_risk_pct*100:.0f}% + 美股同向 ≤ {fw.max_correlated_us_risk_pct*100:.1f}% + 10%/15% 阶梯降仓 + {fw.drawdown_halt_pct*100:.0f}% RISK_HALT 强平。"},
+                {"layer": "部件 6", "name": "多周期执行与 OKX 托管", "summary": "A股/美股 1D、BTC 4H + OKX 双向持仓/步长对齐/同步移止损托管 + 30 字段标准交易日志 + 防过拟合研究验证。"},
             ],
             "markets_matrix": markets_matrix,
             "strategies_catalog": strategies_meta,
@@ -946,77 +933,70 @@ def create_app(
                     "drawdown_halt_pct": round(fw.drawdown_halt_pct * 100, 1),
                 },
                 "tiers": [
-                    {"tier": "首仓 (INITIAL)", "score_range": "首次触发", "trade_enabled": True, "probe_fraction_pct": 67, "target_position_pct": round(fw.initial_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.initial_risk_pct * 100, 2), "allow_pyramiding": True},
-                    {"tier": "加仓 (PYRAMID)", "score_range": "+1R保本后再触发", "trade_enabled": fw.enable_pyramiding, "probe_fraction_pct": 33, "target_position_pct": round(fw.addon_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.addon_risk_pct * 100, 2), "allow_pyramiding": False},
-                    {"tier": "合计上限 (IDEA)", "score_range": "单想法封顶", "trade_enabled": True, "probe_fraction_pct": 100, "target_position_pct": round(fw.idea_max_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.idea_max_risk_pct * 100, 2), "allow_pyramiding": False},
+                    {"tier": "A级 · 高确定性重仓 (HIGH)", "score_range": f"≥ {fw.high_conviction_score_threshold:.0f} 分 (低波起爆)", "trade_enabled": True, "probe_fraction_pct": 57, "target_position_pct": round(fw.initial_risk_pct * fw.high_conviction_risk_mult * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.initial_risk_pct * fw.high_conviction_risk_mult * 100, 2), "allow_pyramiding": fw.enable_pyramiding},
+                    {"tier": "B级 · 标准趋势仓 (MEDIUM)", "score_range": f"正常低波突破", "trade_enabled": True, "probe_fraction_pct": 57, "target_position_pct": round(fw.initial_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.initial_risk_pct * 100, 2), "allow_pyramiding": fw.enable_pyramiding},
+                    {"tier": "防守级 · 高波减半 (LOW)", "score_range": "HIGH_VOL 高波防插针", "trade_enabled": True, "probe_fraction_pct": 50, "target_position_pct": round(fw.initial_risk_pct * 0.5 * 100, 2), "max_leverage": cfg.markets[Market.BTC].normal_leverage_cap, "risk_per_trade_pct": round(fw.initial_risk_pct * 0.5 * 100, 2), "allow_pyramiding": False},
                 ],
             },
             "risk_params": {
                 "breakeven_trigger_atr": fw.breakeven_trigger_r,
                 "trailing_atr_mult": fw.initial_stop_atr_mult,
                 "trailing_stop_mode": fw.exit_mode,
-                "pyramiding_min_profit_atr": fw.breakeven_trigger_r,
+                "pyramiding_min_profit_atr": fw.pyramid_trigger_r_steps[0] if fw.pyramid_trigger_r_steps else 1.25,
                 "pyramiding_max_adds": fw.max_adds,
-                "pyramiding_max_add_ratio": round(fw.addon_risk_pct / max(fw.initial_risk_pct, 1e-6), 2),
+                "pyramiding_max_add_ratio": fw.pyramid_qty_ratios[0] if fw.pyramid_qty_ratios else 0.50,
                 "pyramiding_cap_at_initial_leverage": True,
                 "climax_trim_ratio_pct": 0,
                 "climax_tight_atr_mult": fw.initial_stop_atr_mult,
                 "high_amplitude_threshold_crypto_pct": 0,
                 "high_amplitude_threshold_equity_pct": 0,
-                "high_amplitude_leverage_mult": 1.0,
-                "max_consecutive_losses": 0,
+                "high_amplitude_leverage_mult": 0.5,
+                "max_consecutive_losses": cfg.risk.max_consecutive_losses,
                 "cooldown_bars": fw.time_stop_bars,
                 "vault_trigger_gain_pct": round(cfg.risk.vault_trigger_gain_pct * 100, 0),
                 "vault_skim_ratio_pct": round(cfg.risk.vault_skim_ratio * 100, 0),
                 "enable_three_day_rule": False,
                 "equity_leverage_tiers": [
-                    {"min_multiple": 1.0, "leverage_cap": 3.0},
-                    {"min_multiple": 10.0, "leverage_cap": 2.0},
+                    {"min_multiple": 1.0, "leverage_cap": cfg.markets[Market.BTC].max_leverage},
+                    {"min_multiple": 3.0, "leverage_cap": 5.0},
+                    {"min_multiple": 10.0, "leverage_cap": 3.0},
                     {"min_multiple": 30.0, "leverage_cap": 1.0},
                 ],
             },
             "evolution_history": [
                 {
-                    "round": "Framework v1.0 基准",
-                    "change": "日线 MA60 + 模块A(MA20回调) + 固定2R + 0.45%/0.30%/3% 风控",
-                    "global_return": "-9.6% (触发停机)",
-                    "max_dd": "-15.0%",
-                    "sharpe": "-0.35",
-                    "pf": "0.79",
-                    "takeaway": "模块A高频回踩磨损 + 美股做空拖累 + 2R过早封顶",
-                },
-                {
-                    "round": "Framework v1.1 稳健校准",
-                    "change": "模块B严苛压缩(q20/5根) + MA20跟踪 + 美股顺势做多 + 0.80%/0.40%/5%",
+                    "round": "v1.1 稳健突破校准",
+                    "change": "剔除高频回调与美股做空，采用收敛突破 + MA20 跟踪",
                     "global_return": "+40.7% (年化 +5.9%)",
                     "max_dd": "-9.1%",
                     "sharpe": "0.66",
                     "pf": "1.78 (盈亏比 3.85:1)",
-                    "takeaway": "低回撤高盈亏比，但 77% 空仓导致年化偏低",
+                    "takeaway": "低回撤高盈亏比，但长期空仓导致年化偏低",
                 },
                 {
-                    "round": "Framework v2.0 重仓复利版",
-                    "change": "OKX 13只主流美股科技龙头 + 纯BTC + 分市场突破 + A级低波大机会2.0x重仓/高波0.5x防插针 + 10/15/25%三档阶梯降仓",
+                    "round": "v2.0 高确定性重仓复利",
+                    "change": "OKX 13只主流美股科技龙头 + 纯BTC + 分市场突破 + A级2.0x重仓/高波0.5x防守 + 10/15/25%阶梯降仓",
                     "global_return": "+150.7% (年化 +16.8%)",
                     "max_dd": "-14.0%",
                     "sharpe": "0.91 (卡玛 1.20)",
                     "pf": "1.66 (盈亏比 3.08:1)",
-                    "takeaway": "旧单次加仓未做全仓同步止损上移与张数递减硬锁",
+                    "takeaway": "大幅提升资金利用率，但尚缺正金字塔全仓同步移止损机制",
                 },
                 {
-                    "round": "Framework v2.1 法师Tony正金字塔滚仓 (当前上线)",
-                    "change": "融合 HH/HL 纯价格结构接力与加速 + 4:2:1(57%/29%/14%) 严格递减滚仓 + 加仓同步上移全仓止损(①利润兜底/②锁定盈利)",
+                    "round": "v2.1 法师Tony正金字塔滚仓（当前核心版）",
+                    "change": "融合 HH/HL 纯价格结构接力与加速 + 4:2:1(57%/29%/14%) 严格递减滚仓 + 加仓同步上移全仓止损，并彻底清空废弃旧策略",
                     "global_return": "+149.5% (年化 +16.7% · OKX专属 +17.7%/年)",
                     "max_dd": "-13.8%",
                     "sharpe": "0.89 (卡玛 1.21)",
                     "pf": "1.65 (OKX盈亏比 3.08:1)",
-                    "takeaway": "卡玛创新高 1.21、回撤更低(-13.8%)、加仓期望升至 +0.40R~+0.56R、蒙特卡洛 100% 盈利、OKX端真同步移止损",
+                    "takeaway": "卡玛创新高 1.21、回撤压低至 -13.8%、蒙特卡洛 100% 盈利、OKX端真同步移止损",
                 },
             ],
         }
 
     @app.get("/api/universe")
     def get_universe() -> dict[str, Any]:
+        active_mods = ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if cfg.framework.enable_pyramiding else ["TREND_BREAKOUT"]
         out: dict[str, Any] = {}
         for m, mc in cfg.markets.items():
             out[m.value] = {
@@ -1024,7 +1004,7 @@ def create_app(
                 "currency": mc.currency,
                 "allow_short": mc.allow_short,
                 "max_leverage": mc.max_leverage,
-                "routed_strategies": mc.enabled_strategies or cfg.strategies.enabled_list,
+                "routed_strategies": active_mods,
                 "symbols": list(dict.fromkeys([mc.benchmark] + mc.universe.all_symbols)),
             }
         return out
@@ -1053,8 +1033,8 @@ def create_app(
             "portfolio_risk": scan.get("portfolio_risk", {}),
             "framework_config": cfg.framework.model_dump(),
             "scoring_tiers": {
-                "low_max": cfg.scoring.tiers.low_max,
-                "medium_max": cfg.scoring.tiers.medium_max,
+                "low_max": 50.0,
+                "medium_max": cfg.framework.high_conviction_score_threshold,
             },
         }
 
@@ -1066,8 +1046,6 @@ def create_app(
     def update_framework_config(req: FrameworkConfigReq) -> dict[str, Any]:
         if req.exit_mode not in {"FIXED_2R", "MA20_TRAILING"}:
             raise HTTPException(status_code=400, detail="exit_mode 必须为 FIXED_2R 或 MA20_TRAILING")
-        cfg.framework.enable_module_a = req.enable_module_a
-        cfg.framework.enable_module_b = req.enable_module_b
         cfg.framework.exit_mode = req.exit_mode
         cfg.framework.enable_pyramiding = req.enable_pyramiding
         cfg.framework.enable_correlated_us_cap = req.enable_correlated_us_cap
@@ -1194,10 +1172,6 @@ def create_app(
             fw=fw,
         )
 
-        kama_s = kama(e_df["close"], 10, 2, 30)
-        er_s = efficiency_ratio(e_df["close"], 20)
-        vt = vegas_tunnel(e_df["close"], 144, 169, 12)
-
         tail_df = e_df.tail(bars)
         cutoff = tail_df.index[0]
         is_intraday = exec_tf == Timeframe.H4
@@ -1211,14 +1185,14 @@ def create_app(
                 continue
             is_long = sig.direction == Direction.LONG
             stop_px = sig.signal_close - fw.initial_stop_atr_mult * sig.signal_atr if is_long else sig.signal_close + fw.initial_stop_atr_mult * sig.signal_atr
-            mod_tag = "A回调" if sig.module == "MODULE_A_PULLBACK" else "B突破"
+            tier_tag = "A级" if sig.conviction_tier == "HIGH" else ""
             markers.append(
                 {
                     "time": _fmt_time(sig.timestamp),
                     "position": "belowBar" if is_long else "aboveBar",
                     "color": "#10b981" if is_long else "#ef4444",
                     "shape": "arrowUp" if is_long else "arrowDown",
-                    "text": f"{mod_tag}{'多' if is_long else '空'}",
+                    "text": f"{tier_tag}突破{'多' if is_long else '空'}",
                     "strategy": sig.module,
                     "price": round(sig.signal_close, 4),
                     "stop": round(stop_px, 4),
@@ -1252,15 +1226,11 @@ def create_app(
                     "time": t_val,
                     "ma20": _clean_float(ind_df.loc[ts, "ma20"]),
                     "ma60": _clean_float(aligned.loc[ts, "daily_ma60"]),
-                    "kama": _clean_float(kama_s.loc[ts]),
-                    "vegas_fast": _clean_float(vt.loc[ts, "ema_fast"]),
-                    "vegas_slow": _clean_float(vt.loc[ts, "ema_slow"]),
-                    "er": _clean_float(er_s.loc[ts]),
                     "atr": _clean_float(ind_df.loc[ts, "atr14"]),
                 }
             )
 
-        active_mods = ([ "MODULE_A_PULLBACK" ] if fw.enable_module_a else []) + ([ "MODULE_B_CONTRACTION_BREAKOUT" ] if fw.enable_module_b else [])
+        active_mods = ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if fw.enable_pyramiding else ["TREND_BREAKOUT"]
         return {
             "market": market.value,
             "symbol": symbol,
@@ -1698,8 +1668,6 @@ def create_app(
         run_cfg = copy.deepcopy(cfg)
         if req.exit_mode in {"FIXED_2R", "MA20_TRAILING"}:
             run_cfg.framework.exit_mode = req.exit_mode
-        if req.enable_module_b is not None:
-            run_cfg.framework.enable_module_b = req.enable_module_b
 
         warm_start = (pd.Timestamp(req.start) - pd.Timedelta(days=150)).strftime("%Y-%m-%d")
         daily_data: dict[Market, dict[str, pd.DataFrame]] = {}

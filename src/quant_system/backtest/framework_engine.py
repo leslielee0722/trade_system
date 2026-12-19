@@ -1,16 +1,15 @@
-"""Authoritative Framework v1.0 Multi-Timeframe Backtest Engine (docs/trading_system_framework.md).
+"""YC_Trading v2.1 Multi-Timeframe Backtest Engine.
 
 Implements:
 - Daily MA60 pure direction filter (zero-lookahead alignment to 1D for A-share/US and 4H for BTC)
-- Module A (MA20 pullback, primary) & Module B (BBWidth squeeze breakout, independent toggle)
+- Per-Market Trend Breakout entry + High-Conviction 2x Heavy / High-Vol 0.5x Defense sizing
+- Master Tony 4:2:1 Positive Pyramid Rolling (HH/HL pullback relay + acceleration + synced full-position SL lift)
 - 5-state lifecycle: FLAT -> PENDING_ENTRY -> INITIAL_POSITION -> BREAKEVEN_POSITION -> PYRAMID_POSITION
 - Opening-gap slippage rejection (> 0.5 ATR adverse gap)
-- 2x ATR fixed initial stop + Fixed 2R TP (v1) or MA20 close trailing exit (v2)
-- +1R breakeven move, Premise Invalidated exit (direction flip or signal bar break), 10-bar Time Stop
-- 0.45% initial + 0.30% single pyramid add-on = 0.75% idea risk, strictly floored qty
-- 3.0% global simultaneous open risk cap + optional 1.5% correlated US same-direction cap
-- 15% high-water-mark drawdown hard halt & flatten (RISK_HALT)
-- 30-field StandardTradeLog with exact 7 exit reason enums + Sec. 14.3 grouped statistics
+- 2x ATR fixed initial stop + MA20 close trailing exit (primary) or Fixed 2R TP
+- +1R breakeven move, Premise Invalidated exit, 10-bar Time Stop
+- Tiered drawdown throttle (10% -> 0.60x, 15% -> 0.35x, 25% -> RISK_HALT flatten)
+- 30-field StandardTradeLog with exact 7 exit reason enums + grouped analytics
 """
 
 from __future__ import annotations
@@ -958,17 +957,14 @@ class FrameworkPortfolioBacktester:
         )
 
     def _build_grouped_stats(self, trades: list[StandardTradeLog]) -> list[dict[str, Any]]:
-        """Mandatory Sec. 14.3 grouped statistics (US L/S, BTC L/S, A-share, Module A/B, Regimes, Vol)."""
+        """Grouped performance attribution across markets, directions, pyramid legs, regimes, and volatility."""
         groups: list[tuple[str, list[StandardTradeLog]]] = [
             ("美股 · 多头 (US LONG)", [t for t in trades if t.asset_class == "US_STOCK" and t.direction == "LONG"]),
-            ("美股 · 空头 (US SHORT)", [t for t in trades if t.asset_class == "US_STOCK" and t.direction == "SHORT"]),
             ("BTC · 多头 (4H LONG)", [t for t in trades if t.asset_class == "BTC" and t.direction == "LONG"]),
             ("BTC · 空头 (4H SHORT)", [t for t in trades if t.asset_class == "BTC" and t.direction == "SHORT"]),
             ("A股 · 多头 (CN LONG)", [t for t in trades if t.asset_class == "A_SHARE" and t.direction == "LONG"]),
-            ("入场模块 A · MA20 回调", [t for t in trades if t.module == "MODULE_A_PULLBACK"]),
-            ("入场模块 B · 收敛突破", [t for t in trades if t.module == "MODULE_B_CONTRACTION_BREAKOUT"]),
-            (f"阶段 · 首仓 ({self.fw.initial_risk_pct * 100:.2f}%)", [t for t in trades if not t.add_on_flag]),
-            (f"阶段 · 浮盈加仓 ({self.fw.addon_risk_pct * 100:.2f}%)", [t for t in trades if t.add_on_flag]),
+            (f"阶段 · ①首仓突破 ({self.fw.initial_risk_pct * 100:.2f}%)", [t for t in trades if not t.add_on_flag]),
+            (f"阶段 · ②③Tony 4:2:1滚仓 ({self.fw.addon_risk_pct * 100:.2f}%)", [t for t in trades if t.add_on_flag]),
             ("市场状态 · 牛市 (BULL)", [t for t in trades if t.market_regime == "BULL"]),
             ("市场状态 · 熊市 (BEAR)", [t for t in trades if t.market_regime == "BEAR"]),
             ("波动率 · 高波动 (HIGH_VOL)", [t for t in trades if t.volatility_regime == "HIGH_VOL"]),

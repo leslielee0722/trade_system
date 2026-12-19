@@ -1,5 +1,8 @@
-"""Three-layer adaptive market regime engine (Weekly MA20 + Dow + Kaufman ER/ADX + Valuation + Macro/Policy)."""
+"""Pure Daily MA60 market direction filter."""
 
-from quant_system.regime.market_regime import MarketRegimeEngine
+from quant_system.regime.ma60_filter import (
+    align_daily_direction_to_execution,
+    compute_daily_direction_series,
+)
 
-__all__ = ["MarketRegimeEngine"]
+__all__ = ["align_daily_direction_to_execution", "compute_daily_direction_series"]

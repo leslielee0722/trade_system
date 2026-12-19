@@ -1,6 +1,5 @@
-"""Data layer: local Parquet/DuckDB warehouse, multi-market providers, macro liquidity, and screener."""
+"""Data layer: local Parquet/DuckDB warehouse and multi-market providers."""
 
-from quant_system.data.screener import FundamentalScreener, SecurityMeta
 from quant_system.data.store import DataWarehouse
 
-__all__ = ["DataWarehouse", "FundamentalScreener", "SecurityMeta"]
+__all__ = ["DataWarehouse"]

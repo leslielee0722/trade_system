@@ -1,10 +1,10 @@
-"""Live multi-market scanner strictly aligned with Framework v1.0 (docs/trading_system_framework.md).
+"""Live multi-market scanner strictly aligned with YC_Trading v2.1 Core Architecture.
 
 - Pure Daily MA60 direction filter (LONG_ONLY / SHORT_ONLY / NO_TRADE)
 - Multi-timeframe execution: A-Share & US Stock on 1D, BTC on 4H (zero-lookahead daily alignment)
-- Module A (MA20 pullback, primary) + Module B (BBWidth squeeze breakout, independent toggle)
-- 0.45% initial / 0.30% single add-on = 0.75% idea risk, 3.0% global risk cap, 1.5% correlated US cap
-- 15% drawdown hard halt (RISK_HALT), +1R breakeven, 2R TP, Premise Invalidated, 10-bar Time Stop
+- Per-Market Trend Breakout + High-Conviction 2x Heavy / High-Vol 0.5x Defense sizing
+- Master Tony Positive Pyramid 4:2:1 Rolling + Synced Full-Position Stop-Loss Lift
+- Tiered drawdown throttle (10% -> 0.60x, 15% -> 0.35x, 25% -> RISK_HALT)
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ from typing import Any
 
 import pandas as pd
 
-import quant_system.strategies  # noqa: F401
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
 from quant_system.core.models import Direction, DirectionState, Market, Timeframe
@@ -75,7 +74,7 @@ class LiveSignalScanner:
                     (
                         f"- **政策情绪参考**: `{prev_s}` → `{new_s}`（{ass.polarity_zh}，置信度 `{ass.confidence:.0%}`）\n"
                         f"- **摘要**: {ass.summary_reason}\n"
-                        f"- **说明**: 按 Framework v1.0 规则，方向判定严格以日线 MA60 为准，政策情报作为宏观参考。"
+                        f"- **说明**: 方向判定严格以日线 MA60 为准，政策情报作为宏观参考。"
                     ),
                     {"market": m.value, "prev": prev_s, "new": new_s, "score": ass.score},
                 )
@@ -187,7 +186,7 @@ class LiveSignalScanner:
                 "PORTFOLIO",
                 "RISK_HALT",
                 "CRITICAL",
-                f"🔴 触发 15% 回撤强平警戒线 (RISK_HALT)",
+                f"🔴 触发 {fw.drawdown_halt_pct*100:.0f}% 回撤强平警戒线 (RISK_HALT)",
                 f"- **当前全局回撤**: `-{current_dd_pct:.2f}%`（阈值 `-{fw.drawdown_halt_pct*100:.0f}%`）\n- **系统动作**: 已自动激活全局急停开关并暂停自动交易，请立即平仓并复核系统稳定性！",
                 {"drawdown_pct": round(current_dd_pct, 2)},
             )
@@ -201,11 +200,7 @@ class LiveSignalScanner:
         position_monitors: list[dict[str, Any]] = []
         new_alerts: list[dict[str, Any]] = []
 
-        active_modules = []
-        if fw.enable_module_a:
-            active_modules.append("MODULE_A_PULLBACK")
-        if fw.enable_module_b:
-            active_modules.append("MODULE_B_CONTRACTION_BREAKOUT")
+        active_modules = ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if fw.enable_pyramiding else ["TREND_BREAKOUT"]
 
         for m, m_cfg in self.config.markets.items():
             if not m_cfg.enabled:

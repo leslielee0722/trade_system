@@ -1,9 +1,8 @@
-"""CLI entry point for fetching multi-market data, running backtests, and ablation research."""
+"""CLI entry point for fetching multi-market data, running YC_Trading v2.1 backtests & research, and serving the API."""
 
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
 from pathlib import Path
 
 import pandas as pd
@@ -11,72 +10,66 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from quant_system.backtest.engine import PortfolioBacktester
-from quant_system.backtest.research import export_markdown_report, run_full_research
+from quant_system.backtest.framework_engine import FrameworkPortfolioBacktester
+from quant_system.backtest.framework_research import run_framework_research
 from quant_system.core.config import AppConfig, load_config
 from quant_system.core.models import Market, Timeframe
-from quant_system.data.screener import FundamentalScreener, SecurityMeta
 from quant_system.data.store import DataWarehouse
 
-app = typer.Typer(help="Multi-market (A-share / US Stock / BTC) Adaptive Trend Quant System")
+app = typer.Typer(help="YC_Trading v2.1 Multi-Market (A-share / US Stock / BTC) Quantitative Trading System")
 console = Console()
 
 
-def _load_all_market_data(
+def _load_framework_data(
     cfg: AppConfig,
     start: str,
     end: str,
     refresh: bool = False,
-) -> tuple[dict[Market, dict[str, pd.DataFrame]], dict[Market, pd.DataFrame], pd.DataFrame]:
+) -> tuple[dict[Market, dict[str, pd.DataFrame]], dict[Market, dict[str, pd.DataFrame]]]:
     wh = DataWarehouse(data_dir=cfg.system.data_dir)
-    screener = FundamentalScreener(cfg.screener)
-    # Fetch extra warmup history so 200d MA, Weekly MA20, and Vegas EMA169 are ready at `start`
-    warm_start = (pd.Timestamp(start) - pd.Timedelta(days=365)).strftime("%Y-%m-%d")
+    warm_start = (pd.Timestamp(start) - pd.Timedelta(days=150)).strftime("%Y-%m-%d")
 
-    market_data: dict[Market, dict[str, pd.DataFrame]] = {}
-    benchmarks: dict[Market, pd.DataFrame] = {}
-
-    console.print(f"[cyan]Loading macro liquidity data ({warm_start} ~ {end})...[/cyan]")
-    macro_df = wh.load_macro(start=warm_start, end=end, refresh=refresh)
+    daily_data: dict[Market, dict[str, pd.DataFrame]] = {}
+    exec_data: dict[Market, dict[str, pd.DataFrame]] = {}
 
     for m, m_cfg in cfg.markets.items():
         if not m_cfg.enabled:
             continue
-        console.print(f"[cyan]Loading {m.value} benchmark ({m_cfg.benchmark}) & universe...[/cyan]")
-        bm_df = wh.load_ohlcv(m, m_cfg.benchmark, start=warm_start, end=end, timeframe=Timeframe.D1, refresh=refresh)
-        if bm_df.empty:
-            console.print(f"[yellow]Warning: empty benchmark for {m.value} ({m_cfg.benchmark})[/yellow]")
-            continue
-        benchmarks[m] = bm_df
-        sym_map: dict[str, pd.DataFrame] = {}
-        for sym in m_cfg.universe.all_symbols:
-            df = wh.load_ohlcv(m, sym, start=warm_start, end=end, timeframe=Timeframe.D1, refresh=refresh)
-            if df.empty:
+        tf = Timeframe.H4 if cfg.framework.execution_timeframes.get(m.value, "1D").upper() == "4H" else Timeframe.D1
+        console.print(f"[cyan]Loading {m.value} ({tf.value}) universe...[/cyan]")
+        d_map: dict[str, pd.DataFrame] = {}
+        e_map: dict[str, pd.DataFrame] = {}
+        for sym in list(dict.fromkeys([m_cfg.benchmark] + m_cfg.universe.all_symbols)):
+            d_df = wh.load_ohlcv(m, sym, start=warm_start, end=end, timeframe=Timeframe.D1, refresh=refresh)
+            if d_df.empty:
                 console.print(f"  [yellow]Skipped empty symbol {sym}[/yellow]")
                 continue
-            is_etf = sym in m_cfg.universe.etfs
-            meta = SecurityMeta(symbol=sym, market=m, is_etf_or_index=is_etf)
-            res = screener.evaluate(meta, ohlcv=df)
-            if not res.passed:
-                console.print(f"  [yellow]Screened out {sym}: {'; '.join(res.reasons)}[/yellow]")
-                continue
-            sym_map[sym] = df
-        market_data[m] = sym_map
-        console.print(f"  [green]{m.value}: loaded {len(sym_map)} symbols + benchmark ({len(bm_df)} bars)[/green]")
+            if sym in m_cfg.universe.all_symbols:
+                e_df = (
+                    wh.load_ohlcv(m, sym, start=warm_start, end=end, timeframe=Timeframe.H4, refresh=refresh)
+                    if tf == Timeframe.H4
+                    else d_df
+                )
+                if not e_df.empty:
+                    d_map[sym] = d_df
+                    e_map[sym] = e_df
+        daily_data[m] = d_map
+        exec_data[m] = e_map
+        console.print(f"  [green]{m.value}: loaded {len(d_map)} symbols ({tf.value})[/green]")
 
-    return market_data, benchmarks, macro_df
+    return daily_data, exec_data
 
 
 @app.command()
 def fetch(
-    start: str = typer.Option("2021-01-01", help="Backtest start date YYYY-MM-DD"),
-    end: str = typer.Option("2026-12-01", help="Backtest end date YYYY-MM-DD"),
+    start: str = typer.Option("2021-01-01", help="Start date YYYY-MM-DD"),
+    end: str = typer.Option("2026-12-01", help="End date YYYY-MM-DD"),
     refresh: bool = typer.Option(False, help="Force re-download from remote APIs"),
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
 ) -> None:
-    """Download and cache A-share, US Stock, BTC, and macro data locally."""
+    """Download and cache A-share (1D), US Stock (1D), and BTC (1D + 4H) OHLCV data locally."""
     cfg = load_config(config_path)
-    _load_all_market_data(cfg, start=start, end=end, refresh=refresh)
+    _load_framework_data(cfg, start=start, end=end, refresh=refresh)
     console.print("[bold green]Data fetch & cache complete.[/bold green]")
 
 
@@ -87,17 +80,16 @@ def backtest(
     refresh: bool = typer.Option(False, help="Force refresh market data"),
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
 ) -> None:
-    """Run three-market backtest and print summary table."""
+    """Run YC_Trading v2.1 multi-timeframe backtest and print summary table."""
     cfg = load_config(config_path)
-    market_data, benchmarks, macro_df = _load_all_market_data(cfg, start=start, end=end, refresh=refresh)
-    res = PortfolioBacktester(cfg).run(market_data, benchmarks, macro_df, eval_start=start)
+    daily_data, exec_data = _load_framework_data(cfg, start=start, end=end, refresh=refresh)
+    res = FrameworkPortfolioBacktester(cfg).run(daily_data, exec_data, eval_start=start, eval_end=end)
 
-    tbl = Table(title=f"Multi-Market Backtest Summary ({start} ~ {end})")
-    for col in ["Market", "Currency", "Total Ret%", "CAGR%", "MaxDD%", "Sharpe", "Calmar", "Trades", "WinRate%", "PF", "Vault"]:
+    tbl = Table(title=f"YC_Trading v2.1 Backtest Summary ({start} ~ {end})")
+    for col in ["Market", "Currency", "Total Ret%", "CAGR%", "MaxDD%", "Sharpe", "Calmar", "Trades", "WinRate%", "PF", "Payoff"]:
         tbl.add_column(col, justify="right" if col not in {"Market", "Currency"} else "left")
 
-    for m, r in res.market_results.items():
-        s = r.summary
+    for m, s in res.market_summaries.items():
         tbl.add_row(
             m.value,
             s.currency,
@@ -109,7 +101,7 @@ def backtest(
             str(s.trade_count),
             f"{s.win_rate_pct:.1f}%",
             f"{s.profit_factor:.2f}",
-            f"{s.vault_locked:,.0f}",
+            f"{s.payoff_ratio:.2f}:1",
         )
     gs = res.global_summary
     tbl.add_row(
@@ -123,7 +115,7 @@ def backtest(
         f"[bold]{gs.trade_count}[/bold]",
         f"[bold]{gs.win_rate_pct:.1f}%[/bold]",
         f"[bold]{gs.profit_factor:.2f}[/bold]",
-        f"[bold]{gs.vault_locked:,.0f}[/bold]",
+        f"[bold]{gs.payoff_ratio:.2f}:1[/bold]",
     )
     console.print(tbl)
 
@@ -134,23 +126,31 @@ def research(
     end: str = typer.Option("2026-12-01", help="Research end date YYYY-MM-DD"),
     refresh: bool = typer.Option(False, help="Force refresh market data"),
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
-    output: str = typer.Option("reports/phase1_research_report.md", help="Output Markdown report path"),
 ) -> None:
-    """Run complete Leaderboard + Ablation Study + Tier Validation + Walk-Forward and export report."""
+    """Run full v2.1 research suite (Ablation + Walk-Forward + Parameter Plateau + Cost Stress + Monte Carlo)."""
     cfg = load_config(config_path)
-    market_data, benchmarks, macro_df = _load_all_market_data(cfg, start=start, end=end, refresh=refresh)
-    console.print("[cyan]Running full Kaufman research suite (Baseline + Leaderboard + Ablation + Walk-Forward)...[/cyan]")
-    report = run_full_research(cfg, market_data, benchmarks, macro_df, eval_start=start)
-    out_path = export_markdown_report(report, output_path=output, start=start, end=end)
+    daily_data, exec_data = _load_framework_data(cfg, start=start, end=end, refresh=refresh)
+    console.print("[cyan]Running YC_Trading v2.1 full research & anti-overfitting validation suite...[/cyan]")
+    report = run_framework_research(cfg, daily_data, exec_data, eval_start=start, eval_end=end)
 
-    # Export trade review snapshots for study
-    reviews_path = Path(cfg.system.reports_dir) / "trade_reviews.json"
-    reviews_path.parent.mkdir(parents=True, exist_ok=True)
-    all_reviews = [asdict(rv) for r in report.baseline.market_results.values() for rv in r.reviews]
-    reviews_path.write_text(json.dumps(all_reviews, default=str, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    console.print(f"[bold green]Research report saved to {out_path}[/bold green]")
-    console.print(f"[bold green]Trade review snapshots ({len(all_reviews)} trades) saved to {reviews_path}[/bold green]")
+    out_path = Path(cfg.system.reports_dir) / "v21_research_summary.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(
+        json.dumps(
+            {
+                "experiment": report.experiment_record,
+                "variant_comparison": report.variant_comparison,
+                "walk_forward": report.walk_forward,
+                "stress_tests": report.stress_tests,
+                "monte_carlo": report.monte_carlo,
+                "pass_checklist": report.pass_checklist,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    console.print(f"[bold green]Research summary saved to {out_path}[/bold green]")
 
 
 @app.command()
@@ -162,7 +162,7 @@ def serve(
     """Start the FastAPI backend server & scheduled multi-market scanner."""
     import uvicorn
 
-    console.print(f"[bold cyan]Starting Quant System API at http://{host}:{port}[/bold cyan]")
+    console.print(f"[bold cyan]Starting YC_Trading API at http://{host}:{port}[/bold cyan]")
     uvicorn.run("quant_system.api.server:app", host=host, port=port, reload=reload)
 
 

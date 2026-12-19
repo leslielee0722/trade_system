@@ -130,8 +130,6 @@ export function App() {
   const [chartSymbol, setChartSymbol] = useState<string>("BTC/USDT");
   const [chartData, setChartData] = useState<ChartPayload | null>(null);
   const [showMA, setShowMA] = useState(true);
-  const [showKAMA, setShowKAMA] = useState(false);
-  const [showVegas, setShowVegas] = useState(false);
   const [showMarkers, setShowMarkers] = useState(true);
 
   // Manual trade form state
@@ -145,7 +143,7 @@ export function App() {
     leverage: "1",
     conviction_tier: "MEDIUM" as ConvictionTier,
     conviction_score: "70",
-    strategy_name: "s3_kama_adaptive",
+    strategy_name: "TREND_BREAKOUT",
     notes: "",
   });
 
@@ -158,11 +156,10 @@ export function App() {
     scan_interval_minutes: 60,
   });
 
-  // Research date range & Framework v1.0 variant toggles
+  // Research date range & exit mode toggle
   const [resStart, setResStart] = useState("2021-01-01");
   const [resEnd, setResEnd] = useState("2026-12-01");
   const [resExitMode, setResExitMode] = useState<"FIXED_2R" | "MA20_TRAILING">("MA20_TRAILING");
-  const [resModuleB, setResModuleB] = useState(true);
 
   const showToast = (text: string, error = false) => {
     setToast({ text, error });
@@ -761,9 +758,9 @@ export function App() {
   const handleRunResearch = async () => {
     setResearchLoading(true);
     try {
-      const data = await api.runResearch(resStart, resEnd, false, resExitMode, resModuleB);
+      const data = await api.runResearch(resStart, resEnd, false, resExitMode);
       setResearch(data);
-      showToast(`Framework v1.0 全套研究完成 (${resStart} ~ ${resEnd} · ${resExitMode})`);
+      showToast(`YC_Trading v2.1 全套研究完成 (${resStart} ~ ${resEnd} · ${resExitMode})`);
     } catch (err: any) {
       showToast(err.message, true);
     } finally {
@@ -771,22 +768,20 @@ export function App() {
     }
   };
 
-  const handleToggleFrameworkLive = async (patch: { enable_module_b?: boolean; exit_mode?: "FIXED_2R" | "MA20_TRAILING" }) => {
+  const handleToggleFrameworkLive = async (patch: { enable_pyramiding?: boolean; exit_mode?: "FIXED_2R" | "MA20_TRAILING" }) => {
     const cur = dashboard?.framework_config;
     if (!cur) return;
     try {
       await api.updateFrameworkConfig({
-        enable_module_a: cur.enable_module_a,
-        enable_module_b: patch.enable_module_b ?? cur.enable_module_b,
         exit_mode: patch.exit_mode ?? cur.exit_mode,
-        enable_pyramiding: cur.enable_pyramiding,
+        enable_pyramiding: patch.enable_pyramiding ?? cur.enable_pyramiding,
         enable_correlated_us_cap: cur.enable_correlated_us_cap,
         enable_us_volume_confirm: cur.enable_us_volume_confirm,
         max_entry_gap_atr: cur.max_entry_gap_atr,
       });
       await loadCore(false);
       if (systemLogic) await loadSystemLogic();
-      showToast("Framework v1.0 实时运行配置已更新");
+      showToast("YC_Trading v2.1 实时策略配置已更新");
     } catch (err: any) {
       showToast(err.message, true);
     }
@@ -920,16 +915,16 @@ export function App() {
                 </div>
               </div>
               <div className="card">
-                <div className="kpi-label">Framework v1.0 实时开关</div>
+                <div className="kpi-label">核心策略实时开关 (v2.1)</div>
                 <div className="kpi-value" style={{ fontSize: 16 }}>
-                  {dashboard.framework_config?.exit_mode === "MA20_TRAILING" ? "v2 · MA20 跟踪" : "v1 · 固定 2R OCO"}
+                  {dashboard.framework_config?.exit_mode === "MA20_TRAILING" ? "MA20 趋势跟踪" : "固定 2R 止盈"}
                 </div>
                 <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
                   <button
-                    className={`btn btn-sm ${dashboard.framework_config?.enable_module_b ? "btn-primary" : ""}`}
-                    onClick={() => handleToggleFrameworkLive({ enable_module_b: !dashboard.framework_config?.enable_module_b })}
+                    className={`btn btn-sm ${dashboard.framework_config?.enable_pyramiding ? "btn-primary" : ""}`}
+                    onClick={() => handleToggleFrameworkLive({ enable_pyramiding: !dashboard.framework_config?.enable_pyramiding })}
                   >
-                    模块B收敛突破: {dashboard.framework_config?.enable_module_b ? "开" : "关"}
+                    Tony 4:2:1滚仓: {dashboard.framework_config?.enable_pyramiding ? "开" : "关"}
                   </button>
                   <button
                     className="btn btn-sm"
@@ -939,7 +934,7 @@ export function App() {
                       })
                     }
                   >
-                    切换离场版
+                    切换离场模式
                   </button>
                 </div>
               </div>
@@ -1265,7 +1260,7 @@ export function App() {
                 <section className="card">
                   <div className="card-header">
                     <div className="card-title">
-                      <ShieldAlert size={16} color="#f59e0b" /> 二、核心底层宪法（Framework v1.0 必须无条件服从的 6 条硬约束）
+                      <ShieldAlert size={16} color="#f59e0b" /> 二、核心底层宪法（YC_Trading v2.1 必须无条件服从的 6 条硬约束）
                     </div>
                   </div>
                   <div className="grid-3">
@@ -1278,12 +1273,12 @@ export function App() {
                   </div>
                 </section>
 
-                {/* Sec 3.1 Single-Role Indicator Allocation */}
+                {/* Single-Role Indicator Allocation */}
                 {systemLogic.indicator_roles && systemLogic.indicator_roles.length > 0 && (
                   <section className="card">
                     <div className="card-header">
-                      <div className="card-title">二·附、指标职责分配表（一指标一职责 · 避免同源重复计票）</div>
-                      <div className="card-subtitle">严格对应 docs/trading_system_framework.md 第 3.1 节；RSI/MACD 不纳入主引擎</div>
+                      <div className="card-title">二·附、核心指标职责分配表（极简一指标一职责）</div>
+                      <div className="card-subtitle">已彻底移除所有历史冗余指标（KAMA/Vegas/ER/ADX/RSI），仅保留纯净核心结构</div>
                     </div>
                     <div className="table-wrap">
                       <table>
@@ -1358,21 +1353,21 @@ export function App() {
                   </div>
                 </section>
 
-                {/* Strategies Catalog + Addon Triggers */}
+                {/* Core Modules + Tony Pyramid Rules */}
                 <section className="card">
                   <div className="card-header">
-                    <div className="card-title">四、可插拔策略库（S1–S6 全景）与浮盈滚仓触发器</div>
-                    <div className="card-subtitle">体现「先做加法，再做减法」：有效策略精准路由上阵，噪声策略保留源码随时可回归消融</div>
+                    <div className="card-title">四、核心交易策略模块与法师 Tony 4:2:1 正金字塔滚仓</div>
+                    <div className="card-subtitle">已永久删除所有废弃策略与实验模块，仅保留经 6 年全市场实证的核心策略链路</div>
                   </div>
                   <div className="table-wrap" style={{ marginBottom: 16 }}>
                     <table>
                       <thead>
                         <tr>
-                          <th>策略模块</th>
-                          <th>理念出处</th>
-                          <th>状态 / 上阵市场</th>
-                          <th>核心量化入场逻辑</th>
-                          <th>初始止损结构</th>
+                          <th>核心模块</th>
+                          <th>设计来源</th>
+                          <th>状态 / 覆盖市场</th>
+                          <th>量化执行逻辑</th>
+                          <th>止损与风控结构</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1384,13 +1379,13 @@ export function App() {
                             <td>{s.origin}</td>
                             <td>
                               {s.status === "ACTIVE" ? (
-                                <span className="badge badge-bull">启用 · {s.active_markets.join("/")}</span>
+                                <span className="badge badge-bull">核心启用 · {s.active_markets.join("/")}</span>
                               ) : (
-                                <span className="badge badge-low">已减法归档</span>
+                                <span className="badge badge-low">已暂停</span>
                               )}
                             </td>
                             <td style={{ whiteSpace: "normal", maxWidth: 420 }}>{s.logic}</td>
-                            <td style={{ whiteSpace: "normal", maxWidth: 220 }}>{s.stop_rule}</td>
+                            <td style={{ whiteSpace: "normal", maxWidth: 260 }}>{s.stop_rule}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -1398,7 +1393,7 @@ export function App() {
                   </div>
 
                   <div className="card-subtitle" style={{ marginBottom: 8 }}>
-                    高档（A 级）浮盈滚仓三大结构确认器（必须浮盈 ≥ {systemLogic.risk_params.pyramiding_min_profit_atr} ATR 才触发）：
+                    法师 Tony 正金字塔 4:2:1 滚仓三大铁律前提（缺一不可）：
                   </div>
                   <div className="grid-3">
                     {systemLogic.addon_triggers.map((tr) => (
@@ -1410,48 +1405,44 @@ export function App() {
                   </div>
                 </section>
 
-                {/* Scoring Model & Risk / Rolling Parameters */}
+                {/* Conviction Tiers & Risk Guardrails */}
                 <div className="grid-2">
                   <section className="card">
                     <div className="card-header">
-                      <div className="card-title">五、五维三档确定性评分模型（总分 100 分）</div>
+                      <div className="card-title">五、高确定性三档仓位定级与风险预算</div>
                     </div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
-                      <span className="badge badge-accent">大势与ER共振 {systemLogic.scoring.weights.regime_alignment}分</span>
-                      <span className="badge badge-accent">形态蓄势质量 {systemLogic.scoring.weights.pattern_quality}分</span>
-                      <span className="badge badge-accent">宏观与政策 {systemLogic.scoring.weights.macro_and_policy}分</span>
-                      <span className="badge badge-accent">相对强度/多策略共振 {systemLogic.scoring.weights.relative_strength}分</span>
-                      <span className="badge badge-accent">止损与盈亏比 {systemLogic.scoring.weights.risk_reward}分</span>
+                      <span className="badge badge-accent">标准首仓 {systemLogic.scoring.weights.initial_risk_pct}%</span>
+                      <span className="badge badge-accent">浮盈加仓 {systemLogic.scoring.weights.addon_risk_pct}%</span>
+                      <span className="badge badge-accent">单想法封顶 {systemLogic.scoring.weights.idea_max_risk_pct}%</span>
+                      <span className="badge badge-accent">组合总风险上限 {systemLogic.scoring.weights.portfolio_cap_pct}%</span>
+                      <span className="badge badge-warn">极限回撤强平 {systemLogic.scoring.weights.drawdown_halt_pct}%</span>
                     </div>
                     <div className="table-wrap">
                       <table>
                         <thead>
                           <tr>
-                            <th>评级</th>
-                            <th>分数段</th>
-                            <th>是否交易</th>
-                            <th>首仓试探</th>
-                            <th>目标保证金</th>
+                            <th>确定性分档</th>
+                            <th>触发条件</th>
+                            <th>首仓占比</th>
                             <th>杠杆上限</th>
                             <th>单笔风险</th>
-                            <th>滚仓</th>
+                            <th>Tony 滚仓</th>
                           </tr>
                         </thead>
                         <tbody>
                           {systemLogic.scoring.tiers.map((t) => (
                             <tr key={t.tier}>
                               <td>
-                                <span className={`badge ${t.tier === "HIGH" ? "badge-high" : t.tier === "MEDIUM" ? "badge-medium" : "badge-low"}`}>
+                                <span className={`badge ${t.tier.includes("HIGH") ? "badge-high" : t.tier.includes("MEDIUM") ? "badge-medium" : "badge-low"}`}>
                                   {t.tier}
                                 </span>
                               </td>
                               <td>{t.score_range}</td>
-                              <td>{t.trade_enabled ? <span className="pos">执行</span> : <span className="warn">放弃过滤</span>}</td>
                               <td>{t.probe_fraction_pct}%</td>
-                              <td>{t.target_position_pct}%</td>
                               <td>{t.max_leverage}x</td>
                               <td>{t.risk_per_trade_pct}%</td>
-                              <td>{t.allow_pyramiding ? <span className="pos">允许</span> : "单仓位"}</td>
+                              <td>{t.allow_pyramiding ? <span className="pos">允许 4:2:1</span> : "仅试探防守"}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1461,47 +1452,46 @@ export function App() {
 
                   <section className="card">
                     <div className="card-header">
-                      <div className="card-title">六、持仓生命周期、滚仓护栏与复利降杠杆阶梯</div>
+                      <div className="card-title">六、核心风控参数、止损同步与阶梯防爆护栏</div>
                     </div>
                     <div className="metric-row">
-                      <span>Tony 保本推损触发 / 主趋势动态止损</span>
+                      <span>初始硬止损 / 主离场模式</span>
                       <strong>
-                        浮盈 ≥ {systemLogic.risk_params.breakeven_trigger_atr} ATR → 保本 · {systemLogic.risk_params.trailing_atr_mult} ATR ({systemLogic.risk_params.trailing_stop_mode})
+                        {systemLogic.risk_params.trailing_atr_mult}×ATR · {systemLogic.risk_params.trailing_stop_mode === "MA20_TRAILING" ? "MA20 破位跟踪（让利润奔跑）" : "固定 2R 止盈"}
                       </strong>
                     </div>
                     <div className="metric-row">
-                      <span>浮盈滚仓规则（严禁浮亏摊平）</span>
+                      <span>保本推损 & 时间止损</span>
                       <strong>
-                        浮盈 ≥ {systemLogic.risk_params.pyramiding_min_profit_atr} ATR · 最多 {systemLogic.risk_params.pyramiding_max_adds} 次 · 单次 ≤ {systemLogic.risk_params.pyramiding_max_add_ratio}x 底仓
+                        浮盈 ≥ +{systemLogic.risk_params.breakeven_trigger_atr}R 推保本 · 连续 {systemLogic.risk_params.cooldown_bars} 根未达 +1R 时间离场
                       </strong>
                     </div>
                     <div className="metric-row">
-                      <span>见顶加速分级保护 (Climax Exit)</span>
+                      <span>Tony 正金字塔 4:2:1 滚仓规则</span>
                       <strong>
-                        先落袋 {systemLogic.risk_params.climax_trim_ratio_pct}% + 剩余止损收紧至 {systemLogic.risk_params.climax_tight_atr_mult} ATR
+                        +{systemLogic.risk_params.pyramiding_min_profit_atr}R 起滚 · 最多 {systemLogic.risk_params.pyramiding_max_adds} 次 · 比例 1 : 0.50 : 0.25 + 全仓止损同步抬升
                       </strong>
                     </div>
                     <div className="metric-row">
-                      <span>老恶魔高波动自动降杠杆</span>
+                      <span>高波乱市自动防守</span>
                       <strong>
-                        BTC振幅 ≥{systemLogic.risk_params.high_amplitude_threshold_crypto_pct}% / 股票 ≥{systemLogic.risk_params.high_amplitude_threshold_equity_pct}% → 杠杆 ×{systemLogic.risk_params.high_amplitude_leverage_mult}
+                        HIGH_VOL 期间自动降仓至 {systemLogic.risk_params.high_amplitude_leverage_mult}x 试探并暂停滚仓
                       </strong>
                     </div>
                     <div className="metric-row">
-                      <span>连亏熔断冷静期 / 日线 3 天强平</span>
+                      <span>三档阶梯回撤防爆</span>
                       <strong>
-                        连亏 {systemLogic.risk_params.max_consecutive_losses} 次停手 {systemLogic.risk_params.cooldown_bars} 日 · 日线3天强平:{" "}
-                        {systemLogic.risk_params.enable_three_day_rule ? "开" : "关(已消融优化)"}
+                        -10% 降至 0.60x · -15% 降至 0.35x(仅A级) · -{systemLogic.scoring.weights.drawdown_halt_pct}% RISK_HALT 强平
                       </strong>
                     </div>
                     <div className="metric-row">
-                      <span>Profit Vault「提半留半」锁利</span>
+                      <span>账户连亏冷静保护</span>
                       <strong>
-                        盈利创新高 +{systemLogic.risk_params.vault_trigger_gain_pct}% → 划出 {systemLogic.risk_params.vault_skim_ratio_pct}% 锁入安全金库
+                        连续亏损 {systemLogic.risk_params.max_consecutive_losses} 笔自动冷静期保护
                       </strong>
                     </div>
                     <div style={{ marginTop: 12 }}>
-                      <div className="card-subtitle" style={{ marginBottom: 6 }}>比特皇复利阶梯降杠杆（账户越大越保守）：</div>
+                      <div className="card-subtitle" style={{ marginBottom: 6 }}>复利阶梯降杠杆上限（账户越大越保守）：</div>
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                         {systemLogic.risk_params.equity_leverage_tiers.map((tier) => (
                           <span key={tier.min_multiple} className="badge badge-warn">
@@ -1516,8 +1506,8 @@ export function App() {
                 {/* Evolution History */}
                 <section className="card">
                   <div className="card-header">
-                    <div className="card-title">七、「先做加法，再做减法」三轮真实历史实证演进（2021–2026）</div>
-                    <div className="card-subtitle">每一次留存或裁剪都由 Kaufman 消融实验与样本外验证数据背书</div>
+                    <div className="card-title">七、核心架构历史实证演进（2021–2026）</div>
+                    <div className="card-subtitle">只保留经 6 年全市场实证与蒙特卡洛检验通过的核心规则</div>
                   </div>
                   <div className="table-wrap">
                     <table>
@@ -1912,16 +1902,10 @@ export function App() {
 
               <div style={{ display: "flex", gap: 10, fontSize: 12, flexWrap: "wrap" }}>
                 <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
-                  <input type="checkbox" checked={showMA} onChange={(e) => setShowMA(e.target.checked)} /> MA20/60
+                  <input type="checkbox" checked={showMA} onChange={(e) => setShowMA(e.target.checked)} /> 执行MA20 / 日线MA60
                 </label>
                 <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
-                  <input type="checkbox" checked={showKAMA} onChange={(e) => setShowKAMA(e.target.checked)} /> Kaufman KAMA
-                </label>
-                <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
-                  <input type="checkbox" checked={showVegas} onChange={(e) => setShowVegas(e.target.checked)} /> Vegas (144/169)
-                </label>
-                <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
-                  <input type="checkbox" checked={showMarkers} onChange={(e) => setShowMarkers(e.target.checked)} /> 买卖点标注
+                  <input type="checkbox" checked={showMarkers} onChange={(e) => setShowMarkers(e.target.checked)} /> 突破买卖点标注
                 </label>
               </div>
             </div>
@@ -1931,17 +1915,13 @@ export function App() {
                 <KlineChart
                   data={chartData}
                   showMA={showMA}
-                  showKAMA={showKAMA}
-                  showVegas={showVegas}
                   showMarkers={showMarkers}
                 />
                 <div style={{ display: "flex", gap: 20, marginTop: 12, fontSize: 12, color: "#94a3b8", flexWrap: "wrap" }}>
-                  <span>路由策略：{chartData.routed_strategies.join(" + ")}</span>
+                  <span>核心引擎：{chartData.routed_strategies.join(" + ")}</span>
                   <span>
-                    最新 Kaufman ER：
-                    <strong style={{ color: "#38bdf8" }}>
-                      {chartData.indicators[chartData.indicators.length - 1]?.er?.toFixed(3) ?? "-"}
-                    </strong>
+                    日线方向状态：
+                    <strong style={{ color: "#38bdf8" }}>{chartData.direction_state ?? "-"}</strong>
                   </span>
                   <span>
                     最新 ATR(14)：
@@ -3006,15 +2986,15 @@ export function App() {
           </>
         )}
 
-        {/* ================= TAB 4: FRAMEWORK v1.0 BACKTEST & VALIDATION LAB ================= */}
+        {/* ================= TAB 4: YC_TRADING v2.1 BACKTEST & VALIDATION LAB ================= */}
         {tab === "research" && (
           <>
             <section className="card">
               <div className="card-header">
                 <div>
-                  <div className="card-title">Framework v1.0 科学回测与防过拟合验证实验室（A股/美股 1D + BTC 4H）</div>
+                  <div className="card-title">YC_Trading v2.1 科学回测与防过拟合验证实验室（A股/美股 1D + BTC 4H）</div>
                   <div className="card-subtitle">
-                    分市场突破(A股严苛q20 / 美股科技&BTC趋势突破) + A级低波大机会2x重仓 + 10/15/25%阶梯降仓 + 30字段标准日志
+                    分市场趋势突破 + A级2x重仓/高波0.5x防守 + 法师Tony正金字塔4:2:1滚仓同步移止损 + 10/15/25%阶梯降仓
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -3023,13 +3003,9 @@ export function App() {
                     onChange={(e) => setResExitMode(e.target.value as "FIXED_2R" | "MA20_TRAILING")}
                     style={{ background: "#090d16", border: "1px solid #25324a", color: "#f8fafc", padding: "5px 8px", borderRadius: 6 }}
                   >
-                    <option value="FIXED_2R">离场: 固定 2R 止盈 (v1)</option>
-                    <option value="MA20_TRAILING">离场: MA20 破位跟踪 (v2)</option>
+                    <option value="MA20_TRAILING">离场: MA20 趋势跟踪 (主方案)</option>
+                    <option value="FIXED_2R">离场: 固定 2R 止盈 (对比)</option>
                   </select>
-                  <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12 }}>
-                    <input type="checkbox" checked={resModuleB} onChange={(e) => setResModuleB(e.target.checked)} />
-                    启用模块B收敛突破
-                  </label>
                   <input
                     type="date"
                     value={resStart}
@@ -3064,7 +3040,7 @@ export function App() {
                       <div className="kpi-sub">年化 {research.global_summary.cagr_pct}% · 跳空拒单 {research.global_summary.rejected_gap_entries ?? 0} 次</div>
                     </div>
                     <div className="card" style={{ background: "#0b1120" }}>
-                      <div className="kpi-label">全局最大回撤 / 15% 红线</div>
+                      <div className="kpi-label">全局最大回撤 / 阶梯防爆</div>
                       <div className="kpi-value warn">{research.global_summary.max_drawdown_pct}%</div>
                       <div className="kpi-sub">
                         夏普 {research.global_summary.sharpe_ratio} · Calmar {research.global_summary.calmar_ratio} · 强平{" "}
@@ -3117,7 +3093,7 @@ export function App() {
                   )}
                 </>
               ) : (
-                <div className="empty-state">{researchLoading ? "正在运行 2021–2026 Framework v1.0 全量回测与参数平台扫描..." : "点击重跑研究"}</div>
+                <div className="empty-state">{researchLoading ? "正在运行 2021–2026 YC_Trading v2.1 全量回测与参数平台扫描..." : "点击重跑研究"}</div>
               )}
             </section>
 
@@ -3126,7 +3102,7 @@ export function App() {
                 <div className="grid-2">
                   <section className="card">
                     <div className="card-header">
-                      <div className="card-title">核心变体与模块对比（固定 2R vs MA20 跟踪 · 模块 A / B / A+B · 消融）</div>
+                      <div className="card-title">v2.1 核心模块消融对比（MA20跟踪 · A级2x重仓 · Tony 4:2:1滚仓 · 阶梯降仓）</div>
                     </div>
                     <div className="table-wrap">
                       <table>

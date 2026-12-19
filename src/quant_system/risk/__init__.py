@@ -1,15 +1,5 @@
-"""Risk management constitution: volatility sizing, 2-phase lifecycle, guardrails, and Profit Vault."""
+"""Pre-trade risk gate for order safety validation."""
 
-from quant_system.risk.guardrails import RiskGuardrails
-from quant_system.risk.lifecycle import LifecycleDecision, PositionLifecycleManager
-from quant_system.risk.sizer import SizingPlan, VolatilityPositionSizer
-from quant_system.risk.vault import ProfitVault
+from quant_system.risk.pre_trade import PreTradeCheckResult, PreTradeRiskGate
 
-__all__ = [
-    "LifecycleDecision",
-    "PositionLifecycleManager",
-    "ProfitVault",
-    "RiskGuardrails",
-    "SizingPlan",
-    "VolatilityPositionSizer",
-]
+__all__ = ["PreTradeCheckResult", "PreTradeRiskGate"]

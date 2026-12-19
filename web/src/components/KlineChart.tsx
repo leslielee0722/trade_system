@@ -5,12 +5,10 @@ import type { ChartPayload } from "../api";
 interface Props {
   data: ChartPayload;
   showMA: boolean;
-  showKAMA: boolean;
-  showVegas: boolean;
   showMarkers: boolean;
 }
 
-export function KlineChart({ data, showMA, showKAMA, showVegas, showMarkers }: Props) {
+export function KlineChart({ data, showMA, showMarkers }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -109,24 +107,6 @@ export function KlineChart({ data, showMA, showKAMA, showVegas, showMarkers }: P
       );
     }
 
-    if (showKAMA) {
-      const kamaSeries = chart.addLineSeries({ color: "#a78bfa", lineWidth: 2, title: "KAMA" });
-      kamaSeries.setData(
-        data.indicators.filter((d) => d.kama !== null).map((d) => ({ time: d.time as Time, value: d.kama as number }))
-      );
-    }
-
-    if (showVegas) {
-      const vf = chart.addLineSeries({ color: "#14b8a6", lineWidth: 1, lineStyle: LineStyle.Dotted, title: "EMA144" });
-      vf.setData(
-        data.indicators.filter((d) => d.vegas_fast !== null).map((d) => ({ time: d.time as Time, value: d.vegas_fast as number }))
-      );
-      const vs = chart.addLineSeries({ color: "#0d9488", lineWidth: 1, lineStyle: LineStyle.Dotted, title: "EMA169" });
-      vs.setData(
-        data.indicators.filter((d) => d.vegas_slow !== null).map((d) => ({ time: d.time as Time, value: d.vegas_slow as number }))
-      );
-    }
-
     chart.timeScale().fitContent();
 
     const onResize = () => {
@@ -139,7 +119,7 @@ export function KlineChart({ data, showMA, showKAMA, showVegas, showMarkers }: P
       window.removeEventListener("resize", onResize);
       chart.remove();
     };
-  }, [data, showMA, showKAMA, showVegas, showMarkers]);
+  }, [data, showMA, showMarkers]);
 
   return <div ref={containerRef} style={{ width: "100%", height: 470 }} />;
 }

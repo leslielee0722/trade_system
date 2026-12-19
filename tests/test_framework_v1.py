@@ -51,12 +51,10 @@ def test_ma60_direction_filter_and_zero_lookahead_4h_alignment() -> None:
     assert aligned["direction_state"].iloc[0] == DirectionState.NO_TRADE.value
 
 
-def test_module_a_pullback_and_module_b_contraction_breakout() -> None:
+def test_per_market_trend_breakout_and_high_conviction() -> None:
     cfg = load_config()
-    cfg.framework.enable_module_a = True
-    cfg.framework.enable_module_b = True
     dates = pd.bdate_range("2023-01-01", periods=220)
-    # Build volatile history (wide BBWidth) -> steady uptrend -> 12-bar tight squeeze ABOVE MA60 -> breakout
+    # Build volatile history (wide BBWidth) -> steady uptrend -> 14-bar tight squeeze ABOVE MA60 -> breakout
     rng = np.random.default_rng(12)
     base_chop = 100.0 + np.cumsum(rng.normal(0.0, 2.5, 110))
     base_chop = np.maximum(base_chop, 50.0)
@@ -66,23 +64,21 @@ def test_module_a_pullback_and_module_b_contraction_breakout() -> None:
     c = np.concatenate([base_chop, up_leg, squeeze, breakout])
     high = c + 0.5
     low = c - 0.5
-    # Force an explicit Module A pullback touch during uptrend (bar 155): low <= MA20 and close > MA20
-    low[155] = c[155] - 10.0
     vol = np.full(len(dates), 10000.0)
-    vol[204:] = 25000.0  # > 1.2x volume for US breakout confirmation
+    vol[204:] = 25000.0  # > 1.2x volume confirmation
 
     df = pd.DataFrame({"open": c, "high": high, "low": low, "close": c, "volume": vol}, index=dates)
     d_dir = compute_daily_direction_series(df, ma_period=60)
-    _, _, sigs = scan_series_signals(Market.US_STOCK, "NVDA", Timeframe.D1, True, df, d_dir, cfg.framework)
-    mods = {s.module for s in sigs}
-    assert "MODULE_A_PULLBACK" in mods
-    assert "MODULE_B_CONTRACTION_BREAKOUT" in mods
+    # A-share strict squeeze breakout fires TREND_BREAKOUT
+    _, _, sigs_a = scan_series_signals(Market.A_SHARE, "510300.SH", Timeframe.D1, False, df, d_dir, cfg.framework)
+    assert any(s.module == "TREND_BREAKOUT" for s in sigs_a)
+    # US Tech 20-bar breakout also fires TREND_BREAKOUT
+    _, _, sigs_us = scan_series_signals(Market.US_STOCK, "NVDA", Timeframe.D1, False, df, d_dir, cfg.framework)
+    assert any(s.module == "TREND_BREAKOUT" for s in sigs_us)
 
 
 def test_framework_engine_gap_rejection_30_fields_and_exit_enums(tmp_path: Path) -> None:
     cfg = load_config()
-    cfg.framework.enable_module_a = True
-    cfg.framework.enable_module_b = True
     cfg.framework.execution_timeframes["BTC"] = "1D"  # synthetic daily test
 
     dates = pd.bdate_range("2023-01-01", periods=260)
@@ -111,9 +107,9 @@ def test_framework_engine_gap_rejection_30_fields_and_exit_enums(tmp_path: Path)
     assert "exit_reason" in exported.columns
     assert "rule_version" in exported.columns
 
-    # Verify parameter plateau scan runs cleanly
+    # Verify parameter plateau scan runs cleanly (5 + 4 + 4 + 3 = 16 grid points)
     plateau = run_parameter_plateau_scan(cfg, {Market.US_STOCK: {"SPY": df}}, {Market.US_STOCK: {"SPY": df}}, None, None)
-    assert len(plateau) == 15
+    assert len(plateau) == 16
 
 
 def test_tony_pyramid_decreasing_quantities_and_synced_stop_lift() -> None:
@@ -123,8 +119,6 @@ def test_tony_pyramid_decreasing_quantities_and_synced_stop_lift() -> None:
     cfg.framework.max_adds = 2
     cfg.framework.pyramid_qty_ratios = [0.50, 0.25]
     cfg.framework.pyramid_trigger_r_steps = [1.0, 2.0]
-    cfg.framework.enable_module_a = False
-    cfg.framework.enable_module_b = True
     cfg.framework.market_bb_width_quantile = {"US_STOCK": 1.0}
     cfg.framework.market_bb_min_squeeze_bars = {"US_STOCK": 1}
     cfg.framework.enable_us_volume_confirm = False

@@ -1,10 +1,10 @@
-"""OKX Demo (Simulated Trading) Automated Trading Engine — Framework v1.0 (docs/trading_system_framework.md).
+"""OKX Demo (Simulated Trading) Automated Trading Engine — YC_Trading v2.1.
 
 STRICT CONSTITUTIONAL SAFETY LOCKS:
-1. GLOBAL KILL SWITCH & 15% RISK_HALT: Halts new entries & flattens Demo positions if drawdown >= 15%.
+1. GLOBAL KILL SWITCH & DRAWDOWN RISK_HALT: Halts new entries & flattens Demo positions if drawdown >= halt threshold.
 2. LIVE-MODE HARD LOCK: Refuses to auto-execute unless `creds.simulated is True` (`x-simulated-trading: 1`).
-3. MANDATORY OCO PROTECTION (Sec. 12.2): Every entry attaches BOTH exchange stop-loss AND 2R take-profit (`attachAlgoOrds`).
-4. 0.45% INITIAL / 0.30% SINGLE ADD-ON, 3.0% PORTFOLIO RISK CAP, MAX 10x LEVERAGE, 0.5 ATR GAP GUARD.
+3. MANDATORY EXCHANGE STOP-LOSS: Every entry attaches exchange stop-loss (`attachAlgoOrds`) and syncs SL on pyramid add-ons.
+4. TONY 4:2:1 POSITIVE PYRAMID ROLLING + TIERED DRAWDOWN THROTTLE + 0.5 ATR GAP GUARD.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 class OKXDemoAutoTrader:
-    """Runs Framework v1.0 automated execution & OCO lifecycle management strictly on OKX Demo Trading."""
+    """Runs YC_Trading v2.1 automated execution & Tony 4:2:1 rolling lifecycle strictly on OKX Demo Trading."""
 
     def __init__(
         self,
@@ -139,17 +139,18 @@ class OKXDemoAutoTrader:
         actions: list[dict[str, Any]] = []
         orders_sent = 0
 
-        # HARD LOCK 2: 15% Drawdown RISK_HALT -> flatten all Demo positions immediately!
+        # HARD LOCK 2: Drawdown RISK_HALT -> flatten all Demo positions immediately!
+        halt_pct_str = f"{self.fw.drawdown_halt_pct * 100:.0f}%"
         if p_risk.get("risk_halt_triggered"):
             for inst_id, pos in open_inst_map.items():
                 self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
                 orders_sent += 1
-                actions.append({"action": "RISK_HALT_FLATTEN", "inst_id": inst_id, "reason": "触发 15% 回撤警戒线强制全平", "status": "EXECUTED"})
+                actions.append({"action": "RISK_HALT_FLATTEN", "inst_id": inst_id, "reason": f"触发 {halt_pct_str} 回撤警戒线强制全平", "status": "EXECUTED"})
             return {
                 "executed_at": now_str,
                 "status": "RISK_HALT",
                 "orders_sent": orders_sent,
-                "message": "15% 回撤警戒线触发 (RISK_HALT)：已执行虚拟盘强制平仓并锁定新开仓。",
+                "message": f"{halt_pct_str} 回撤警戒线触发 (RISK_HALT)：已执行虚拟盘强制平仓并锁定新开仓。",
                 "actions": actions,
             }
 
@@ -346,7 +347,7 @@ class OKXDemoAutoTrader:
                                 )
                                 actions.append(act)
 
-        # --- Phase 2: Auto-Entry on Approved Framework v1.0 Signals (0.45% Risk + Mandatory OCO SL/TP) ---
+        # --- Phase 2: Auto-Entry on Approved YC_Trading v2.1 Breakout Signals (Mandatory Exchange SL) ---
         current_open_count = len(open_inst_map)
         for sig in scan.get("entry_signals", []):
             m_str = str(sig["market"])

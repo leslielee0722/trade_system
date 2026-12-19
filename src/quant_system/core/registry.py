@@ -1,4 +1,4 @@
-"""Plugin registries enabling 'Add first, Prune later' (先做加法，再做减法)."""
+"""Generic plugin registries for data providers, execution adapters, and notifiers."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ T = TypeVar("T")
 
 
 class PluginRegistry:
-    """Generic named registry for strategies, providers, filters, and adapters."""
+    """Generic named registry for providers, adapters, and notifiers."""
 
     def __init__(self, category: str) -> None:
         self.category = category
@@ -36,7 +36,6 @@ class PluginRegistry:
         return sorted(self._items.keys())
 
 
-strategy_registry = PluginRegistry("strategy")
 provider_registry = PluginRegistry("data_provider")
 execution_registry = PluginRegistry("execution_adapter")
 notifier_registry = PluginRegistry("notifier")

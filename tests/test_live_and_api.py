@@ -33,10 +33,10 @@ def test_ledger_enforces_constitutional_guardrails(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="NEVER add to a losing position"):
         ledger.pyramid_add_position(pos["position_id"], add_price=78000.0, add_quantity=0.05)
 
-    # 4. Floating-profit pyramid add succeeds & enforces <= 1x base quantity
-    with pytest.raises(ValueError, match="1.0x initial base quantity"):
-        ledger.pyramid_add_position(pos["position_id"], add_price=84000.0, add_quantity=0.15)
-    added = ledger.pyramid_add_position(pos["position_id"], add_price=84000.0, add_quantity=0.08, new_stop_price=80200.0)
+    # 4. Floating-profit pyramid add succeeds & enforces Tony 4:2:1 <= 0.50x base quantity
+    with pytest.raises(ValueError, match="0.50x"):
+        ledger.pyramid_add_position(pos["position_id"], add_price=84000.0, add_quantity=0.08)
+    added = ledger.pyramid_add_position(pos["position_id"], add_price=84000.0, add_quantity=0.05, new_stop_price=80200.0)
     assert added["adds_count"] == 1
     assert added["stage"] == "CONFIRMED"
     assert abs(added["current_stop_price"] - 80200.0) < 1e-6
@@ -73,7 +73,7 @@ def test_wechat_notifier_and_fastapi_health(tmp_path: Path, monkeypatch: pytest.
     body = r.json()
     assert body["status"] == "ok"
     assert "A_SHARE" in body["markets"]
-    assert "s3_kama_adaptive" in body["registered_strategies"]
+    assert "TREND_BREAKOUT" in body["active_modules"]
 
     wh = client.get("/api/webhooks")
     assert wh.status_code == 200
@@ -87,8 +87,8 @@ def test_wechat_notifier_and_fastapi_health(tmp_path: Path, monkeypatch: pytest.
     assert len(logic["pipeline_layers"]) == 6
     assert len(logic["philosophy"]["constitution"]) == 6
     assert len(logic["markets_matrix"]) == 3
-    assert any(s["id"] == "MODULE_B_CONTRACTION_BREAKOUT" and s["status"] == "ACTIVE" for s in logic["strategies_catalog"])
-    assert len(logic["indicator_roles"]) == 7
+    assert any(s["id"] == "TREND_BREAKOUT" and s["status"] == "ACTIVE" for s in logic["strategies_catalog"])
+    assert len(logic["indicator_roles"]) == 5
 
 
 def test_dashboard_basic_auth_protection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

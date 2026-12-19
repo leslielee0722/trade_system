@@ -8,7 +8,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from quant_system.backtest.research import record_experiment, run_cost_stress_tests, run_monte_carlo
+from quant_system.backtest.framework_engine import FrameworkPortfolioBacktester
+from quant_system.backtest.framework_research import (
+    record_framework_experiment,
+    run_framework_cost_stress,
+    run_framework_monte_carlo,
+)
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import load_config
 from quant_system.core.models import Direction, Market
@@ -223,6 +228,7 @@ def test_oms_idempotency_fill_mirroring_and_reconciler(tmp_path: Path) -> None:
 
 def test_stress_tests_monte_carlo_experiment_log_and_digest(tmp_path: Path) -> None:
     cfg = load_config()
+    cfg.framework.execution_timeframes["BTC"] = "1D"
     dates = pd.bdate_range("2023-01-01", periods=320)
     close = np.concatenate(
         [
@@ -236,22 +242,19 @@ def test_stress_tests_monte_carlo_experiment_log_and_digest(tmp_path: Path) -> N
         index=dates,
     )
     m_data = {Market.BTC: {"BTC/USDT": df}}
-    bms = {Market.BTC: df}
 
-    stress = run_cost_stress_tests(cfg, m_data, bms)
+    stress = run_framework_cost_stress(cfg, m_data, m_data, eval_start=None, eval_end=None)
     assert len(stress) == 3
     assert [s["multiplier"] for s in stress] == [1.0, 2.0, 3.0]
 
-    from quant_system.backtest.engine import PortfolioBacktester
-
-    baseline = PortfolioBacktester(cfg).run(m_data, bms)
-    mc = run_monte_carlo(baseline, n_sims=200)
+    baseline = FrameworkPortfolioBacktester(cfg).run(m_data, m_data)
+    mc = run_framework_monte_carlo(cfg, baseline, n_sims=200)
     assert mc["iterations"] == 200
     assert "p95_worst_dd_pct" in mc
 
     log_path = tmp_path / "experiments_log.json"
-    exp = record_experiment(cfg, baseline, stress, mc, start="2023-01-01", end="2024-04-01", log_path=log_path)
-    assert exp["run_id"].startswith("EXP-")
+    exp = record_framework_experiment(cfg, baseline, stress, mc, start="2023-01-01", end="2024-04-01", log_path=log_path)
+    assert exp["run_id"].startswith("FW-")
     assert log_path.exists()
 
     ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)

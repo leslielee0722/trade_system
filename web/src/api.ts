@@ -252,9 +252,7 @@ export interface FrameworkConfig {
   direction_confirm_bars: number;
   direction_cross_lookback: number;
   direction_max_crosses: number;
-  enable_module_a: boolean;
   pullback_ma_period: number;
-  enable_module_b: boolean;
   bb_period: number;
   bb_std: number;
   bb_width_window: number;
@@ -324,10 +322,6 @@ export interface ChartPayload {
     time: string | number;
     ma20: number | null;
     ma60: number | null;
-    kama: number | null;
-    vegas_fast: number | null;
-    vegas_slow: number | null;
-    er: number | null;
     atr: number | null;
   }[];
   markers: {
@@ -492,7 +486,7 @@ export interface SystemLogicPayload {
     logic: string;
     stop_rule: string;
     active_markets: string[];
-    status: "ACTIVE" | "PRUNED_ARCHIVED";
+    status: "ACTIVE" | "TOGGLED_OFF";
   }[];
   addon_triggers: { name: string; rule: string }[];
   scoring: {
@@ -670,15 +664,13 @@ export const api = {
   saveWebhooks: (body: WebhookConfig) => request<WebhookConfig>("/api/webhooks", { method: "PUT", body: JSON.stringify(body) }),
   testWebhooks: () => request<{ delivered_channels: string[]; success: boolean }>("/api/webhooks/test", { method: "POST" }),
   getLatestResearch: () => request<ResearchPayload>("/api/research/latest"),
-  runResearch: (start: string, end: string, refresh = false, exit_mode?: string, enable_module_b?: boolean) =>
+  runResearch: (start: string, end: string, refresh = false, exit_mode?: string) =>
     request<ResearchPayload>("/api/research/run", {
       method: "POST",
-      body: JSON.stringify({ start, end, refresh, exit_mode, enable_module_b }),
+      body: JSON.stringify({ start, end, refresh, exit_mode }),
     }),
   getFrameworkConfig: () => request<FrameworkConfig>("/api/framework/config"),
   updateFrameworkConfig: (body: {
-    enable_module_a: boolean;
-    enable_module_b: boolean;
     exit_mode: "FIXED_2R" | "MA20_TRAILING";
     enable_pyramiding: boolean;
     enable_correlated_us_cap: boolean;

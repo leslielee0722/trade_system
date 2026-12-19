@@ -419,7 +419,9 @@ class PortfolioLedger:
 
             init_qty = float(row["initial_quantity"])
             if add_quantity > init_qty * self.config.risk.pyramiding_max_add_ratio + 1e-9:
-                raise ValueError("BitKing guardrail: single add-on quantity cannot exceed 1.0x initial base quantity")
+                raise ValueError(
+                    f"Tony 正金字塔护栏：单次加仓数量不得超过首仓的 {self.config.risk.pyramiding_max_add_ratio:.2f}x"
+                )
 
             market = Market(row["market"])
             m_cfg = self.config.markets[market]

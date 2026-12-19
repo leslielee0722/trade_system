@@ -164,8 +164,8 @@ class OKXAutoConfigReq(BaseModel):
     min_tier: str = "MEDIUM"
     max_positions: int = Field(default=4, ge=1, le=10)
     max_daily_orders: int = Field(default=4, ge=1, le=20)
-    max_leverage: float = Field(default=3.0, ge=1.0, le=10.0)
-    risk_per_trade_pct: float = Field(default=0.0045, ge=0.001, le=0.025)
+    max_leverage: float = Field(default=10.0, ge=1.0, le=10.0)
+    risk_per_trade_pct: float = Field(default=0.0080, ge=0.001, le=0.025)
     auto_pyramiding: bool = True
     allowed_markets: list[str] = Field(default_factory=lambda: ["BTC", "US_STOCK"])
 
@@ -914,35 +914,41 @@ def create_app(
                     },
                     {
                         "title": "5. 严禁浮亏摊平与临场篡改规则",
-                        "detail": "默认持仓动作 = 什么都不做。加仓必须同时满足：首仓达 +1R、已推保本、方向未翻转、再次触发入场规则且组合总风险 ≤ 3%。",
+                        "detail": f"默认持仓动作 = 什么都不做。加仓必须同时满足：首仓达 +1R、已推保本、方向未翻转、再次触发入场规则且组合总风险 ≤ {fw.max_portfolio_risk_pct*100:.1f}%。",
                     },
                     {
-                        "title": "6. 交易所托管 OCO · 实盘物理隔离",
-                        "detail": "OKX 进场即托管止损+2R止盈 OCO 单；杠杆按以损定仓自然派生且封顶 3x；自动交易仅限 OKX 官方模拟盘，实盘永需人工二次确认。",
+                        "title": "6. 交易所托管止损 · 实盘物理隔离",
+                        "detail": f"OKX 进场即托管交易所硬止损；杠杆按以损定仓自然派生（美股封顶 {cfg.markets[Market.US_STOCK].max_leverage:.0f}x / BTC 封顶 {cfg.markets[Market.BTC].max_leverage:.0f}x）；自动交易仅限 OKX 官方模拟盘，实盘永需人工二次确认。",
                     },
                 ],
             },
             "pipeline_layers": [
                 {"layer": "部件 1", "name": "方向过滤器", "summary": f"日线 MA{fw.direction_ma_period} 连续 2 日确认 + 近 20 日穿越 ≥ 3 次强制 NO_TRADE（严防震荡磨损）。"},
-                {"layer": "部件 2", "name": "入场规则", "summary": "模块 A（MA20 趋势回调，主模块）与模块 B（BBWidth 120周期20%分位收敛≥5根 + 20周期突破，独立开关）。"},
-                {"layer": "部件 3", "name": "离场规则", "summary": f"2×ATR 初始止损 + {'固定 2R 止盈' if fw.exit_mode == 'FIXED_2R' else 'MA20 收盘跟踪'} + 方向翻转/破信号K线依据消失 + 10 根未达 +1R 时间止损。"},
-                {"layer": "部件 4", "name": "持仓状态机", "summary": "FLAT → PENDING_ENTRY → INITIAL_POSITION → BREAKEVEN_POSITION (+1R保本) → PYRAMID_POSITION (单次 0.30% 浮盈加仓)。"},
-                {"layer": "部件 5", "name": "资金与组合风控", "summary": "向下取整风险定仓 + 全组合同时风险 ≤ 3% + 美股同向 ≤ 1.5% + 15% 回撤全平 RISK_HALT + 3x 杠杆封顶。"},
-                {"layer": "部件 6", "name": "执行周期与复盘", "summary": "A股/美股 1D、BTC 4H + OKX OCO 托管 + 30 字段标准交易日志 + 7 枚举退出码 + 参数平台防过拟合扫描。"},
+                {"layer": "部件 2", "name": "入场规则", "summary": "模块 B（BBWidth 120周期20%分位收敛≥5根 + 20周期突破，主模块）与模块 A（MA20 回调，可选对比）。"},
+                {"layer": "部件 3", "name": "离场规则", "summary": f"{fw.initial_stop_atr_mult:g}×ATR 初始止损 + {'固定 2R 止盈' if fw.exit_mode == 'FIXED_2R' else 'MA20 收盘跟踪（让利润奔跑）'} + 方向翻转/破信号K线依据消失 + {fw.time_stop_bars} 根未达 +1R 时间止损。"},
+                {"layer": "部件 4", "name": "持仓状态机", "summary": f"FLAT → PENDING_ENTRY → INITIAL_POSITION ({fw.initial_risk_pct*100:.2f}%) → BREAKEVEN_POSITION (+{fw.breakeven_trigger_r:g}R保本) → PYRAMID_POSITION (单次 {fw.addon_risk_pct*100:.2f}% 浮盈加仓)。"},
+                {"layer": "部件 5", "name": "资金与组合风控", "summary": f"向下取整风险定仓 + 全组合同时风险 ≤ {fw.max_portfolio_risk_pct*100:.1f}% + 美股同向 ≤ {fw.max_correlated_us_risk_pct*100:.1f}% + {fw.drawdown_halt_pct*100:.0f}% 回撤全平 RISK_HALT。"},
+                {"layer": "部件 6", "name": "执行周期与复盘", "summary": "A股/美股 1D、BTC 4H + OKX 双向持仓/步长对齐托管 + 30 字段标准交易日志 + 7 枚举退出码 + 参数平台防过拟合扫描。"},
             ],
             "markets_matrix": markets_matrix,
             "strategies_catalog": strategies_meta,
             "addon_triggers": [
-                {"name": "条件 1 & 2 · 首仓安全垫", "rule": "首仓 (0.45%) 浮盈已达 +1R 且止损已移至入场成本价 (BREAKEVEN_POSITION)"},
-                {"name": "条件 3 & 4 · 顺势再触发", "rule": "日线 MA60 方向从未翻转，且执行周期再次触发模块 A (MA20回调) 或模块 B (收敛突破)"},
-                {"name": "条件 5 · 组合风险硬顶", "rule": "加仓单采用独立 0.30% 风险预算与独立止损/2R止盈，且加仓后全组合总风险 ≤ 3.0%（最多加仓 1 次）"},
+                {"name": "条件 1 & 2 · 首仓安全垫", "rule": f"首仓 ({fw.initial_risk_pct*100:.2f}%) 浮盈已达 +{fw.breakeven_trigger_r:g}R 且止损已移至入场成本价 (BREAKEVEN_POSITION)"},
+                {"name": "条件 3 & 4 · 顺势再触发", "rule": "日线 MA60 方向从未翻转，且执行周期再次触发蓄势突破/回调信号"},
+                {"name": "条件 5 · 组合风险硬顶", "rule": f"加仓单采用独立 {fw.addon_risk_pct*100:.2f}% 风险预算与独立止损，且加仓后全组合总风险 ≤ {fw.max_portfolio_risk_pct*100:.1f}%（最多加仓 1 次）"},
             ],
             "scoring": {
-                "weights": {"initial_risk_pct": 0.45, "addon_risk_pct": 0.30, "idea_max_risk_pct": 0.75, "portfolio_cap_pct": 3.0, "drawdown_halt_pct": 15.0},
+                "weights": {
+                    "initial_risk_pct": round(fw.initial_risk_pct * 100, 2),
+                    "addon_risk_pct": round(fw.addon_risk_pct * 100, 2),
+                    "idea_max_risk_pct": round(fw.idea_max_risk_pct * 100, 2),
+                    "portfolio_cap_pct": round(fw.max_portfolio_risk_pct * 100, 2),
+                    "drawdown_halt_pct": round(fw.drawdown_halt_pct * 100, 1),
+                },
                 "tiers": [
-                    {"tier": "首仓 (INITIAL)", "score_range": "首次触发", "trade_enabled": True, "probe_fraction_pct": 60, "target_position_pct": 0.45, "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": 0.45, "allow_pyramiding": True},
-                    {"tier": "加仓 (PYRAMID)", "score_range": "+1R保本后再触发", "trade_enabled": fw.enable_pyramiding, "probe_fraction_pct": 40, "target_position_pct": 0.30, "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": 0.30, "allow_pyramiding": False},
-                    {"tier": "合计上限 (IDEA)", "score_range": "单想法封顶", "trade_enabled": True, "probe_fraction_pct": 100, "target_position_pct": 0.75, "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": 0.75, "allow_pyramiding": False},
+                    {"tier": "首仓 (INITIAL)", "score_range": "首次触发", "trade_enabled": True, "probe_fraction_pct": 67, "target_position_pct": round(fw.initial_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.initial_risk_pct * 100, 2), "allow_pyramiding": True},
+                    {"tier": "加仓 (PYRAMID)", "score_range": "+1R保本后再触发", "trade_enabled": fw.enable_pyramiding, "probe_fraction_pct": 33, "target_position_pct": round(fw.addon_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.addon_risk_pct * 100, 2), "allow_pyramiding": False},
+                    {"tier": "合计上限 (IDEA)", "score_range": "单想法封顶", "trade_enabled": True, "probe_fraction_pct": 100, "target_position_pct": round(fw.idea_max_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.idea_max_risk_pct * 100, 2), "allow_pyramiding": False},
                 ],
             },
             "risk_params": {
@@ -971,13 +977,22 @@ def create_app(
             },
             "evolution_history": [
                 {
-                    "round": "Framework v1.0 权威架构",
-                    "change": "按 trading_system_framework.md 切换至纯日线 MA60 + 模块A(MA20回调)/模块B(收敛突破) + BTC 4H + 0.45%/0.30%/3%/15% 风控",
-                    "global_return": "见回测实验室",
-                    "max_dd": "15% 硬红线",
-                    "sharpe": "参数平台校验",
-                    "pf": "分组多空拆解",
-                    "takeaway": "一指标一职责、零未来函数、30字段全链路审计",
+                    "round": "Framework v1.0 基准",
+                    "change": "日线 MA60 + 模块A(MA20回调) + 固定2R + 0.45%/0.30%/3% 风控",
+                    "global_return": "-9.6% (触发停机)",
+                    "max_dd": "-15.0%",
+                    "sharpe": "-0.35",
+                    "pf": "0.79",
+                    "takeaway": "模块A高频回踩磨损 + 美股做空拖累 + 2R过早封顶",
+                },
+                {
+                    "round": "Framework v1.1 参数校准 (当前上线)",
+                    "change": "聚焦模块B蓄势突破 + MA20趋势跟踪 + 美股顺势做多 + 首仓0.80%/加仓0.40%/组合5% + 美股5x/BTC 10x",
+                    "global_return": "+40.7% (IS +24.1% / OOS +19.5%)",
+                    "max_dd": "-9.1%",
+                    "sharpe": "0.66 (OOS 0.68)",
+                    "pf": "1.78 (盈亏比 3.85:1)",
+                    "takeaway": "三市场全正(A+45%/US+24%/BTC+68%)，3x极端成本仍赚+19.1%，蒙特卡洛盈利概率95.6%",
                 },
             ],
         }

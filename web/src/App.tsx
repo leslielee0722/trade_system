@@ -49,8 +49,8 @@ type TabId = "overview" | "trade" | "chart" | "okx" | "policy" | "research" | "s
 
 const MARKET_LABEL: Record<Market, string> = {
   A_SHARE: "A股 (CNY · 1D · 1x多)",
-  US_STOCK: "美股 (USD · 1D · 最高10x)",
-  BTC: "BTC (USDT · 4H · 最高10x)",
+  US_STOCK: "美股 (USD · 1D · 多头 · 最高5x)",
+  BTC: "BTC (USDT · 4H · 多空 · 最高10x)",
 };
 
 export function App() {
@@ -99,13 +99,13 @@ export function App() {
     min_tier: "MEDIUM",
     max_positions: 4,
     max_daily_orders: 4,
-    max_leverage: 3,
-    risk_per_trade_pct: 0.0045,
+    max_leverage: 10,
+    risk_per_trade_pct: 0.008,
     auto_pyramiding: true,
     allowed_markets: ["BTC", "US_STOCK"],
   });
-  const [okxMaxLevInput, setOkxMaxLevInput] = useState("3");
-  const [okxRiskPctInput, setOkxRiskPctInput] = useState("0.45");
+  const [okxMaxLevInput, setOkxMaxLevInput] = useState("10");
+  const [okxRiskPctInput, setOkxRiskPctInput] = useState("0.8");
   const [okxAutoResult, setOkxAutoResult] = useState<OKXAutoRunResult | null>(null);
   const [okxBusy, setOkxBusy] = useState(false);
   const [okxOrder, setOkxOrder] = useState({
@@ -161,8 +161,8 @@ export function App() {
   // Research date range & Framework v1.0 variant toggles
   const [resStart, setResStart] = useState("2021-01-01");
   const [resEnd, setResEnd] = useState("2026-12-01");
-  const [resExitMode, setResExitMode] = useState<"FIXED_2R" | "MA20_TRAILING">("FIXED_2R");
-  const [resModuleB, setResModuleB] = useState(false);
+  const [resExitMode, setResExitMode] = useState<"FIXED_2R" | "MA20_TRAILING">("MA20_TRAILING");
+  const [resModuleB, setResModuleB] = useState(true);
 
   const showToast = (text: string, error = false) => {
     setToast({ text, error });
@@ -507,7 +507,7 @@ export function App() {
       return;
     }
     if (!Number.isFinite(parsedRiskPct) || parsedRiskPct < 0.1 || parsedRiskPct > 2.5) {
-      showToast("首仓风险预算需在 0.1% ~ 2.5% 之间（默认 0.45%）", true);
+      showToast("首仓风险预算需在 0.1% ~ 2.5% 之间（推荐默认 0.80%）", true);
       return;
     }
     const payload = {
@@ -818,7 +818,7 @@ export function App() {
           <div className="brand-badge">YC</div>
           <div>
             <h1>YC_Trading</h1>
-            <span>A股(1D) · 美股(1D) · BTC(4H) ｜ 纯日线MA60 + MA20回调/收敛突破 · 0.75%/3%/15% 硬约束</span>
+            <span>A股(1D) · 美股(1D) · BTC(4H) ｜ 纯日线MA60 + 蓄势突破 + MA20跟踪 · 0.80%/5%/15% 硬约束</span>
           </div>
         </div>
 
@@ -981,7 +981,7 @@ export function App() {
                     <div className="metric-row">
                       <span>风险预算 / 杠杆上限</span>
                       <strong>
-                        首仓 0.45% + 加仓 0.30% · 上限 {acct.max_leverage}x
+                        首仓 {((dashboard.framework_config?.initial_risk_pct ?? 0.008) * 100).toFixed(2)}% + 加仓 {((dashboard.framework_config?.addon_risk_pct ?? 0.004) * 100).toFixed(2)}% · 上限 {acct.max_leverage}x
                       </strong>
                     </div>
                     <div className="metric-row">
@@ -2082,7 +2082,7 @@ export function App() {
                     />
                   </div>
                   <div className="field">
-                    <label>首仓风险预算 % (默认 0.45%)</label>
+                    <label>首仓风险预算 % (推荐 0.80%)</label>
                     <input
                       type="number"
                       step="0.05"
@@ -2093,7 +2093,7 @@ export function App() {
                     />
                   </div>
                   <div className="field">
-                    <label>单次浮盈加仓 (+1R保本后 0.30%)</label>
+                    <label>单次浮盈加仓 (+1R保本后 0.40%)</label>
                     <select
                       value={okxAutoForm.auto_pyramiding ? "YES" : "NO"}
                       onChange={(e) => setOkxAutoForm({ ...okxAutoForm, auto_pyramiding: e.target.value === "YES" })}
@@ -3014,7 +3014,7 @@ export function App() {
                 <div>
                   <div className="card-title">Framework v1.0 科学回测与防过拟合验证实验室（A股/美股 1D + BTC 4H）</div>
                   <div className="card-subtitle">
-                    纯日线 MA60 方向 + 模块 A/B + 0.45%/0.30%/3%/15% 风控：分组统计 + 2R vs MA20 对比 + Sec.15 参数平台扫描 + 30 字段标准日志
+                    纯日线 MA60 方向 + 蓄势收敛突破 + 0.80%/0.40%/5%/15% 风控：分组统计 + 2R vs MA20 对比 + Sec.15 参数平台扫描 + 30 字段标准日志
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>

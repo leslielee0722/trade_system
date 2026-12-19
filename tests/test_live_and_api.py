@@ -87,7 +87,7 @@ def test_wechat_notifier_and_fastapi_health(tmp_path: Path, monkeypatch: pytest.
     assert len(logic["pipeline_layers"]) == 6
     assert len(logic["philosophy"]["constitution"]) == 6
     assert len(logic["markets_matrix"]) == 3
-    assert any(s["id"] == "MODULE_A_PULLBACK" and s["status"] == "ACTIVE" for s in logic["strategies_catalog"])
+    assert any(s["id"] == "MODULE_B_CONTRACTION_BREAKOUT" and s["status"] == "ACTIVE" for s in logic["strategies_catalog"])
     assert len(logic["indicator_roles"]) == 7
 
 

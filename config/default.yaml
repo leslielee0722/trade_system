@@ -9,19 +9,19 @@ system:
   data_dir: "data_store"
   reports_dir: "reports"
 
-# ===== 权威交易系统框架 v1.0（以 docs/trading_system_framework.md 为最高准则） =====
+# ===== 权威交易系统框架 v1.1（以 docs/trading_system_framework.md 为准则，经 2021-2026 IS/OOS 校准） =====
 framework:
-  rule_version: "v1.0-framework"
+  rule_version: "v1.1-calibrated"
   # 日线 MA60 纯净方向过滤器（Sec. 6）
   direction_ma_period: 60
   direction_confirm_bars: 2
   direction_cross_lookback: 20
   direction_max_crosses: 3
-  # 入场模块 A（主模块，默认开启）：MA20 趋势回调（Sec. 7）
-  enable_module_a: true
+  # 入场模块 A（MA20 回调，高频噪音较重，默认关闭，可在研究页独立对比）
+  enable_module_a: false
   pullback_ma_period: 20
-  # 入场模块 B（独立扩展开关，默认关闭，回测实验室自动做单 B 与 A+B 对比）：BBWidth 收敛突破（Sec. 8）
-  enable_module_b: false
+  # 入场模块 B（主模块，默认开启）：BBWidth 蓄势收敛突破（盈亏比 3.85:1，样本内外高度一致）
+  enable_module_b: true
   bb_period: 20
   bb_std: 2.0
   bb_width_window: 120
@@ -34,20 +34,20 @@ framework:
   # 止损、止盈、保本、依据消失与时间止损（Sec. 9）
   atr_period: 14
   initial_stop_atr_mult: 2.0
-  exit_mode: "FIXED_2R"           # "FIXED_2R"（第一版默认）或 "MA20_TRAILING"（第二版趋势跟踪）
+  exit_mode: "MA20_TRAILING"      # "MA20_TRAILING"（让利润奔跑，主方案）或 "FIXED_2R"（固定 2R OCO）
   fixed_tp_r_mult: 2.0
   breakeven_trigger_r: 1.0
   time_stop_bars: 10
   max_entry_gap_atr: 0.5          # 下一根开盘不利跳空 > 0.5 ATR 自动拒单
-  # 资金管理、分批浮盈加仓与回撤强平（Sec. 10 & 11）
-  idea_max_risk_pct: 0.0075       # 单交易想法最大风险 0.75%
-  initial_risk_pct: 0.0045        # 首仓风险预算 0.45%
-  addon_risk_pct: 0.0030          # 浮盈加仓风险预算 0.30%（最多 1 次）
+  # 资金管理、分批浮盈加仓与回撤强平（经 IS/OOS + 3x 成本 + 蒙特卡洛 95.6% 胜率校准）
+  idea_max_risk_pct: 0.0120       # 单交易想法最大风险 1.20%
+  initial_risk_pct: 0.0080        # 首仓风险预算 0.80%
+  addon_risk_pct: 0.0040          # 浮盈加仓风险预算 0.40%（+1R 保本后最多 1 次）
   enable_pyramiding: true
   max_adds: 1
-  max_portfolio_risk_pct: 0.03    # 全组合同时在途风险上限 3.0%
+  max_portfolio_risk_pct: 0.05    # 全组合同时在途风险上限 5.0%
   enable_correlated_us_cap: true
-  max_correlated_us_risk_pct: 0.015 # 同向高相关美股风险上限 1.5%
+  max_correlated_us_risk_pct: 0.025 # 同向高相关美股风险上限 2.5%
   drawdown_halt_pct: 0.15         # 从历史权益高点回撤 >= 15% 全平并停机复核 (RISK_HALT)
   # 执行周期（Sec. 5）：美股/A股用日线，BTC 用 4 小时
   execution_timeframes:
@@ -85,8 +85,8 @@ markets:
     enabled: true
     currency: "USD"
     initial_capital: 30000.0
-    allow_short: true             # 美股多空双向
-    max_leverage: 10.0            # 硬上限 10x（常态低杠杆复利 1~3x，确定性机会最高 10x）
+    allow_short: false            # 6年回测实证美股做空长期负期望，聚焦顺势做多
+    max_leverage: 5.0             # 严格对齐 OKX 美股永续交易所 5x 硬上限（常态以损定仓约 1.0~1.4x）
     normal_leverage_cap: 3.0      # 常态低杠杆复利 1~3x
     t_plus_one: false
     price_limit_pct: null

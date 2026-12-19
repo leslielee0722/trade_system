@@ -142,6 +142,13 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {!!data.pending_exits?.length && <div className="card card-danger">
+        <div className="card-title">已触发退出，本地仍有持仓</div>
+        <p className="muted">请核对实际成交和剩余保护数量。读过告警不会解除同标的增仓限制。</p>
+        {data.pending_exits.map(p => <div className="metric-row" key={p.position_id}>
+          <strong>{p.market} · {p.symbol}</strong><span>{p.pending_exit}</span>
+        </div>)}
+      </div>}
       {/* Pinned Critical Unresolved Alerts (Never rely only on 4-second toasts!) */}
       {pinnedCritical.length > 0 && (
         <div className="card card-danger">

@@ -379,8 +379,13 @@ class OKXDemoAutoTrader:
                     else (0.5 ** (adds_done + 1))
                 )
                 r_unit = max(self.fw.initial_stop_atr_mult * cur_atr, 1e-6)
-                u_r = ((mark - avg_px) / r_unit) if direction == Direction.LONG else ((avg_px - mark) / r_unit)
-                if u_r >= req_r:
+                plan = (local_pos or {}).get("plan") or {}
+                first = float(plan.get("initial_entry", avg_px))
+                if plan.get("initial_stop"):
+                    r_unit = max(abs(first - float(plan["initial_stop"])), 1e-6)
+                sign = 1 if direction == Direction.LONG else -1
+                u_r = sign * (mark - first) / r_unit
+                if u_r >= req_r and sign * (mark - avg_px) > 0:
                     peak_px = float(e_df["high"].tail(15).max()) if direction == Direction.LONG else float(e_df["low"].tail(15).min())
                     re_sig = (
                         detect_tony_pyramid_signal(
@@ -659,6 +664,9 @@ class OKXDemoAutoTrader:
                     conviction_tier=ConvictionTier(sig.get("conviction_tier", "MEDIUM")) if sig.get("conviction_tier") in {"HIGH", "MEDIUM", "LOW"} else ConvictionTier.MEDIUM,
                     conviction_score=float(sig.get("conviction_score", 65.0)),
                     strategy_name=f"fw_{sig['strategy']}",
+                    plan={"reason": sig["reason"], "signal_date": sig["signal_date"],
+                          "invalidation": f"触及保护止损 {stop_px:g} 或方向失效",
+                          "exit_rule": self.fw.exit_mode},
                     mirror_to_ledger=True,
                 )
                 act["status"] = oms_res.get("status", "EXECUTED")
@@ -688,7 +696,7 @@ class OKXDemoAutoTrader:
 
         summary = (
             f"[OKX 虚拟盘自动执行] 完成："
-            f"处理 {len(actions)} 项动作，实际发单 {orders_sent} 笔（当前组合风险 {p_risk.get('current_open_risk_pct', 0):.2f}% / 3.0%）。"
+            f"处理 {len(actions)} 项动作，实际发单 {orders_sent} 笔（当前组合风险 {p_risk.get('current_open_risk_pct', 0):.2f}% / {self.fw.max_portfolio_risk_pct * 100:.1f}%）。"
         )
         self.ledger.save_okx_auto_config({"last_run_at": now_str, "last_summary": summary})
         return {

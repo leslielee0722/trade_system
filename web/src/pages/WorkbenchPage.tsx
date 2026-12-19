@@ -1,3 +1,4 @@
+import { WatchPool } from "../components/Discipline";
 import { AlertTriangle, ArrowRight, CheckCircle2, Eye, Play, ShieldAlert, TrendingUp } from "lucide-react";
 import type { DashboardPayload, EntrySignal, Market } from "../api";
 import type { OrderDrawerSeed } from "../components/OrderDrawer";
@@ -408,6 +409,8 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
           )}
         </div>
       </div>
+
+      <WatchPool data={data} inspect={item => onNavigate("signals", item)} />
 
       {/* 4. Compact 3-Row Market Overview + Last Reconcile / Flatten Summary */}
       <div className="grid-2">

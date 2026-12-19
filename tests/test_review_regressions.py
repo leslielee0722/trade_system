@@ -208,14 +208,15 @@ def test_v23_tony_tier2_drawdown_allows_restricted_trial_without_deadlock(tmp_pa
     ledger.update_global_hwm(524000.0 / 0.87)
 
     # Create clear bullish breakout data on BTC (within 3x ATR stop distance)
-    dates_4h = pd.date_range("2024-01-01", periods=120, freq="4h")
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    dates_4h = pd.date_range(end=now.floor("4h") - pd.Timedelta(hours=4), periods=120, freq="4h")
     c4 = np.r_[np.linspace(45000.0, 48000.0, 119), 48450.0]
     o4 = np.r_[c4[0], c4[:-1]]
     df_4h = pd.DataFrame(
         {"open": o4, "high": np.maximum(o4, c4) + 250.0, "low": np.minimum(o4, c4) - 250.0, "close": c4, "volume": 1000.0},
         index=dates_4h,
     )
-    dates_1d = pd.date_range("2023-09-01", periods=150, freq="1D")
+    dates_1d = pd.date_range(end=now.normalize() - pd.Timedelta(days=1), periods=150, freq="1D")
     c1 = np.linspace(40000.0, 48450.0, 150)
     o1 = np.r_[c1[0], c1[:-1]]
     df_1d = pd.DataFrame(
@@ -239,6 +240,13 @@ def test_v23_tony_tier2_drawdown_allows_restricted_trial_without_deadlock(tmp_pa
     assert btc_sigs, "Tony canonical strategy should still emit restricted-size recovery signals between 12% and 15% DD"
     assert btc_sigs[0]["approved"] is True
     assert btc_sigs[0]["risk_multiplier"] == pytest.approx(cfg.framework.dd_tier2_mult)
+
+    # Same prices, one cycle late. Historical setups cannot consume capital.
+    df_4h.index -= pd.Timedelta(hours=4)
+    late = sc.scan_all(push_webhooks=False)
+    stale = next(s for s in late["entry_signals"] if s["symbol"] == SYMBOL)
+    assert not stale["approved"] and "行情滞后" in stale["block_reason"]
+    assert late["portfolio_risk"]["reserved_total_risk_pct"] == 0
 
 
 def test_v23_limit_order_requires_real_ticker_ref_price_and_rejects_fat_finger(
@@ -398,6 +406,23 @@ def test_v23_ui_snapshot_order_preview_and_reconcile_guard(
     assert p_ok["quoted_at"] is not None
     assert p_ok["environment"] == "demo"
     assert p_ok["can_submit"] is True
+    assert p_ok["stress_loss_usd"] == pytest.approx(p_ok["scenario_stop_loss_usd"] + 20)
+    assert p_ok["okx_added_risk_pct"] == pytest.approx(p_ok["scenario_stop_loss_usd"] / 100, abs=0.001)
+    assert p_ok["added_risk_pct"] != p_ok["okx_added_risk_pct"]
+
+    # Direct submits cannot bypass the plan requirement or use a previous preview after funds change.
+    body = {"market": "BTC", "symbol": SYMBOL, "inst_id": INST, "direction": "LONG",
+            "size": 2, "stop_loss_price": 48000, "leverage": 2}
+    assert "入场理由" in client.post("/api/okx/order", json=body).json()["detail"]
+    body["plan"] = {"reason": "区间突破", "invalidation": "跌回区间", "exit_rule": "MA20"}
+    with monkeypatch.context() as patch:
+        patch.setattr(OKXExecutionAdapter, "get_account_balance", lambda self: {"total_eq_usd": 100})
+        submit = Mock()
+        patch.setattr(OKXExecutionAdapter, "place_confirmed_order", submit)
+        rejected = client.post("/api/okx/order", json=body)
+        assert rejected.status_code == 400
+        assert "子账户风险上限" in rejected.json()["detail"]
+        submit.assert_not_called()
 
     r_prev_zero = client.post(
         "/api/okx/order-preview",

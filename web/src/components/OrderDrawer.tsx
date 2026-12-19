@@ -51,6 +51,10 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
   const [contractsInput, setContractsInput] = useState("");
   const [localEntryPrice, setLocalEntryPrice] = useState("");
   const [localNotes, setLocalNotes] = useState("");
+  const [reason, setReason] = useState("");
+  const [invalidation, setInvalidation] = useState("");
+  const [exitRule, setExitRule] = useState("");
+  const [override, setOverride] = useState("");
   const [liveConfirmed, setLiveConfirmed] = useState(false);
 
   const [preview, setPreview] = useState<OrderPreviewResponse | null>(null);
@@ -114,6 +118,15 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     }
   };
 
+  const signal = seed?.signal && seed.market === market && seed.symbol === symbol && seed.direction === direction
+    && (channel === "LOCAL" || (seed.instId || resolveDefaultInstId(market, symbol)) === instId) ? seed.signal : undefined;
+  useEffect(() => {
+    setReason(signal?.reason || "");
+    setInvalidation(signal ? "触及保护止损或趋势方向失效" : "");
+    setExitRule(signal ? (signal.target_price ? "目标价 " + signal.target_price : "收盘跌破或上穿 MA20 逆向离场") : "");
+    setOverride("");
+  }, [signal, seed, market, symbol, direction, instId, channel]);
+
   // Authoritative server-side preview for OKX orders (discards out-of-order late responses via seqRef)
   const runPreview = async () => {
     if (!seed || channel !== "OKX") return;
@@ -124,6 +137,8 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
       return;
     }
     const seq = ++reqSeqRef.current;
+    setLiveConfirmed(false);
+    setPreview(null);
     setPreviewLoading(true);
     setPreviewErr("");
     try {
@@ -141,9 +156,9 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
         leverage: Number(leverage) || 1,
         order_type: orderType,
         limit_price: orderType === "limit" && limitPrice ? Number(limitPrice) : null,
-        strategy_entry_price: seed.signal?.entry_price ?? null,
-        strategy_stop_price: seed.signal?.stop_price ?? null,
-        strategy_qty: seed.signal?.suggested_qty ?? null,
+        strategy_entry_price: signal?.entry_price ?? null,
+        strategy_stop_price: signal?.stop_price ?? null,
+        strategy_qty: signal?.suggested_qty ?? null,
       });
       // Discard stale/late response if user already switched contract or changed parameters!
       if (seq !== reqSeqRef.current) return;
@@ -158,6 +173,11 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
   };
 
   useEffect(() => {
+    reqSeqRef.current += 1;
+    setPreview(null);
+    setPreviewLoading(false);
+    setPreviewErr("");
+    setLiveConfirmed(false);
     if (!seed || channel !== "OKX") return;
     const t = window.setTimeout(() => {
       void runPreview();
@@ -202,17 +222,27 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
   }
 
   const okxBlockers = preview ? preview.blocking_reasons : [...(perm?.blocking_reasons || []), previewErr || "正在等待合约规格与报价核算"];
-  const canSubmit =
+  const plan = { reason:reason.trim(), invalidation:invalidation.trim(), exit_rule:exitRule.trim(),
+    override_reason:override.trim(), signal_date:signal?.signal_date || "" };
+  const needsOverride = channel === "OKX" && !!preview?.strategy_diff.length;
+  const planComplete = !!(plan.reason && plan.invalidation && plan.exit_rule && (!needsOverride || plan.override_reason));
+  const canSubmit = planComplete && (!signal || signal.approved) && (
     channel === "LOCAL"
       ? localBlockers.length === 0
-      : Boolean(preview && preview.can_submit && preview.contracts > 0 && quoteMatched && (isDemo || liveConfirmed));
+      : Boolean(preview && preview.can_submit && preview.contracts > 0 && quoteMatched && (isDemo || liveConfirmed)));
 
   const handleSubmit = async () => {
-    if (!canSubmit) return;
+    if (!canSubmit || submitting) return;
+    if (channel === "OKX" && (!preview?.quoted_at || Date.now() - Date.parse(preview.quoted_at) >= 90_000)) {
+      void runPreview();
+      onError("报价已过期，正在刷新，请复核后重新提交");
+      return;
+    }
     setSubmitting(true);
     try {
       if (channel === "LOCAL") {
         await api.openPosition({
+          plan,
           market,
           symbol: symbol.trim().toUpperCase(),
           direction,
@@ -220,13 +250,14 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
           quantity: Number(baseQtyInput),
           stop_price: Number(stopPrice),
           leverage: Number(leverage) || 1,
-          strategy_name: seed.strategyName || "manual_local",
+          strategy_name: signal?.strategy || "manual_local",
           notes: localNotes || "本地手工录单（未发往交易所）",
         });
         onSubmitted(`已写入本地账本：${market} ${symbol} ${direction}（未向交易所发单）`);
         onClose();
       } else if (preview) {
         const res = await api.placeOKXOrder({
+          plan,
           market,
           symbol: symbol.trim().toUpperCase(),
           inst_id: preview.inst_id,
@@ -548,6 +579,14 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
                 </strong>
               </div>
               <div className="metric-row">
+                <span>本单止损损失占 OKX 权益</span>
+                <span className="mono">{preview.okx_added_risk_pct.toFixed(3)}%</span>
+              </div>
+              <div className="metric-row">
+                <span>跳空压力情景 · 再滑出半个止损距离</span>
+                <span className="mono warn">-${fmtNum(preview.stress_loss_usd)}</span>
+              </div>
+              <div className="metric-row">
                 <span>操作后预计组合风险占比</span>
                 <span className="mono">
                   {preview.post_order_portfolio_risk_pct.toFixed(2)}%（新增 +{preview.added_risk_pct.toFixed(2)}%）
@@ -590,6 +629,18 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
             </div>
           )}
 
+          <div className="card" style={{padding:12, display:"grid", gap:8}}>
+            <strong>交易计划 · 各项必填</strong>
+            {!!signal?.counterpoints?.length && <div className="warn-box">反面证据　{signal.counterpoints.join(" · ")}</div>}
+            <div className="field"><label htmlFor="why">入场理由</label>
+              <input id="why" maxLength={500} value={reason} onChange={e=>setReason(e.target.value)} placeholder="等待的条件如何得到确认？"/></div>
+            <div className="field"><label htmlFor="invalid">失效条件</label>
+              <input id="invalid" maxLength={500} value={invalidation} onChange={e=>setInvalidation(e.target.value)} placeholder="出现什么情况就认错？"/></div>
+            <div className="field"><label htmlFor="exitRule">退出规则或盈利目标</label>
+              <input id="exitRule" maxLength={500} value={exitRule} onChange={e=>setExitRule(e.target.value)} placeholder="按什么规则持有或离场？"/></div>
+            {needsOverride && <div className="field"><label htmlFor="override">偏离策略的原因</label>
+              <input id="override" maxLength={500} value={override} onChange={e=>setOverride(e.target.value)}/></div>}
+          </div>
           {/* Live confirmation checkbox */}
           {channel === "OKX" && !isDemo && (
             <label className="warn-box" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>

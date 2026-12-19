@@ -1,3 +1,4 @@
+import { TradeReview } from "../components/Discipline";
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, RefreshCw, ShieldAlert } from "lucide-react";
 import { api, type DashboardPayload, type Direction, type Market, type PositionMonitor } from "../api";
@@ -32,7 +33,9 @@ interface UnifiedRow {
 
 export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: Props) {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [reviewId, setReviewId] = useState("");
   const [closedPositions, setClosedPositions] = useState<any[]>([]);
+  const reviewing = closedPositions.find(p => p.position_id === reviewId);
   const [showClosed, setShowClosed] = useState(false);
 
   // Separate explicit action drawers/inline forms (Local stop vs Exchange stop vs Pyramid Add vs Local Close)
@@ -673,18 +676,22 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
                     <th className="num">均价</th>
                     <th className="num">数量</th>
                     <th className="num">已实现盈亏</th>
-                    <th>备注 / 时间</th>
+                    <th>备注 / 平仓时间</th>
+                    <th>执行评价</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {closedPositions.slice(0, 30).map((c) => (
+                  {closedPositions.map((c) => (
                     <tr key={c.position_id}>
                       <td>{MARKET_LABELS[c.market as Market] || c.market} · <strong>{c.symbol}</strong></td>
                       <td><span className={`badge ${c.direction === "LONG" ? "badge-long" : "badge-short"}`}>{c.direction}</span></td>
                       <td className="num">{fmtPrice(c.avg_entry_price)}</td>
                       <td className="num">{c.initial_quantity}</td>
                       <td className={`num ${Number(c.realized_pnl) >= 0 ? "pos" : "neg"}`}>{fmtNum(Number(c.realized_pnl))}</td>
-                      <td className="muted" style={{ fontSize: 11.5 }}>{c.notes || "—"} · {fmtTimeShort(c.updated_at)}</td>
+                      <td className="muted" style={{ fontSize: 11.5 }}>{c.notes || "—"} · {fmtTimeShort(c.exit_time)}</td>
+                      <td><button className="btn btn-sm" onClick={() => setReviewId(c.position_id)}>
+                        {c.review?.label || "待复盘"}
+                      </button></td>
                     </tr>
                   ))}
                 </tbody>
@@ -693,6 +700,12 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
           )
         )}
       </div>
+
+      {reviewing && <TradeReview key={reviewId} trade={reviewing} onClose={() => setReviewId("")}
+        onSaved={review => {
+          setClosedPositions(rows => rows.map(row => row.position_id === reviewId ? { ...row, review } : row));
+          setReviewId("");
+        }} />}
 
       {/* Inline Action Modals (Strictly separated actions!) */}
       {localStopModal && (

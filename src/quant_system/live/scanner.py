@@ -19,10 +19,14 @@ from quant_system.core.config import AppConfig
 from quant_system.core.models import Direction, DirectionState, Market, Timeframe
 from quant_system.data.store import DataWarehouse
 from quant_system.indicators.core import atr, sma
+from quant_system.live.discipline import closes, evidence, observations
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.policy.retriever import PolicyRetriever
-from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
+from quant_system.regime.ma60_filter import (
+    align_daily_direction_to_execution,
+    compute_daily_direction_series,
+)
 from quant_system.risk.allocator import RiskReservationBook
 from quant_system.strategies.framework_modules import (
     compute_signal_stop,
@@ -107,7 +111,13 @@ class LiveSignalScanner:
         us_long_risk_base = 0.0
         us_short_risk_base = 0.0
 
+        watchlist = []
+        gaps = []
+        as_of = pd.Timestamp.now(tz="UTC")
+        last_closed = self.ledger.last_exits()
+
         # Preload data per market/symbol
+        live_bars = {}
         daily_cache: dict[tuple[Market, str], pd.DataFrame] = {}
         exec_cache: dict[tuple[Market, str], pd.DataFrame] = {}
         dir_cache: dict[tuple[Market, str], pd.DataFrame] = {}
@@ -122,7 +132,12 @@ class LiveSignalScanner:
 
             for sym in syms:
                 d_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=refresh)
+                if sym in open_syms and not d_df.empty and tf == Timeframe.D1:
+                    live_bars[(m, sym)] = d_df.iloc[-1]
+                if not d_df.empty:
+                    d_df = d_df.loc[closes(d_df.index, m, Timeframe.D1) <= as_of]
                 if d_df.empty:
+                    gaps.append(f"{m.value} {sym} 日线缺失")
                     continue
                 e_df = (
                     self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=tf, refresh=refresh)
@@ -130,7 +145,18 @@ class LiveSignalScanner:
                     else d_df
                 )
                 if e_df.empty:
-                    e_df = d_df
+                    gaps.append(f"{m.value} {sym} {tf.value} 缺失")
+                    continue
+                if tf == Timeframe.H4:
+                    if sym in open_syms:
+                        live_bars[(m, sym)] = e_df.iloc[-1]
+                    e_df = e_df.loc[closes(e_df.index, m, tf) <= as_of]
+                if len(e_df) < 60 or len(d_df) < fw.direction_ma_period:
+                    gaps.append(f"{m.value} {sym} 历史数据不足")
+                if e_df.empty:
+                    continue
+                if m == Market.BTC and as_of - closes(e_df.index[-1:], m, tf)[0] >= pd.Timedelta(hours=4 if tf == Timeframe.H4 else 24):
+                    gaps.append(f"{m.value} {sym} {tf.value} 行情滞后")
                 daily_cache[(m, sym)] = d_df
                 exec_cache[(m, sym)] = e_df
                 dir_cache[(m, sym)] = compute_daily_direction_series(
@@ -142,6 +168,9 @@ class LiveSignalScanner:
                     atr_period=fw.atr_period,
                 )
 
+            benchmark = exec_cache.get((m, m_cfg.benchmark))
+            completed = closes(benchmark.index, m, tf) if benchmark is not None else []
+            self.ledger.advance_cooldown(m, [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in completed])
             acct = accounts.get(m.value, {})
             fx = self.config.fx_to_base(m_cfg.currency)
             init_cap = float(acct.get("initial_capital", m_cfg.initial_capital))
@@ -149,8 +178,7 @@ class LiveSignalScanner:
             vault_locked = float(acct.get("vault_locked", 0.0))
             m_eq = active_cash + vault_locked
             for p in m_open:
-                df_ref = exec_cache.get((m, p["symbol"]))
-                px = float(df_ref["close"].iloc[-1]) if df_ref is not None and not df_ref.empty else float(p["avg_entry_price"])
+                px = float(live_bars.get((m, p["symbol"]), {}).get("close", p["avg_entry_price"]))
                 avg_e = float(p["avg_entry_price"])
                 qty = float(p["quantity"])
                 cur_stop = float(p["current_stop_price"])
@@ -235,6 +263,7 @@ class LiveSignalScanner:
         us_long_risk_pct = (us_long_risk_base / max(global_eq_base, 1e-9)) * 100.0
         us_short_risk_pct = (us_short_risk_base / max(global_eq_base, 1e-9)) * 100.0
 
+        accounts = {a["market"]: a for a in self.ledger.get_market_accounts()}
         regime_summary: dict[str, Any] = {}
         entry_signals: list[dict[str, Any]] = []
         position_monitors: list[dict[str, Any]] = []
@@ -300,9 +329,9 @@ class LiveSignalScanner:
 
                 ind_df = prepare_execution_indicators(e_df, fw, market=m)
                 aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
-                last_bar = e_df.iloc[-1]
-                bar_ts = e_df.index[-1]
-                bar_key = str(bar_ts)
+                last_bar = live_bars.get((m, sym), e_df.iloc[-1])
+                confirmed_close = float(e_df.close.iloc[-1])
+                bar_key = str(last_bar.name)
                 mark = float(last_bar["close"])
                 cur_atr = float(ind_df["atr14"].iloc[-1]) if pd.notna(ind_df["atr14"].iloc[-1]) else max(float(p["entry_atr"]), 1e-6)
                 cur_ma20 = float(ind_df["ma20"].iloc[-1]) if pd.notna(ind_df["ma20"].iloc[-1]) else mark
@@ -313,28 +342,43 @@ class LiveSignalScanner:
                 qty = float(p["quantity"])
                 cur_stop = float(p["current_stop_price"])
                 init_stop = float(p["initial_stop_price"])
-                risk_unit = max(abs(avg_entry - init_stop), 1e-6)
-                tp_2r = avg_entry + fw.fixed_tp_r_mult * risk_unit if direction == Direction.LONG else avg_entry - fw.fixed_tp_r_mult * risk_unit
+                first_entry = float((p.get("plan") or {}).get("initial_entry", avg_entry))
+                risk_unit = max(abs(first_entry - init_stop), 1e-6)
+                tp_2r = first_entry + (1 if direction == Direction.LONG else -1) * fw.fixed_tp_r_mult * risk_unit
                 upnl = (mark - avg_entry) * qty if direction == Direction.LONG else (avg_entry - mark) * qty
-                u_r = ((mark - avg_entry) / risk_unit) if direction == Direction.LONG else ((avg_entry - mark) / risk_unit)
+                u_r = (mark - first_entry if direction == Direction.LONG else first_entry - mark) / risk_unit
                 u_atr = ((mark - avg_entry) / max(cur_atr, 1e-6)) if direction == Direction.LONG else ((avg_entry - mark) / max(cur_atr, 1e-6))
 
                 entry_dt = pd.Timestamp(p["entry_time"]).tz_localize(None) if pd.Timestamp(p["entry_time"]).tzinfo else pd.Timestamp(p["entry_time"])
                 days_held = max(0, (pd.Timestamp.now() - entry_dt).days)
-                bars_held = int((e_df.index > entry_dt).sum())
+                entry_utc = pd.to_datetime(p["entry_time"], utc=True)
+                completed = closes(e_df.index, m, tf)
+                bars_held = int((completed > entry_utc).sum())
 
                 expected_dir = DirectionState.LONG_ONLY.value if direction == Direction.LONG else DirectionState.SHORT_ONLY.value
-                stop_breached = (float(last_bar["low"]) <= cur_stop or mark <= cur_stop) if direction == Direction.LONG else (float(last_bar["high"]) >= cur_stop or mark >= cur_stop)
+                # A bar can include a pre-entry extreme. Use only the current mark in that case.
+                bar_end = closes([last_bar.name], m, tf)[0]
+                bar_start = bar_end - pd.Timedelta(hours=4 if tf == Timeframe.H4 else 24)
+                if entry_utc > bar_start:
+                    stop_ref = mark
+                else:
+                    stop_ref = float(last_bar["low" if direction == Direction.LONG else "high"])
+                stop_breached = bar_end > entry_utc and (stop_ref <= cur_stop if direction == Direction.LONG else stop_ref >= cur_stop)
                 tp_hit = (
-                    (fw.exit_mode == "FIXED_2R" and ((direction == Direction.LONG and mark >= tp_2r) or (direction == Direction.SHORT and mark <= tp_2r)))
+                    (bar_end > entry_utc and fw.exit_mode == "FIXED_2R" and ((direction == Direction.LONG and mark >= tp_2r) or (direction == Direction.SHORT and mark <= tp_2r)))
                 )
-                premise_invalid = sym_dir_state != expected_dir
+                premise_invalid = bars_held > 0 and sym_dir_state != expected_dir
                 time_stop_due = fw.enable_time_stop and bars_held >= fw.time_stop_bars and u_r < fw.breakeven_trigger_r and not int(p["breakeven_activated"])
-                ma20_trail_exit = fw.exit_mode == "MA20_TRAILING" and (
-                    (direction == Direction.LONG and mark < cur_ma20) or (direction == Direction.SHORT and mark > cur_ma20)
+                ma20_trail_exit = bars_held > 0 and fw.exit_mode == "MA20_TRAILING" and (
+                    (direction == Direction.LONG and confirmed_close < cur_ma20) or (direction == Direction.SHORT and confirmed_close > cur_ma20)
                 )
 
                 status_flags: list[str] = []
+                if stop_breached or premise_invalid or ma20_trail_exit or time_stop_due or tp_hit:
+                    reason = ("触及保护止损" if stop_breached else "方向失效" if premise_invalid else
+                              "MA20 收盘离场" if ma20_trail_exit else "时间止损" if time_stop_due else "达到目标")
+                    self.ledger.flag_exit(p["position_id"], f"{reason} · {bar_key}")
+                    p["pending_exit"] = p.get("pending_exit") or reason
                 if stop_breached:
                     status_flags.append("STOP_LOSS" if not int(p["breakeven_activated"]) else "BREAKEVEN")
                     alert = self._emit_alert(
@@ -390,6 +434,8 @@ class LiveSignalScanner:
                     fw.enable_pyramiding
                     and adds_cnt < eff_max_adds
                     and int(p["breakeven_activated"]) == 1
+                    and not p.get("pending_exit")
+                    and not acct.get("cooldown_until") and upnl > 0
                     and u_r >= req_add_r
                     and not premise_invalid
                 ):
@@ -455,6 +501,10 @@ class LiveSignalScanner:
                     if sig is not None:
                         recent_hits.append(sig)
 
+                stale = m == Market.BTC and as_of - closes(e_df.index[-1:], m, tf)[0] >= pd.Timedelta(hours=4 if tf == Timeframe.H4 else 24)
+                if not stale and (not recent_hits or recent_hits[-1].timestamp != e_df.index[-1]):
+                    watchlist.extend(observations(m, sym, tf, e_df, daily_cache[(m, sym)], ind_df,
+                                                  aligned, fw, m_cfg.allow_short))
                 if not recent_hits:
                     continue
                 sig = recent_hits[-1]
@@ -521,7 +571,16 @@ class LiveSignalScanner:
                 margin_req = notional / max(lev, 1.0)
 
                 block_reason = ""
-                if self.ledger.get_safe_mode().get("safe_mode"):
+                last_exit = last_closed.get((m.value, sym, sig.direction.value))
+                if stale:
+                    block_reason = "行情滞后，请刷新后重新扫描"
+                elif sig.timestamp != e_df.index[-1]:
+                    block_reason = "历史信号仅供复盘"
+                elif last_exit and closes([sig.timestamp], m, tf)[0] <= pd.to_datetime(last_exit, utc=True):
+                    block_reason = "平仓后需等待新的同向信号"
+                elif acct.get("cooldown_until"):
+                    block_reason = "冷静期内禁止开仓和加仓"
+                elif self.ledger.get_safe_mode().get("safe_mode"):
                     block_reason = "SAFE_MODE_VERSION_MISMATCH"
                 elif ks.get("active"):
                     block_reason = "KILL_SWITCH_OR_RISK_HALT"
@@ -544,6 +603,7 @@ class LiveSignalScanner:
 
                 approved = block_reason == ""
                 sig_item = {
+                    **evidence(sig, e_df, ind_df),
                     "market": m.value,
                     "symbol": sym,
                     "signal_date": str(sig.timestamp) if tf == Timeframe.H4 else str(sig.timestamp.date()),
@@ -577,6 +637,7 @@ class LiveSignalScanner:
                     "suggested_margin": round(margin_req, 2),
                     "suggested_leverage": lev,
                     "approved": approved,
+                    "confirmed_at": closes([sig.timestamp], m, tf)[0].isoformat(),
                     "block_reason": block_reason,
                     "reason": sig.reason,
                 }
@@ -608,12 +669,15 @@ class LiveSignalScanner:
             "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "regimes": regime_summary,
             "entry_signals": entry_signals,
+            "watchlist": sorted(watchlist, key=lambda x: x["distance_atr"]),
+            "data_gaps": gaps,
             "position_monitors": position_monitors,
             "new_alerts_count": len(new_alerts),
             "accounts": self.ledger.get_market_accounts(),
             "portfolio_risk": {
                 "rule_version": fw.rule_version,
                 "exit_mode": fw.exit_mode,
+                "portfolio_equity_base": global_eq_base,
                 "current_open_risk_pct": round(current_open_risk_pct, 3),
                 "reserved_total_risk_pct": round(risk_book.total_committed_risk_pct, 3),
                 "available_risk_pct": round(risk_book.available_risk_pct, 3),

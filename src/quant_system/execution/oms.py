@@ -61,6 +61,7 @@ class OrderManagementSystem:
         conviction_score: float = 70.0,
         strategy_name: str = "okx_oms",
         mirror_to_ledger: bool = True,
+        plan: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         # 1. Idempotency check if deterministic nonce supplied
         nonce = idempotency_nonce or datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
@@ -105,7 +106,8 @@ class OrderManagementSystem:
             leverage=leverage,
             simulated=self.adapter.creds.simulated,
             source=source,
-            ref_price=float(ref_price or limit_price or 0.0),
+            ref_price=float(limit_price or ref_price or 0.0),
+            plan=plan,
             ct_val=float(ct_val or 1.0),
         )
 
@@ -195,6 +197,7 @@ class OrderManagementSystem:
                     conviction_tier=conviction_tier,
                     conviction_score=conviction_score,
                     strategy_name=strategy_name,
+                    plan=plan,
                     notes=f"[OMS:{source}] instId={inst_id}, clOrdId={cl_ord_id}, ordId={ack.order_id}, fillPx={fill_px:.4f}",
                 )
             except Exception as mirror_exc:

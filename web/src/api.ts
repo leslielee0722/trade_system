@@ -43,6 +43,8 @@ export interface MarketAccount {
   policy_mode?: "AUTO" | "MANUAL";
   consecutive_losses: number;
   cooldown_until: string | null;
+  loss_bars_left?: number;
+  manual_until?: string | null;
   margin_in_positions: number;
   unrealized_pnl: number;
   active_equity: number;
@@ -55,6 +57,9 @@ export interface MarketAccount {
 }
 
 export interface EntrySignal {
+  confirmed_at?: string;
+  breakout_atr?: number | null;
+  counterpoints?: string[];
   market: Market;
   symbol: string;
   signal_date: string;
@@ -221,6 +226,8 @@ export interface OrderPreviewReq {
 }
 
 export interface OrderPreviewResponse {
+  okx_added_risk_pct: number;
+  stress_loss_usd: number;
   inst_id: string;
   inst_type: "SWAP" | "SPOT";
   environment: "demo" | "live";
@@ -412,6 +419,10 @@ export interface FrameworkConfig {
 }
 
 export interface DashboardPayload {
+  pending_exits?: Array<{position_id: string; symbol: string; market: Market; pending_exit: string}>;
+  watchlist?: Array<{ market: Market; symbol: string; timeframe: string; side: string; kind: string;
+    level: number; distance_atr: number; stage: "WATCH" | "READY"; waiting_for: string; invalidation: string }>;
+  data_gaps?: string[];
   has_scan?: boolean;
   scanned_at: string;
   global: {
@@ -679,6 +690,7 @@ export interface SystemLogicPayload {
 }
 
 export interface ResearchPayload {
+  big_winners?: Array<{ threshold: number; count: number; sample: number; profit_share_pct: number | null }>;
   start: string;
   end: string;
   rule_version?: string;
@@ -786,6 +798,10 @@ export const api = {
     }),
   getChart: (market: Market, symbol: string, bars = 360) =>
     request<ChartPayload>(`/api/chart/${market}/${encodeURIComponent(symbol)}?bars=${bars}`),
+  reviewPosition: (id: string, label: string, lesson: string) =>
+    request<{ label: string; lesson: string; updated_at: string }>(`/api/positions/${encodeURIComponent(id)}/review`, {
+      method: "PUT", body: JSON.stringify({ label, lesson }),
+    }),
   listPositions: (status?: string) => request<any[]>(`/api/positions${status ? `?status=${status}` : ""}`),
   openPosition: (body: any) => request<any>("/api/positions", { method: "POST", body: JSON.stringify(body) }),
   pyramidAdd: (id: string, body: { add_price: number; add_quantity: number; new_stop_price?: number }) =>
@@ -863,6 +879,7 @@ export const api = {
     }),
   syncOKX: () => request<OKXSyncPayload>("/api/okx/sync"),
   placeOKXOrder: (body: {
+    plan: { reason: string; invalidation: string; exit_rule: string; override_reason: string; signal_date: string };
     market: Market;
     symbol: string;
     inst_id?: string;

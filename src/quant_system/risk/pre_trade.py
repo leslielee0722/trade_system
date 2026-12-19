@@ -83,8 +83,12 @@ class PreTradeRiskGate:
 
         # 5. Cooldown circuit breaker & max_open_positions market constraint (P1-8)
         accts = {a["market"]: a for a in self.ledger.get_market_accounts()}
-        if not is_addon and accts.get(market.value, {}).get("cooldown_until"):
-            return PreTradeCheckResult(False, f"{market.value} 处于冷静期锁定 ({accts[market.value]['cooldown_until']})，禁止开新仓")
+        if accts.get(market.value, {}).get("cooldown_until"):
+            return PreTradeCheckResult(False, f"{market.value} 处于冷静期锁定 ({accts[market.value]['cooldown_until']})，禁止开仓和加仓")
+
+        for pending in self.ledger.pending_exits():
+            if pending["market"] == market.value and pending["symbol"].upper() == (symbol or inst_id).upper():
+                return PreTradeCheckResult(False, f"{pending['symbol']} 存在未完成的退出，禁止增加风险")
 
         if not is_addon:
             open_in_mkt = self.ledger.list_positions(status="OPEN", market=market)

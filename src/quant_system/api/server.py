@@ -15,26 +15,43 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+)
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from quant_system.backtest.framework_research import run_framework_research
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig, load_config
-from quant_system.core.models import ConvictionTier, Direction, Market, PolicyStance, Timeframe
+from quant_system.core.models import (
+    ConvictionTier,
+    Direction,
+    Market,
+    PolicyStance,
+    Timeframe,
+)
 from quant_system.data.store import DataWarehouse
-from quant_system.execution.okx_adapter import EnvSecretStore, OKXExecutionAdapter, resolve_okx_inst_id
+from quant_system.execution.okx_adapter import (
+    EnvSecretStore,
+    OKXExecutionAdapter,
+    resolve_okx_inst_id,
+)
 from quant_system.execution.okx_auto_trader import OKXDemoAutoTrader
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
 from quant_system.live.daily_digest import DailyDigestReporter
+from quant_system.live.discipline import big_winners, portfolio_exposure
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.live.scanner import LiveSignalScanner
@@ -47,7 +64,23 @@ logger = logging.getLogger(__name__)
 
 # --- Request Schemas ---
 
+class TradePlan(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    reason: str = Field(min_length=1, max_length=500)
+    invalidation: str = Field(min_length=1, max_length=500)
+    exit_rule: str = Field(min_length=1, max_length=500)
+    override_reason: str = Field(default="", max_length=500)
+    signal_date: str = Field(default="", max_length=60)
+
+
+class ReviewReq(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    label: Literal["计划内损失", "按计划执行", "执行偏差", "规则违规", "待核实"]
+    lesson: str = Field(min_length=1, max_length=1000)
+
+
 class OpenPositionReq(BaseModel):
+    plan: TradePlan | None = None
     market: Market
     symbol: str
     direction: Direction
@@ -135,6 +168,7 @@ class OKXConfigReq(BaseModel):
 
 
 class OKXOrderReq(BaseModel):
+    plan: TradePlan | None = None
     market: Market
     symbol: str
     inst_id: str | None = None
@@ -428,8 +462,10 @@ def create_app(
         global_acct = _compute_global_summary(scan)
         dq = warehouse.run_quality_audit(_market_symbols_map())
         rec = ledger.get_last_reconcile_report()
-        open_count = len(scan.get("position_monitors", []))
-        act_count = sum(1 for s in scan.get("entry_signals", []) if s.get("actionable"))
+        global_acct["watch_count"] = len(scan.get("watchlist", []))
+        global_acct["gap_count"] = len(scan.get("data_gaps", []))
+        open_count = len(ledger.list_positions("OPEN"))
+        act_count = sum(1 for s in scan.get("entry_signals", []) if s.get("approved"))
         return digest_reporter.send_digest(
             global_summary=global_acct,
             regimes=scan.get("regimes", {}),
@@ -1215,7 +1251,7 @@ def create_app(
     # --- Dashboard, Read-Only Snapshot & Live Scanner ---
 
     def _build_state_payload(scan: dict[str, Any] | None, *, force_okx_refresh: bool = False) -> dict[str, Any]:
-        accounts = scan["accounts"] if scan is not None else ledger.get_market_accounts()
+        accounts = ledger.get_market_accounts()
         okx_funds = _fetch_okx_demo_funds(force=force_okx_refresh)
         global_acct = _compute_global_summary({"accounts": accounts}, force_okx_refresh=False)
         perm = _evaluate_execution_permission(okx_funds, scan)
@@ -1225,6 +1261,9 @@ def create_app(
             "scanned_at": scan["scanned_at"] if scan is not None else "",
             "global": global_acct,
             "regimes": scan["regimes"] if scan is not None else {},
+            "pending_exits": ledger.pending_exits(),
+            "watchlist": (scan or {}).get("watchlist", []),
+            "data_gaps": (scan or {}).get("data_gaps", []),
             "entry_signals": scan["entry_signals"] if scan is not None else [],
             "position_monitors": scan["position_monitors"] if scan is not None else [],
             "alerts": ledger.list_alerts(limit=50),
@@ -1547,8 +1586,28 @@ def create_app(
     def list_positions(status: str | None = None, market: Market | None = None) -> list[dict[str, Any]]:
         return ledger.list_positions(status=status, market=market)
 
+    def _validate_signal(plan: TradePlan | None, market: Market, symbol: str, direction: Direction) -> dict[str, Any]:
+        if not plan or not plan.signal_date:
+            return {}
+        key = (market.value, symbol, direction.value)
+        signal = next((s for s in (state["last_scan"] or {}).get("entry_signals", [])
+                       if (s["market"], s["symbol"], s["direction"]) == key
+                       and s["signal_date"] == plan.signal_date and s["approved"]), None)
+        if not signal or not signal.get("confirmed_at"):
+            raise HTTPException(status_code=400, detail="原信号已失效，请重新扫描")
+        confirmed = pd.to_datetime(signal["confirmed_at"], utc=True)
+        last_exit = ledger.last_exits().get(key)
+        if last_exit and confirmed <= pd.to_datetime(last_exit, utc=True):
+            raise HTTPException(status_code=400, detail="已平仓，请等待新的同向信号")
+        if market == Market.BTC:
+            duration = pd.Timedelta(hours=4 if signal["timeframe"] == "4H" else 24)
+            if pd.Timestamp.now(tz="UTC") >= confirmed + duration:
+                raise HTTPException(status_code=400, detail="信号已跨执行周期，请重新扫描")
+        return signal
+
     @app.post("/api/positions")
     def open_position(req: OpenPositionReq) -> dict[str, Any]:
+        _validate_signal(req.plan, req.market, req.symbol, req.direction)
         # P0-6: Route manual open through the EXACT same PreTradeRiskGate as automated orders!
         gate = risk_gate.check_order(
             market=req.market,
@@ -1567,6 +1626,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=gate.reason)
         try:
             return ledger.open_manual_position(
+                plan=req.plan.model_dump() if req.plan else None,
                 market=req.market,
                 symbol=req.symbol,
                 direction=req.direction,
@@ -1582,6 +1642,13 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/positions/{position_id}/review")
+    def review_position(position_id: str, req: ReviewReq) -> dict[str, str]:
+        try:
+            return ledger.review_closed(position_id, req.label, req.lesson)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=exc.args[0]) from exc
 
     @app.post("/api/positions/{position_id}/add")
     def pyramid_add(position_id: str, req: PyramidAddReq) -> dict[str, Any]:
@@ -1892,14 +1959,25 @@ def create_app(
         scenario_loss_usd = base_qty * stop_dist + est_cost_usd if (base_qty > 0 and stop_dist > 0) else 0.0
         scenario_loss_cny = scenario_loss_usd * fx
 
-        pr = (state["last_scan"] or {}).get("portfolio_risk") or {}
-        cur_open_risk_pct = float(pr.get("current_open_risk_pct", 0.0))
+        denom_cny, committed, idea, missing = portfolio_exposure(ledger, cfg, state["last_scan"], req.market, req.symbol)
+        if missing or denom_cny <= 0:
+            blocking.append("组合估值或待成交风险不完整，请刷新扫描并对账")
         okx_eq_usd = float(okx_funds.get("total_eq_usd", 0.0)) if okx_funds.get("connected") else 0.0
-        denom_cny = (okx_eq_usd * fx) if okx_eq_usd > 0 else sum(
-            float(mc.initial_capital) * cfg.fx_to_base(mc.currency) for mc in cfg.markets.values()
-        )
-        added_risk_pct = (scenario_loss_cny / max(denom_cny, 1.0)) * 100.0 if scenario_loss_cny > 0 else 0.0
-        post_risk_pct = cur_open_risk_pct + added_risk_pct
+        if okx_eq_usd <= 0:
+            blocking.append("OKX 账户权益不可用")
+        okx_pct = 100 * scenario_loss_usd / okx_eq_usd if okx_eq_usd > 0 else 0.0
+        added_risk_pct = 100 * scenario_loss_cny / denom_cny if denom_cny > 0 else 0.0
+        post_risk_pct = 100 * (committed + scenario_loss_cny) / denom_cny if denom_cny > 0 else 0.0
+        if okx_pct > 100 * cfg.framework.max_sub_account_trade_risk_pct:
+            blocking.append("本单止损情景损失超过 OKX 子账户风险上限")
+        if idea + scenario_loss_cny > denom_cny * cfg.framework.idea_max_risk_pct:
+            blocking.append("同一标的累计风险超过单一交易想法上限")
+        if post_risk_pct > 100 * cfg.framework.max_portfolio_risk_pct:
+            blocking.append("下单后组合风险超过上限")
+        if req.order_type == "market" and req.limit_price is not None:
+            blocking.append("市价单不能指定限价")
+        if req.order_type not in {"market", "limit"} or (req.order_type == "limit" and not (req.limit_price and req.limit_price > 0)):
+            blocking.append("订单类型或限价无效")
 
         # 7. Strategy override diff (if user modified strategy-recommended stop or qty)
         strategy_diff: list[str] = []
@@ -1909,8 +1987,8 @@ def create_app(
             strategy_diff.append(f"折合资产量与策略建议存在差异：建议 {req.strategy_qty:g} vs 当前 {base_qty:g}")
         if req.leverage > inst_max_lever:
             blocking.append(f"杠杆 {req.leverage}x 超过 {inst_id} 交易所上限 {inst_max_lever}x")
-        if okx_funds.get("connected") and est_margin_usd > float(okx_funds.get("avail_usd", 0.0)) > 0:
-            warnings.append(f"预计保证金 ${est_margin_usd:.2f} 高于当前可用保证金 ${float(okx_funds.get('avail_usd', 0.0)):.2f}")
+        if okx_funds.get("connected") and est_margin_usd > float(okx_funds.get("avail_usd", 0.0)):
+            blocking.append(f"预计保证金 ${est_margin_usd:.2f} 高于当前可用保证金 ${float(okx_funds.get('avail_usd', 0.0)):.2f}")
 
         # Deduplicate blocking reasons cleanly
         dedup_blocking = list(dict.fromkeys(blocking))
@@ -1937,6 +2015,8 @@ def create_app(
             "estimated_fee_slippage_usd": round(est_cost_usd, 2),
             "scenario_stop_loss_usd": round(scenario_loss_usd, 2),
             "scenario_stop_loss_cny": round(scenario_loss_cny, 2),
+            "okx_added_risk_pct": round(okx_pct, 3),
+            "stress_loss_usd": round(scenario_loss_usd + 0.5 * base_qty * stop_dist, 2),
             "added_risk_pct": round(added_risk_pct, 3),
             "post_order_portfolio_risk_pct": round(post_risk_pct, 3),
             "strategy_diff": strategy_diff,
@@ -2018,25 +2098,27 @@ def create_app(
             ref_px = adapter.get_ticker_price(inst_id)
         except Exception:
             ref_px = None
-        if not ref_px:
-            try:
-                df_ref = warehouse.load_ohlcv(
-                    req.market,
-                    req.symbol,
-                    start=(pd.Timestamp.now() - pd.Timedelta(days=15)).strftime("%Y-%m-%d"),
-                    refresh=False,
-                )
-                if not df_ref.empty:
-                    ref_px = float(df_ref["close"].iloc[-1])
-            except Exception:
-                ref_px = None
-        if req.order_type.lower() == "limit" and (not ref_px or ref_px <= 0):
-            raise HTTPException(status_code=502, detail=f"无法获取 {inst_id} 实时参考市价，拒绝限价单以防胖手指偏离")
-        ct_val = 1.0
-        try:
-            ct_val = float(adapter.get_instrument_spec(inst_id)["ct_val"])
-        except Exception:
-            ct_val = 1.0
+        if not ref_px or ref_px <= 0:
+            raise HTTPException(status_code=502, detail=f"无法获取 {inst_id} 实时参考市价，拒绝提交")
+        if req.limit_price and abs(req.limit_price - ref_px) / ref_px > risk_gate.max_price_deviation_pct:
+            raise HTTPException(status_code=400, detail="限价偏离实时市价超过胖手指上限")
+        if not req.plan:
+            raise HTTPException(status_code=400, detail="请填写入场理由、失效条件及退出规则")
+        strategy = _validate_signal(req.plan, req.market, req.symbol, req.direction)
+        _fetch_okx_demo_funds(force=True)
+        preview = preview_okx_order(OKXOrderPreviewReq(
+            market=req.market, symbol=req.symbol, inst_id=inst_id, inst_type=req.inst_type,
+            direction=req.direction, desired_contracts=req.size, stop_loss_price=req.stop_loss_price,
+            leverage=req.leverage, order_type=req.order_type, limit_price=req.limit_price,
+            strategy_stop_price=strategy.get("stop_price"), strategy_qty=strategy.get("suggested_qty"),
+        ))
+        if not preview["can_submit"]:
+            raise HTTPException(status_code=400, detail=" / ".join(preview["blocking_reasons"]))
+        if abs(preview["contracts"] - req.size) > 1e-9:
+            raise HTTPException(status_code=400, detail="数量不符合合约步长，请重新预览")
+        if preview["strategy_diff"] and not req.plan.override_reason:
+            raise HTTPException(status_code=400, detail="请说明偏离策略的原因")
+        ref_px, ct_val = preview["quote_price"], preview["ct_val"]
 
         oms = OrderManagementSystem(cfg, ledger, adapter)
         try:
@@ -2055,6 +2137,7 @@ def create_app(
                 ct_val=ct_val,
                 source="MANUAL_OKX",
                 strategy_name="okx_confirmed",
+                plan=req.plan.model_dump(),
                 mirror_to_ledger=True,
             )
             ledger.record_alert(
@@ -2192,6 +2275,7 @@ def create_app(
             "start": start,
             "end": end,
             "rule_version": bl.rule_version,
+            "big_winners": big_winners(bl.trades, cfg),
             "exit_mode": bl.exit_mode,
             "insufficient_data": len(trades_dicts) == 0,
             "last_trade_exit_time": last_exit_time,

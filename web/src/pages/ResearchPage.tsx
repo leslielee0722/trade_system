@@ -187,6 +187,20 @@ export function ResearchPage({ data, onToast }: Props) {
 
           {subTab === "overview" && (
             <>
+              {!!research.big_winners?.length && (
+                <div className="card">
+                  <div className="card-header">
+                    <div className="card-title">大盈利交易的贡献</div>
+                    <div className="card-subtitle">仅计算首仓，按基准货币汇总 · 各档累计，不能相加</div>
+                  </div>
+                  <div className="grid-3">
+                    {research.big_winners.map(row => <div key={row.threshold} className="info-box">
+                      <strong>≥ {row.threshold}R　{row.count} / {row.sample} 笔</strong>
+                      <div>占首仓盈利总额 {row.profit_share_pct == null ? "—" : row.profit_share_pct + "%"}</div>
+                    </div>)}
+                  </div>
+                </div>
+              )}
               {!insufficient && research.global_equity_curve.length > 0 && (
                 <div className="card">
                   <div className="card-header">

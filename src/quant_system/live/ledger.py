@@ -21,7 +21,7 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class PortfolioLedger:
@@ -160,6 +160,14 @@ class PortfolioLedger:
                 """
             )
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(market_accounts)").fetchall()]
+            for field in ("loss_since", "loss_bars_left", "manual_until"):
+                if field not in cols:
+                    kind = "INTEGER" if field == "loss_bars_left" else "TEXT"
+                    conn.execute(f"ALTER TABLE market_accounts ADD COLUMN {field} {kind}")
+            pos_cols = {r["name"] for r in conn.execute("PRAGMA table_info(positions)")}
+            for field in ("plan_json", "review_json", "pending_exit"):
+                if field not in pos_cols:
+                    conn.execute(f"ALTER TABLE positions ADD COLUMN {field} TEXT")
             if "policy_mode" not in cols:
                 conn.execute("ALTER TABLE market_accounts ADD COLUMN policy_mode TEXT NOT NULL DEFAULT 'AUTO'")
             if "high_water_mark" not in cols:
@@ -183,6 +191,8 @@ class PortfolioLedger:
                 """
             )
             cols_oms = [r["name"] for r in conn.execute("PRAGMA table_info(oms_orders)").fetchall()]
+            if "plan_json" not in cols_oms:
+                conn.execute("ALTER TABLE oms_orders ADD COLUMN plan_json TEXT")
             if "ref_price" not in cols_oms:
                 conn.execute("ALTER TABLE oms_orders ADD COLUMN ref_price REAL NOT NULL DEFAULT 0.0")
             if "ct_val" not in cols_oms:
@@ -234,6 +244,27 @@ class PortfolioLedger:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM market_accounts ORDER BY market").fetchall()
         return [dict(r) for r in rows]
+
+    def advance_cooldown(self, market: Market, completed_utc: list[str]) -> None:
+        """Recompute remaining bars from the start, never count scans as bars."""
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM market_accounts WHERE market=?", (market.value,)).fetchone()
+            if not row or not row["cooldown_until"]:
+                return
+            start, manual = row["loss_since"], row["manual_until"]
+            if not start and not manual:
+                return  # unversioned legacy locks require explicit review
+            if manual and manual <= now:
+                manual = None
+            count = len({ts for ts in completed_utc if start and start < ts <= now})
+            left = max(0, self.config.risk.cooldown_bars - count) if start else 0
+            reason = f"连亏冷静期 · 剩余 {left} 根" if left else None
+            conn.execute(
+                "UPDATE market_accounts SET loss_since=?,loss_bars_left=?,manual_until=?,cooldown_until=? WHERE market=?",
+                (start if left else None, left, manual, manual or reason, market.value),
+            )
 
     def get_policy_stance(self, market: Market) -> PolicyStance:
         with self._connect() as conn:
@@ -314,11 +345,11 @@ class PortfolioLedger:
             raise ValueError("Cooldown days must be between 1 and 90")
         now = _utc_now_iso()
         until_dt = datetime.now(timezone.utc) + timedelta(days=days)
-        tag = f"LOCKED_UNTIL_{until_dt.strftime('%Y-%m-%d')} ({days}D)"
+        tag = until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._connect() as conn:
             conn.execute(
-                "UPDATE market_accounts SET cooldown_until = ?, updated_at = ? WHERE market = ?",
-                (tag, now, market.value),
+                "UPDATE market_accounts SET cooldown_until = ?, manual_until = ?, updated_at = ? WHERE market = ?",
+                (tag, tag, now, market.value),
             )
             row = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
         return dict(row)
@@ -327,7 +358,7 @@ class PortfolioLedger:
         now = _utc_now_iso()
         with self._connect() as conn:
             conn.execute(
-                "UPDATE market_accounts SET consecutive_losses = 0, cooldown_until = NULL, updated_at = ? WHERE market = ?",
+                "UPDATE market_accounts SET consecutive_losses = 0, cooldown_until = NULL, loss_since=NULL, manual_until=NULL, loss_bars_left=NULL, updated_at = ? WHERE market = ?",
                 (now, market.value),
             )
             row = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
@@ -363,7 +394,43 @@ class PortfolioLedger:
         query += " ORDER BY entry_time DESC"
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
-        return [dict(r) for r in rows]
+        positions = []
+        for row in rows:
+            item = dict(row)
+            item["plan"] = json.loads(item.pop("plan_json") or "{}")
+            item["review"] = json.loads(item.pop("review_json") or "null")
+            positions.append(item)
+        return positions
+
+    def last_exits(self) -> dict[tuple[str, str, str], str]:
+        with self._connect() as conn:
+            return {(m, sym, side): ts for m, sym, side, ts in conn.execute(
+                "SELECT market, symbol, direction, MAX(exit_time) FROM positions "
+                "WHERE status='CLOSED' AND exit_time IS NOT NULL GROUP BY market, symbol, direction"
+            )}
+
+    def flag_exit(self, position_id: str, reason: str) -> None:
+        """Keep exit intent visible until the entire position closes, independent of alert acknowledgement."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE positions SET pending_exit=? WHERE position_id=? AND status='OPEN' AND pending_exit IS NULL",
+                (reason, position_id),
+            )
+
+    def pending_exits(self) -> list[dict[str, str]]:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT position_id,market,symbol,pending_exit FROM positions WHERE status='OPEN' AND pending_exit IS NOT NULL"
+            )]
+
+    def review_closed(self, position_id: str, label: str, lesson: str) -> dict[str, str]:
+        entry = {"label": label, "lesson": lesson, "updated_at": _utc_now_iso()}
+        with self._connect() as conn:
+            cur = conn.execute("UPDATE positions SET review_json=? WHERE position_id=? AND status='CLOSED'",
+                               (json.dumps(entry, ensure_ascii=False), position_id))
+            if not cur.rowcount:
+                raise KeyError("只允许复盘已平仓记录")
+        return entry
 
     def open_manual_position(
         self,
@@ -380,6 +447,7 @@ class PortfolioLedger:
         timeframe: str = "1D",
         entry_atr: float = 0.0,
         notes: str = "",
+        plan: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         m_cfg = self.config.markets[market]
         if direction == Direction.SHORT and not m_cfg.allow_short:
@@ -400,6 +468,7 @@ class PortfolioLedger:
         est_atr = entry_atr if entry_atr > 0 else abs(entry_price - stop_price) / 2.0
 
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             acct = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
             if acct and float(acct["active_cash"]) < margin_used:
                 raise ValueError(
@@ -443,6 +512,13 @@ class PortfolioLedger:
                     notes,
                 ),
             )
+            snapshot = {
+                **(plan or {}), "initial_entry": entry_price, "initial_stop": stop_price,
+                "risk_amount": abs(entry_price-stop_price)*quantity,
+                "exit_mode": self.config.framework.exit_mode, "version": self.config.framework.rule_version,
+            }
+            conn.execute("UPDATE positions SET plan_json=? WHERE position_id=?",
+                         (json.dumps(snapshot, ensure_ascii=False), pos_id))
             row = conn.execute("SELECT * FROM positions WHERE position_id = ?", (pos_id,)).fetchone()
         return dict(row)
 
@@ -456,6 +532,7 @@ class PortfolioLedger:
         """Floating-profit pyramiding add-on (constitutional rule: strictly blocks averaging down!)."""
         now = _utc_now_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'", (position_id,)).fetchone()
             if not row:
                 raise KeyError(f"Open position {position_id} not found")
@@ -520,6 +597,7 @@ class PortfolioLedger:
 
     def update_position_stop(self, position_id: str, new_stop_price: float, mark_breakeven: bool = False) -> dict[str, Any]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'", (position_id,)).fetchone()
             if not row:
                 raise KeyError(f"Open position {position_id} not found")
@@ -550,6 +628,7 @@ class PortfolioLedger:
             raise ValueError("Invalid exit_price or close_ratio")
         now = _utc_now_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'", (position_id,)).fetchone()
             if not row:
                 raise KeyError(f"Open position {position_id} not found")
@@ -591,8 +670,8 @@ class PortfolioLedger:
                     new_losses = int(acct["consecutive_losses"]) + 1
                     if new_losses >= self.config.risk.max_consecutive_losses:
                         conn.execute(
-                            "UPDATE market_accounts SET consecutive_losses = 0, cooldown_until = ?, updated_at = ? WHERE market = ?",
-                            (f"COOLDOWN_ACTIVE_{self.config.risk.cooldown_bars}D", now, market),
+                            "UPDATE market_accounts SET consecutive_losses=0, cooldown_until=?, loss_since=?, loss_bars_left=?, updated_at=? WHERE market=?",
+                            (f"连亏冷静期 · 剩余 {self.config.risk.cooldown_bars} 根", now, self.config.risk.cooldown_bars, now, market),
                         )
                     else:
                         conn.execute(
@@ -945,6 +1024,7 @@ class PortfolioLedger:
         source: str = "MANUAL",
         ref_price: float = 0.0,
         ct_val: float = 1.0,
+        plan: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         now = _utc_now_iso()
         with self._connect() as conn:
@@ -953,13 +1033,14 @@ class PortfolioLedger:
                 INSERT INTO oms_orders (
                     cl_ord_id, created_at, updated_at, market, symbol, inst_id,
                     direction, order_type, requested_sz, stop_loss_price, leverage,
-                    state, simulated, source, ref_price, ct_val
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, ?, ?, ?)
+                    state, simulated, source, ref_price, ct_val, plan_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?)
                 """,
                 (
                     cl_ord_id, now, now, market, symbol, inst_id,
                     direction, order_type, requested_sz, stop_loss_price, leverage,
                     1 if simulated else 0, source, float(ref_price or 0.0), float(ct_val or 1.0),
+                    json.dumps(plan, ensure_ascii=False) if plan else None,
                 ),
             )
             row = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id = ?", (cl_ord_id,)).fetchone()
@@ -1026,7 +1107,7 @@ class PortfolioLedger:
             rows = conn.execute(
                 """
                 SELECT * FROM oms_orders
-                WHERE state IN ('SUBMITTED', 'PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
+                WHERE state IN ('SUBMITTED', 'PARTIALLY_FILLED', 'PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
                 ORDER BY created_at DESC
                 """
             ).fetchall()
@@ -1040,7 +1121,7 @@ class PortfolioLedger:
                 """
                 SELECT 1 FROM oms_orders
                 WHERE (UPPER(inst_id) = ? OR UPPER(symbol) = ?)
-                  AND state IN ('PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
+                  AND state IN ('SUBMITTED', 'PARTIALLY_FILLED', 'PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
                 LIMIT 1
                 """,
                 (key, key),

@@ -43,10 +43,14 @@ class DailyDigestReporter:
         dq_str = f"`{quality_audit.get('overall_status', 'UNKNOWN')}` (健康 {quality_audit.get('healthy_count', 0)}/{quality_audit.get('total_symbols', 0)})"
         ks_str = "🔴 已开启急停" if ks.get("active") else "🟢 正常运行"
 
+        exits = self.ledger.pending_exits()
+        pending = "、".join(f"{x['symbol']} {x['pending_exit']}" for x in exits) or "无"
         body = (
             f"- **全局总财富**: `¥{global_summary.get('total_wealth_cny', 0):,.2f}` "
             f"(累计 `{global_summary.get('total_return_pct', 0):+.2f}%` | 金库锁利 `¥{global_summary.get('vault_locked_cny', 0):,.2f}`)\n"
-            f"- **持仓 / 待执行信号**: `{open_positions_count}` 在途持仓 / `{actionable_signals_count}` 可执行信号\n"
+            f"- **持仓 / 规则通过信号**: `{open_positions_count}` 在途持仓 / `{actionable_signals_count}` 规则通过信号\n"
+            f"- **等待观察 / 数据缺口**　{global_summary.get('watch_count', 0)} / {global_summary.get('gap_count', 0)}\n"
+            f"- **本地仍未平仓的退出提示**　{pending}\n"
             f"- **三市场大势与政策**:\n" + "\n".join(regime_lines) + "\n"
             f"- **本地 vs OKX 对账**: {rec_str}\n"
             f"- **数据质量健康**: {dq_str}\n"

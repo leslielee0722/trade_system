@@ -41,6 +41,7 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
   useEffect(() => {
     if (focusSymbol) {
       setSelected(focusSymbol);
+      setSelectedSignal(null);
     }
   }, [focusSymbol]);
 
@@ -195,6 +196,7 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
                           e.stopPropagation();
                           openOrderFor(sig);
                         }}
+                        disabled={!sig.approved}
                       >
                         预览下单
                       </button>
@@ -226,7 +228,7 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
                         参考 {fmtPrice(sig.entry_price)} · 止损 {fmtPrice(sig.stop_price)} · {fmtRRDisplay(sig, fw?.exit_mode)}
                       </div>
                       <div style={{ fontSize: 11, color: "var(--text-2)" }}>
-                        收盘时刻：{sig.signal_date} · {MARKET_TF_LABELS[sig.market]} · 策略版本 {sig.strategy_version || fw?.rule_version}
+                        收盘时刻　{sig.confirmed_at || sig.signal_date} · {MARKET_TF_LABELS[sig.market]} · 策略版本 {sig.strategy_version || fw?.rule_version}
                       </div>
                     </div>
                   </div>
@@ -284,6 +286,7 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
               </label>
               <button
                 className="btn btn-primary btn-sm"
+                disabled={!!selectedSignal && !selectedSignal.approved}
                 onClick={() =>
                   onOpenOrder({
                     channel: selected.market === "A_SHARE" ? "LOCAL" : "OKX",
@@ -335,6 +338,11 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
               <div className="metric-row">
                 <span>策略触发依据</span>
                 <span>{selectedSignal.reason}</span>
+              </div>
+              <div className="metric-row">
+                <span>反面证据 · 仅供复核</span>
+                <span>{selectedSignal.breakout_atr != null && <>突破 {selectedSignal.breakout_atr} ATR · </>}
+                  {selectedSignal.counterpoints?.join(" · ") || "暂无已记录的警示"}</span>
               </div>
               <div className="metric-row">
                 <span>离场与失效条件</span>

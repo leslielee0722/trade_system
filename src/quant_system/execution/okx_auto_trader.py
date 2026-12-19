@@ -174,7 +174,7 @@ class OKXDemoAutoTrader:
                 max_crosses=self.fw.direction_max_crosses,
                 atr_period=self.fw.atr_period,
             )
-            ind_df = prepare_execution_indicators(e_df, self.fw)
+            ind_df = prepare_execution_indicators(e_df, self.fw, market=m_guess)
             aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
             sym_dir = str(aligned["direction_state"].iloc[-1])
 
@@ -303,10 +303,12 @@ class OKXDemoAutoTrader:
             if (sig["direction"] == "LONG" and stop_px >= entry_px) or (sig["direction"] == "SHORT" and stop_px <= entry_px):
                 continue
 
-            # Sec. 11.2 strictly floored 0.45% risk sizing anchored on OKX Demo equity
-            risk_dollars = okx_equity * initial_risk_pct
+            # v2.0 High-Conviction heavy sizing + Tiered Drawdown throttle anchored on OKX Demo equity
+            sig_mult = float(sig.get("risk_multiplier", 1.0))
+            eff_risk_pct = min(0.04, initial_risk_pct * max(0.25, sig_mult))
+            risk_dollars = okx_equity * eff_risk_pct
             qty_by_risk = risk_dollars / stop_dist
-            lev = min(max_leverage, max(1.0, float(sig.get("suggested_leverage", 1.0))))
+            lev = min(max_leverage, self.config.markets[m_enum].max_leverage, max(1.0, float(sig.get("suggested_leverage", 1.0))))
             max_notional = okx_equity * lev * 0.85
             base_qty = min(qty_by_risk, max_notional / entry_px)
 
@@ -353,8 +355,8 @@ class OKXDemoAutoTrader:
                     ct_val=ct_val,
                     source="OKX_AUTO_ENTRY",
                     idempotency_nonce=dedup,
-                    conviction_tier=ConvictionTier.MEDIUM,
-                    conviction_score=float(sig.get("conviction_score", 0.45)),
+                    conviction_tier=ConvictionTier(sig.get("conviction_tier", "MEDIUM")) if sig.get("conviction_tier") in {"HIGH", "MEDIUM", "LOW"} else ConvictionTier.MEDIUM,
+                    conviction_score=float(sig.get("conviction_score", 65.0)),
                     strategy_name=f"fw_{sig['strategy']}",
                     mirror_to_ledger=True,
                 )

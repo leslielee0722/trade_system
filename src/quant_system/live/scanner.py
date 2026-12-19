@@ -262,7 +262,7 @@ class LiveSignalScanner:
                 if e_df is None or e_df.empty or d_dir is None or d_dir.empty:
                     continue
 
-                ind_df = prepare_execution_indicators(e_df, fw)
+                ind_df = prepare_execution_indicators(e_df, fw, market=m)
                 aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
                 last_bar = e_df.iloc[-1]
                 bar_ts = e_df.index[-1]
@@ -383,7 +383,7 @@ class LiveSignalScanner:
                 if e_df is None or len(e_df) < 60 or d_dir is None or d_dir.empty:
                     continue
 
-                ind_df = prepare_execution_indicators(e_df, fw)
+                ind_df = prepare_execution_indicators(e_df, fw, market=m)
                 aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
 
                 recent_hits = []
@@ -405,15 +405,32 @@ class LiveSignalScanner:
                     else None
                 )
 
-                # Sec. 11.2 strictly floored sizing anchored on 0.45% initial risk budget
+                # Tiered drawdown anti-blowup throttle + High-Conviction heavy sizing (v2.0)
+                dd_ratio = current_dd_pct / 100.0
+                dd_mult = 1.0
+                allow_heavy = True
+                dd_block = ""
+                if fw.enable_tiered_dd_throttle:
+                    if dd_ratio >= fw.dd_tier2_pct:
+                        if sig.conviction_tier != "HIGH":
+                            dd_block = f"DD_TIER2_DEFENSE (-{current_dd_pct:.1f}% 仅允许A级重仓信号修复)"
+                        dd_mult = fw.dd_tier2_mult
+                        allow_heavy = False
+                    elif dd_ratio >= fw.dd_tier1_pct:
+                        dd_mult = fw.dd_tier1_mult
+                        allow_heavy = False
+
+                conv_mult = sig.risk_multiplier if (fw.enable_conviction_sizing and allow_heavy) else (0.5 if sig.conviction_tier == "LOW" else 1.0)
+                eff_risk_pct = fw.initial_risk_pct * conv_mult * dd_mult
+
                 slip_rate = m_cfg.slippage_bps / 10000.0
                 est_unit_cost = entry_ref * (2.0 * m_cfg.commission_rate + m_cfg.stamp_duty_sell_rate + 2.0 * slip_rate)
-                risk_budget_base = global_eq_base * fw.initial_risk_pct
+                risk_budget_base = global_eq_base * eff_risk_pct
+                m_cash = float(acct.get("active_cash", m_cfg.initial_capital))
+                risk_budget_base = min(risk_budget_base, m_cash * fx * fw.max_sub_account_trade_risk_pct * (conv_mult if allow_heavy else 1.0))
                 risk_budget_ccy = risk_budget_base / max(fx, 1e-9)
                 raw_qty = risk_budget_ccy / max(stop_dist + est_unit_cost, 1e-9)
 
-                # Cap at market max_leverage (1x A-share, 3x US/BTC)
-                m_cash = float(acct.get("active_cash", m_cfg.initial_capital))
                 max_notional = m_cash * m_cfg.max_leverage * 0.90
                 raw_qty = min(raw_qty, max_notional / max(entry_ref, 1e-9))
                 qty = self.assets.round_lot_quantity(m, sym, raw_qty)
@@ -424,17 +441,22 @@ class LiveSignalScanner:
                 lev = round(min(m_cfg.max_leverage, max(1.0, notional / max(m_cash * 0.85, 1e-6))), 2) if notional > m_cash else 1.0
                 margin_req = notional / max(lev, 1.0)
 
+                port_cap_pct = fw.max_portfolio_risk_pct * 100.0 * (1.25 if (sig.conviction_tier == "HIGH" and allow_heavy) else 1.0)
+                us_cap_pct = fw.max_correlated_us_risk_pct * 100.0 * (1.25 if (sig.conviction_tier == "HIGH" and allow_heavy) else 1.0)
+
                 block_reason = ""
                 if ks.get("active"):
                     block_reason = "KILL_SWITCH_OR_RISK_HALT"
+                elif dd_block:
+                    block_reason = dd_block
                 elif qty <= 0:
                     block_reason = "QTY_BELOW_MIN_LOT"
-                elif current_open_risk_pct + actual_risk_pct > fw.max_portfolio_risk_pct * 100.0 + 1e-6:
-                    block_reason = f"PORTFOLIO_RISK_CAP_3% ({current_open_risk_pct:.2f}%+{actual_risk_pct:.2f}%)"
+                elif current_open_risk_pct + actual_risk_pct > port_cap_pct + 1e-6:
+                    block_reason = f"PORTFOLIO_RISK_CAP ({current_open_risk_pct:.2f}%+{actual_risk_pct:.2f}%>{port_cap_pct:.1f}%)"
                 elif m == Market.US_STOCK and fw.enable_correlated_us_cap:
                     dir_risk = us_long_risk_pct if sig.direction == Direction.LONG else us_short_risk_pct
-                    if dir_risk + actual_risk_pct > fw.max_correlated_us_risk_pct * 100.0 + 1e-6:
-                        block_reason = f"US_CORR_RISK_CAP_1.5% ({dir_risk:.2f}%+{actual_risk_pct:.2f}%)"
+                    if dir_risk + actual_risk_pct > us_cap_pct + 1e-6:
+                        block_reason = f"US_CORR_RISK_CAP ({dir_risk:.2f}%+{actual_risk_pct:.2f}%>{us_cap_pct:.1f}%)"
 
                 approved = block_reason == ""
                 sig_item = {
@@ -445,10 +467,17 @@ class LiveSignalScanner:
                     "timeframe": tf.value,
                     "strategy": sig.module,
                     "supporting_strategies": [sig.module],
-                    "conviction_tier": "HIGH" if sig.module == "MODULE_B_CONTRACTION_BREAKOUT" else "MEDIUM",
-                    "conviction_score": round(actual_risk_pct, 2),  # Risk budget % display compatibility
+                    "conviction_tier": sig.conviction_tier,
+                    "conviction_score": sig.conviction_score,
+                    "risk_multiplier": round(conv_mult * dd_mult, 2),
                     "risk_budget_pct": round(actual_risk_pct, 3),
-                    "score_breakdown": {"initial_risk_pct": round(actual_risk_pct, 3), "atr14": round(sig.signal_atr, 4)},
+                    "score_breakdown": {
+                        "conviction_score": sig.conviction_score,
+                        "conviction_mult": round(conv_mult, 2),
+                        "dd_throttle_mult": round(dd_mult, 2),
+                        "initial_risk_pct": round(actual_risk_pct, 3),
+                        "atr14": round(sig.signal_atr, 4),
+                    },
                     "entry_price": round(entry_ref, 4),
                     "stop_price": round(stop_px, 4),
                     "target_price": round(target_px, 4) if target_px is not None else None,

@@ -196,7 +196,7 @@ class FrameworkPortfolioBacktester:
                     max_crosses=fw.direction_max_crosses,
                     atr_period=fw.atr_period,
                 )
-                ind_df = prepare_execution_indicators(e_df, fw)
+                ind_df = prepare_execution_indicators(e_df, fw, market=m)
                 aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
                 ts_to_idx = {ts: idx for idx, ts in enumerate(e_df.index)}
 
@@ -245,6 +245,7 @@ class FrameworkPortfolioBacktester:
 
         init_global_base = sum(market_init[m] * self.config.fx_to_base(self.config.markets[m].currency) for m in active_markets)
         high_water_mark = init_global_base
+        cur_dd_ratio = 0.0
         risk_halted = False
         risk_halt_time: str | None = None
         rejected_gap_entries = 0
@@ -426,10 +427,32 @@ class FrameworkPortfolioBacktester:
                         r_dist = abs(entry_px - init_stop)
                         target_px = entry_px + fw.fixed_tp_r_mult * r_dist if sig.direction == Direction.LONG else entry_px - fw.fixed_tp_r_mult * r_dist
 
-                    # Risk-based sizing formula (Sec. 11.2, strictly floored)
+                    # Tiered drawdown anti-blowup throttle + High-conviction heavy sizing ("高概率大机会果断重仓")
+                    dd_mult = 1.0
+                    allow_heavy = True
+                    if fw.enable_tiered_dd_throttle:
+                        if cur_dd_ratio >= fw.dd_tier2_pct:
+                            # Tier 2 defense (15%~25% DD): only allow HIGH-conviction entries at 0.35x risk to recover safely
+                            if sig.conviction_tier != "HIGH" and not pend.is_addon:
+                                continue
+                            dd_mult = fw.dd_tier2_mult
+                            allow_heavy = False
+                        elif cur_dd_ratio >= fw.dd_tier1_pct:
+                            # Tier 1 caution (10%~15% DD): cut risk to 0.60x and pause heavy sizing
+                            dd_mult = fw.dd_tier1_mult
+                            allow_heavy = False
+
+                    conv_mult = sig.risk_multiplier if (fw.enable_conviction_sizing and allow_heavy) else 1.0
+                    eff_risk_pct = pend.risk_pct * conv_mult * dd_mult
+
+                    # Risk-based sizing formula (strictly floored + sub-account own-equity protection)
                     global_eq = _global_equity_base()
                     fx = self.config.fx_to_base(mc.currency)
-                    risk_budget_base = global_eq * pend.risk_pct
+                    sub_eq_ccy = max(_market_equity_ccy(m), 0.0)
+                    risk_budget_base = global_eq * eff_risk_pct
+                    # Prevent small sub-account over-betting: cap per-trade risk at max_sub_account_trade_risk_pct of sub-account equity
+                    max_sub_risk_base = sub_eq_ccy * fx * fw.max_sub_account_trade_risk_pct * (conv_mult if allow_heavy else 1.0)
+                    risk_budget_base = min(risk_budget_base, max_sub_risk_base)
                     risk_budget_ccy = risk_budget_base / max(fx, 1e-9)
                     contract_mult = 1.0
                     est_unit_cost = entry_px * (2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * slip_rate)
@@ -439,7 +462,6 @@ class FrameworkPortfolioBacktester:
                     raw_qty = risk_budget_ccy / denom
 
                     # Cap notional by sub-account max leverage & available cash
-                    sub_eq_ccy = max(_market_equity_ccy(m), 0.0)
                     max_lev = mc.max_leverage
                     max_notional_by_lev = sub_eq_ccy * max_lev * 0.90
                     max_notional_by_cash = max(market_cash[m], 0.0) * max_lev * 0.95
@@ -454,15 +476,16 @@ class FrameworkPortfolioBacktester:
                         continue
 
                     actual_risk_base = abs(entry_px - init_stop) * qty * contract_mult * fx
-                    # Portfolio simultaneous risk cap <= 3.0% (Sec. 11.3)
-                    if _current_portfolio_risk_base() + actual_risk_base > global_eq * fw.max_portfolio_risk_pct + 1e-6:
+                    # Portfolio simultaneous risk cap (scales slightly for verified HIGH conviction opportunities)
+                    port_cap_mult = 1.25 if (sig.conviction_tier == "HIGH" and allow_heavy) else 1.0
+                    if _current_portfolio_risk_base() + actual_risk_base > global_eq * fw.max_portfolio_risk_pct * port_cap_mult + 1e-6:
                         continue
-                    # Optional correlated US same-direction risk cap <= 1.5%
+                    # Optional correlated US same-direction risk cap
                     if (
                         m == Market.US_STOCK
                         and fw.enable_correlated_us_cap
                         and _current_us_direction_risk_base(sig.direction) + actual_risk_base
-                        > global_eq * fw.max_correlated_us_risk_pct + 1e-6
+                        > global_eq * fw.max_correlated_us_risk_pct * port_cap_mult + 1e-6
                     ):
                         continue
 
@@ -555,11 +578,12 @@ class FrameworkPortfolioBacktester:
                     surviving_b.append(lg)
                 open_legs[key] = surviving_b
 
-            # --- PHASE C: 15% Drawdown Hard Halt Check (Sec. 11.4) ---
+            # --- PHASE C: Tiered Drawdown Tracking & Extreme Hard Halt Check ---
             global_eq_now = _global_equity_base()
             if global_eq_now > high_water_mark:
                 high_water_mark = global_eq_now
             dd_now = 1.0 - (global_eq_now / max(high_water_mark, 1e-9))
+            cur_dd_ratio = dd_now
 
             if not risk_halted and dd_now >= fw.drawdown_halt_pct:
                 risk_halted = True
@@ -570,7 +594,7 @@ class FrameworkPortfolioBacktester:
                         continue
                     px_flat = last_close_price.get(k_all, legs_all[0].entry_price)
                     for lg in list(legs_all):
-                        _close_leg(k_all, lg, ts, px_flat, FrameworkExitReason.RISK_HALT.value, "15%回撤警戒线强平停机")
+                        _close_leg(k_all, lg, ts, px_flat, FrameworkExitReason.RISK_HALT.value, f"{fw.drawdown_halt_pct*100:.0f}%极限回撤强平停机")
                     open_legs[k_all] = []
                     pending_entries[k_all] = None
                 global_eq_now = _global_equity_base()

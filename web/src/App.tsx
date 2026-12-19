@@ -818,7 +818,7 @@ export function App() {
           <div className="brand-badge">YC</div>
           <div>
             <h1>YC_Trading</h1>
-            <span>A股(1D) · 美股(1D) · BTC(4H) ｜ 纯日线MA60 + 蓄势突破 + MA20跟踪 · 0.80%/5%/15% 硬约束</span>
+            <span>A股(1D) · OKX美股科技(1D) · BTC(4H) ｜ 分市场突破 + A级2x重仓 + 10/15/25%阶梯降仓</span>
           </div>
         </div>
 
@@ -910,13 +910,13 @@ export function App() {
                 </div>
               </div>
               <div className="card">
-                <div className="kpi-label">组合实时风险 / 15% 回撤警戒</div>
+                <div className="kpi-label">组合实时风险 / 阶梯降仓防爆</div>
                 <div className="kpi-value info">
-                  {(dashboard.portfolio_risk?.current_open_risk_pct ?? 0).toFixed(2)}% / {(dashboard.portfolio_risk?.max_portfolio_risk_pct ?? 3.0).toFixed(1)}%
+                  {(dashboard.portfolio_risk?.current_open_risk_pct ?? 0).toFixed(2)}% / {(dashboard.portfolio_risk?.max_portfolio_risk_pct ?? 8.0).toFixed(1)}%
                 </div>
                 <div className="kpi-sub">
-                  当前回撤 -{(dashboard.portfolio_risk?.current_drawdown_pct ?? 0).toFixed(2)}%（15%强平）· 美股同向{" "}
-                  {(dashboard.portfolio_risk?.us_long_risk_pct ?? 0).toFixed(2)}%/1.5%
+                  当前回撤 -{(dashboard.portfolio_risk?.current_drawdown_pct ?? 0).toFixed(2)}%（10/15%阶梯降仓 · 25%强平）· 美股同向{" "}
+                  {(dashboard.portfolio_risk?.us_long_risk_pct ?? 0).toFixed(2)}%/4.5%
                 </div>
               </div>
               <div className="card">
@@ -981,7 +981,7 @@ export function App() {
                     <div className="metric-row">
                       <span>风险预算 / 杠杆上限</span>
                       <strong>
-                        首仓 {((dashboard.framework_config?.initial_risk_pct ?? 0.008) * 100).toFixed(2)}% + 加仓 {((dashboard.framework_config?.addon_risk_pct ?? 0.004) * 100).toFixed(2)}% · 上限 {acct.max_leverage}x
+                        标准 {((dashboard.framework_config?.initial_risk_pct ?? 0.008) * 100).toFixed(2)}% / A级重仓 2x · 上限 {acct.max_leverage}x
                       </strong>
                     </div>
                     <div className="metric-row">
@@ -3014,7 +3014,7 @@ export function App() {
                 <div>
                   <div className="card-title">Framework v1.0 科学回测与防过拟合验证实验室（A股/美股 1D + BTC 4H）</div>
                   <div className="card-subtitle">
-                    纯日线 MA60 方向 + 蓄势收敛突破 + 0.80%/0.40%/5%/15% 风控：分组统计 + 2R vs MA20 对比 + Sec.15 参数平台扫描 + 30 字段标准日志
+                    分市场突破(A股严苛q20 / 美股科技&BTC趋势突破) + A级低波大机会2x重仓 + 10/15/25%阶梯降仓 + 30字段标准日志
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>

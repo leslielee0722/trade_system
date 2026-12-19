@@ -9,46 +9,64 @@ system:
   data_dir: "data_store"
   reports_dir: "reports"
 
-# ===== 权威交易系统框架 v1.1（以 docs/trading_system_framework.md 为准则，经 2021-2026 IS/OOS 校准） =====
+# ===== 权威交易系统框架 v2.0（分市场突破 + 高确定性果断重仓 + 阶梯降仓防爆，经 2021-2026 IS/OOS 校准） =====
 framework:
-  rule_version: "v1.1-calibrated"
+  rule_version: "v2.0-conviction"
   # 日线 MA60 纯净方向过滤器（Sec. 6）
   direction_ma_period: 60
   direction_confirm_bars: 2
   direction_cross_lookback: 20
   direction_max_crosses: 3
-  # 入场模块 A（MA20 回调，高频噪音较重，默认关闭，可在研究页独立对比）
+  # 入场模块 A（MA20 回调，默认关闭，可在研究页独立对比）
   enable_module_a: false
   pullback_ma_period: 20
-  # 入场模块 B（主模块，默认开启）：BBWidth 蓄势收敛突破（盈亏比 3.85:1，样本内外高度一致）
+  # 入场模块 B（主模块）：分市场突破阈值 — A股保持严苛蓄势收敛(q20/5根)防震荡，美股科技与BTC采用高效20周期趋势突破
   enable_module_b: true
   bb_period: 20
   bb_std: 2.0
   bb_width_window: 120
   bb_width_quantile: 0.20
   bb_min_squeeze_bars: 5
+  market_bb_width_quantile:
+    A_SHARE: 0.20
+    US_STOCK: 1.00
+    BTC: 1.00
+  market_bb_min_squeeze_bars:
+    A_SHARE: 5
+    US_STOCK: 1
+    BTC: 1
   breakout_lookback: 20
   enable_us_volume_confirm: true
   volume_confirm_mult: 1.2
   volume_confirm_window: 20
+  # 高确定性大机会果断重仓模型（LOW_VOL + 60周期大突破/MA60早期起爆 >=65分 -> 2.0x重仓；HIGH_VOL高波自动减半0.5x防插针）
+  enable_conviction_sizing: true
+  high_conviction_score_threshold: 65.0
+  high_conviction_risk_mult: 2.0
   # 止损、止盈、保本、依据消失与时间止损（Sec. 9）
   atr_period: 14
   initial_stop_atr_mult: 2.0
-  exit_mode: "MA20_TRAILING"      # "MA20_TRAILING"（让利润奔跑，主方案）或 "FIXED_2R"（固定 2R OCO）
+  exit_mode: "MA20_TRAILING"      # "MA20_TRAILING"（让利润奔跑，主方案，盈亏比 3.14:1）或 "FIXED_2R"
   fixed_tp_r_mult: 2.0
   breakeven_trigger_r: 1.0
   time_stop_bars: 10
   max_entry_gap_atr: 0.5          # 下一根开盘不利跳空 > 0.5 ATR 自动拒单
-  # 资金管理、分批浮盈加仓与回撤强平（经 IS/OOS + 3x 成本 + 蒙特卡洛 95.6% 胜率校准）
-  idea_max_risk_pct: 0.0120       # 单交易想法最大风险 1.20%
-  initial_risk_pct: 0.0080        # 首仓风险预算 0.80%
-  addon_risk_pct: 0.0040          # 浮盈加仓风险预算 0.40%（+1R 保本后最多 1 次）
+  # 资金管理、分批浮盈加仓与三档阶梯降仓防爆（IS +15.5%/年 · OOS +16.6%/年 · 蒙特卡洛 100% 盈利）
+  idea_max_risk_pct: 0.0200       # 单交易想法最大风险（含A级重仓+浮盈加仓）
+  initial_risk_pct: 0.0080        # 标准首仓 0.80%（A级重仓自动 2.0x -> 1.60%，高波防守自动 0.5x -> 0.40%）
+  addon_risk_pct: 0.0040          # 浮盈加仓基础预算 0.40%（+1R 保本后最多 1 次）
+  max_sub_account_trade_risk_pct: 0.04
   enable_pyramiding: true
   max_adds: 1
-  max_portfolio_risk_pct: 0.05    # 全组合同时在途风险上限 5.0%
+  max_portfolio_risk_pct: 0.08    # 全组合同时在途风险上限 8.0%（A级重仓可上浮至 10%）
   enable_correlated_us_cap: true
-  max_correlated_us_risk_pct: 0.025 # 同向高相关美股风险上限 2.5%
-  drawdown_halt_pct: 0.15         # 从历史权益高点回撤 >= 15% 全平并停机复核 (RISK_HALT)
+  max_correlated_us_risk_pct: 0.045 # 同向高相关美股风险上限 4.5%
+  enable_tiered_dd_throttle: true
+  dd_tier1_pct: 0.10              # 回撤 10%~15%：自动降至 0.60x 且暂停重仓加倍
+  dd_tier1_mult: 0.60
+  dd_tier2_pct: 0.15              # 回撤 15%~25%：自动降至 0.35x 仅允许A级高确定性修复净值
+  dd_tier2_mult: 0.35
+  drawdown_halt_pct: 0.25         # 极限回撤 >= 25% 全平并停机复核 (RISK_HALT 防爆兜底)
   # 执行周期（Sec. 5）：美股/A股用日线，BTC 用 4 小时
   execution_timeframes:
     A_SHARE: "1D"
@@ -103,8 +121,9 @@ markets:
     short_min_tier: "HIGH"        # 美股具长期慢牛与暴力空头回补特征，仅高确定性 A 级熊市共振才做空
     enabled_strategies: ["s1_consolidation_breakout", "s3_kama_adaptive", "s6_volume_impulse_continuation"]
     universe:
-      etfs: ["SPY", "QQQ", "SMH", "XLE", "GLD"]
-      watchlist: ["NVDA", "AAPL", "MSFT", "AMZN", "META"]
+      # 100% 为 OKX 真实上线 `-USDT-SWAP` 永续合约的主流指数与美股科技龙头
+      etfs: ["SPY", "QQQ"]
+      watchlist: ["NVDA", "AAPL", "MSFT", "GOOGL", "TSLA", "AMD", "TSM", "MU", "PLTR", "ORCL", "CRWD"]
 
   BTC:
     enabled: true

@@ -173,17 +173,24 @@ class FrameworkConfig(BaseModel):
     enable_module_a: bool = True
     pullback_ma_period: int = 20
 
-    # Entry Module B (Sec. 8): BBWidth contraction + 20-bar breakout
+    # Entry Module B (Sec. 8): BBWidth contraction + 20-bar breakout (per-market override supported)
     enable_module_b: bool = False
     bb_period: int = 20
     bb_std: float = 2.0
     bb_width_window: int = 120
     bb_width_quantile: float = 0.20
     bb_min_squeeze_bars: int = 5
+    market_bb_width_quantile: dict[str, float] = Field(default_factory=dict)
+    market_bb_min_squeeze_bars: dict[str, int] = Field(default_factory=dict)
     breakout_lookback: int = 20
     enable_us_volume_confirm: bool = True
     volume_confirm_mult: float = 1.2
     volume_confirm_window: int = 20
+
+    # High-Conviction Heavy Sizing ("高概率大机会果断重仓")
+    enable_conviction_sizing: bool = True
+    high_conviction_score_threshold: float = 75.0
+    high_conviction_risk_mult: float = 2.0
 
     # Stop, Target & Exit Rules (Sec. 9)
     atr_period: int = 14
@@ -194,16 +201,22 @@ class FrameworkConfig(BaseModel):
     time_stop_bars: int = 10
     max_entry_gap_atr: float = 0.5  # Reject entry if next-bar open slips unfavorably > 0.5 ATR
 
-    # Position Sizing, Pyramiding & Portfolio Risk (Sec. 10 & 11)
+    # Position Sizing, Pyramiding & Tiered Drawdown Throttle (Sec. 10 & 11)
     idea_max_risk_pct: float = 0.0075
     initial_risk_pct: float = 0.0045
     addon_risk_pct: float = 0.0030
+    max_sub_account_trade_risk_pct: float = 0.035  # Cap single-trade risk vs sub-account own equity
     enable_pyramiding: bool = True
     max_adds: int = 1
     max_portfolio_risk_pct: float = 0.03
     enable_correlated_us_cap: bool = True
     max_correlated_us_risk_pct: float = 0.015
-    drawdown_halt_pct: float = 0.15
+    enable_tiered_dd_throttle: bool = True
+    dd_tier1_pct: float = 0.10
+    dd_tier1_mult: float = 0.60
+    dd_tier2_pct: float = 0.15
+    dd_tier2_mult: float = 0.35
+    drawdown_halt_pct: float = 0.25
 
     # Execution Timeframes (Sec. 5)
     execution_timeframes: dict[str, str] = Field(

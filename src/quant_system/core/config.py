@@ -149,6 +149,16 @@ class FrameworkConfig(BaseModel):
         default_factory=lambda: {"A_SHARE": "1D", "US_STOCK": "1D", "BTC": "4H"}
     )
 
+    def pyramiding_rules_for(self, market: Market | str) -> tuple[int, list[float]]:
+        """Resolve effective (max_adds, qty_ratios) for a market, honoring market_pyramiding overrides."""
+        m_key = market.value if isinstance(market, Market) else str(market).upper()
+        override = self.market_pyramiding.get(m_key, {}) if self.market_pyramiding else {}
+        eff_max_adds = int(override.get("max_adds", self.max_adds))
+        eff_ratios = list(override.get("ratios", self.pyramid_qty_ratios))
+        if not eff_ratios:
+            eff_ratios = [0.50, 0.25]
+        return max(0, eff_max_adds), eff_ratios
+
 
 class SystemSectionConfig(BaseModel):
     environment: Literal["research", "paper", "shadow", "live"] = "paper"

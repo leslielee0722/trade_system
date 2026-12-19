@@ -782,11 +782,9 @@ class FrameworkPortfolioBacktester:
                                     )
                                     continue
 
-                        # Check Pyramiding Add-on (supports optional per-market max_adds & ratios via fw.market_pyramiding)
+                        # Check Pyramiding Add-on (supports optional per-market max_adds & ratios via fw.pyramiding_rules_for)
                         current_adds = len(legs) - 1
-                        m_pyr_cfg = fw.market_pyramiding.get(m.value, {})
-                        eff_max_adds = int(m_pyr_cfg.get("max_adds", fw.max_adds))
-                        eff_pyr_ratios = list(m_pyr_cfg.get("ratios", fw.pyramid_qty_ratios))
+                        eff_max_adds, eff_pyr_ratios = fw.pyramiding_rules_for(m)
                         if fw.enable_pyramiding and current_adds < eff_max_adds and len(legs) >= 1:
                             init_leg = legs[0]
                             last_leg = legs[-1]

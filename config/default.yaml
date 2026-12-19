@@ -64,9 +64,19 @@ framework:
   addon_risk_pct: 0.0040           # ②浮盈加仓(28.6%): 0.40% | ③加速再加(14.3%): 0.20%
   max_sub_account_trade_risk_pct: 0.04
   enable_pyramiding: true
-  max_adds: 2                      # 最多滚仓 2 次（①首仓 → ②浮盈加仓 → ③加速再加，严格 4:2:1 递减）
+  max_adds: 2                      # 全局上限 2 次；下方按市场精细化配置（A1 / US1 / BTC2）
+  market_pyramiding:               # 分市场正金字塔配置（经 1x/2x 摩擦与 OOS 实证：2x 摩擦收益 +122.2% 全面占优）
+    A_SHARE:
+      max_adds: 1                  # A股：最多加仓 1 次（首仓 + 50% 浮盈加仓）
+      ratios: [0.50]
+    US_STOCK:
+      max_adds: 1                  # 美股：最多加仓 1 次（首仓 + 50% 浮盈加仓，规避高位二次加仓摩擦回吐）
+      ratios: [0.50]
+    BTC:
+      max_adds: 2                  # BTC：保留完整 2 次正金字塔（严格 4:2:1 递减）
+      ratios: [0.50, 0.25]
   enable_tony_pyramid: true        # 纯价格结构 HH/HL 回调接力 + 10 周期趋势加速滚仓
-  pyramid_qty_ratios: [0.50, 0.25]       # 张数硬递减锁：②仓 ≤ 50%首仓，③仓 ≤ 25%首仓
+  pyramid_qty_ratios: [0.50, 0.25]       # 默认张数硬递减锁：②仓 ≤ 50%首仓，③仓 ≤ 25%首仓
   pyramid_trigger_r_steps: [1.25, 2.50]  # 利润垫硬前提：+1.25R开②仓，+2.50R趋势加速开③仓
   pyramid_allow_pullback_relay: true     # 允许回调企稳(HL/LH)顺势接力与加速突破
   pyramid_sync_stop_lift: true           # 每次加仓同步上移全仓止损（①利润兜底不伤本金 / ②锁定正盈利）

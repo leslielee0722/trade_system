@@ -462,12 +462,11 @@ class PortfolioLedger:
                 raise ValueError("Constitutional violation: NEVER add to a losing position (严禁浮亏摊平)")
 
             adds_count = int(row["adds_count"])
-            max_adds = int(self.config.framework.max_adds)
+            max_adds, ratios = self.config.framework.pyramiding_rules_for(row["market"])
             if adds_count >= max_adds:
-                raise ValueError(f"Tony 正金字塔护栏：已达最大加仓次数 ({max_adds} 次，严格 4:2:1 封顶)")
+                raise ValueError(f"Tony 正金字塔护栏（{row['market']}）：已达该市场最大加仓次数 ({max_adds} 次封顶)")
 
             init_qty = float(row["initial_quantity"])
-            ratios = list(self.config.framework.pyramid_qty_ratios) if self.config.framework.pyramid_qty_ratios else [0.50, 0.25]
             step_ratio = float(ratios[adds_count]) if adds_count < len(ratios) else float(self.config.risk.pyramiding_max_add_ratio)
             if add_quantity > init_qty * step_ratio + 1e-9:
                 raise ValueError(

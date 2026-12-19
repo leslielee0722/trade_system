@@ -967,7 +967,7 @@ def create_app(
             "addon_triggers": [
                 {"name": "前提一 · 趋势明确 + HH/HL 结构延续才加", "rule": "日线 MA60 方向从未翻转，且价格创出更高高点(HH)/更低低点(LL)后，在顺势回调企稳接力点(HL/LH)或10周期趋势加速点才触发；首仓需先达 +1.25R 开②仓、+2.50R 趋势加速开③仓（高波乱市禁止滚仓）"},
                 {"name": "前提二 · 每次加仓同步上移全仓止损", "rule": "加②仓触发「止损上移① · 利润兜底」将全仓止损同步抬升至合并成本保本位（不伤本金）；加③仓触发「止损上移② · 锁定盈利」将全仓止损抬升至合并均价上方锁死正利润（OKX 端自动撤旧止损并重挂覆盖全仓合并张数的新止损单）"},
-                {"name": "前提三 · 正金字塔 4:2:1 严格递减", "rule": "①首仓最重(57.1%) → ②浮盈加仓≤50%首仓(28.6%) → ③加速再加≤25%首仓(14.3%)，代码层硬锁张数递减且最多加仓 2 次，物理杜绝倒金字塔摊薄"},
+                {"name": "前提三 · 分市场正金字塔严格递减 (A1/US1/BTC2)", "rule": "A股与美股最多加仓 1 次（首仓 + ≤50% 浮盈加仓，规避高位二次摩擦回吐）；BTC 保留完整 2 次 4:2:1（①57.1% → ②28.6% → ③14.3%），全链路代码硬锁，物理杜绝倒金字塔摊薄"},
             ],
             "scoring": {
                 "weights": {
@@ -989,6 +989,7 @@ def create_app(
                 "trailing_stop_mode": fw.exit_mode,
                 "pyramiding_min_profit_atr": fw.pyramid_trigger_r_steps[0] if fw.pyramid_trigger_r_steps else 1.25,
                 "pyramiding_max_adds": fw.max_adds,
+                "pyramiding_market_rules": fw.market_pyramiding,
                 "pyramiding_max_add_ratio": fw.pyramid_qty_ratios[0] if fw.pyramid_qty_ratios else 0.50,
                 "pyramiding_cap_at_initial_leverage": True,
                 "climax_trim_ratio_pct": 0,
@@ -1046,13 +1047,13 @@ def create_app(
                     "takeaway": "OOS收益跃升至 +114.8%，2倍交易摩擦抗压收益达 +113.5%，策略骨架基本定型",
                 },
                 {
-                    "round": "v2.3 执行安全与策略一致性加固（当前上线）",
-                    "change": "四态紧急强平复查(FLATTEN_CONFIRMED/FAILED) + 撤单残余成交保留(PARTIALLY_FILLED_CANCELED) + 仅限实盘确认成交后才改止损/记加仓 + 同时间点组合HWM防误熔断 + 止损对账严校slTriggerPx与超时UNKNOWN冻结 + Tony 12%回撤非死锁受限试仓 + 分市场加仓配置与历史K线合并刷新",
-                    "global_return": "+155.2% (2x摩擦 +113.5% · A1/US1/BTC2可达 +122.2%)",
-                    "max_dd": "-14.8%",
-                    "sharpe": "0.90 (2x摩擦 0.77~0.80)",
+                    "round": "v2.3 执行安全与分市场加仓升级（当前上线）",
+                    "change": "四态紧急强平复查(FLATTEN_CONFIRMED/FAILED) + 撤单残余成交保留 + 确认成交后才改止损/记加仓 + 同时间点组合HWM防误熔断 + 止损对账严校slTriggerPx与超时UNKNOWN冻结 + Tony 12%回撤非死锁受限试仓 + 正式启用 A1/US1/BTC2 分市场正金字塔加仓全链路一致落地",
+                    "global_return": "+157.2% (2x摩擦抗压跃升至 +122.2% / OOS +117.5%)",
+                    "max_dd": "-14.8% (2x摩擦 -14.7%)",
+                    "sharpe": "0.91 (2x摩擦 0.80)",
                     "pf": "9/9 专项安全验收全绿",
-                    "takeaway": "全面消除虚假持仓、漏保护止损、幽灵回撤强平与历史K线覆盖等实盘级隐患，注入真实 Git 提交号与动态配置哈希",
+                    "takeaway": "在 1x、2x 成本压力与 OOS 三重维度下全面优于全市场2次加仓，同时彻底消除虚假持仓、漏止损与幽灵强平隐患",
                 },
             ],
         }

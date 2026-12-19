@@ -309,13 +309,23 @@ def test_v23_limit_order_requires_real_ticker_ref_price_and_rejects_fat_finger(
     assert "偏离" in r_fat.json()["detail"]
 
 
-def test_v23_market_pyramiding_config_overrides_max_adds() -> None:
+def test_v23_market_pyramiding_config_overrides_max_adds(tmp_path: Path) -> None:
     cfg = load_config("config/default.yaml")
-    cfg.framework.market_pyramiding = {
-        "A_SHARE": {"max_adds": 1, "ratios": [0.5]},
-        "US_STOCK": {"max_adds": 0},
-        "BTC": {"max_adds": 2, "ratios": [0.5, 0.25]},
-    }
-    assert cfg.framework.market_pyramiding["US_STOCK"]["max_adds"] == 0
-    assert cfg.framework.market_pyramiding["A_SHARE"]["max_adds"] == 1
-    assert cfg.framework.market_pyramiding["BTC"]["ratios"] == [0.5, 0.25]
+    # Production default is A1 / US1 / BTC2
+    assert cfg.framework.pyramiding_rules_for(Market.A_SHARE) == (1, [0.50])
+    assert cfg.framework.pyramiding_rules_for(Market.US_STOCK) == (1, [0.50])
+    assert cfg.framework.pyramiding_rules_for(Market.BTC) == (2, [0.50, 0.25])
+
+    ledger = PortfolioLedger(tmp_path / "pyr.db", cfg)
+    # US_STOCK allows 1st add (<=50%), MUST reject 2nd add
+    us_pos = ledger.open_manual_position(Market.US_STOCK, "NVDA", Direction.LONG, 100.0, 10.0, 90.0, leverage=1.0)
+    ledger.pyramid_add_position(us_pos["position_id"], add_price=115.0, add_quantity=5.0, new_stop_price=105.0)
+    with pytest.raises(ValueError, match="最大加仓次数"):
+        ledger.pyramid_add_position(us_pos["position_id"], add_price=130.0, add_quantity=2.0, new_stop_price=112.0)
+
+    # BTC allows 2 adds (4:2:1) and rejects 3rd add
+    btc_pos = ledger.open_manual_position(Market.BTC, SYMBOL, Direction.LONG, 50000.0, 0.10, 48000.0, leverage=2.0)
+    ledger.pyramid_add_position(btc_pos["position_id"], add_price=53000.0, add_quantity=0.05, new_stop_price=51000.0)
+    ledger.pyramid_add_position(btc_pos["position_id"], add_price=56000.0, add_quantity=0.025, new_stop_price=52500.0)
+    with pytest.raises(ValueError, match="最大加仓次数"):
+        ledger.pyramid_add_position(btc_pos["position_id"], add_price=60000.0, add_quantity=0.01, new_stop_price=54000.0)

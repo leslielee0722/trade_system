@@ -378,8 +378,9 @@ class LiveSignalScanner:
                     if alert:
                         new_alerts.append(alert)
 
-                # Tony 3-Premise Pyramid Add-on check (4:2:1 strict decreasing + synced stop lift!)
+                # Tony 3-Premise Pyramid Add-on check (per-market max_adds/ratios + synced stop lift!)
                 adds_cnt = int(p["adds_count"])
+                eff_max_adds, _eff_pyr_ratios = fw.pyramiding_rules_for(m)
                 req_add_r = (
                     fw.pyramid_trigger_r_steps[adds_cnt]
                     if adds_cnt < len(fw.pyramid_trigger_r_steps)
@@ -387,7 +388,7 @@ class LiveSignalScanner:
                 )
                 if (
                     fw.enable_pyramiding
-                    and adds_cnt < fw.max_adds
+                    and adds_cnt < eff_max_adds
                     and int(p["breakeven_activated"]) == 1
                     and u_r >= req_add_r
                     and not premise_invalid

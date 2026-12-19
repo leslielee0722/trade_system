@@ -360,15 +360,16 @@ class OKXDemoAutoTrader:
             ]
             local_pos = local_open[0] if local_open else None
             adds_done = int(local_pos["adds_count"]) if local_pos else 0
-            if auto_pyramiding and adds_done < self.fw.max_adds and daily_sent + orders_sent < max_daily_orders:
+            eff_max_adds, eff_pyr_ratios = self.fw.pyramiding_rules_for(m_guess)
+            if auto_pyramiding and adds_done < eff_max_adds and daily_sent + orders_sent < max_daily_orders:
                 req_r = (
                     self.fw.pyramid_trigger_r_steps[adds_done]
                     if adds_done < len(self.fw.pyramid_trigger_r_steps)
                     else float(adds_done + 1)
                 )
                 qty_ratio = (
-                    self.fw.pyramid_qty_ratios[adds_done]
-                    if adds_done < len(self.fw.pyramid_qty_ratios)
+                    eff_pyr_ratios[adds_done]
+                    if adds_done < len(eff_pyr_ratios)
                     else (0.5 ** (adds_done + 1))
                 )
                 r_unit = max(self.fw.initial_stop_atr_mult * cur_atr, 1e-6)

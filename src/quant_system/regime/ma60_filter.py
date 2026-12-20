@@ -25,15 +25,17 @@ def compute_daily_direction_series(
     cross_lookback: int = 20,
     max_crosses: int = 3,
     atr_period: int = 14,
+    exit_ma_period: int = 20,
 ) -> pd.DataFrame:
     """Compute daily MA60 direction state series without any redundant indicator voting."""
     if daily_df is None or daily_df.empty:
         return pd.DataFrame(
-            columns=["close", "ma60", "cross_count_20", "direction_state", "market_regime", "volatility_regime", "atr_pct"]
+            columns=["close", "ma60", "exit_ma", "cross_count_20", "direction_state", "market_regime", "volatility_regime", "atr_pct"]
         )
 
     close = daily_df["close"].astype(float)
     ma60 = sma(close, ma_period)
+    exit_ma = sma(close, exit_ma_period)
 
     above = (close > ma60).astype(int)
     below = (close < ma60).astype(int)
@@ -74,6 +76,7 @@ def compute_daily_direction_series(
         {
             "close": close,
             "ma60": ma60,
+            "exit_ma": exit_ma,
             "cross_count_20": cross_count,
             "direction_state": states,
             "market_regime": regimes,
@@ -102,6 +105,8 @@ def align_daily_direction_to_execution(
                 "market_regime": ["CHOP"] * len(exec_index),
                 "volatility_regime": ["LOW_VOL"] * len(exec_index),
                 "daily_ma60": [np.nan] * len(exec_index),
+                "daily_close": [np.nan] * len(exec_index),
+                "daily_exit_ma": [np.nan] * len(exec_index),
                 "cross_count_20": [0] * len(exec_index),
             },
             index=exec_index,
@@ -112,6 +117,8 @@ def align_daily_direction_to_execution(
     reg_vals = daily_dir_df["market_regime"].values
     vol_vals = daily_dir_df["volatility_regime"].values
     ma_vals = daily_dir_df["ma60"].values
+    close_vals = daily_dir_df["close"].values if "close" in daily_dir_df.columns else np.full(len(daily_dir_df), np.nan)
+    exit_ma_vals = daily_dir_df["exit_ma"].values if "exit_ma" in daily_dir_df.columns else np.full(len(daily_dir_df), np.nan)
     cross_vals = daily_dir_df["cross_count_20"].values
 
     exec_dates = exec_index.normalize()
@@ -126,6 +133,8 @@ def align_daily_direction_to_execution(
     out_reg = []
     out_vol = []
     out_ma = []
+    out_close = []
+    out_exit_ma = []
     out_cross = []
     for idx_pos in pos:
         if idx_pos < 0:
@@ -133,12 +142,16 @@ def align_daily_direction_to_execution(
             out_reg.append("CHOP")
             out_vol.append("LOW_VOL")
             out_ma.append(np.nan)
+            out_close.append(np.nan)
+            out_exit_ma.append(np.nan)
             out_cross.append(0)
         else:
             out_dir.append(str(dir_vals[idx_pos]))
             out_reg.append(str(reg_vals[idx_pos]))
             out_vol.append(str(vol_vals[idx_pos]))
             out_ma.append(float(ma_vals[idx_pos]) if pd.notna(ma_vals[idx_pos]) else np.nan)
+            out_close.append(float(close_vals[idx_pos]) if pd.notna(close_vals[idx_pos]) else np.nan)
+            out_exit_ma.append(float(exit_ma_vals[idx_pos]) if pd.notna(exit_ma_vals[idx_pos]) else np.nan)
             out_cross.append(int(cross_vals[idx_pos]))
 
     return pd.DataFrame(
@@ -147,6 +160,8 @@ def align_daily_direction_to_execution(
             "market_regime": out_reg,
             "volatility_regime": out_vol,
             "daily_ma60": out_ma,
+            "daily_close": out_close,
+            "daily_exit_ma": out_exit_ma,
             "cross_count_20": out_cross,
         },
         index=exec_index,

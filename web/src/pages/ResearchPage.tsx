@@ -74,7 +74,7 @@ export function ResearchPage({ data, onToast }: Props) {
               onChange={(e) => setExitMode(e.target.value as "MA20_TRAILING" | "FIXED_2R")}
               style={{ background: "var(--bg-0)", color: "var(--text-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }}
             >
-              <option value="MA20_TRAILING">MA20 跟踪（主方案）</option>
+              <option value="MA20_TRAILING">MA{data.framework_config?.pullback_ma_period ?? 30} 跟踪（主方案）</option>
               <option value="FIXED_2R">固定 2R 对照组</option>
             </select>
             <button className="btn btn-primary" disabled={running} onClick={() => void handleRun()}>

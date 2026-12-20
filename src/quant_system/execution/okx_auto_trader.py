@@ -343,7 +343,7 @@ class OKXDemoAutoTrader:
                 (direction == Direction.LONG and mark < cur_ma20) or (direction == Direction.SHORT and mark > cur_ma20)
             )
             if premise_invalid or ma20_exit:
-                reason = f"日线MA60方向变为 {sym_dir} (PREMISE_INVALIDATED)" if premise_invalid else "MA20收盘破位趋势跟踪退出"
+                reason = f"日线MA60方向变为 {sym_dir} (PREMISE_INVALIDATED)" if premise_invalid else f"MA{self.fw.pullback_ma_period}收盘破位趋势跟踪退出"
                 dedup = f"OKX_AUTO_CLOSE:{inst_id}:{today_str}"
                 if not self.ledger.has_alert_dedup(dedup):
                     self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
@@ -684,7 +684,7 @@ class OKXDemoAutoTrader:
                         (
                             f"- **策略**: `{sig['strategy']}` | **首仓风险**: `{initial_risk_pct * 100:.2f}%`\n"
                             f"- **委托**: `{okx_sz}` 张 | **均价**: `{oms_res.get('avg_fill_price', entry_px)}` | **杠杆**: `{lev}x`\n"
-                            f"- **交易所 OCO 托管**: 止损 `{stop_px}` | 2R止盈 `{tp_px or 'MA20跟踪'}` | 单号 `{oms_res.get('order_id')}`"
+                            f"- **交易所 OCO 托管**: 止损 `{stop_px}` | 2R止盈 `{tp_px or f'MA{self.fw.pullback_ma_period}跟踪'}` | 单号 `{oms_res.get('order_id')}`"
                         ),
                         act,
                     )

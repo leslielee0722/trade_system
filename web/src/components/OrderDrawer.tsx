@@ -120,12 +120,13 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
 
   const signal = seed?.signal && seed.market === market && seed.symbol === symbol && seed.direction === direction
     && (channel === "LOCAL" || (seed.instId || resolveDefaultInstId(market, symbol)) === instId) ? seed.signal : undefined;
+  const trailMa = snapshot.framework_config?.pullback_ma_period ?? 30;
   useEffect(() => {
     setReason(signal?.reason || "");
     setInvalidation(signal ? "触及保护止损或趋势方向失效" : "");
-    setExitRule(signal ? (signal.target_price ? "目标价 " + signal.target_price : "收盘跌破或上穿 MA20 逆向离场") : "");
+    setExitRule(signal ? (signal.target_price ? "目标价 " + signal.target_price : `收盘跌破或上穿 MA${trailMa} 逆向离场`) : "");
     setOverride("");
-  }, [signal, seed, market, symbol, direction, instId, channel]);
+  }, [signal, seed, market, symbol, direction, instId, channel, trailMa]);
 
   // Authoritative server-side preview for OKX orders (discards out-of-order late responses via seqRef)
   const runPreview = async () => {

@@ -201,6 +201,7 @@ def series(index):
 
 def test_watch_only_completed_bars_no_budget_or_alerts(ledger):
     cfg = ledger.config
+    cfg.framework.execution_timeframes["BTC"] = "4H"
     for m, market in cfg.markets.items():
         market.enabled = m == BTC
     today = pd.Timestamp.now(tz="UTC").tz_localize(None)

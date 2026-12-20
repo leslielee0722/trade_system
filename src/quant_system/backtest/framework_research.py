@@ -161,7 +161,7 @@ def run_parameter_plateau_scan(
     """Coarse 1D neighborhood plateau stability scan across Sec. 15 parameter ranges."""
     grid_defs: list[tuple[str, str, list[Any], Any]] = [
         ("趋势方向均线 (MA60)", "direction_ma_period", [50, 55, 60, 65, 70], config.framework.direction_ma_period),
-        ("跟踪离场均线 (MA20)", "pullback_ma_period", [15, 20, 25, 30], config.framework.pullback_ma_period),
+        (f"跟踪离场均线 (MA{config.framework.pullback_ma_period})", "pullback_ma_period", [25, 28, 30, 35], config.framework.pullback_ma_period),
         ("突破回看周期", "breakout_lookback", [15, 20, 25, 30], config.framework.breakout_lookback),
         ("ATR 初始止损倍数", "initial_stop_atr_mult", [1.5, 2.0, 2.5], config.framework.initial_stop_atr_mult),
     ]

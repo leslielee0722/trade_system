@@ -202,6 +202,7 @@ class FrameworkPortfolioBacktester:
                     cross_lookback=fw.direction_cross_lookback,
                     max_crosses=fw.direction_max_crosses,
                     atr_period=fw.atr_period,
+                    exit_ma_period=fw.pullback_ma_period,
                 )
                 ind_df = prepare_execution_indicators(e_df, fw, market=m)
                 aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
@@ -719,7 +720,12 @@ class FrameworkPortfolioBacktester:
                         exit_ma_val = float(trend_ma) if pd.notna(trend_ma) else np.nan
                     else:
                         dir_state = str(p["aligned"]["direction_state"].iloc[i])
-                        exit_ma_val = float(ind["ma20"]) if pd.notna(ind["ma20"]) else np.nan
+                        if fw.use_daily_exit_for_intraday and p["timeframe"] != Timeframe.D1:
+                            exit_close_px = float(p["aligned"]["daily_close"].iloc[i]) if pd.notna(p["aligned"]["daily_close"].iloc[i]) else close_px
+                            exit_ma_val = float(p["aligned"]["daily_exit_ma"].iloc[i]) if pd.notna(p["aligned"]["daily_exit_ma"].iloc[i]) else np.nan
+                        else:
+                            exit_close_px = close_px
+                            exit_ma_val = float(ind["ma20"]) if pd.notna(ind["ma20"]) else np.nan
                     m, sym = key
                     mc = self.config.markets[m]
 
@@ -771,12 +777,13 @@ class FrameworkPortfolioBacktester:
 
                             # Check Trend MA Close Trailing Exit (uses consistent tony_trend_ma in canonical mode!)
                             if fw.exit_mode == "MA20_TRAILING" and not np.isnan(exit_ma_val):
-                                if lg.direction == Direction.LONG and close_px < exit_ma_val:
+                                trail_px = close_px if fw.tony_canonical_mode else exit_close_px
+                                if lg.direction == Direction.LONG and trail_px < exit_ma_val:
                                     lg.pending_exit_reason = (
                                         FrameworkExitReason.TAKE_PROFIT.value if close_px > lg.entry_price else FrameworkExitReason.PREMISE_INVALIDATED.value
                                     )
                                     continue
-                                if lg.direction == Direction.SHORT and close_px > exit_ma_val:
+                                if lg.direction == Direction.SHORT and trail_px > exit_ma_val:
                                     lg.pending_exit_reason = (
                                         FrameworkExitReason.TAKE_PROFIT.value if close_px < lg.entry_price else FrameworkExitReason.PREMISE_INVALIDATED.value
                                     )

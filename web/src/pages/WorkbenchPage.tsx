@@ -400,7 +400,7 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
                       </div>
                     </div>
                     <div style={{ fontSize: 12, color: "var(--text-2)" }}>
-                      参考 {fmtPrice(sig.entry_price)} · 止损 {fmtPrice(sig.stop_price)} · {fmtRRDisplay(sig, fw?.exit_mode)} · {sig.signal_date}
+                      参考 {fmtPrice(sig.entry_price)} · 止损 {fmtPrice(sig.stop_price)} · {fmtRRDisplay(sig, fw?.exit_mode, fw?.pullback_ma_period)} · {sig.signal_date}
                     </div>
                   </div>
                 );
@@ -451,7 +451,7 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
                     <tr key={m}>
                       <td><strong>{MARKET_LABELS[m]}</strong> <span className="muted" style={{ fontSize: 11 }}>{reg.benchmark}</span></td>
                       <td><span className={`badge ${dirCls}`}>{reg.direction_state || reg.regime}</span></td>
-                      <td className="mono">{reg.execution_timeframe || (m === "BTC" ? "4H" : "1D")}</td>
+                      <td className="mono">{reg.execution_timeframe || fw?.execution_timeframes?.[m] || "1D"}</td>
                       <td className="num">{fmtPrice(reg.benchmark_close)} / {fmtPrice(reg.daily_ma60)}</td>
                       <td style={{ fontSize: 11.5 }}>{reg.volatility_regime || "—"} · 穿越 {reg.cross_count_20 ?? 0} 次</td>
                     </tr>

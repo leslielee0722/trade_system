@@ -97,7 +97,7 @@ export function KlineChart({ data, showMA, showMarkers }: Props) {
     );
 
     if (showMA) {
-      const ma20Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 2, title: "执行MA20" });
+      const ma20Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 2, title: `执行MA${data.trail_ma_period || 30}` });
       ma20Series.setData(
         data.indicators.filter((d) => d.ma20 !== null).map((d) => ({ time: d.time as Time, value: d.ma20 as number }))
       );

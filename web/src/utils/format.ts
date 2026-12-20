@@ -11,7 +11,7 @@ export const MARKET_LABELS: Record<Market, string> = {
 export const MARKET_TF_LABELS: Record<Market, string> = {
   A_SHARE: "日线 1D (Asia/Shanghai)",
   US_STOCK: "日线 1D (America/New_York)",
-  BTC: "4小时 4H (UTC)",
+  BTC: "日线 1D (UTC)",
 };
 
 export interface StatusMeta {
@@ -118,9 +118,9 @@ export function fmtTimeShort(iso: string | null | undefined): string {
   return String(iso).replace("T", " ").replace("Z", " UTC").slice(0, 23);
 }
 
-export function fmtRRDisplay(sig: EntrySignal, exitMode?: string): string {
+export function fmtRRDisplay(sig: EntrySignal, exitMode?: string, trailMaPeriod = 30): string {
   if (exitMode === "MA20_TRAILING" || !sig.expected_rr || sig.expected_rr <= 0 || sig.target_price === null) {
-    return "MA20 跟踪，目标浮动";
+    return `MA${trailMaPeriod} 跟踪，目标浮动`;
   }
   return `${sig.expected_rr.toFixed(2)}R · 目标 ${fmtPrice(sig.target_price)}`;
 }

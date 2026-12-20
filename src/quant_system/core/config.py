@@ -91,8 +91,9 @@ class FrameworkConfig(BaseModel):
     direction_cross_lookback: int = 20
     direction_max_crosses: int = 3
 
-    # Execution MA20 (Trailing exit & Tony pullback relay anchor)
+    # Execution / Trend Trailing MA (Trailing exit & Tony pullback relay anchor)
     pullback_ma_period: int = 20
+    use_daily_exit_for_intraday: bool = False  # If True, intraday (4H) legs trail using completed daily close vs daily pullback_ma_period
 
     # Per-Market Breakout Entry (A-share strict BBWidth squeeze; US Tech & BTC 20-bar breakout)
     bb_period: int = 20

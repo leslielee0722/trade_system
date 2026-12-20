@@ -364,7 +364,7 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
               <div className="field">
                 <label>趋势离场模式</label>
                 <select value={exitMode} onChange={(e) => setExitMode(e.target.value as "MA20_TRAILING" | "FIXED_2R")}>
-                  <option value="MA20_TRAILING">MA20 收盘破位跟踪（主方案）</option>
+                  <option value="MA20_TRAILING">MA{data.framework_config?.pullback_ma_period ?? 30} 收盘破位跟踪（主方案）</option>
                   <option value="FIXED_2R">固定 2R 止盈（对照组）</option>
                 </select>
               </div>

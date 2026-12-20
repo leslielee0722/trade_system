@@ -128,7 +128,9 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
           <div className="card-header" style={{ marginBottom: 4 }}>
             <div>
               <div className="card-title">近 3 根执行周期 K 线信号 ({filteredSignals.length})</div>
-              <div className="card-subtitle">A股/美股按 1D 收盘确认 · BTC 按 4H 收盘确认</div>
+              <div className="card-subtitle">
+                A股 {fw?.execution_timeframes?.A_SHARE || "1D"} · 美股 {fw?.execution_timeframes?.US_STOCK || "1D"} · BTC {fw?.execution_timeframes?.BTC || "1D"} 收盘确认
+              </div>
             </div>
             <button className="btn btn-sm" onClick={onRunScan} disabled={scanning}>
               <RefreshCw size={12} /> {scanning ? "扫描中..." : "重新扫描"}
@@ -225,7 +227,7 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
                         </span>
                       </div>
                       <div className="mono" style={{ color: "var(--text-2)" }}>
-                        参考 {fmtPrice(sig.entry_price)} · 止损 {fmtPrice(sig.stop_price)} · {fmtRRDisplay(sig, fw?.exit_mode)}
+                        参考 {fmtPrice(sig.entry_price)} · 止损 {fmtPrice(sig.stop_price)} · {fmtRRDisplay(sig, fw?.exit_mode, fw?.pullback_ma_period)}
                       </div>
                       <div style={{ fontSize: 11, color: "var(--text-2)" }}>
                         收盘时刻　{sig.confirmed_at || sig.signal_date} · {MARKET_TF_LABELS[sig.market]} · 策略版本 {sig.strategy_version || fw?.rule_version}
@@ -279,7 +281,7 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
             </div>
             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
               <label style={{ fontSize: 11.5, color: "var(--text-2)", display: "inline-flex", gap: 4, alignItems: "center" }}>
-                <input type="checkbox" checked={showMA} onChange={(e) => setShowMA(e.target.checked)} /> MA20/MA60
+                <input type="checkbox" checked={showMA} onChange={(e) => setShowMA(e.target.checked)} /> MA{fw?.pullback_ma_period ?? 30}/MA{fw?.direction_ma_period ?? 60}
               </label>
               <label style={{ fontSize: 11.5, color: "var(--text-2)", display: "inline-flex", gap: 4, alignItems: "center" }}>
                 <input type="checkbox" checked={showMarkers} onChange={(e) => setShowMarkers(e.target.checked)} /> 历史回测信号标
@@ -347,7 +349,7 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
               <div className="metric-row">
                 <span>离场与失效条件</span>
                 <span>
-                  {fmtRRDisplay(selectedSignal, fw?.exit_mode)} · 保护止损 {fmtPrice(selectedSignal.stop_price)} · 日线 MA60 反向或收盘破 MA20 离场
+                  {fmtRRDisplay(selectedSignal, fw?.exit_mode, fw?.pullback_ma_period)} · 保护止损 {fmtPrice(selectedSignal.stop_price)} · 日线 MA{fw?.direction_ma_period ?? 60} 反向或收盘破 MA{fw?.pullback_ma_period ?? 30} 离场
                 </span>
               </div>
               <div className="metric-row">

@@ -376,7 +376,7 @@ class LiveSignalScanner:
                 status_flags: list[str] = []
                 if stop_breached or premise_invalid or ma20_trail_exit or time_stop_due or tp_hit:
                     reason = ("触及保护止损" if stop_breached else "方向失效" if premise_invalid else
-                              "MA20 收盘离场" if ma20_trail_exit else "时间止损" if time_stop_due else "达到目标")
+                              f"MA{fw.pullback_ma_period} 收盘离场" if ma20_trail_exit else "时间止损" if time_stop_due else "达到目标")
                     self.ledger.flag_exit(p["position_id"], f"{reason} · {bar_key}")
                     p["pending_exit"] = p.get("pending_exit") or reason
                 if stop_breached:
@@ -644,7 +644,7 @@ class LiveSignalScanner:
                 entry_signals.append(sig_item)
 
                 if approved and sig.timestamp == e_df.index[-1]:
-                    tp_str = f"{target_px:.4f}" if target_px is not None else "MA20收盘破位跟踪"
+                    tp_str = f"{target_px:.4f}" if target_px is not None else f"MA{fw.pullback_ma_period}收盘破位跟踪"
                     alert = self._emit_alert(
                         dispatcher,
                         push_webhooks,

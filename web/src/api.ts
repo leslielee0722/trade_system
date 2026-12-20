@@ -468,6 +468,7 @@ export interface ChartPayload {
   market: Market;
   symbol: string;
   timeframe?: string;
+  trail_ma_period?: number;
   timezone?: string;
   last_bar_time?: string;
   bar_count?: number;

@@ -31,3 +31,7 @@ framework:
   dd_tier2_pct: 0.12
   dd_tier2_mult: 0.35
   drawdown_halt_pct: 0.15
+  execution_timeframes:
+    A_SHARE: "1D"
+    US_STOCK: "1D"
+    BTC: "4H"

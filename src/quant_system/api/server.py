@@ -177,7 +177,7 @@ class OKXOrderReq(BaseModel):
     size: float = Field(..., gt=0.0)
     stop_loss_price: float = Field(..., gt=0.0)
     take_profit_price: float | None = None
-    leverage: float = Field(default=1.0, ge=1.0, le=10.0)
+    leverage: float = Field(default=1.0, ge=1.0, le=15.0)
     order_type: str = "market"
     limit_price: float | None = None
 
@@ -197,7 +197,7 @@ class OKXOrderPreviewReq(BaseModel):
     desired_base_qty: float | None = Field(default=None, ge=0.0)
     desired_contracts: float | None = Field(default=None, ge=0.0)
     stop_loss_price: float = Field(..., gt=0.0)
-    leverage: float = Field(default=2.0, ge=1.0, le=10.0)
+    leverage: float = Field(default=2.0, ge=1.0, le=15.0)
     order_type: str = "market"
     limit_price: float | None = None
     strategy_entry_price: float | None = None
@@ -224,7 +224,7 @@ class OKXAutoConfigReq(BaseModel):
     min_tier: str = "MEDIUM"
     max_positions: int = Field(default=4, ge=1, le=10)
     max_daily_orders: int = Field(default=4, ge=1, le=20)
-    max_leverage: float = Field(default=10.0, ge=1.0, le=10.0)
+    max_leverage: float = Field(default=15.0, ge=1.0, le=15.0)
     risk_per_trade_pct: float = Field(default=0.0080, ge=0.001, le=0.025)
     auto_pyramiding: bool = True
     allowed_markets: list[str] = Field(default_factory=lambda: ["BTC", "US_STOCK"])
@@ -1022,7 +1022,7 @@ def create_app(
                 return {"status": "ok"}
         return {
             "status": "ok",
-            "version": "2.4.0",
+            "version": "2.5.0",
             "rule_version": cfg.framework.rule_version,
             "config_hash": cfg.config_hash(),
             "deployment_commit": deploy_commit,
@@ -1231,13 +1231,22 @@ def create_app(
                     "takeaway": "BTC 4H MA20 离场平均持仓仅 2.3 天偏向短波段，需通过高原测试验证拉长至日线中长线周期",
                 },
                 {
-                    "round": "v2.4 全日线 1D + MA30 长持升级（当前上线）",
+                    "round": "v2.4 全日线 1D + MA30 长持升级",
                     "change": "经 44 轮 MA25~MA35 四维高原实证，三市场统一日线 1D 20日突破买点 + MA30 趋势跟踪长持离场（保留 A1/US1/BTC2 正金字塔）",
                     "global_return": "+199.1% (2x摩擦 +142.5% / OOS +139.0%)",
                     "max_dd": "-12.0% (2x摩擦 -13.3% / OOS -11.7%)",
                     "sharpe": "1.02 (2x摩擦 0.87 / OOS 1.44)",
                     "pf": "卡玛 1.69 (OOS 2.92 · 交易减35%)",
                     "takeaway": "在 1x、2x 摩擦、IS 与 OOS 四维全面夺冠；BTC 从 2.3 天短波段拉长至 15.8 天中线，美股收益翻倍至 +383.4%",
+                },
+                {
+                    "round": "v2.5 Tony+肥宅反例全量审计 & 15x 杠杆上限（当前上线）",
+                    "change": "完成 120 组四维消融（证伪剔除 ATR 收敛、假突破快撤、分层早退、过热拦加仓、5 档过早降仓、BTC 关空头）；BTC 与美股硬杠杆上限提至 15x（解耦常态定仓杠杆护栏 + OKX 合约实时限幅）；回测引擎固化 6 大趋势验收指标",
+                    "global_return": "+199.1% (2x摩擦 +142.5% / OOS +139.0%)",
+                    "max_dd": "-12.0% (2x摩擦 -13.3% / 0 爆仓)",
+                    "sharpe": "1.02 (2x摩擦 0.87 / OOS 1.44)",
+                    "pf": "去Top5 +85.4% · 加仓净赚 +72k · BTC大趋势 10/12",
+                    "takeaway": "以实证守住极简趋势骨架，放开 BTC/美股 15x 杠杆上限同时防止低波窄止损叠出高额融资利息",
                 },
             ],
         }
@@ -1288,7 +1297,7 @@ def create_app(
             "okx_auto": ledger.get_okx_auto_config(),
             "oms_orders": ledger.list_oms_orders(limit=40),
             "runtime_meta": {
-                "version": "2.4.0",
+                "version": "2.5.0",
                 "rule_version": cfg.framework.rule_version,
                 "config_hash": cfg.config_hash(),
                 "deployment_commit": deploy_commit,

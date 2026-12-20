@@ -172,6 +172,42 @@ export function ResearchPage({ data, onToast }: Props) {
             </div>
           </div>
 
+          {/* 2b. Sec. 7.2 Tony + BitFatty 6-Category Trend Diagnostics */}
+          {!insufficient && gs.ex_top5_return_pct !== undefined && (
+            <div className="grid-4">
+              <div className="card">
+                <div className="kpi-label"><span>去前 5 大单收益 (肥尾检验)</span></div>
+                <div className={`kpi-value mono ${Number(gs.ex_top5_return_pct) >= 0 ? "pos" : "neg"}`}>
+                  {fmtPct(Number(gs.ex_top5_return_pct))}
+                </div>
+                <div className="kpi-sub">
+                  ≥3R / 5R / 10R：{gs.r3_plus_count ?? 0} / {gs.r5_plus_count ?? 0} / {gs.r10_plus_count ?? 0} 笔
+                </div>
+              </div>
+              <div className="card">
+                <div className="kpi-label"><span>滚仓加仓净贡献 (增量审计)</span></div>
+                <div className={`kpi-value mono ${Number(gs.addon_net_pnl || 0) >= 0 ? "pos" : "neg"}`}>
+                  ¥{Number(gs.addon_net_pnl || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}
+                </div>
+                <div className="kpi-sub">加仓成交：{gs.addon_trade_count ?? 0} 笔</div>
+              </div>
+              <div className="card">
+                <div className="kpi-label"><span>试错成本 / 最大连亏</span></div>
+                <div className="kpi-value mono">
+                  {Number(gs.avg_loss_r || 0).toFixed(2)}R / {gs.max_consecutive_losses ?? 0} 连亏
+                </div>
+                <div className="kpi-sub">平均持仓：{Number(gs.avg_holding_days || 0).toFixed(1)} 天</div>
+              </div>
+              <div className="card">
+                <div className="kpi-label"><span>峰值杠杆 / 爆仓次数</span></div>
+                <div className={`kpi-value mono ${Number(gs.liquidation_count || 0) > 0 ? "neg" : "pos"}`}>
+                  {Number(gs.max_effective_leverage || 0).toFixed(2)}x / {gs.liquidation_count ?? 0} 次
+                </div>
+                <div className="kpi-sub">全局名义峰值杠杆与强平监控</div>
+              </div>
+            </div>
+          )}
+
           {/* Sub-navigation inside Research */}
           <div className="pill-group">
             <button className={`pill-btn ${subTab === "overview" ? "active" : ""}`} onClick={() => setSubTab("overview")}>

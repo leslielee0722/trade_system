@@ -375,11 +375,11 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
                 </select>
               </div>
               <div className="field">
-                <label>杠杆</label>
+                <label>杠杆 {market === "A_SHARE" ? "(1x)" : "(≤15x · 按合约限幅)"}</label>
                 <input
                   type="number"
                   min={1}
-                  max={market === "A_SHARE" ? 1 : market === "US_STOCK" ? 5 : 10}
+                  max={market === "A_SHARE" ? 1 : 15}
                   step="0.5"
                   value={leverage}
                   onChange={(e) => setLeverage(e.target.value)}

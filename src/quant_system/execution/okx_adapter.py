@@ -44,7 +44,7 @@ class OKXCredentials:
     simulated: bool = True         # Default ON: OKX Demo Trading (x-simulated-trading: 1)
     proxy_url: str = ""            # e.g. http://127.0.0.1:7890
     td_mode: str = "cross"         # "cross" or "isolated"
-    max_leverage: float = 10.0     # Constitutional hard ceiling
+    max_leverage: float = 15.0     # Constitutional hard ceiling (per-instrument clamped by OKX inst_max_lever)
 
     @property
     def is_configured(self) -> bool:
@@ -316,7 +316,7 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "tick_sz": float(tick_str),
             "tick_sz_str": tick_str,
             "lot_sz_str": lot_str,
-            "max_lever": float(row.get("lever", 10.0) or 10.0),
+            "max_lever": float(row.get("lever", 15.0) or 15.0),
         }
         self._spec_cache[inst_id] = spec
         return spec

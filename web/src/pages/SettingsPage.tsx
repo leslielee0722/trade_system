@@ -34,7 +34,7 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
     min_tier: data.okx_auto?.min_tier ?? "MEDIUM",
     max_positions: data.okx_auto?.max_positions ?? 4,
     max_daily_orders: data.okx_auto?.max_daily_orders ?? 4,
-    max_leverage: data.okx_auto?.max_leverage ?? 10,
+    max_leverage: data.okx_auto?.max_leverage ?? 15,
     risk_per_trade_pct: data.okx_auto?.risk_per_trade_pct ?? 0.008,
     auto_pyramiding: data.okx_auto?.auto_pyramiding ?? true,
     allowed_markets: data.okx_auto?.allowed_markets ?? ["BTC", "US_STOCK"],
@@ -324,8 +324,8 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
                 <input type="number" min={1} max={20} value={autoCfg.max_daily_orders} onChange={(e) => setAutoCfg({ ...autoCfg, max_daily_orders: Number(e.target.value) })} />
               </div>
               <div className="field">
-                <label>自动最大杠杆 (≤10x)</label>
-                <input type="number" min={1} max={10} value={autoCfg.max_leverage} onChange={(e) => setAutoCfg({ ...autoCfg, max_leverage: Number(e.target.value) })} />
+                <label>自动最大杠杆 (≤15x · 按合约实盘限幅)</label>
+                <input type="number" min={1} max={15} value={autoCfg.max_leverage} onChange={(e) => setAutoCfg({ ...autoCfg, max_leverage: Number(e.target.value) })} />
               </div>
               <div className="field">
                 <label>单笔首仓风险比例 (0.008 = 0.80%)</label>

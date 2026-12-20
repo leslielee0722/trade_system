@@ -784,7 +784,7 @@ class PortfolioLedger:
             "min_tier": str(raw.get("min_tier", "MEDIUM")),
             "max_positions": int(raw.get("max_positions", 4)),
             "max_daily_orders": int(raw.get("max_daily_orders", 4)),
-            "max_leverage": min(10.0, float(raw.get("max_leverage", 10.0))),
+            "max_leverage": min(15.0, float(raw.get("max_leverage", 15.0))),
             "risk_per_trade_pct": float(raw.get("risk_per_trade_pct", self.config.framework.initial_risk_pct)),
             "auto_pyramiding": bool(raw.get("auto_pyramiding", True)),
             "allowed_markets": list(raw.get("allowed_markets", ["BTC", "US_STOCK"])),
@@ -803,7 +803,7 @@ class PortfolioLedger:
         for k in allowed_keys:
             if k in payload and payload[k] is not None:
                 cur[k] = payload[k]
-        cur["max_leverage"] = min(10.0, max(1.0, float(cur["max_leverage"])))
+        cur["max_leverage"] = min(15.0, max(1.0, float(cur["max_leverage"])))
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('okx_auto', ?, ?)",

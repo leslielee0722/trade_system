@@ -49,12 +49,12 @@ def test_okx_symbol_resolution_btc_and_us_stocks() -> None:
     assert resolve_okx_inst_id(Market.US_STOCK, "AAPL", "SWAP", avail) == "XAAPL-USDT"
 
 
-def test_okx_enforces_10x_leverage_ceiling_and_mandatory_stop() -> None:
+def test_okx_enforces_15x_leverage_ceiling_and_mandatory_stop() -> None:
     creds = OKXCredentials(api_key="k", api_secret="s", passphrase="p", simulated=True)
     adapter = OKXExecutionAdapter(creds)
 
     with pytest.raises(ValueError, match="超过硬上限"):
-        adapter.place_confirmed_order("BTC-USDT-SWAP", Direction.LONG, 0.1, stop_loss_price=75000.0, leverage=15.0)
+        adapter.place_confirmed_order("BTC-USDT-SWAP", Direction.LONG, 0.1, stop_loss_price=75000.0, leverage=16.0)
 
     with pytest.raises(ValueError, match="止损价必须为正数"):
         adapter.place_confirmed_order("BTC-USDT-SWAP", Direction.LONG, 0.1, stop_loss_price=0.0, leverage=2.0)
@@ -203,7 +203,7 @@ def test_okx_auto_config_supports_10x_leverage_ceiling(tmp_path: Path, monkeypat
             "min_tier": "MEDIUM",
             "max_positions": 4,
             "max_daily_orders": 4,
-            "max_leverage": 10.0,
+            "max_leverage": 15.0,
             "risk_per_trade_pct": 0.0045,
             "auto_pyramiding": True,
             "allowed_markets": ["BTC", "US_STOCK"],
@@ -211,14 +211,14 @@ def test_okx_auto_config_supports_10x_leverage_ceiling(tmp_path: Path, monkeypat
     )
     assert res.status_code == 200
     body = res.json()
-    assert body["config"]["max_leverage"] == 10.0
+    assert body["config"]["max_leverage"] == 15.0
     assert body["config"]["risk_per_trade_pct"] == 0.0045
 
     res_too_high = client.put(
         "/api/okx/auto",
         json={
             "enabled": True,
-            "max_leverage": 12.0,
+            "max_leverage": 16.0,
             "risk_per_trade_pct": 0.0045,
         },
     )
@@ -252,7 +252,7 @@ def test_okx_long_short_mode_pos_side_and_tick_sz_precision(monkeypatch: pytest.
         size=0.653,
         stop_loss_price=46692.658,
         take_profit_price=40123.456,
-        leverage=10.0,
+        leverage=15.0,
         order_type="market",
         cl_ord_id="QSO123456",
     )
@@ -357,6 +357,53 @@ def test_okx_replace_position_stop_loss_cancels_old_and_sets_unified_sl(monkeypa
     assert algo_req["posSide"] == "long"
     assert algo_req["reduceOnly"] is True
     assert algo_req["slTriggerPx"] == "45123.46"
+
+
+def test_v25_15x_leverage_ceiling_across_config_and_pre_trade_gate(tmp_path) -> None:
+    from quant_system.core.config import load_config
+    from quant_system.core.models import Market
+    from quant_system.live.ledger import PortfolioLedger
+    from quant_system.risk.pre_trade import PreTradeRiskGate
+
+    cfg = load_config("config/default.yaml")
+    assert cfg.markets[Market.BTC].max_leverage == 15.0
+    assert cfg.markets[Market.US_STOCK].max_leverage == 15.0
+    assert cfg.markets[Market.A_SHARE].max_leverage == 1.0
+
+    ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
+    gate = PreTradeRiskGate(cfg, ledger)
+
+    # BTC & US Stock allow up to 15x; 16x is rejected
+    ok_btc = gate.check_order(
+        market=Market.BTC, inst_id="BTC-USDT-SWAP", symbol="BTC/USDT", direction=Direction.LONG,
+        size=0.01, leverage=15.0, stop_loss_price=76000.0, ref_price=80000.0,
+    )
+    assert ok_btc.passed, ok_btc.reason
+
+    ok_us = gate.check_order(
+        market=Market.US_STOCK, inst_id="NVDA-USDT-SWAP", symbol="NVDA", direction=Direction.LONG,
+        size=1.0, leverage=15.0, stop_loss_price=110.0, ref_price=120.0,
+    )
+    assert ok_us.passed, ok_us.reason
+
+    bad_btc = gate.check_order(
+        market=Market.BTC, inst_id="BTC-USDT-SWAP", symbol="BTC/USDT", direction=Direction.LONG,
+        size=0.01, leverage=16.0, stop_loss_price=76000.0, ref_price=80000.0,
+    )
+    assert not bad_btc.passed
+
+    bad_cn = gate.check_order(
+        market=Market.A_SHARE, inst_id="510300.SH", symbol="510300.SH", direction=Direction.LONG,
+        size=100.0, leverage=2.0, stop_loss_price=3.8, ref_price=4.0,
+    )
+    assert not bad_cn.passed
+
+    creds = OKXCredentials(api_key="k", api_secret="s", passphrase="p", simulated=True)
+    assert creds.max_leverage == 15.0
+    adapter = OKXExecutionAdapter(creds)
+    with pytest.raises(ValueError, match="15.0x"):
+        adapter.set_leverage("BTC-USDT-SWAP", 16.0)
+
 
 
 

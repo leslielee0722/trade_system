@@ -22,9 +22,9 @@ def test_ledger_enforces_constitutional_guardrails(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="forbids SHORT"):
         ledger.open_manual_position(Market.A_SHARE, "510300.SH", Direction.SHORT, 4.0, 1000.0, 4.2)
 
-    # 2. Exceeding 10x leverage cap forbidden
+    # 2. Exceeding 15x leverage cap forbidden
     with pytest.raises(ValueError, match="exceeds"):
-        ledger.open_manual_position(Market.BTC, "BTC/USDT", Direction.LONG, 80000.0, 0.1, 75000.0, leverage=15.0)
+        ledger.open_manual_position(Market.BTC, "BTC/USDT", Direction.LONG, 80000.0, 0.1, 75000.0, leverage=16.0)
 
     # 3. Valid open + FORBID averaging down (浮亏加仓)
     pos = ledger.open_manual_position(

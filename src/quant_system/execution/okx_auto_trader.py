@@ -259,7 +259,7 @@ class OKXDemoAutoTrader:
 
         max_positions = int(auto_cfg.get("max_positions", 4))
         max_daily_orders = int(auto_cfg.get("max_daily_orders", 4))
-        max_leverage = min(10.0, max(1.0, float(auto_cfg.get("max_leverage", 3.0))))
+        max_leverage = min(15.0, max(1.0, float(auto_cfg.get("max_leverage", 3.0))))
         initial_risk_pct = min(0.025, max(0.001, float(auto_cfg.get("risk_per_trade_pct", self.fw.initial_risk_pct))))
         auto_pyramiding = bool(auto_cfg.get("auto_pyramiding", self.fw.enable_pyramiding))
         allowed_markets = set(auto_cfg.get("allowed_markets", ["BTC", "US_STOCK"]))

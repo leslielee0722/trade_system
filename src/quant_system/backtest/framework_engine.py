@@ -133,6 +133,16 @@ class FrameworkSummary:
     rejected_gap_entries: int
     risk_halt_triggered: bool
     exit_reason_counts: dict[str, int] = field(default_factory=dict)
+    # Sec. 7.2 Tony + BitFatty 6-category research diagnostics (backwards-compatible defaults)
+    avg_loss_r: float = 0.0
+    ex_top5_return_pct: float = 0.0
+    r3_plus_count: int = 0
+    r5_plus_count: int = 0
+    r10_plus_count: int = 0
+    addon_trade_count: int = 0
+    addon_net_pnl: float = 0.0
+    max_effective_leverage: float = 0.0
+    liquidation_count: int = 0
 
 
 @dataclass
@@ -481,8 +491,21 @@ class FrameworkPortfolioBacktester:
                         continue
                     raw_qty = risk_budget_ccy / denom
 
-                    # Cap notional by sub-account max leverage & available cash
-                    max_lev = mc.max_leverage
+                    # Tiered leverage ceiling:
+                    # - Hard ceiling mc.max_leverage is 15x for BTC & US Stock (for OKX/manual/HIGH conviction);
+                    # - US margin-loan equities keep automatic backtest sizing bounded by normal_leverage_cap (5x)
+                    #   so ultra-tight low-vol ETF stops cannot stack runaway borrowed margin & interest drag;
+                    # - BTC perpetuals use normal_leverage_cap (3x) on normal setups and unlock max_leverage (15x) on HIGH conviction.
+                    if fw.tony_canonical_mode:
+                        max_lev = mc.max_leverage
+                    elif m == Market.US_STOCK and mc.margin_annual_rate > 0:
+                        max_lev = min(mc.max_leverage, mc.normal_leverage_cap)
+                    else:
+                        max_lev = (
+                            mc.max_leverage
+                            if (sig.conviction_tier == "HIGH" and allow_heavy)
+                            else min(mc.max_leverage, mc.normal_leverage_cap)
+                        )
                     max_notional_by_lev = sub_eq_ccy * max_lev * 0.90
                     max_notional_by_cash = max(market_cash[m], 0.0) * max_lev * 0.95
                     cap_notional = min(max_notional_by_lev, max_notional_by_cash)
@@ -1008,6 +1031,25 @@ class FrameworkPortfolioBacktester:
         for t in trades:
             exit_counts[t.exit_reason] = exit_counts.get(t.exit_reason, 0) + 1
 
+        # Sec. 7.2 6-category trend-following diagnostics
+        loss_rs = [t.r_multiple for t in trades if t.r_multiple < 0]
+        avg_loss_r = float(np.mean(loss_rs)) if loss_rs else 0.0
+        top5_pnl = sum(sorted(pnls, reverse=True)[:5]) if pnls else 0.0
+        ex_top5_ret = ((sum(pnls) - top5_pnl) / max(init_cap, 1.0)) * 100.0
+        r3_cnt = sum(1 for t in trades if t.r_multiple >= 3.0)
+        r5_cnt = sum(1 for t in trades if t.r_multiple >= 5.0)
+        r10_cnt = sum(1 for t in trades if t.r_multiple >= 10.0)
+        addon_trades = [t for t in trades if t.add_on_flag]
+        addon_net = sum(t.realized_pnl * _fx(t) for t in addon_trades)
+        max_eff_lev = max(
+            (
+                (t.notional_usd_or_cny * self.config.fx_to_base(t.currency)) / max(t.equity_before, 1.0)
+                for t in trades
+            ),
+            default=0.0,
+        )
+        liq_cnt = sum(1 for t in trades if "LIQUIDAT" in str(t.exit_reason).upper())
+
         return FrameworkSummary(
             scope=scope,
             currency=currency,
@@ -1035,14 +1077,24 @@ class FrameworkPortfolioBacktester:
             rejected_gap_entries=rejected_gap_entries,
             risk_halt_triggered=risk_halt_triggered,
             exit_reason_counts=exit_counts,
+            avg_loss_r=round(avg_loss_r, 3),
+            ex_top5_return_pct=round(ex_top5_ret, 2),
+            r3_plus_count=r3_cnt,
+            r5_plus_count=r5_cnt,
+            r10_plus_count=r10_cnt,
+            addon_trade_count=len(addon_trades),
+            addon_net_pnl=round(addon_net, 2),
+            max_effective_leverage=round(max_eff_lev, 3),
+            liquidation_count=liq_cnt,
         )
 
     def _build_grouped_stats(self, trades: list[StandardTradeLog]) -> list[dict[str, Any]]:
         """Grouped performance attribution across markets, directions, pyramid legs, regimes, and volatility."""
+        btc_tf = self.fw.execution_timeframes.get("BTC", "1D")
         groups: list[tuple[str, list[StandardTradeLog]]] = [
             ("美股 · 多头 (US LONG)", [t for t in trades if t.asset_class == "US_STOCK" and t.direction == "LONG"]),
-            ("BTC · 多头 (4H LONG)", [t for t in trades if t.asset_class == "BTC" and t.direction == "LONG"]),
-            ("BTC · 空头 (4H SHORT)", [t for t in trades if t.asset_class == "BTC" and t.direction == "SHORT"]),
+            (f"BTC · 多头 ({btc_tf} LONG)", [t for t in trades if t.asset_class == "BTC" and t.direction == "LONG"]),
+            (f"BTC · 空头 ({btc_tf} SHORT)", [t for t in trades if t.asset_class == "BTC" and t.direction == "SHORT"]),
             ("A股 · 多头 (CN LONG)", [t for t in trades if t.asset_class == "A_SHARE" and t.direction == "LONG"]),
             (f"阶段 · ①首仓突破 ({self.fw.initial_risk_pct * 100:.2f}%)", [t for t in trades if not t.add_on_flag]),
             (f"阶段 · ②③Tony 4:2:1滚仓 ({self.fw.addon_risk_pct * 100:.2f}%)", [t for t in trades if t.add_on_flag]),

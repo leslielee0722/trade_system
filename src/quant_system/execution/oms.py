@@ -11,7 +11,8 @@ from typing import Any
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
 from quant_system.core.models import ConvictionTier, Direction, Market
-from quant_system.execution.okx_adapter import OKXExecutionAdapter
+from quant_system.execution.okx_adapter import OKXExecutionAdapter, OrderRejected
+from quant_system.execution.protection import positive, protected_contracts
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.risk.pre_trade import PreTradeRiskGate
@@ -68,7 +69,7 @@ class OrderManagementSystem:
         cl_ord_id = make_idempotent_cl_ord_id("QSO", inst_id, direction.value, nonce)
         existing = self.ledger.get_oms_order(cl_ord_id)
         if existing:
-            if existing["state"] in {"SUBMITTED", "PARTIALLY_FILLED", "FILLED"}:
+            if existing["state"] not in {"REJECTED", "CANCELED"}:
                 return {"status": "IDEMPOTENT_REPLAY", "order": existing, "message": f"幂等拦截：订单 {cl_ord_id} 已提交"}
             # Previous attempt was REJECTED/CANCELED -> issue a brand-new clOrdId so retry never collides in SQLite or OKX
             retry_nonce = f"{nonce}:retry:{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
@@ -108,6 +109,7 @@ class OrderManagementSystem:
             source=source,
             ref_price=float(limit_price or ref_price or 0.0),
             plan=plan,
+            mirror_entry=mirror_to_ledger,
             ct_val=float(ct_val or 1.0),
         )
 
@@ -127,7 +129,7 @@ class OrderManagementSystem:
             order_rec = self.ledger.update_oms_order(cl_ord_id, state="SUBMITTED", exchange_ord_id=ack.order_id)
         except Exception as exc:
             err_str = str(exc)
-            fail_state = "UNKNOWN_NEED_CHECK" if "timeout" in err_str.lower() else "REJECTED"
+            fail_state = "REJECTED" if isinstance(exc, OrderRejected) else "UNKNOWN_NEED_CHECK"
             self.ledger.update_oms_order(cl_ord_id, state=fail_state, error_msg=err_str[:500])
             raise
 
@@ -140,6 +142,8 @@ class OrderManagementSystem:
         try:
             for attempt in range(2):
                 detail = self.adapter.get_order_detail(inst_id, ord_id=ack.order_id, cl_ord_id=cl_ord_id)
+                if detail.get("cl_ord_id") and detail["cl_ord_id"] != cl_ord_id:
+                    raise ValueError("委托编号不一致")
                 ex_state = detail.get("state", "")
                 if detail.get("avg_px", 0.0) > 0:
                     fill_px = float(detail["avg_px"])
@@ -154,7 +158,7 @@ class OrderManagementSystem:
                     final_state = "PARTIALLY_FILLED"
                     break
                 if ex_state in {"canceled", "mmp_canceled"}:
-                    final_state = "PARTIALLY_FILLED_CANCELED" if (filled_sz > 0 and fill_px > 0) else "CANCELED"
+                    final_state = "PARTIALLY_FILLED_CANCELED" if filled_sz > 0 else "CANCELED"
                     break
                 if attempt == 0 and order_type.lower() == "market":
                     time.sleep(0.35)
@@ -164,16 +168,26 @@ class OrderManagementSystem:
 
         # P0-4: NEVER treat unconfirmed SUBMITTED/timeout as filled; ALWAYS preserve confirmed partial fills even on cancel!
         has_confirmed_fill = filled_sz > 0 and fill_px > 0 and final_state in {"FILLED", "PARTIALLY_FILLED", "PARTIALLY_FILLED_CANCELED"}
-        if final_state in {"FILLED", "PARTIALLY_FILLED"} and not has_confirmed_fill:
+        if final_state in {"FILLED", "PARTIALLY_FILLED", "PARTIALLY_FILLED_CANCELED"} and not has_confirmed_fill:
             final_state = "PENDING_RECONCILIATION"
 
-        order_rec = self.ledger.update_oms_order(
-            cl_ord_id,
-            state=final_state,
-            filled_sz=filled_sz if has_confirmed_fill else 0.0,
-            avg_fill_price=fill_px if has_confirmed_fill else 0.0,
-            fee_paid=fee_paid,
-        )
+        if mirror_to_ledger:
+            try:
+                order_rec = self.ledger.settle_entry(
+                    cl_ord_id, final_state, filled_sz if has_confirmed_fill else 0.0,
+                    fill_px if has_confirmed_fill else 0.0, fee_paid, strategy_name=strategy_name,
+                    conviction_tier=conviction_tier, conviction_score=conviction_score,
+                )
+                final_state = order_rec["state"]
+            except (ValueError, KeyError) as exc:
+                final_state = "UNKNOWN_NEED_CHECK"
+                order_rec = self.ledger.update_oms_order(cl_ord_id, state=final_state, error_msg=str(exc))
+                self.ledger.save_okx_auto_config({"enabled": False})
+        else:
+            order_rec = self.ledger.update_oms_order(
+                cl_ord_id, state=final_state, filled_sz=filled_sz if has_confirmed_fill else 0.0,
+                avg_fill_price=fill_px if has_confirmed_fill else 0.0, fee_paid=fee_paid,
+            )
 
         # P0-2 Post-fill actual risk calculation based on real execution price + fees
         actual_risk_usd = (
@@ -181,27 +195,6 @@ class OrderManagementSystem:
             if has_confirmed_fill
             else 0.0
         )
-
-        # 6. P0-4 STRICT RULE: ONLY confirmed fills (including partial fill before cancel) mirror into local positions!
-        if mirror_to_ledger and has_confirmed_fill:
-            base_qty = round(filled_sz * ct_val, 6)
-            try:
-                self.ledger.open_manual_position(
-                    market=market,
-                    symbol=symbol,
-                    direction=direction,
-                    entry_price=fill_px,
-                    quantity=base_qty,
-                    stop_price=stop_loss_price,
-                    leverage=leverage,
-                    conviction_tier=conviction_tier,
-                    conviction_score=conviction_score,
-                    strategy_name=strategy_name,
-                    plan=plan,
-                    notes=f"[OMS:{source}] instId={inst_id}, clOrdId={cl_ord_id}, ordId={ack.order_id}, fillPx={fill_px:.4f}",
-                )
-            except Exception as mirror_exc:
-                logger.warning("OMS mirror to local ledger failed: %s", mirror_exc)
 
         return {
             "status": final_state,
@@ -234,6 +227,33 @@ class PositionReconciler:
         self.adapter = adapter
         self.assets = AssetMasterRegistry(config)
 
+    def recover_pending_entries(self) -> None:
+        """Re-query cumulative quantities. Never resubmit, guess an exit or replay a pyramid fill."""
+        for order in self.ledger.list_pending_oms_orders():
+            if not order["mirror_entry"] or bool(order["simulated"]) != self.adapter.creds.simulated:
+                continue
+            if order["state"] == "CREATED":
+                continue
+            try:
+                detail = self.adapter.get_order_detail(
+                    order["inst_id"], ord_id=order["exchange_ord_id"], cl_ord_id=order["cl_ord_id"]
+                )
+                if detail.get("cl_ord_id") and detail["cl_ord_id"] != order["cl_ord_id"]:
+                    raise ValueError("委托编号不一致")
+                size = float(detail["acc_fill_sz"])
+                ex_state = detail["state"]
+                if ex_state == "filled":
+                    target = "FILLED"
+                elif ex_state in {"canceled", "mmp_canceled"}:
+                    target = "PARTIALLY_FILLED_CANCELED" if size else "CANCELED"
+                elif ex_state in {"live", "partially_filled"} and size > 0:
+                    target = "PARTIALLY_FILLED"
+                else:
+                    continue
+                self.ledger.settle_entry(order["cl_ord_id"], target, size, float(detail["avg_px"]), float(detail["fee"]))
+            except Exception as exc:
+                logger.warning("保留委托冻结，成交回报暂不可用 %s: %s", order["cl_ord_id"], exc)
+
     def reconcile(self, push_wechat: bool = True) -> dict[str, Any]:
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if not self.adapter.creds.is_configured:
@@ -248,7 +268,18 @@ class PositionReconciler:
             self.ledger.save_reconcile_report(report)
             return report
 
-        okx_positions = self.adapter.get_open_positions()
+        self.recover_pending_entries()
+        try:
+            okx_positions = self.adapter.get_open_positions()
+            if not isinstance(okx_positions, list):
+                raise ValueError("持仓查询未返回列表")
+        except Exception as exc:
+            self.ledger.save_okx_auto_config({"enabled": False})
+            report = {"checked_at": now_iso, "status": "UNKNOWN", "matched_count": 0,
+                      "simulated": self.adapter.creds.simulated, "discrepancies": [],
+                      "auto_trading_paused": True, "summary": f"持仓核验失败，暂停交易：{exc}"}
+            self.ledger.save_reconcile_report(report)
+            return report
         local_positions = [
             p
             for p in self.ledger.list_positions(status="OPEN")
@@ -257,21 +288,28 @@ class PositionReconciler:
 
         # Build comparable maps keyed by canonical symbol (BTC/USDT, NVDA, SPY, ...)
         ex_map: dict[str, dict[str, Any]] = {}
+        ambiguous = set()
         for p in okx_positions:
             inst_id = p["inst_id"]
             spec = self.assets.get_by_okx_inst_id(inst_id)
             sym = spec.data_symbol if spec else inst_id
-            # Convert OKX contracts back to approximate base qty if ctVal available
-            ct_val = 1.0
+            # Multiple position sides or margin modes cannot be silently netted in this ledger.
+            if sym.upper() in ex_map:
+                ambiguous.add(sym.upper())
             try:
-                ct_val = self.adapter.get_instrument_spec(inst_id)["ct_val"]
+                ct_val = float(positive(self.adapter.get_instrument_spec(inst_id)["ct_val"]))
             except Exception:
-                pass
+                ct_val = 0.0
+            if not ct_val or not positive(p.get("quantity")) or not positive(p.get("avg_price")):
+                ambiguous.add(sym.upper())
             ex_map[sym.upper()] = {
                 "inst_id": inst_id,
                 "direction": p["direction"],
                 "base_qty": round(float(p["quantity"]) * ct_val, 6),
                 "contracts": float(p["quantity"]),
+                "pos_side": p.get("pos_side", "net"),
+                "mark_price": p.get("mark_price"),
+                "mgn_mode": p.get("mgn_mode"),
                 "avg_price": float(p["avg_price"]),
             }
 
@@ -285,8 +323,13 @@ class PositionReconciler:
                     "avg_price": float(p["avg_entry_price"]),
                     "leverage": float(p["leverage"]),
                     "position_id": p["position_id"],
+                    "stop": float(p["current_stop_price"]),
                 }
             else:
+                if loc_map[key]["direction"] != p["direction"]:
+                    ambiguous.add(key)
+                tightest = max if p["direction"] == "LONG" else min
+                loc_map[key]["stop"] = tightest(loc_map[key]["stop"], float(p["current_stop_price"]))
                 prev_q = loc_map[key]["base_qty"]
                 add_q = float(p["quantity"])
                 tot_q = prev_q + add_q
@@ -296,7 +339,7 @@ class PositionReconciler:
         # P1-9: Fetch active protective algo stop-loss orders; timeout/failure MUST NEVER pass as MATCHED!
         algo_by_inst: dict[str, list[dict[str, Any]]] | None = None
         algo_check_error: str | None = None
-        if ex_map and hasattr(self.adapter, "get_pending_algo_orders"):
+        if ex_map:
             try:
                 algos = self.adapter.get_pending_algo_orders()
                 if isinstance(algos, list):
@@ -352,7 +395,7 @@ class PositionReconciler:
                     else 0.0
                 )
                 has_issue = False
-                if in_ex["direction"] != in_loc["direction"] or qty_diff_pct > 0.03:
+                if k in ambiguous or in_ex["direction"] != in_loc["direction"] or qty_diff_pct > 1e-6:
                     has_issue = True
                     discrepancies.append(
                         {
@@ -385,20 +428,24 @@ class PositionReconciler:
                             "detail": f"无法确认 {in_ex['inst_id']} 交易所保护止损单（查询失败: {algo_check_error}），禁止视为安全！",
                         }
                     )
-                elif algo_by_inst is not None and not algo_by_inst.get(in_ex["inst_id"].upper()):
-                    has_issue = True
-                    discrepancies.append(
-                        {
-                            "symbol": k,
-                            "type": "MISSING_STOP_LOSS",
-                            "local": in_loc,
-                            "exchange": in_ex,
-                            "detail": f"保护止损单缺失：OKX 在途仓位 {in_ex['inst_id']} 未查到有效 slTriggerPx 止损单（仅有止盈单不算保护），禁止裸奔！",
-                        }
-                    )
+                else:
+                    orders = (algo_by_inst or {}).get(in_ex["inst_id"].upper(), [])
+                    covered = protected_contracts(in_ex, orders, in_loc["stop"])
+                    required = positive(in_ex["contracts"])
+                    in_ex["protected_contracts"] = float(covered)
+                    if not required or covered < required:
+                        has_issue = True
+                        discrepancies.append({
+                            "symbol": k, "type": "INSUFFICIENT_STOP_COVERAGE" if orders else "MISSING_STOP_LOSS",
+                            "local": in_loc, "exchange": in_ex,
+                            "detail": f"有效止损覆盖 {covered} / {required} 张，核对方向、止损价及剩余数量",
+                        })
                 if not has_issue:
                     matched += 1
 
+        for pending in self.ledger.list_pending_oms_orders():
+            discrepancies.append({"symbol": pending["symbol"], "type": "PENDING_ORDER", "local": None,
+                                  "exchange": None, "detail": f"委托 {pending['cl_ord_id']} 尚未确认终态"})
         paused = False
         if discrepancies:
             # Constitutional safety rule: freeze auto-trading on mismatch until reconciled!
@@ -437,6 +484,10 @@ class PositionReconciler:
             "status": status,
             "simulated": self.adapter.creds.simulated,
             "matched_count": matched,
+            "coverage": [{"inst_id": x["inst_id"], "direction": x["direction"], "contracts": x["contracts"],
+                          "protected": x.get("protected_contracts"), "verified": k not in ambiguous
+                          and x.get("protected_contracts", 0) >= x["contracts"] > 0}
+                         for k, x in ex_map.items()],
             "local_open_count": len(loc_map),
             "exchange_open_count": len(ex_map),
             "discrepancies": discrepancies,

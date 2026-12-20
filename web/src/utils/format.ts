@@ -62,13 +62,19 @@ export const RECONCILE_STATUS_META: Record<string, StatusMeta> = {
 
 export const FLATTEN_STATUS_META: Record<string, StatusMeta> = {
   FLATTEN_CONFIRMED: {
-    label: "强平已确认清零 (FLATTEN_CONFIRMED)",
+    label: "全平已确认",
     badgeClass: "badge-warn",
     description: "已复查交易所仓位为 0，系统已保持冻结 (BLOCK_NEW_ORDERS)",
     nextAction: "请复核残余挂单与本地账本差异，人工确认后再解除冻结",
   },
+  EMERGENCY_FLATTEN_SKIPPED: {
+    label: "未执行全平",
+    badgeClass: "badge-warn",
+    description: "模拟盘未连接",
+    nextAction: "请人工核对委托和仓位",
+  },
   FLATTEN_FAILED: {
-    label: "强平未清零 (FLATTEN_FAILED)",
+    label: "全平未确认",
     badgeClass: "badge-danger",
     description: "紧急平仓请求存在失败或交易所仍有残留持仓",
     nextAction: "保持紧急冻结与升级告警，请立即登录 OKX 人工处置或重试强平",

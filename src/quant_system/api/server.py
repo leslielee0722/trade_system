@@ -206,6 +206,7 @@ class OKXOrderPreviewReq(BaseModel):
 
 
 class OKXUpdateStopReq(BaseModel):
+    simulated: bool = True
     inst_id: str
     direction: Direction
     size: float = Field(..., gt=0.0)
@@ -412,10 +413,12 @@ def create_app(
 
     def _run_scheduled_scan() -> None:
         try:
+            creds = env_store.load_okx()
+            if creds.is_configured and ledger.list_pending_oms_orders():
+                PositionReconciler(cfg, ledger, OKXExecutionAdapter(creds)).recover_pending_entries()
             scan_res = scanner.scan_all(refresh=True, push_webhooks=True)
             state["last_scan"] = scan_res
             logger.info("Scheduled live scan completed.")
-            creds = env_store.load_okx()
             ks = ledger.get_kill_switch()
             p_risk = scan_res.get("portfolio_risk", {})
 
@@ -444,12 +447,6 @@ def create_app(
             auto_cfg = ledger.get_okx_auto_config()
             if creds.simulated and auto_cfg.get("enabled", False):
                 adapter = OKXExecutionAdapter(creds)
-                # Mandatory Pre-Trade Reconciliation check: halt auto-trading on local vs OKX mismatch
-                if creds.is_configured:
-                    rec = PositionReconciler(cfg, ledger, adapter).reconcile(push_wechat=True)
-                    if rec.get("status") == "MISMATCH":
-                        logger.warning("Reconciliation mismatch detected: halting OKX Demo Auto-Trader.")
-                        return
                 trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
                 auto_res = trader.run_cycle(scan_result=scan_res, push_webhooks=True)
                 logger.info("Scheduled OKX Demo Auto-Trader result: %s", auto_res.get("message"))
@@ -871,9 +868,9 @@ def create_app(
             except Exception:
                 rec_stale = True
 
-        effective_rec_status = (
-            "STALE" if (rec_status == "MATCHED" and rec_stale) else rec_status
-        )
+        if rec_status in {"MATCHED", "MISMATCH"} and (not rec_checked_at or (rec or {}).get("simulated") != creds.simulated):
+            rec_stale = True
+        effective_rec_status = "STALE" if rec_status == "MATCHED" and rec_stale else rec_status
 
         # 3. Blocking reasons for local ledger vs OKX exchange risk-increasing orders
         common_blocks: list[str] = []
@@ -891,6 +888,8 @@ def create_app(
         elif ch_status == "SYNC_FAILED":
             okx_blocks.append(f"OKX 通道同步失败（最后有效时间: {okx_funds.get('last_valid_at') or '无'}）")
         if creds.is_configured:
+            if rec and rec.get("simulated") != creds.simulated:
+                okx_blocks.append("账户环境已切换，请重新对账")
             if effective_rec_status == "MISMATCH":
                 okx_blocks.append("本地与 OKX 持仓/止损对账存在差异 (MISMATCH)，禁止向该账户增仓")
             elif effective_rec_status == "UNKNOWN":
@@ -899,6 +898,8 @@ def create_app(
                 okx_blocks.append("尚未执行首次 OKX 持仓与保护单对账")
             elif effective_rec_status == "STALE":
                 okx_blocks.append(f"最近一次对账已过期（{rec_age_minutes} 分钟前），请先重新对账")
+            elif effective_rec_status != "MATCHED":
+                okx_blocks.append("尚未取得有效对账结果")
         if pending_oms:
             okx_blocks.append(f"存在 {len(pending_oms)} 笔待确认委托 (PENDING_RECONCILIATION)")
 
@@ -936,7 +937,7 @@ def create_app(
 
         total_wealth_cny = round(total_eq_usd * fx_usd, 2)
         base_before_upl = total_eq_usd - upl_usd
-        total_ret_pct = round((upl_usd / base_before_upl) * 100.0, 2) if (okx_funds["connected"] and base_before_upl > 1e-6) else 0.0
+        unrealized_pct = round((upl_usd / base_before_upl) * 100.0, 2) if (okx_funds["connected"] and base_before_upl > 1e-6) else None
 
         enriched_accounts: list[dict[str, Any]] = []
         for acct in accounts:
@@ -954,7 +955,7 @@ def create_app(
                     {
                         **acct,
                         "currency": "USDT",
-                        "initial_capital": round(total_eq_usd, 2),
+                        "initial_capital": None,
                         "active_cash": round(avail_usd, 2),
                         "vault_locked": 0.0,
                         "margin_in_positions": m_margin,
@@ -962,7 +963,7 @@ def create_app(
                         "active_equity": round(total_eq_usd, 2),
                         "total_wealth": round(total_eq_usd, 2),
                         "total_wealth_cny": total_wealth_cny,
-                        "return_pct": total_ret_pct,
+                        "return_pct": None,
                         "open_positions_count": len(m_okx_pos),
                         "max_leverage": cfg.markets[Market(m_name)].max_leverage,
                         "allow_short": cfg.markets[Market(m_name)].allow_short,
@@ -1003,11 +1004,12 @@ def create_app(
             "okx_demo_unrealized_pnl_usd": round(upl_usd, 2),
             "okx_demo_error": okx_funds["error"],
             "okx_positions": okx_positions if okx_funds["connected"] else [],
-            "initial_capital_cny": total_wealth_cny,
+            "initial_capital_cny": None,
             "active_equity_cny": total_wealth_cny,
             "vault_locked_cny": 0.0,
             "total_wealth_cny": total_wealth_cny,
-            "total_return_pct": total_ret_pct,
+            "total_return_pct": None,
+            "unrealized_return_pct": unrealized_pct,
             "accounts": enriched_accounts,
         }
 
@@ -1022,7 +1024,7 @@ def create_app(
                 return {"status": "ok"}
         return {
             "status": "ok",
-            "version": "2.5.0",
+            "version": "2.6.0",
             "rule_version": cfg.framework.rule_version,
             "config_hash": cfg.config_hash(),
             "deployment_commit": deploy_commit,
@@ -1125,7 +1127,7 @@ def create_app(
                     },
                     {
                         "title": "6. 交易所托管止损 · 实盘物理隔离",
-                        "detail": f"OKX 进场即托管交易所硬止损，滚仓自动撤旧挂新覆盖全仓合并张数；仅交易 BTC（最高 {cfg.markets[Market.BTC].max_leverage:.0f}x 多空）与 OKX 13 只主流美股科技龙头（最高 {cfg.markets[Market.US_STOCK].max_leverage:.0f}x 仅做多）；自动交易物理锁死在 OKX 模拟盘。",
+                        "detail": f"OKX 进场即托管交易所硬止损，滚仓确认全仓新止损后再撤旧保护；仅交易 BTC（最高 {cfg.markets[Market.BTC].max_leverage:.0f}x 多空）与 OKX 13 只主流美股科技龙头（最高 {cfg.markets[Market.US_STOCK].max_leverage:.0f}x 仅做多）；自动交易物理锁死在 OKX 模拟盘。",
                     },
                 ],
             },
@@ -1154,7 +1156,7 @@ def create_app(
                 },
                 "tiers": [
                     {"tier": "A级 · 高确定性重仓 (HIGH)", "score_range": f"≥ {fw.high_conviction_score_threshold:.0f} 分 (低波起爆)", "trade_enabled": True, "probe_fraction_pct": 57, "target_position_pct": round(fw.initial_risk_pct * fw.high_conviction_risk_mult * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.initial_risk_pct * fw.high_conviction_risk_mult * 100, 2), "allow_pyramiding": fw.enable_pyramiding},
-                    {"tier": "B级 · 标准趋势仓 (MEDIUM)", "score_range": f"正常低波突破", "trade_enabled": True, "probe_fraction_pct": 57, "target_position_pct": round(fw.initial_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.initial_risk_pct * 100, 2), "allow_pyramiding": fw.enable_pyramiding},
+                    {"tier": "B级 · 标准趋势仓 (MEDIUM)", "score_range": "正常低波突破", "trade_enabled": True, "probe_fraction_pct": 57, "target_position_pct": round(fw.initial_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.initial_risk_pct * 100, 2), "allow_pyramiding": fw.enable_pyramiding},
                     {"tier": "防守级 · 高波减半 (LOW)", "score_range": "HIGH_VOL 高波防插针", "trade_enabled": True, "probe_fraction_pct": 50, "target_position_pct": round(fw.initial_risk_pct * 0.5 * 100, 2), "max_leverage": cfg.markets[Market.BTC].normal_leverage_cap, "risk_per_trade_pct": round(fw.initial_risk_pct * 0.5 * 100, 2), "allow_pyramiding": False},
                 ],
             },
@@ -1240,13 +1242,19 @@ def create_app(
                     "takeaway": "在 1x、2x 摩擦、IS 与 OOS 四维全面夺冠；BTC 从 2.3 天短波段拉长至 15.8 天中线，美股收益翻倍至 +383.4%",
                 },
                 {
-                    "round": "v2.5 Tony+肥宅反例全量审计 & 15x 杠杆上限（当前上线）",
+                    "round": "v2.5 Tony+肥宅反例全量审计 & 15x 杠杆上限（旧回测口径）",
                     "change": "完成 120 组四维消融（证伪剔除 ATR 收敛、假突破快撤、分层早退、过热拦加仓、5 档过早降仓、BTC 关空头）；BTC 与美股硬杠杆上限提至 15x（解耦常态定仓杠杆护栏 + OKX 合约实时限幅）；回测引擎固化 6 大趋势验收指标",
                     "global_return": "+199.1% (2x摩擦 +142.5% / OOS +139.0%)",
-                    "max_dd": "-12.0% (2x摩擦 -13.3% / 0 爆仓)",
+                    "max_dd": "-12.0% (2x摩擦 -13.3% / 强平未模拟)",
                     "sharpe": "1.02 (2x摩擦 0.87 / OOS 1.44)",
                     "pf": "去Top5 +85.4% · 加仓净赚 +72k · BTC大趋势 10/12",
                     "takeaway": "以实证守住极简趋势骨架，放开 BTC/美股 15x 杠杆上限同时防止低波窄止损叠出高额融资利息",
+                },
+                {
+                    "round": "v2.6 组合分配与执行安全",
+                    "change": "统一评分排序、持仓名额、连亏冷静期和止损覆盖检查，区分单笔与组合杠杆",
+                    "global_return": "请重新运行回测", "max_dd": "—", "sharpe": "—", "pf": "—",
+                    "takeaway": "历史缓存沿用旧口径。更新后先完成对账与版本确认。",
                 },
             ],
         }
@@ -1296,8 +1304,9 @@ def create_app(
             "okx_config": creds.masked_summary(),
             "okx_auto": ledger.get_okx_auto_config(),
             "oms_orders": ledger.list_oms_orders(limit=40),
+            "pending_oms": ledger.list_pending_oms_orders(),
             "runtime_meta": {
-                "version": "2.5.0",
+                "version": "2.6.0",
                 "rule_version": cfg.framework.rule_version,
                 "config_hash": cfg.config_hash(),
                 "deployment_commit": deploy_commit,
@@ -2050,12 +2059,18 @@ def create_app(
         adapter = _okx_adapter()
         if not adapter.creds.is_configured:
             raise HTTPException(status_code=400, detail="OKX API 密钥未配置，无法修改交易所保护单")
+        if req.simulated != adapter.creds.simulated:
+            raise HTTPException(status_code=409, detail="账户环境已变化，请刷新并重新确认")
+        try:
+            cfg.assert_exchange_allowed(simulated=adapter.creds.simulated)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             res = adapter.replace_position_stop_loss(
                 inst_id=req.inst_id.strip().upper(),
                 direction=req.direction,
                 total_size=req.size,
-                new_stop_price=req.new_stop_price,
+                new_stop_loss_price=req.new_stop_price,
                 mgn_mode=req.mgn_mode,
                 pos_side=req.pos_side,
             )
@@ -2067,9 +2082,15 @@ def create_app(
                 title=f"交易所保护止损已更新 | {req.inst_id.upper()}",
                 message=f"- 方向: `{req.direction.value}` | 张数: `{req.size}` | 新交易所止损价: `{req.new_stop_price}`",
             )
-            return {"status": "UPDATED", "inst_id": req.inst_id.upper(), "new_stop_price": req.new_stop_price, "result": res}
+            return {"status": "UPDATED", "inst_id": req.inst_id.upper(), "new_stop_price": res["stop_loss_price"], "result": res}
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"修改 OKX 交易所保护止损失败: {exc}") from exc
+            ledger.save_okx_auto_config({"enabled": False})
+            ledger.save_reconcile_report({
+                "checked_at": datetime.now(timezone.utc).isoformat(), "status": "UNKNOWN",
+                "simulated": adapter.creds.simulated, "matched_count": 0, "discrepancies": [],
+                "auto_trading_paused": True, "summary": "保护单修改未确认，请重新对账",
+            })
+            raise HTTPException(status_code=502, detail=f"修改 OKX 交易所保护止损未确认，请重新对账。{exc}") from exc
 
     @app.post("/api/okx/emergency-flatten")
     def trigger_emergency_flatten(req: EmergencyFlattenReq) -> dict[str, Any]:
@@ -2124,6 +2145,9 @@ def create_app(
         if not req.plan:
             raise HTTPException(status_code=400, detail="请填写入场理由、失效条件及退出规则")
         strategy = _validate_signal(req.plan, req.market, req.symbol, req.direction)
+        verified = PositionReconciler(cfg, ledger, adapter).reconcile(push_wechat=False)
+        if verified["status"] != "MATCHED":
+            raise HTTPException(status_code=400, detail="提交前对账未通过，禁止扩大风险")
         _fetch_okx_demo_funds(force=True)
         preview = preview_okx_order(OKXOrderPreviewReq(
             market=req.market, symbol=req.symbol, inst_id=inst_id, inst_type=req.inst_type,
@@ -2237,6 +2261,8 @@ def create_app(
                 "total_wealth": round(float(r["total_wealth"]), 2),
                 "active_equity": round(float(r["active_equity"]), 2),
                 "vault_balance": round(float(r["vault_balance"]), 2),
+                "gross_leverage": round(float(r.get("gross_leverage", 0)), 4),
+                "net_leverage": round(float(r.get("net_leverage", 0)), 4),
                 "open_risk_pct": round(float(r.get("open_risk_pct", 0.0)), 3),
                 "drawdown_pct": round(float(r.get("drawdown_pct", 0.0)), 2),
             }
@@ -2245,7 +2271,10 @@ def create_app(
         per_market_curves: dict[str, list[dict[str, Any]]] = {}
         per_market_summaries: list[dict[str, Any]] = []
         for m, ms in bl.market_summaries.items():
-            per_market_summaries.append(asdict(ms))
+            per_market_summaries.append({
+                **asdict(ms), "max_open_positions": cfg.markets[m].max_open_positions,
+                "peak_open_symbols": int(bl.market_curves[m]["open_symbols"].max()) if m in bl.market_curves else 0,
+            })
             if m in bl.market_curves:
                 per_market_curves[m.value] = [
                     {"time": ts.strftime("%Y-%m-%d"), "total_wealth": round(float(r["total_wealth"]), 2)}
@@ -2272,6 +2301,12 @@ def create_app(
         ]
 
         gs_dict = asdict(gs)
+        gs_dict["max_adds_by_market"] = {
+            m.value: cfg.framework.pyramiding_rules_for(m)[0] if cfg.framework.enable_pyramiding else 0
+            for m in bl.market_summaries
+        }
+        gs_dict["peak_gross_date"] = str(eq["gross_leverage"].idxmax().date()) if not eq.empty else None
+        gs_dict["peak_abs_net"] = round(float(eq["net_leverage"].abs().max()), 3) if not eq.empty else None
         # Backwards-compatible aliases for existing UI KPI cards
         gs_dict["vault_locked"] = 0.0
         gs_dict["final_total_wealth"] = gs.final_equity

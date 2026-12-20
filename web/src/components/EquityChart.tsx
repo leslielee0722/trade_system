@@ -5,10 +5,13 @@ interface Point {
   time: string;
   total_wealth: number;
   active_equity?: number;
+  gross_leverage?: number;
+  net_leverage?: number;
   vault_balance?: number;
 }
 
-export function EquityChart({ data }: { data: Point[] }) {
+export function EquityChart({ data, exposure = false }: { data: Point[]; exposure?: boolean }) {
+  const height = exposure ? 210 : 320;
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -17,7 +20,7 @@ export function EquityChart({ data }: { data: Point[] }) {
 
     const chart = createChart(el, {
       width: el.clientWidth,
-      height: 320,
+      height,
       layout: {
         background: { type: ColorType.Solid, color: "#0b1120" },
         textColor: "#94a3b8",
@@ -35,21 +38,21 @@ export function EquityChart({ data }: { data: Point[] }) {
       topColor: "rgba(16, 185, 129, 0.28)",
       bottomColor: "rgba(16, 185, 129, 0.02)",
       lineWidth: 2,
-      title: "全局总财富 (CNY)",
+      title: exposure ? "总杠杆 ×" : "全局总财富 (CNY)",
     });
-    totalSeries.setData(data.map((p) => ({ time: p.time, value: p.total_wealth })));
+    totalSeries.setData(data.map((p) => ({ time: p.time, value: exposure ? p.gross_leverage! : p.total_wealth })));
 
-    if (data[0].active_equity !== undefined) {
+    if (exposure || data[0].active_equity !== undefined) {
       const activeSeries = chart.addLineSeries({
         color: "#38bdf8",
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
-        title: "活跃净值",
+        title: exposure ? "净杠杆 ×" : "活跃净值",
       });
-      activeSeries.setData(data.map((p) => ({ time: p.time, value: p.active_equity as number })));
+      activeSeries.setData(data.map((p) => ({ time: p.time, value: exposure ? p.net_leverage! : p.active_equity! })));
     }
 
-    if (data.some((d) => (d.vault_balance ?? 0) > 0)) {
+    if (!exposure && data.some((d) => (d.vault_balance ?? 0) > 0)) {
       const vaultSeries = chart.addLineSeries({
         color: "#f59e0b",
         lineWidth: 2,
@@ -68,7 +71,7 @@ export function EquityChart({ data }: { data: Point[] }) {
       window.removeEventListener("resize", onResize);
       chart.remove();
     };
-  }, [data]);
+  }, [data, exposure, height]);
 
-  return <div ref={containerRef} style={{ width: "100%", height: 320 }} />;
+  return <div ref={containerRef} style={{ width: "100%", height }} />;
 }

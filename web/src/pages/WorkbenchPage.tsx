@@ -1,3 +1,4 @@
+import { MarketCapacity } from "../components/RiskMetrics";
 import { WatchPool } from "../components/Discipline";
 import { AlertTriangle, ArrowRight, CheckCircle2, Eye, Play, ShieldAlert, TrendingUp } from "lucide-react";
 import type { DashboardPayload, EntrySignal, Market } from "../api";
@@ -36,18 +37,19 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
   const ddMeta = DD_TIER_META[ddTier] || DD_TIER_META.NORMAL;
 
   // Risk budget math: current_open_risk_pct ALREADY includes pending OMS orders (avoid double-counting!)
+  const hasRisk = pr?.current_open_risk_pct != null;
   const committedPct = pr?.current_open_risk_pct ?? 0;
   const reservedTotalPct = pr?.reserved_total_risk_pct ?? committedPct;
   const scanNewReservedPct = Math.max(0, reservedTotalPct - committedPct);
   const maxBaseCapPct = pr?.max_portfolio_risk_pct ?? (fw ? fw.max_portfolio_risk_pct * 100 : 8.0);
   const availablePct = pr?.available_risk_pct ?? Math.max(0, maxBaseCapPct - reservedTotalPct);
-  const isLedgerEstimate = recStatus !== "MATCHED";
+
 
   // Determine the single highest-priority exception & CTA
   let primaryCta: { label: string; target: PrimaryPage; urgent: boolean; detail: string } | null = null;
   if (data.last_flatten?.status === "FLATTEN_FAILED") {
     primaryCta = {
-      label: "立即处置强平残留",
+      label: "复查全平结果",
       target: "risk",
       urgent: true,
       detail: data.last_flatten.message,
@@ -259,10 +261,10 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
         <div className="card">
           <div className="kpi-label">
             <span>跨市场组合回撤与档位（本地账本 CNY 口径）</span>
-            <span className={`badge ${ddMeta.badgeClass}`}>{ddMeta.label}</span>
+            {hasRisk && <span className={`badge ${ddMeta.badgeClass}`}>{ddMeta.label}</span>}
           </div>
           <div className="kpi-value mono">
-            {pr ? `-${(pr.current_drawdown_pct ?? 0).toFixed(2)}%` : "—"}
+            {pr?.current_drawdown_pct != null ? `-${pr.current_drawdown_pct.toFixed(2)}%` : "待扫描"}
           </div>
           <div className="kpi-sub">
             历史峰值 (HWM)：<span className="mono">¥{fmtNum(pr?.global_high_water_mark, 0)}</span> · 当前仓位系数{" "}
@@ -275,27 +277,31 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
         <div className="card">
           <div className="kpi-label">
             <span>名义风险预算（非可立即下单金额）</span>
-            <span className={`badge ${isLedgerEstimate ? "badge-warn" : "badge-ok"}`}>
-              {isLedgerEstimate ? "账本估算" : "已对账核实"}
-            </span>
+            <span className="badge badge-neutral">账本估算</span>
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
-            <span className="kpi-value mono">{reservedTotalPct.toFixed(2)}%</span>
-            <span className="card-subtitle mono">
-              基础上限 {maxBaseCapPct.toFixed(1)}%（A级可上浮至 10.0%）
-            </span>
-          </div>
-          <div className="progress-track" style={{ marginBottom: 8 }}>
-            <div style={{ width: `${Math.min(100, (committedPct / Math.max(maxBaseCapPct, 1)) * 100)}%`, background: "#38bdf8" }} />
-            <div style={{ width: `${Math.min(100, (scanNewReservedPct / Math.max(maxBaseCapPct, 1)) * 100)}%`, background: "#f59e0b" }} />
-          </div>
-          <div className="kpi-sub">
-            已承诺(含待确认委托) <strong className="mono">{committedPct.toFixed(2)}%</strong> · 扫描新增预留{" "}
-            <strong className="mono">{scanNewReservedPct.toFixed(2)}%</strong> · 剩余{" "}
-            <strong className="mono pos">{availablePct.toFixed(2)}%</strong>
-          </div>
+          {!hasRisk ? <div className="kpi-sub">请先运行扫描，核算持仓、待确认委托与候选占用。</div> : (
+            <>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
+                <span className="kpi-value mono">{reservedTotalPct.toFixed(2)}%</span>
+                <span className="card-subtitle mono">
+                  基础上限 {maxBaseCapPct.toFixed(1)}%（A级可上浮至 {(maxBaseCapPct * 1.25).toFixed(1)}%）
+                </span>
+              </div>
+              <div className="progress-track" style={{ marginBottom: 8 }}>
+                <div style={{ width: `${Math.min(100, (committedPct / Math.max(maxBaseCapPct, 1)) * 100)}%`, background: "#38bdf8" }} />
+                <div style={{ width: `${Math.min(100, (scanNewReservedPct / Math.max(maxBaseCapPct, 1)) * 100)}%`, background: "#f59e0b" }} />
+              </div>
+              <div className="kpi-sub">
+                已承诺(含待确认委托) <strong className="mono">{committedPct.toFixed(2)}%</strong> · 扫描新增预留{" "}
+                <strong className="mono">{scanNewReservedPct.toFixed(2)}%</strong> · 剩余{" "}
+                <strong className="mono pos">{availablePct.toFixed(2)}%</strong>
+              </div>
+            </>
+          )}
         </div>
       </div>
+
+      <MarketCapacity slots={pr?.market_slots} />
 
       {/* 3. Priority Attention Positions + Latest Execution / Flatten Status */}
       <div className="grid-2">
@@ -355,7 +361,7 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
           <div className="card-header">
             <div>
               <div className="card-title">今日待审候选信号 ({approvedSignals.length})</div>
-              <div className="card-subtitle">仅展示通过策略扫描的候选；执行仍受顶部账户级许可约束</div>
+              <div className="card-subtitle">按评分从高到低预留，同分按市场与标的代码排序。下单前仍需复核账户许可。</div>
             </div>
             <button className="btn btn-sm" onClick={() => onNavigate("signals")}>
               全部信号与 K 线 <ArrowRight size={12} />
@@ -489,9 +495,9 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
           )}
           {data.last_flatten && (
             <div className="metric-row">
-              <span>最近紧急强平</span>
+              <span>最近紧急全平</span>
               <span className={`badge ${(FLATTEN_STATUS_META[data.last_flatten.status] || FLATTEN_STATUS_META.FLATTEN_FAILED).badgeClass}`}>
-                {data.last_flatten.status}（残留 {data.last_flatten.remaining_positions_count}）
+                {data.last_flatten.status}（剩余 {data.last_flatten.remaining_positions_count ?? "未核实"}）
               </span>
             </div>
           )}

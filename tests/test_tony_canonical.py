@@ -177,6 +177,10 @@ class _FailingSLOKXAdapter(OKXExecutionAdapter):
     def get_order_detail(self, inst_id: str, ord_id: str | None = None, cl_ord_id: str | None = None) -> dict:
         return {"order_id": ord_id or "OKX-ADD-1", "cl_ord_id": cl_ord_id or "", "state": "filled", "avg_px": 135.0, "acc_fill_sz": 5.0, "fee": 0.1}
 
+    def get_pending_algo_orders(self, inst_id=None):
+        return [{"instId": "BTC-USDT-SWAP", "sz": "10", "posSide": "long", "tdMode": "cross",
+                 "state": "live", "ordType": "conditional", "side": "sell", "algoId": "sl", "slTriggerPx": "100"}]
+
     def replace_position_stop_loss(self, **kwargs) -> dict:
         raise RuntimeError("OKX algo endpoint timeout 50011")
 
@@ -186,7 +190,7 @@ def test_okx_sl_replace_failure_freezes_auto_trading_and_triggers_kill_switch(tm
     cfg.framework.execution_timeframes["BTC"] = "1D"
     wh = DataWarehouse(tmp_path / "data")
     # Build 300-day cache covering the full 260-day lookback so DataWarehouse never hits the network
-    dates = pd.date_range(end=pd.Timestamp.now().normalize() + pd.Timedelta(days=1), periods=300, freq="D")
+    dates = pd.date_range(end=pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - pd.Timedelta(days=1), periods=300, freq="D")
     base_wave = [95.0 + (2.5 if i % 2 == 0 else -2.5) for i in range(240)]
     ramp = list(np.linspace(98.0, 128.0, 50))
     relay = [127.0, 126.0, 125.5, 126.5, 128.5, 130.0, 131.5, 132.5, 133.5, 135.0]

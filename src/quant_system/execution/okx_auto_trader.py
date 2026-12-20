@@ -10,6 +10,7 @@ STRICT CONSTITUTIONAL SAFETY LOCKS:
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -20,6 +21,8 @@ from quant_system.core.models import ConvictionTier, Direction, DirectionState, 
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import OKXExecutionAdapter, resolve_okx_inst_id
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
+from quant_system.live.discipline import closes
+from quant_system.risk.allocator import excessive_gap, strategy_leverage_cap
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.live.scanner import LiveSignalScanner
@@ -57,7 +60,7 @@ class OKXDemoAutoTrader:
 
         Order of operations:
         1. Freeze new orders immediately (`EMERGENCY_FLATTEN` mode + disable auto-trading)
-        2. Cancel all pending regular & conditional/OCO algo orders
+        2. Cancel risk-increasing orders while keeping protection until flat
         3. Close all open OKX Demo positions
         4. Run PositionReconciler to verify flat state
         5. Transition Kill Switch to frozen `BLOCK_NEW_ORDERS` awaiting manual unlock
@@ -78,26 +81,34 @@ class OKXDemoAutoTrader:
         actions: list[dict[str, Any]] = []
         orders_sent = 0
         close_failures = 0
-        cancel_res: dict[str, Any] = {}
+        cancel_failed = False
         try:
-            cancel_res = self.adapter.cancel_all_pending_orders()
+            cancel_res = self.adapter.cancel_all_pending_orders(preserve_protection=True)
             actions.append({"action": "CANCEL_ALL_PENDING", "detail": cancel_res, "status": "EXECUTED"})
         except Exception as exc:
+            cancel_failed = True
             logger.error("Emergency cancel pending orders failed: %s", exc)
             actions.append({"action": "CANCEL_ALL_PENDING", "error": str(exc), "status": "FAILED"})
 
         try:
             open_pos = self.adapter.get_open_positions()
+            if not isinstance(open_pos, list):
+                raise ValueError("未取得有效持仓列表")
         except Exception as exc:
             logger.error("Emergency flatten failed to fetch positions: %s", exc)
-            return {
+            actions.append({"action": "QUERY_POSITIONS", "status": "FAILED", "error": str(exc)})
+            report = {
                 "executed_at": now_str,
+                "remaining_positions_count": None,
                 "status": "FLATTEN_FAILED",
                 "orders_sent": orders_sent,
                 "reconcile_status": "UNKNOWN",
                 "message": f"紧急强平拉取 OKX 持仓失败: {exc}",
                 "actions": actions,
             }
+
+            self.ledger.save_flatten_report(report)
+            return report
 
         for pos in open_pos:
             inst_id = pos["inst_id"]
@@ -115,10 +126,24 @@ class OKXDemoAutoTrader:
         requery_failed = False
         try:
             remaining_positions = self.adapter.get_open_positions()
+            if not isinstance(remaining_positions, list):
+                raise ValueError("持仓复查无效")
+            if not remaining_positions:
+                cleanup = self.adapter.cancel_all_pending_orders()
+                actions.append({"action": "CANCEL_REMAINING", "detail": cleanup, "status": "SUBMITTED"})
+                regular = self.adapter.get_pending_orders()
+                algos = self.adapter.all_pending_algos()
+                if not isinstance(regular, list) or not isinstance(algos, list) or regular or algos:
+                    raise RuntimeError("交易所仍有挂单或查询结果不完整")
+                remaining_positions = self.adapter.get_open_positions()
+                if not isinstance(remaining_positions, list):
+                    raise ValueError("撤单后持仓复查无效")
         except Exception as exc:
             requery_failed = True
+            actions.append({"action": "VERIFY_FLAT", "status": "FAILED", "error": str(exc)})
             logger.error("Post-flatten re-query failed: %s", exc)
 
+        rec = {}
         rec_status = "SKIPPED"
         try:
             rec = PositionReconciler(self.config, self.ledger, self.adapter).reconcile(push_wechat=False)
@@ -127,15 +152,26 @@ class OKXDemoAutoTrader:
             rec_status = "UNKNOWN"
             logger.warning("Post-flatten reconcile failed: %s", exc)
 
-        flatten_confirmed = (close_failures == 0) and (not requery_failed) and (len(remaining_positions) == 0)
+        flatten_confirmed = (
+            not cancel_failed and close_failures == 0 and not requery_failed and not remaining_positions
+            and rec_status == "MATCHED" and rec.get("exchange_open_count") == 0
+            and not self.ledger.list_pending_oms_orders()
+        )
         dispatcher = NotificationDispatcher(self.ledger.get_webhook_config())
 
         if not flatten_confirmed:
             # Keep Kill Switch in EMERGENCY_FLATTEN mode so operators & retries know risk is NOT cleared!
-            fail_msg = (
-                f"紧急强平失败 (FLATTEN_FAILED)：平仓失败 {close_failures} 笔，"
-                f"交易所仍残留 {len(remaining_positions)} 笔仓位（对账={rec_status}），保持冻结与紧急状态！"
-            )
+            remaining_count = None if requery_failed else len(remaining_positions)
+            remaining_text = "未核实" if remaining_count is None else f"{remaining_count} 笔"
+            reasons = ["全平未确认"]
+            if cancel_failed:
+                reasons.append("撤单未确认")
+            if requery_failed:
+                reasons.append("挂单或持仓复查失败")
+            if close_failures:
+                reasons.append(f"平仓失败 {close_failures} 笔")
+            reasons.extend([f"剩余持仓 {remaining_text}", f"对账 {rec_status}", "保持冻结"])
+            fail_msg = "，".join(reasons)
             self.ledger.set_kill_switch(True, fail_msg, mode="EMERGENCY_FLATTEN")
             self._record_and_notify(
                 dispatcher,
@@ -147,14 +183,14 @@ class OKXDemoAutoTrader:
                 "CRITICAL",
                 "🔴 严重告警：紧急强平未完全清零 (FLATTEN_FAILED)",
                 f"- **触发原因**: {reason}\n- **失败详情**: {fail_msg}",
-                {"orders_sent": orders_sent, "close_failures": close_failures, "remaining_count": len(remaining_positions), "reconcile_status": rec_status, "actions": actions},
+                {"orders_sent": orders_sent, "close_failures": close_failures, "remaining_count": remaining_count, "reconcile_status": rec_status, "actions": actions},
             )
             report = {
                 "executed_at": now_str,
                 "status": "FLATTEN_FAILED",
                 "orders_sent": orders_sent,
                 "close_failures": close_failures,
-                "remaining_positions_count": len(remaining_positions),
+                "remaining_positions_count": remaining_count,
                 "remaining_positions": remaining_positions,
                 "reconcile_status": rec_status,
                 "message": fail_msg,
@@ -305,6 +341,12 @@ class OKXDemoAutoTrader:
         if p_risk.get("risk_halt_triggered"):
             return self.emergency_flatten_all(f"触发 {halt_pct_str} 回撤警戒线强制全平", push_webhooks=push_webhooks)
 
+        # Every invocation, including manual demo cycles, must verify current protection.
+        rec = PositionReconciler(self.config, self.ledger, self.adapter).reconcile(push_wechat=push_webhooks)
+        if rec["status"] != "MATCHED" or self.ledger.list_pending_oms_orders():
+            return {"executed_at": now_str, "status": "BLOCKED_RECONCILIATION", "orders_sent": 0,
+                    "message": "对账未通过或存在待确认委托，已停止本轮自动交易", "actions": []}
+
         # --- Phase 1: Manage existing OKX Demo positions (MA60 Premise Invalidated / MA20 Trailing / Single +1R Pyramid) ---
         end_dt = pd.Timestamp.now().normalize() + pd.Timedelta(days=1)
         start_dt = end_dt - pd.Timedelta(days=260)
@@ -319,6 +361,11 @@ class OKXDemoAutoTrader:
             if d_df.empty or e_df.empty or len(e_df) < 30:
                 continue
 
+            now_utc = pd.Timestamp.now(tz="UTC")
+            d_df = d_df.loc[closes(d_df.index, m_guess, Timeframe.D1) <= now_utc]
+            e_df = e_df.loc[closes(e_df.index, m_guess, tf) <= now_utc]
+            if d_df.empty or len(e_df) < max(self.fw.pullback_ma_period, 30):
+                continue
             d_dir = compute_daily_direction_series(
                 d_df,
                 ma_period=self.fw.direction_ma_period,
@@ -339,8 +386,9 @@ class OKXDemoAutoTrader:
             cur_ma20 = float(ind_df["ma20"].iloc[-1]) if pd.notna(ind_df["ma20"].iloc[-1]) else mark
 
             premise_invalid = sym_dir != expected_dir
+            confirmed = float(e_df.close.iloc[-1])
             ma20_exit = self.fw.exit_mode == "MA20_TRAILING" and (
-                (direction == Direction.LONG and mark < cur_ma20) or (direction == Direction.SHORT and mark > cur_ma20)
+                (direction == Direction.LONG and confirmed < cur_ma20) or (direction == Direction.SHORT and confirmed > cur_ma20)
             )
             if premise_invalid or ma20_exit:
                 reason = f"日线MA60方向变为 {sym_dir} (PREMISE_INVALIDATED)" if premise_invalid else f"MA{self.fw.pullback_ma_period}收盘破位趋势跟踪退出"
@@ -411,16 +459,15 @@ class OKXDemoAutoTrader:
                         dedup = f"OKX_AUTO_PYRAMID:{inst_id}:STEP{adds_done + 1}:{today_str}"
                         if not self.ledger.has_alert_dedup(dedup):
                             stop_dist = self.fw.initial_stop_atr_mult * re_sig.signal_atr
-                            add_stop = mark - stop_dist if direction == Direction.LONG else mark + stop_dist
                             add_tp = (mark + self.fw.fixed_tp_r_mult * stop_dist if direction == Direction.LONG else mark - self.fw.fixed_tp_r_mult * stop_dist) if self.fw.exit_mode == "FIXED_2R" else None
                             add_risk_usd = okx_equity * (initial_risk_pct * qty_ratio)
                             base_add_qty = add_risk_usd / max(stop_dist, 1e-6)
-                            ct_val, lot_sz, min_sz = 1.0, 0.01, 0.01
                             try:
                                 sp = self.adapter.get_instrument_spec(inst_id)
                                 ct_val, lot_sz, min_sz = sp["ct_val"], sp["lot_sz"], sp["min_sz"]
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                actions.append({"action": "SKIP_ADD", "inst_id": inst_id, "reason": f"合约规格不可用 {exc}"})
+                                continue
                             # HARD RULE #3: strictly decreasing pyramid quantity (<= ratio * initial_qty AND < current_pos_qty)
                             cur_okx_sz = float(pos.get("quantity", 0.0) or 0.0)
                             init_base_qty = float(local_pos["initial_quantity"]) if local_pos else (cur_okx_sz * ct_val)
@@ -560,6 +607,9 @@ class OKXDemoAutoTrader:
         # --- Phase 2: Auto-Entry on Approved YC_Trading v2.1 Breakout Signals (Mandatory Exchange SL) ---
         current_open_count = len(open_inst_map)
         for sig in scan.get("entry_signals", []):
+            if self.ledger.list_pending_oms_orders():
+                actions.append({"action": "PAUSE_ENTRY", "reason": "存在未完成委托，暂停本轮开仓"})
+                break
             m_str = str(sig["market"])
             if m_str not in allowed_markets or m_str == "A_SHARE":
                 continue
@@ -581,8 +631,14 @@ class OKXDemoAutoTrader:
 
             entry_px = float(sig["entry_price"])
             live_px = self.adapter.get_ticker_price(inst_id)
-            if live_px and live_px > 0:
-                entry_px = live_px
+            if not live_px or live_px <= 0 or not math.isfinite(live_px):
+                actions.append({"action": "SKIP_ENTRY", "inst_id": inst_id, "reason": "实时行情不可用"})
+                continue
+            if excessive_gap(Direction(sig["direction"]), live_px, entry_px,
+                             float(sig.get("signal_atr") or 0), self.fw.max_entry_gap_atr):
+                actions.append({"action": "SKIP_ENTRY", "inst_id": inst_id, "reason": "跳空超过策略上限"})
+                continue
+            entry_px = live_px
             stop_px = float(sig["stop_price"])
             tp_px = float(sig["target_price"]) if sig.get("target_price") else None
             stop_dist = abs(entry_px - stop_px)
@@ -609,18 +665,19 @@ class OKXDemoAutoTrader:
             est_unit_friction = entry_px * (2.0 * mc_e.commission_rate + 2.0 * mc_e.slippage_bps / 10000.0)
             risk_dollars = okx_equity * eff_risk_pct
             qty_by_risk = risk_dollars / max(stop_dist + est_unit_friction, 1e-9)
-            lev = min(max_leverage, mc_e.max_leverage, max(1.0, float(sig.get("suggested_leverage", 1.0))))
+            lev_cap = strategy_leverage_cap(m_enum, mc_e, self.fw, sig.get("conviction_tier") == "HIGH" and sig_mult > 1)
+            lev = min(max_leverage, lev_cap, max(1.0, float(sig.get("suggested_leverage", 1.0))))
             max_notional = okx_equity * lev * 0.85
             if self.fw.tony_canonical_mode:
                 max_notional = min(max_notional, okx_equity * self.fw.tony_trial_margin_pct * lev)
             base_qty = min(qty_by_risk, max_notional / entry_px)
 
-            ct_val, lot_sz, min_sz = 1.0, 0.01, 0.01
             try:
                 spec = self.adapter.get_instrument_spec(inst_id)
                 ct_val, lot_sz, min_sz = spec["ct_val"], spec["lot_sz"], spec["min_sz"]
-            except Exception:
-                pass
+            except Exception as exc:
+                actions.append({"action": "SKIP_ENTRY", "inst_id": inst_id, "reason": f"合约规格不可用 {exc}"})
+                continue
             okx_sz = self.adapter.convert_base_qty_to_okx_sz(base_qty, ct_val, lot_sz, min_sz)
             if okx_sz <= 0:
                 continue
@@ -680,11 +737,11 @@ class OKXDemoAutoTrader:
                     self._record_and_notify(
                         dispatcher, push_webhooks, dedup, m_str, inst_id,
                         "OKX_AUTO_ENTRY", "HIGH",
-                        f"[虚拟盘自动 OCO 建仓] {inst_id} {sig['direction']} ({sig['strategy']})",
+                        f"[模拟盘开仓委托 {act['status']}] {inst_id} {sig['direction']} ({sig['strategy']})",
                         (
                             f"- **策略**: `{sig['strategy']}` | **首仓风险**: `{initial_risk_pct * 100:.2f}%`\n"
                             f"- **委托**: `{okx_sz}` 张 | **均价**: `{oms_res.get('avg_fill_price', entry_px)}` | **杠杆**: `{lev}x`\n"
-                            f"- **交易所 OCO 托管**: 止损 `{stop_px}` | 2R止盈 `{tp_px or f'MA{self.fw.pullback_ma_period}跟踪'}` | 单号 `{oms_res.get('order_id')}`"
+                            f"- **计划保护（待对账核实）**: 止损 `{stop_px}` | 2R止盈 `{tp_px or f'MA{self.fw.pullback_ma_period}跟踪'}` | 单号 `{oms_res.get('order_id')}`"
                         ),
                         act,
                     )

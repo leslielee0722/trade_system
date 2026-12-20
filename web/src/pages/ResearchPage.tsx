@@ -1,3 +1,4 @@
+import { ExposureHistory } from "../components/RiskMetrics";
 import { useEffect, useState } from "react";
 import { AlertTriangle, Download, FlaskConical, Play } from "lucide-react";
 import { api, type DashboardPayload, type ResearchPayload } from "../api";
@@ -41,10 +42,12 @@ export function ResearchPage({ data, onToast }: Props) {
   };
 
   const gs = research?.global_summary || {};
+  const noAdd = research?.variant_comparison?.find(v => v.variant?.includes("仅首仓"));
+  const hasExposure = gs.max_single_leg_leverage != null && gs.max_effective_leverage != null;
   const tradesCount = research?.trades_count ?? Number(gs.trade_count || 0);
   const insufficient = Boolean(research?.insufficient_data || tradesCount === 0);
   const liveVersion = data.runtime_meta?.rule_version || data.framework_config?.rule_version;
-  const comparable = Boolean(research && (!liveVersion || research.rule_version === liveVersion));
+  const comparable = Boolean(hasExposure && research && liveVersion && research.rule_version === liveVersion);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -133,9 +136,11 @@ export function ResearchPage({ data, onToast }: Props) {
                 <div className="kpi-sub">风险硬熔断时刻：{research.risk_halt_time || "全程未触发"}</div>
               </div>
               <div>
-                <div className="kpi-label"><span>当前分市场加仓基线</span></div>
-                <div className="kpi-value mono" style={{ fontSize: 16 }}>A1 / US1 / BTC2</div>
-                <div className="kpi-sub">A股/美股最多加 1 次，BTC 保留 4:2:1</div>
+                <div className="kpi-label"><span>本次回测加仓次数上限</span></div>
+                <div className="kpi-value mono" style={{ fontSize: 16 }}>
+                  {gs.max_adds_by_market ? ["A_SHARE", "US_STOCK", "BTC"].map(m => gs.max_adds_by_market[m] ?? "—").join(" / ") : "需重新回测"}
+                </div>
+                <div className="kpi-sub">A 股 / 美股 / BTC · 0 表示关闭</div>
               </div>
             </div>
           </div>
@@ -173,23 +178,25 @@ export function ResearchPage({ data, onToast }: Props) {
           </div>
 
           {/* 2b. Sec. 7.2 Tony + BitFatty 6-Category Trend Diagnostics */}
-          {!insufficient && gs.ex_top5_return_pct !== undefined && (
+          {!insufficient && (
             <div className="grid-4">
               <div className="card">
                 <div className="kpi-label"><span>去前 5 大单收益 (肥尾检验)</span></div>
                 <div className={`kpi-value mono ${Number(gs.ex_top5_return_pct) >= 0 ? "pos" : "neg"}`}>
-                  {fmtPct(Number(gs.ex_top5_return_pct))}
+                  {gs.ex_top5_return_pct == null ? "—" : fmtPct(Number(gs.ex_top5_return_pct))}
                 </div>
                 <div className="kpi-sub">
                   ≥3R / 5R / 10R：{gs.r3_plus_count ?? 0} / {gs.r5_plus_count ?? 0} / {gs.r10_plus_count ?? 0} 笔
                 </div>
               </div>
               <div className="card">
-                <div className="kpi-label"><span>滚仓加仓净贡献 (增量审计)</span></div>
+                <div className="kpi-label"><span>加仓分腿已实现损益</span></div>
                 <div className={`kpi-value mono ${Number(gs.addon_net_pnl || 0) >= 0 ? "pos" : "neg"}`}>
                   ¥{Number(gs.addon_net_pnl || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}
                 </div>
-                <div className="kpi-sub">加仓成交：{gs.addon_trade_count ?? 0} 笔</div>
+                <div className="kpi-sub">{gs.addon_trade_count ?? 0} 笔
+                  {noAdd?.return_pct != null && gs.total_return_pct != null &&
+                    <> · 组合收益较仅首仓 {Number(gs.total_return_pct - noAdd.return_pct).toFixed(2)} 个百分点</>}</div>
               </div>
               <div className="card">
                 <div className="kpi-label"><span>试错成本 / 最大连亏</span></div>
@@ -199,11 +206,12 @@ export function ResearchPage({ data, onToast }: Props) {
                 <div className="kpi-sub">平均持仓：{Number(gs.avg_holding_days || 0).toFixed(1)} 天</div>
               </div>
               <div className="card">
-                <div className="kpi-label"><span>峰值杠杆 / 爆仓次数</span></div>
-                <div className={`kpi-value mono ${Number(gs.liquidation_count || 0) > 0 ? "neg" : "pos"}`}>
-                  {Number(gs.max_effective_leverage || 0).toFixed(2)}x / {gs.liquidation_count ?? 0} 次
+                <div className="kpi-label"><span>组合总杠杆峰值（日末）</span></div>
+                <div className="kpi-value mono">{hasExposure ? Number(gs.max_effective_leverage).toFixed(2) + "×" : "需重新回测"}</div>
+                <div className="kpi-sub">
+                  {hasExposure && <>单笔峰值 {Number(gs.max_single_leg_leverage).toFixed(2)}× · </>}
+                  {!hasExposure || gs.liquidation_count == null ? "强平未模拟" : `强平 ${gs.liquidation_count} 次`}
                 </div>
-                <div className="kpi-sub">全局名义峰值杠杆与强平监控</div>
               </div>
             </div>
           )}
@@ -214,7 +222,7 @@ export function ResearchPage({ data, onToast }: Props) {
               资金曲线、分市场归因与基线对照
             </button>
             <button className={`pill-btn ${subTab === "stress" ? "active" : ""}`} onClick={() => setSubTab("stress")}>
-              成本压力、Walk-Forward 与蒙特卡洛
+              成本压力、时间分段与蒙特卡洛
             </button>
             <button className={`pill-btn ${subTab === "experiments" ? "active" : ""}`} onClick={() => setSubTab("experiments")}>
               参数邻域与实验台账 ({research.experiments_history?.length ?? 0})
@@ -223,6 +231,7 @@ export function ResearchPage({ data, onToast }: Props) {
 
           {subTab === "overview" && (
             <>
+              {!insufficient && hasExposure && <ExposureHistory research={research} />}
               {!!research.big_winners?.length && (
                 <div className="card">
                   <div className="card-header">
@@ -259,6 +268,7 @@ export function ResearchPage({ data, onToast }: Props) {
                           <th className="num">累计收益</th>
                           <th className="num">最大回撤</th>
                           <th className="num">Sharpe</th>
+                          <th className="num">持仓峰值 / 上限</th>
                           <th className="num">成交数</th>
                         </tr>
                       </thead>
@@ -269,6 +279,7 @@ export function ResearchPage({ data, onToast }: Props) {
                             <td className={`num ${Number(m.total_return_pct) >= 0 ? "pos" : "neg"}`}>{fmtPct(Number(m.total_return_pct))}</td>
                             <td className="num neg">{Number(m.max_drawdown_pct || 0).toFixed(2)}%</td>
                             <td className="num">{fmtNum(Number(m.sharpe_ratio))}</td>
+                            <td className={`num ${m.peak_open_symbols > m.max_open_positions ? "neg" : ""}`}>{m.peak_open_symbols ?? "—"} / {m.max_open_positions ?? "—"}</td>
                             <td className="num">{m.trade_count ?? 0}</td>
                           </tr>
                         ))}

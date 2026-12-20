@@ -40,7 +40,7 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
 
   // Separate explicit action drawers/inline forms (Local stop vs Exchange stop vs Pyramid Add vs Local Close)
   const [localStopModal, setLocalStopModal] = useState<{ pos: PositionMonitor; price: string; markBe: boolean } | null>(null);
-  const [exStopModal, setExStopModal] = useState<{ instId: string; direction: Direction; size: number; price: string; mgnMode: string; posSide?: string } | null>(null);
+  const [exStopModal, setExStopModal] = useState<{ simulated: boolean; instId: string; direction: Direction; size: number; price: string; mgnMode: string; posSide?: string } | null>(null);
   const [addModal, setAddModal] = useState<{ pos: PositionMonitor; price: string; qty: string; newStop: string } | null>(null);
   const [closeModal, setCloseModal] = useState<{ pos: PositionMonitor; price: string; ratio: string; reason: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -138,7 +138,8 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
     if (!exStopModal) return;
     setBusy(true);
     try {
-      await api.updateOKXExchangeStop({
+      const updated = await api.updateOKXExchangeStop({
+        simulated: exStopModal.simulated,
         inst_id: exStopModal.instId,
         direction: exStopModal.direction,
         size: exStopModal.size,
@@ -146,11 +147,12 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
         mgn_mode: exStopModal.mgnMode,
         pos_side: exStopModal.posSide,
       });
-      onToast(`已修改 OKX 交易所保护止损单：${exStopModal.instId} -> ${exStopModal.price}`);
+      onToast(`${exStopModal.instId} 交易所止损已调整至 ${updated.new_stop_price}，请重新对账`);
       setExStopModal(null);
       onRefresh();
     } catch (e: any) {
       onToast(e?.message || "修改交易所保护止损失败", true);
+      onRefresh();
     } finally {
       setBusy(false);
     }
@@ -434,6 +436,7 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
                                     className="btn btn-warn btn-sm"
                                     onClick={() =>
                                       setExStopModal({
+                                        simulated: data.okx_config?.simulated ?? true,
                                         instId: ep.inst_id,
                                         direction: ep.direction,
                                         size: ep.quantity,
@@ -531,7 +534,7 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
                         </button>
                       )}
                       {ep && (
-                        <button className="btn btn-warn btn-sm" onClick={() => setExStopModal({ instId: ep.inst_id, direction: ep.direction, size: ep.quantity, price: String(lp?.current_stop_price || ep.avg_price), mgnMode: ep.mgn_mode || "cross", posSide: ep.pos_side || undefined })}>
+                        <button className="btn btn-warn btn-sm" onClick={() => setExStopModal({ simulated: data.okx_config?.simulated ?? true, instId: ep.inst_id, direction: ep.direction, size: ep.quantity, price: String(lp?.current_stop_price || ep.avg_price), mgnMode: ep.mgn_mode || "cross", posSide: ep.pos_side || undefined })}>
                           改交易所保护单
                         </button>
                       )}
@@ -740,7 +743,8 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
               <div className="card-title">修改 OKX 交易所保护止损单</div>
             </div>
             <div className="info-box" style={{ marginBottom: 10 }}>
-              将撤销 {exStopModal.instId} 旧条件单并提交覆盖全仓 ({exStopModal.size} 张) 的新交易所市价止损单。
+              <strong className={exStopModal.simulated ? "" : "neg"}>{exStopModal.simulated ? "模拟盘" : "实盘"} · {exStopModal.instId} · {exStopModal.size} 张</strong>
+              <div>核实新止损覆盖全仓后，再撤销系统管理的旧止损。其他委托和本地止损保持原样。</div>
             </div>
             <div className="field">
               <label>新交易所止损触发价（{exStopModal.direction}）</label>
@@ -748,7 +752,7 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
               <button className="btn" onClick={() => setExStopModal(null)}>取消</button>
-              <button className="btn btn-warn" disabled={busy} onClick={() => void submitExchangeStop()}>提交修改交易所保护单</button>
+              <button className="btn btn-warn" disabled={busy || !(Number(exStopModal.price) > 0) || data.okx_config?.simulated !== exStopModal.simulated} onClick={() => void submitExchangeStop()}>提交修改交易所保护单</button>
             </div>
           </div>
         </div>

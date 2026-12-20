@@ -210,6 +210,11 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
   const perm = snapshot.execution_permission;
   const localBlockers = [...(perm?.local_blocking_reasons || [])];
   if (channel === "LOCAL") {
+    const account = snapshot.global.accounts.find(a => a.market === market);
+    if (account?.cooldown_until) localBlockers.push("市场冷静期未解除 · " + account.cooldown_until);
+    if (snapshot.pending_oms?.some(o => o.market === market && o.symbol === symbol)) {
+      localBlockers.push("该标的有待确认委托，请先对账");
+    }
     const ep = Number(localEntryPrice);
     const sl = Number(stopPrice);
     const qty = Number(baseQtyInput);

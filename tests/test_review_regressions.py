@@ -163,6 +163,9 @@ def test_v23_unfilled_pyramid_add_does_not_mutate_ledger_or_stop(
     trader_env: OKXDemoAutoTrader, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _seed_btc_position(trader_env)
+    trader_env.adapter.get_pending_algo_orders.return_value = [
+        {"instId": INST, "sz": "5", "reduceOnly": True, "state": "live", "ordType": "conditional",
+         "side": "sell", "algoId": "sl", "slTriggerPx": "48000"}]
     c = np.linspace(40000.0, 60000.0, 120)
     trader_env.warehouse.load_ohlcv.return_value = pd.DataFrame(
         {"open": c - 10.0, "high": c + 100.0, "low": c - 100.0, "close": c, "volume": 10000.0},

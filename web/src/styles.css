@@ -800,3 +800,35 @@ tr.row-selected td {
     font-size: 19px;
   }
 }
+
+.capacity-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
+  gap: 12px;
+}
+.capacity-item, .coverage-panel {
+  padding: 12px 14px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.capacity-line, .coverage-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 12px;
+}
+.capacity-bar {
+  background: var(--bg-3);
+  display: flex;
+  height: 6px;
+  margin: 10px 0;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.coverage-panel { margin-bottom: 12px; }
+.coverage-row { margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--border); }
+.coverage-row strong { flex: 1 1 180px; }

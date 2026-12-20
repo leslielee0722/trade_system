@@ -1,4 +1,4 @@
-# YC_Trading v2.5 全局核心配置文件
+# YC_Trading v2.6 全局核心配置文件
 # 核心架构：纯日线 MA60 方向过滤 + 三市场统一日线 1D 20日突破找买点 + MA30 长持跟踪离场 + A级高确定性2x重仓 + 分市场 A1/US1/BTC2 正金字塔滚仓 + BTC/美股 15x 杠杆上限（常态低杠杆护栏 + OKX 合约实时限幅） + 三档阶梯降仓防爆
 
 system:
@@ -12,7 +12,7 @@ system:
   reports_dir: "reports"
 
 framework:
-  rule_version: "v2.5-15x-tony-audited"
+  rule_version: "v2.6-portfolio-safety"
   # 1. 日线 MA60 纯净方向过滤器
   direction_ma_period: 60
   direction_confirm_bars: 2
@@ -66,7 +66,7 @@ framework:
   max_sub_account_trade_risk_pct: 0.04
   enable_pyramiding: true
   max_adds: 2                      # 全局上限 2 次；下方按市场精细化配置（A1 / US1 / BTC2）
-  market_pyramiding:               # 分市场正金字塔配置（经 1x/2x 摩擦与 OOS 实证：2x 摩擦收益 +122.2% 全面占优）
+  market_pyramiding:               # 分市场正金字塔配置，研究页提供仅首仓对照
     A_SHARE:
       max_adds: 1                  # A股：最多加仓 1 次（首仓 + 50% 浮盈加仓）
       ratios: [0.50]

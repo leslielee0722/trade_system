@@ -14,8 +14,7 @@ Implements:
 
 from __future__ import annotations
 
-import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -30,8 +29,8 @@ from quant_system.core.models import (
     Market,
     StandardTradeLog,
     Timeframe,
-    TradeState,
 )
+from quant_system.risk.allocator import allocation_priority, excessive_gap, strategy_leverage_cap
 from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
 from quant_system.strategies.framework_modules import (
     FrameworkEntrySignal,
@@ -142,7 +141,8 @@ class FrameworkSummary:
     addon_trade_count: int = 0
     addon_net_pnl: float = 0.0
     max_effective_leverage: float = 0.0
-    liquidation_count: int = 0
+    max_single_leg_leverage: float = 0.0
+    liquidation_count: int | None = None
 
 
 @dataclass
@@ -196,12 +196,12 @@ class FrameworkPortfolioBacktester:
         prepared: dict[tuple[Market, str], dict[str, Any]] = {}
         all_ts_set: set[pd.Timestamp] = set()
 
-        for m, sym_dict in daily_data.items():
+        for m, sym_dict in sorted(daily_data.items(), key=lambda item: item[0].value):
             mc = self.config.markets.get(m)
             if not mc or not mc.enabled:
                 continue
             tf = self._exec_tf(m)
-            for sym, d_df in sym_dict.items():
+            for sym, d_df in sorted(sym_dict.items()):
                 e_df = exec_map.get(m, {}).get(sym, d_df)
                 if d_df is None or d_df.empty or e_df is None or e_df.empty:
                     continue
@@ -274,6 +274,10 @@ class FrameworkPortfolioBacktester:
         pending_entries: dict[tuple[Market, str], _PendingEntry | None] = {k: None for k in prepared}
         last_close_price: dict[tuple[Market, str], float] = {}
         trades: list[StandardTradeLog] = []
+        idea_pnl = dict.fromkeys(prepared, 0.0)
+        losses = dict.fromkeys(active_markets, 0)
+        cooldown = dict.fromkeys(active_markets, 0)
+        lock_started = {}
 
         # Daily sampled equity snapshots (indexed by calendar date)
         daily_global_rows: dict[pd.Timestamp, dict[str, Any]] = {}
@@ -286,7 +290,7 @@ class FrameworkPortfolioBacktester:
                     continue
                 px = last_close_price.get((mk, sym), legs[0].entry_price)
                 for lg in legs:
-                    eq += lg.margin_used + lg.unrealized_pnl(px)
+                    eq += lg.margin_used + lg.unrealized_pnl(px) - lg.funding_or_borrow_cost
             return eq
 
         def _global_equity_base() -> float:
@@ -342,6 +346,19 @@ class FrameworkPortfolioBacktester:
             net_pnl = gross - total_fees - leg.funding_or_borrow_cost
 
             market_cash[m] += leg.margin_used + gross - exit_fee - leg.funding_or_borrow_cost
+            # The caller removes the closing leg after the loop. Do not double-count it.
+            open_legs[key].remove(leg)
+            idea_pnl[key] += net_pnl
+            if not open_legs[key]:
+                if idea_pnl[key] < 0:
+                    losses[m] += 1
+                    if losses[m] >= self.config.risk.max_consecutive_losses:
+                        losses[m] = 0
+                        cooldown[m] = self.config.risk.cooldown_bars
+                        lock_started[m] = exit_ts
+                elif idea_pnl[key] > 0:
+                    losses[m] = 0
+                idea_pnl[key] = 0.0
             eq_after = _global_equity_base()
 
             init_risk_ccy = abs(leg.entry_price - leg.initial_stop) * leg.quantity * leg.contract_multiplier
@@ -407,7 +424,7 @@ class FrameworkPortfolioBacktester:
 
                 # A1: Execute scheduled next-bar-open exits
                 surviving: list[_OpenLeg] = []
-                for lg in open_legs[key]:
+                for lg in list(open_legs[key]):
                     if lg.pending_exit_reason is not None:
                         # Respect T+1 for A-share
                         if mc.t_plus_one and ts.normalize() <= lg.entry_time.normalize():
@@ -418,18 +435,26 @@ class FrameworkPortfolioBacktester:
                         surviving.append(lg)
                 open_legs[key] = surviving
 
-                # A2: Execute scheduled next-bar-open entry (if not risk-halted)
+            # All exits in this opening batch release their slots before allocation.
+            candidates = [k for k in step_keys if pending_entries[k] is not None]
+            candidates.sort(key=lambda k: allocation_priority(pending_entries[k].signal))
+            for key in candidates:
+                p = prepared[key]
+                i = p["ts_to_idx"][ts]
+                open_px = float(p["exec_df"]["open"].iloc[i])
+                m, sym = key
+                mc = self.config.markets[m]
                 pend = pending_entries[key]
                 pending_entries[key] = None
                 if pend is not None and not risk_halted:
+                    if cooldown[m] or pend.is_addon != bool(open_legs[key]):
+                        continue
+                    if not pend.is_addon:
+                        occupied = sum(1 for (market, _), legs in open_legs.items() if market == m and legs)
+                        if occupied >= mc.max_open_positions:
+                            continue
                     sig = pend.signal
-                    # Opening-gap slippage guard (> 0.5 ATR adverse move -> reject!)
-                    adverse_gap = (
-                        (open_px - sig.signal_close) / max(sig.signal_atr, 1e-9)
-                        if sig.direction == Direction.LONG
-                        else (sig.signal_close - open_px) / max(sig.signal_atr, 1e-9)
-                    )
-                    if fw.max_entry_gap_atr > 0 and adverse_gap > fw.max_entry_gap_atr:
+                    if excessive_gap(sig.direction, open_px, sig.signal_close, sig.signal_atr, fw.max_entry_gap_atr):
                         rejected_gap_entries += 1
                         continue
 
@@ -481,8 +506,8 @@ class FrameworkPortfolioBacktester:
                     sub_eq_ccy = max(_market_equity_ccy(m), 0.0)
                     risk_budget_base = global_eq * eff_risk_pct
                     # Prevent small sub-account over-betting: cap per-trade risk at max_sub_account_trade_risk_pct of sub-account equity
-                    max_sub_risk_base = sub_eq_ccy * fx * fw.max_sub_account_trade_risk_pct * (conv_mult if allow_heavy else 1.0)
-                    risk_budget_base = min(risk_budget_base, max_sub_risk_base)
+                    max_sub_risk_base = sub_eq_ccy * fx * fw.max_sub_account_trade_risk_pct
+                    risk_budget_base = min(risk_budget_base, max_sub_risk_base, global_eq * fw.idea_max_risk_pct)
                     risk_budget_ccy = risk_budget_base / max(fx, 1e-9)
                     contract_mult = 1.0
                     est_unit_cost = entry_px * (2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * slip_rate)
@@ -491,21 +516,7 @@ class FrameworkPortfolioBacktester:
                         continue
                     raw_qty = risk_budget_ccy / denom
 
-                    # Tiered leverage ceiling:
-                    # - Hard ceiling mc.max_leverage is 15x for BTC & US Stock (for OKX/manual/HIGH conviction);
-                    # - US margin-loan equities keep automatic backtest sizing bounded by normal_leverage_cap (5x)
-                    #   so ultra-tight low-vol ETF stops cannot stack runaway borrowed margin & interest drag;
-                    # - BTC perpetuals use normal_leverage_cap (3x) on normal setups and unlock max_leverage (15x) on HIGH conviction.
-                    if fw.tony_canonical_mode:
-                        max_lev = mc.max_leverage
-                    elif m == Market.US_STOCK and mc.margin_annual_rate > 0:
-                        max_lev = min(mc.max_leverage, mc.normal_leverage_cap)
-                    else:
-                        max_lev = (
-                            mc.max_leverage
-                            if (sig.conviction_tier == "HIGH" and allow_heavy)
-                            else min(mc.max_leverage, mc.normal_leverage_cap)
-                        )
+                    max_lev = strategy_leverage_cap(m, mc, fw, sig.conviction_tier == "HIGH" and allow_heavy)
                     max_notional_by_lev = sub_eq_ccy * max_lev * 0.90
                     max_notional_by_cash = max(market_cash[m], 0.0) * max_lev * 0.95
                     cap_notional = min(max_notional_by_lev, max_notional_by_cash)
@@ -541,7 +552,7 @@ class FrameworkPortfolioBacktester:
                     # Idea-level cumulative reserved risk cap (does NOT silently release on breakeven lift)
                     if fw.enforce_idea_risk_cap and pend.is_addon and open_legs[key]:
                         used_idea_risk_pct = sum(x.initial_risk_pct for x in open_legs[key])
-                        idea_cap = max(fw.idea_max_risk_pct, open_legs[key][0].initial_risk_pct * 1.75) if fw.enable_conviction_sizing else fw.idea_max_risk_pct
+                        idea_cap = fw.idea_max_risk_pct
                         rem_idea_risk_base = max(0.0, (idea_cap - used_idea_risk_pct) * global_eq)
                         if rem_idea_risk_base <= 1e-6:
                             continue
@@ -657,7 +668,7 @@ class FrameworkPortfolioBacktester:
                 mc = self.config.markets[m]
 
                 surviving_b: list[_OpenLeg] = []
-                for lg in open_legs[key]:
+                for lg in list(open_legs[key]):
                     # Accrue holding cost (US margin/borrow daily, BTC 4H = 0.5 * 8h funding)
                     notional_now = close_px * lg.quantity * lg.contract_multiplier
                     if m == Market.BTC and mc.funding_rate_8h > 0:
@@ -712,6 +723,12 @@ class FrameworkPortfolioBacktester:
                     open_legs[k_all] = []
                     pending_entries[k_all] = None
                 global_eq_now = _global_equity_base()
+
+            # Count only completed market bars after the loss, never symbols or calendar days.
+            for market in {key[0] for key in step_keys}:
+                benchmark = (market, self.config.markets[market].benchmark)
+                if cooldown[market] and lock_started[market] < ts and (benchmark not in prepared or benchmark in step_keys):
+                    cooldown[market] -= 1
 
             # --- PHASE D: Bar Close Lifecycle Management & New Signal Detection ---
             if not risk_halted:
@@ -887,7 +904,7 @@ class FrameworkPortfolioBacktester:
                                         max_qty_cap=init_leg.quantity * qty_ratio,
                                         structural_stop_ref=struct_stop,
                                     )
-                    else:
+                    elif not cooldown[m]:
                         # FLAT -> look for new initial signal (Sec. 7 & 8)
                         sig = detect_framework_signals_at_bar(
                             i, m, sym, p["timeframe"], mc.allow_short, p["exec_df"], p["ind_df"], p["aligned"], fw
@@ -902,7 +919,22 @@ class FrameworkPortfolioBacktester:
             # Record daily snapshot (latest timestamp of each calendar day overwrites)
             day_key = ts.normalize()
             open_risk_pct = (_current_portfolio_risk_base() / max(global_eq_now, 1e-9)) * 100.0
+            gross = dict.fromkeys(active_markets, 0.0)
+            net = dict.fromkeys(active_markets, 0.0)
+            counts = dict.fromkeys(active_markets, 0)
+            for key, legs in open_legs.items():
+                if legs:
+                    counts[key[0]] += 1
+                for lg in legs:
+                    notional = abs(last_close_price[key] * lg.quantity * lg.contract_multiplier)
+                    gross[key[0]] += notional
+                    net[key[0]] += notional if lg.direction == Direction.LONG else -notional
+            gross_base = sum(gross[m] * self.config.fx_to_base(self.config.markets[m].currency) for m in active_markets)
+            net_base = sum(net[m] * self.config.fx_to_base(self.config.markets[m].currency) for m in active_markets)
             daily_global_rows[day_key] = {
+                "gross_leverage": gross_base / max(global_eq_now, 1e-9),
+                "net_leverage": net_base / max(global_eq_now, 1e-9),
+                "open_symbols": sum(counts.values()),
                 "total_wealth": round(global_eq_now, 2),
                 "active_equity": round(global_eq_now, 2),
                 "vault_balance": 0.0,
@@ -911,7 +943,10 @@ class FrameworkPortfolioBacktester:
             }
             for m in active_markets:
                 m_eq = _market_equity_ccy(m)
-                daily_market_rows[m][day_key] = {"total_wealth": round(m_eq, 2)}
+                daily_market_rows[m][day_key] = {
+                    "total_wealth": round(m_eq, 2), "open_symbols": counts[m],
+                    "gross_leverage": gross[m] / max(m_eq, 1e-9), "net_leverage": net[m] / max(m_eq, 1e-9),
+                }
 
         # Build curves & summaries
         eq_df = pd.DataFrame.from_dict(daily_global_rows, orient="index").sort_index()
@@ -935,6 +970,7 @@ class FrameworkPortfolioBacktester:
             risk_halt_triggered=risk_halted,
         )
 
+        global_summary.max_effective_leverage = round(float(eq_df.gross_leverage.max()), 3)
         market_summaries: dict[Market, FrameworkSummary] = {}
         for m in active_markets:
             m_trades = [t for t in trades if t.asset_class == m.value]
@@ -948,6 +984,8 @@ class FrameworkPortfolioBacktester:
                 rejected_gap_entries=0,
                 risk_halt_triggered=risk_halted,
             )
+
+            market_summaries[m].max_effective_leverage = round(float(m_curves[m].gross_leverage.max()), 3)
 
         grouped = self._build_grouped_stats(trades)
         return FrameworkBacktestResult(
@@ -991,7 +1029,8 @@ class FrameworkPortfolioBacktester:
         calmar = cagr / abs(max_dd) if max_dd < -1e-6 else 0.0
 
         rets = eq_series.pct_change().dropna()
-        sharpe = float((rets.mean() / rets.std()) * np.sqrt(252)) if len(rets) > 2 and rets.std() > 1e-12 else 0.0
+        periods_per_year = 365.25 if len(rets) / span_days > 0.9 else 252
+        sharpe = float((rets.mean() / rets.std()) * np.sqrt(periods_per_year)) if len(rets) > 2 and rets.std() > 1e-12 else 0.0
 
         def _fx(t: StandardTradeLog) -> float:
             return self.config.fx_to_base(t.currency) if convert_to_base else 1.0
@@ -1048,7 +1087,7 @@ class FrameworkPortfolioBacktester:
             ),
             default=0.0,
         )
-        liq_cnt = sum(1 for t in trades if "LIQUIDAT" in str(t.exit_reason).upper())
+
 
         return FrameworkSummary(
             scope=scope,
@@ -1084,8 +1123,7 @@ class FrameworkPortfolioBacktester:
             r10_plus_count=r10_cnt,
             addon_trade_count=len(addon_trades),
             addon_net_pnl=round(addon_net, 2),
-            max_effective_leverage=round(max_eff_lev, 3),
-            liquidation_count=liq_cnt,
+            max_single_leg_leverage=round(max_eff_lev, 3),
         )
 
     def _build_grouped_stats(self, trades: list[StandardTradeLog]) -> list[dict[str, Any]]:

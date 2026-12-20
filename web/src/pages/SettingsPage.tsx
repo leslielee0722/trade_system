@@ -246,7 +246,7 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
             <div className="card-header">
               <div className="card-title"><ShieldCheck size={15} /> 运行版本与账户冷却工具</div>
             </div>
-            <div className="metric-row"><span>系统版本</span><span className="mono">{data.runtime_meta?.version || "2.3.0"}</span></div>
+            <div className="metric-row"><span>系统版本</span><span className="mono">{data.runtime_meta?.version || "未知"}</span></div>
             <div className="metric-row"><span>生效策略版本</span><span className="mono">{data.runtime_meta?.rule_version}</span></div>
             <div className="metric-row"><span>配置哈希 (config_hash)</span><span className="mono">{data.runtime_meta?.config_hash}</span></div>
             <div className="metric-row"><span>部署提交号 (Git SHA)</span><span className="mono">{data.runtime_meta?.deployment_commit}</span></div>
@@ -476,7 +476,7 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
             </div>
 
             <div className="card">
-              <div className="card-header"><div className="card-title">版本演进记录 (v1.1 → v2.3)</div></div>
+              <div className="card-header"><div className="card-title">版本演进记录</div></div>
               <div className="table-wrap">
                 <table>
                   <thead>

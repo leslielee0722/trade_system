@@ -276,15 +276,20 @@ def test_oms_retry_after_rejected_issues_fresh_cl_ord_id(tmp_path: Path) -> None
     cfg = load_config()
     ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
 
+    from quant_system.execution.okx_adapter import OrderRejected
+
     class _FlakyAdapter(_FakeOKXAdapter):
         def __init__(self, creds: OKXCredentials) -> None:
             super().__init__(creds)
             self.calls = 0
 
+        def get_order_detail(self, *args, **kwargs):
+            return {**super().get_order_detail(*args, **kwargs), "avg_px": 44000.0}
+
         def place_confirmed_order(self, **kwargs) -> OrderAck:
             self.calls += 1
             if self.calls == 1:
-                raise RuntimeError("OKX API error (1): All operations failed | [51000] Parameter posSide error")
+                raise OrderRejected("OKX API error (1): All operations failed | [51000] Parameter posSide error")
             return super().place_confirmed_order(**kwargs)
 
     ad = _FlakyAdapter(OKXCredentials("k", "s", "p", simulated=True))
@@ -300,7 +305,7 @@ def test_oms_retry_after_rejected_issues_fresh_cl_ord_id(tmp_path: Path) -> None
             stop_loss_price=46692.66,
             leverage=1.0,
             ref_price=44000.0,
-            idempotency_nonce="SAME-NONCE",
+            ct_val=0.01, idempotency_nonce="SAME-NONCE",
         )
 
     # Second attempt with same nonce must succeed with a fresh clOrdId (no UNIQUE collision)
@@ -313,7 +318,7 @@ def test_oms_retry_after_rejected_issues_fresh_cl_ord_id(tmp_path: Path) -> None
         stop_loss_price=46692.66,
         leverage=1.0,
         ref_price=44000.0,
-        idempotency_nonce="SAME-NONCE",
+        ct_val=0.01, idempotency_nonce="SAME-NONCE",
     )
     assert res2["status"] == "FILLED"
 
@@ -325,13 +330,23 @@ def test_okx_replace_position_stop_loss_cancels_old_and_sets_unified_sl(monkeypa
 
     def fake_request(method: str, path: str, params=None, body_obj=None, auth=False):
         calls.append((method, path, body_obj))
+        if path == "/api/v5/account/positions":
+            return {"code": "0", "data": [{"instId": "BTC-USDT-SWAP", "pos": "1.5", "posSide": "long", "mgnMode": "cross"}]}
         if path == "/api/v5/account/config":
             return {"code": "0", "data": [{"posMode": "long_short_mode"}]}
         if path == "/api/v5/public/instruments":
             return {"code": "0", "data": [{"ctVal": "0.01", "lotSz": "0.01", "minSz": "0.01", "tickSz": "0.01", "lever": "100"}]}
         if path == "/api/v5/trade/orders-algo-pending":
             if params and params.get("ordType") == "conditional":
-                return {"code": "0", "data": [{"algoId": "OLD-ALGO-1", "posSide": "long"}]}
+                rows = []
+                if not any(p.endswith("cancel-algos") for _, p, _ in calls):
+                    rows.append({"algoId": "OLD-ALGO-1", "posSide": "long", "side": "sell",
+                                 "instId": "BTC-USDT-SWAP", "tdMode": "cross", "slTriggerPx": "44000",
+                                 "algoClOrdId": "QSL123"})
+                for _, route, obj in calls:
+                    if route.endswith("order-algo"):
+                        rows.append({**obj, "algoId": "NEW-ALGO-2", "state": "live"})
+                return {"code": "0", "data": rows}
             return {"code": "0", "data": []}
         if path == "/api/v5/trade/cancel-algos":
             return {"code": "0", "data": [{"algoId": "OLD-ALGO-1", "sCode": "0"}]}

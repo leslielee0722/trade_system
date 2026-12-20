@@ -36,7 +36,7 @@ export interface RegimeInfo {
 export interface MarketAccount {
   market: Market;
   currency: string;
-  initial_capital: number;
+  initial_capital: number | null;
   active_cash: number;
   vault_locked: number;
   policy_switch: PolicyStance;
@@ -50,7 +50,7 @@ export interface MarketAccount {
   active_equity: number;
   total_wealth: number;
   total_wealth_cny: number;
-  return_pct: number;
+  return_pct: number | null;
   open_positions_count: number;
   max_leverage: number;
   allow_short: boolean;
@@ -193,9 +193,9 @@ export interface FlattenReport {
   status: "FLATTEN_CONFIRMED" | "FLATTEN_FAILED" | string;
   orders_sent: number;
   close_failures?: number;
-  remaining_positions_count: number;
+  remaining_positions_count?: number | null;
   remaining_positions?: Record<string, any>[];
-  reconcile_status: string;
+  reconcile_status?: string;
   message: string;
   actions: Record<string, any>[];
 }
@@ -335,6 +335,7 @@ export interface ReconcileReport {
   checked_at: string | null;
   status: "MATCHED" | "MISMATCH" | "UNKNOWN" | "STALE" | "SKIPPED_NOT_CONFIGURED" | "NEVER_RUN";
   matched_count: number;
+  coverage?: { inst_id: string; direction: string; contracts: number; protected: number | null; verified: boolean }[];
   discrepancies: {
     symbol: string;
     type: string;
@@ -354,6 +355,7 @@ export interface DailyDigestResponse {
 export interface PortfolioRiskSummary {
   rule_version: string;
   exit_mode: "FIXED_2R" | "MA20_TRAILING";
+  market_slots?: Partial<Record<Market, { held: number; pending: number; reserved: number; limit: number }>>;
   current_open_risk_pct: number;
   reserved_total_risk_pct?: number;
   available_risk_pct?: number;
@@ -438,11 +440,12 @@ export interface DashboardPayload {
     okx_demo_unrealized_pnl_usd?: number;
     okx_demo_error?: string;
     okx_positions?: OKXSyncPayload["positions"];
-    initial_capital_cny: number;
+    initial_capital_cny: number | null;
     active_equity_cny: number;
     vault_locked_cny: number;
     total_wealth_cny: number;
-    total_return_pct: number;
+    total_return_pct: number | null;
+    unrealized_return_pct?: number | null;
     accounts: MarketAccount[];
   };
   regimes: Record<string, RegimeInfo>;
@@ -460,6 +463,7 @@ export interface DashboardPayload {
   okx_config?: OKXConfigSummary;
   okx_auto?: OKXAutoConfig;
   oms_orders?: OMSOrderItem[];
+  pending_oms?: OMSOrderItem[];
   runtime_meta?: RuntimeMeta;
   scoring_tiers: { low_max: number; medium_max: number };
 }
@@ -702,7 +706,7 @@ export interface ResearchPayload {
   risk_halt_time?: string | null;
   global_summary: Record<string, any>;
   market_summaries: Record<string, any>[];
-  global_equity_curve: { time: string; total_wealth: number; active_equity: number; vault_balance: number }[];
+  global_equity_curve: { time: string; total_wealth: number; active_equity: number; vault_balance: number; gross_leverage?: number; net_leverage?: number }[];
   market_curves: Record<string, { time: string; total_wealth: number; regime?: string }[]>;
   grouped_stats?: {
     group: string;
@@ -866,6 +870,7 @@ export const api = {
   previewOKXOrder: (body: OrderPreviewReq) =>
     request<OrderPreviewResponse>("/api/okx/order-preview", { method: "POST", body: JSON.stringify(body) }),
   updateOKXExchangeStop: (body: {
+    simulated: boolean;
     inst_id: string;
     direction: Direction;
     size: number;

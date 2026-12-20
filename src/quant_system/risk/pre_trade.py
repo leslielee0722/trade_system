@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from quant_system.core.config import AppConfig
@@ -93,14 +94,19 @@ class PreTradeRiskGate:
         if not is_addon:
             open_in_mkt = self.ledger.list_positions(status="OPEN", market=market)
             existing_syms = {str(p["symbol"]).upper() for p in open_in_mkt}
+            existing_syms.update(o["symbol"].upper() for o in self.ledger.list_pending_oms_orders()
+                                 if o["market"] == market.value)
             sym_check = (symbol or inst_id).upper()
-            if sym_check not in existing_syms and len(open_in_mkt) >= m_cfg.max_open_positions:
+            if sym_check not in existing_syms and len(existing_syms) >= m_cfg.max_open_positions:
                 return PreTradeCheckResult(
                     False,
-                    f"{market.value} 已达最大同时持仓数上限 ({len(open_in_mkt)} / {m_cfg.max_open_positions})",
+                    f"{market.value} 已达最大同时持仓数上限 ({len(existing_syms)} / {m_cfg.max_open_positions})",
                 )
 
         # 6. Hard leverage ceiling & positive size/stop
+        values = (size, leverage, stop_loss_price, ct_val, ref_price, limit_price)
+        if any(v is not None and not math.isfinite(v) for v in values) or ct_val <= 0:
+            return PreTradeCheckResult(False, "无效交易参数或合约面值")
         if leverage < 1.0 or leverage > m_cfg.max_leverage:
             return PreTradeCheckResult(False, f"杠杆 {leverage}x 超出 {market.value} 硬上限 {m_cfg.max_leverage}x")
         if size <= 0 or stop_loss_price <= 0:

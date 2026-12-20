@@ -51,7 +51,8 @@ class _MockOKXAdapter(OKXExecutionAdapter):
         return self._open_positions
 
     def get_pending_algo_orders(self, inst_id: str | None = None) -> list[dict]:
-        return [{"instId": p["inst_id"], "algoId": "ALGO-SL-1", "slTriggerPx": "48000"} for p in self._open_positions]
+        return [{"instId": p["inst_id"], "algoId": "ALGO-SL-1", "slTriggerPx": "48000",
+                 "sz": "5", "state": "live", "ordType": "conditional", "reduceOnly": True, "side": "sell"} for p in self._open_positions]
 
     def get_instrument_spec(self, inst_id: str) -> dict[str, float]:
         if inst_id == "BTC-USDT-SWAP":
@@ -221,7 +222,7 @@ def test_oms_idempotency_fill_mirroring_and_reconciler(tmp_path: Path) -> None:
     # When OKX matches local position (5 contracts * 0.01 = 0.05 BTC) -> MATCHED!
     matched_adapter = _MockOKXAdapter(
         open_positions=[
-            {"inst_id": "BTC-USDT-SWAP", "direction": "LONG", "quantity": 5.0, "avg_price": 50250.0}
+            {"inst_id": "BTC-USDT-SWAP", "direction": "LONG", "quantity": 5.0, "avg_price": 50250.0, "mark_price": 51000.0}
         ]
     )
     rec_ok = PositionReconciler(cfg, ledger, matched_adapter).reconcile(push_wechat=False)

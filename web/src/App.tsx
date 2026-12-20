@@ -157,7 +157,7 @@ export default function App() {
   if (flattenFailed) {
     banner = {
       urgent: true,
-      text: `紧急强平未清零 (FLATTEN_FAILED)：交易所仍残留 ${data?.last_flatten?.remaining_positions_count} 笔仓位，系统持续冻结！`,
+      text: data?.last_flatten?.message || "紧急全平未确认，请检查委托、持仓与对账结果",
       target: "risk",
       cta: "立即处置",
     };
@@ -206,7 +206,7 @@ export default function App() {
             <div className="brand-badge">YC</div>
             <div className="brand-text">
               <div className="brand-title">YC_Trading</div>
-              <div className="brand-sub">{data?.runtime_meta?.rule_version || "v2.3-exec-safety"}</div>
+              <div className="brand-sub">{data?.runtime_meta?.rule_version || "版本待核验"}</div>
             </div>
           </div>
           <button

@@ -108,7 +108,13 @@ class _EmergencyFlattenMockAdapter(OKXExecutionAdapter):
             {"inst_id": "BTC-USDT-SWAP", "direction": "LONG", "pos_side": "long", "quantity": 5.0, "avg_price": 50000.0, "mgn_mode": "cross"}
         ]
 
-    def cancel_all_pending_orders(self, inst_id: str | None = None) -> dict:
+    def get_pending_orders(self, inst_id=None):
+        return []
+
+    def all_pending_algos(self, inst_id=None):
+        return []
+
+    def cancel_all_pending_orders(self, inst_id: str | None = None, *, preserve_protection=False) -> dict:
         self.canceled_all = True
         return {"canceled_regular": ["ORD-1"], "canceled_algos": ["ALGO-1"]}
 

@@ -46,8 +46,8 @@ class DailyDigestReporter:
         exits = self.ledger.pending_exits()
         pending = "、".join(f"{x['symbol']} {x['pending_exit']}" for x in exits) or "无"
         body = (
-            f"- **全局总财富**: `¥{global_summary.get('total_wealth_cny', 0):,.2f}` "
-            f"(累计 `{global_summary.get('total_return_pct', 0):+.2f}%` | 金库锁利 `¥{global_summary.get('vault_locked_cny', 0):,.2f}`)\n"
+            f"- **OKX 账户权益折算**: `¥{global_summary.get('total_wealth_cny', 0):,.2f}` "
+            f"(未实现盈亏 `${global_summary.get('okx_demo_unrealized_pnl_usd', 0):+,.2f}`)\n"
             f"- **持仓 / 规则通过信号**: `{open_positions_count}` 在途持仓 / `{actionable_signals_count}` 规则通过信号\n"
             f"- **等待观察 / 数据缺口**　{global_summary.get('watch_count', 0)} / {global_summary.get('gap_count', 0)}\n"
             f"- **本地仍未平仓的退出提示**　{pending}\n"

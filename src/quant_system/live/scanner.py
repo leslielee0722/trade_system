@@ -18,7 +18,6 @@ from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
 from quant_system.core.models import Direction, DirectionState, Market, Timeframe
 from quant_system.data.store import DataWarehouse
-from quant_system.indicators.core import atr, sma
 from quant_system.live.discipline import closes, evidence, observations
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
@@ -27,7 +26,7 @@ from quant_system.regime.ma60_filter import (
     align_daily_direction_to_execution,
     compute_daily_direction_series,
 )
-from quant_system.risk.allocator import RiskReservationBook
+from quant_system.risk.allocator import RiskReservationBook, allocation_priority, strategy_leverage_cap
 from quant_system.strategies.framework_modules import (
     compute_signal_stop,
     detect_framework_signals_at_bar,
@@ -238,7 +237,18 @@ class LiveSignalScanner:
 
         # P0-5 FIXED: Include unconfirmed OMS orders using stored ref_price + ct_val + remaining size!
         pending_order_risk_base = 0.0
-        for po in self.ledger.list_pending_oms_orders():
+        pending_orders = self.ledger.list_pending_oms_orders()
+        occupied = {m: {p["symbol"] for p in [*open_positions, *pending_orders] if p["market"] == m.value}
+                    for m in self.config.markets}
+        slots = {}
+        for m, mc in self.config.markets.items():
+            if mc.enabled:
+                held = {p["symbol"] for p in open_positions if p["market"] == m.value}
+                slots[m.value] = {"held": len(held), "pending": len(occupied[m]-held), "reserved": 0,
+                                  "limit": mc.max_open_positions}
+        pending_margin = dict.fromkeys(self.config.markets, 0.0)
+        candidates = []
+        for po in pending_orders:
             pm = Market(po["market"]) if po["market"] in {x.value for x in Market} else Market.BTC
             p_fx = self.config.fx_to_base(self.config.markets[pm].currency)
             p_ref = float(po.get("avg_fill_price") or po.get("ref_price") or 0.0)
@@ -246,7 +256,14 @@ class LiveSignalScanner:
             p_ct = float(po.get("ct_val") or 1.0)
             rem_sz = max(0.0, float(po.get("requested_sz") or 0.0) - float(po.get("filled_sz") or 0.0))
             if p_ref > 0 and p_sl > 0 and rem_sz > 0:
-                pending_order_risk_base += abs(p_ref - p_sl) * rem_sz * p_ct * p_fx
+                remaining_risk = abs(p_ref - p_sl) * rem_sz * p_ct * p_fx
+                pending_order_risk_base += remaining_risk
+                pending_margin[pm] += p_ref * rem_sz * p_ct / max(float(po["leverage"]), 1)
+                if pm == Market.US_STOCK:
+                    if po["direction"] == "LONG":
+                        us_long_risk_base += remaining_risk
+                    else:
+                        us_short_risk_base += remaining_risk
 
         risk_book = RiskReservationBook(
             total_equity_base=global_eq_base,
@@ -555,11 +572,12 @@ class LiveSignalScanner:
                 est_unit_cost = entry_ref * (2.0 * m_cfg.commission_rate + m_cfg.stamp_duty_sell_rate + 2.0 * slip_rate)
                 risk_budget_base = global_eq_base * eff_risk_pct
                 m_cash = float(acct.get("active_cash", m_cfg.initial_capital))
-                risk_budget_base = min(risk_budget_base, m_cash * fx * fw.max_sub_account_trade_risk_pct * (conv_mult if allow_heavy else 1.0))
+                risk_budget_base = min(risk_budget_base, m_cash * fx * fw.max_sub_account_trade_risk_pct, global_eq_base * fw.idea_max_risk_pct)
                 risk_budget_ccy = risk_budget_base / max(fx, 1e-9)
                 raw_qty = risk_budget_ccy / max(stop_dist + est_unit_cost, 1e-9)
 
-                max_notional = m_cash * m_cfg.max_leverage * 0.90
+                lev_cap = strategy_leverage_cap(m, m_cfg, fw, sig.conviction_tier == "HIGH" and allow_heavy)
+                max_notional = m_cash * lev_cap * 0.90
                 raw_qty = min(raw_qty, max_notional / max(entry_ref, 1e-9))
                 qty = self.assets.round_lot_quantity(m, sym, raw_qty)
 
@@ -567,7 +585,7 @@ class LiveSignalScanner:
                 est_cost_base = est_unit_cost * qty * fx
                 actual_risk_pct = ((actual_risk_base + est_cost_base) / max(global_eq_base, 1e-9)) * 100.0
                 notional = entry_ref * qty
-                lev = round(min(m_cfg.max_leverage, max(1.0, notional / max(m_cash * 0.85, 1e-6))), 2) if notional > m_cash else 1.0
+                lev = round(min(lev_cap, max(1.0, notional / max(m_cash * 0.85, 1e-6))), 2) if notional > m_cash else 1.0
                 margin_req = notional / max(lev, 1.0)
 
                 block_reason = ""
@@ -588,20 +606,6 @@ class LiveSignalScanner:
                     block_reason = dd_block
                 elif qty <= 0:
                     block_reason = "QTY_BELOW_MIN_LOT"
-                else:
-                    # P0-5: Real-time sequential risk reservation across concurrent multi-symbol signals!
-                    alloc = risk_book.try_reserve(
-                        market=m,
-                        symbol=sym,
-                        direction=sig.direction,
-                        risk_base=actual_risk_base,
-                        estimated_cost_base=est_cost_base,
-                        high_conviction_boost=(sig.conviction_tier == "HIGH" and allow_heavy),
-                    )
-                    if not alloc.approved:
-                        block_reason = alloc.reason
-
-                approved = block_reason == ""
                 sig_item = {
                     **evidence(sig, e_df, ind_df),
                     "market": m.value,
@@ -636,35 +640,61 @@ class LiveSignalScanner:
                     "suggested_qty": round(qty, 4),
                     "suggested_margin": round(margin_req, 2),
                     "suggested_leverage": lev,
-                    "approved": approved,
+                    "approved": False,
                     "confirmed_at": closes([sig.timestamp], m, tf)[0].isoformat(),
                     "block_reason": block_reason,
                     "reason": sig.reason,
                 }
-                entry_signals.append(sig_item)
+                candidates.append((sig, sig_item, actual_risk_base, est_cost_base, allow_heavy, margin_req))
 
-                if approved and sig.timestamp == e_df.index[-1]:
-                    tp_str = f"{target_px:.4f}" if target_px is not None else f"MA{fw.pullback_ma_period}收盘破位跟踪"
-                    alert = self._emit_alert(
-                        dispatcher,
-                        push_webhooks,
-                        f"FW_ENTRY:{m.value}:{sym}:{sig.timestamp}:{sig.direction.value}",
-                        m.value,
-                        sym,
-                        "ENTRY_SIGNAL",
-                        "HIGH",
-                        f"[{sig.module}] {m.value} {sym} {sig.direction.value} ({tf.value})",
-                        (
-                            f"- **触发规则**: {sig.reason}\n"
-                            f"- **参考价**: `{entry_ref:.4f}` | **2×ATR止损**: `{stop_px:.4f}` | **止盈目标**: `{tp_str}`\n"
-                            f"- **风险定仓 ({fw.initial_risk_pct*100:.2f}%)**: 数量 `{qty}` | 杠杆 `{lev}x` | 当前组合总风险 `{current_open_risk_pct:.2f}% / {fw.max_portfolio_risk_pct*100:.1f}%`"
-                        ),
-                        sig_item,
+        free_cash = {m: float(accounts.get(m.value, {}).get("active_cash", 0)) - pending_margin[m] for m in self.config.markets}
+        for sig, sig_item, risk, costs, allow_heavy, margin in sorted(candidates, key=lambda c: allocation_priority(c[0])):
+            m, sym, tf = sig.market, sig.symbol, sig.timeframe
+            if not sig_item["block_reason"]:
+                if sym in occupied[m]:
+                    sig_item["block_reason"] = "该标的已有持仓或未完成委托"
+                elif len(occupied[m]) >= self.config.markets[m].max_open_positions:
+                    sig_item["block_reason"] = "已达市场持仓名额上限（含预留）"
+                elif margin > free_cash[m]:
+                    sig_item["block_reason"] = "可用保证金不足（含预留）"
+                else:
+                    alloc = risk_book.try_reserve(
+                        market=m, symbol=sym, direction=sig.direction, risk_base=risk, estimated_cost_base=costs,
+                        high_conviction_boost=(sig.conviction_tier == "HIGH" and allow_heavy),
                     )
-                    if alert:
-                        new_alerts.append(alert)
+                    if alloc.approved:
+                        occupied[m].add(sym)
+                        slots[m.value]["reserved"] += 1
+                        free_cash[m] -= margin
+                    else:
+                        sig_item["block_reason"] = alloc.reason
+            sig_item["reserved_portfolio_risk_pct"] = round(risk_book.total_committed_risk_pct, 3)
+            sig_item["approved"] = not sig_item["block_reason"]
+            entry_signals.append(sig_item)
+            if sig_item["approved"]:
+                target_px, entry_ref, stop_px = sig_item["target_price"], sig_item["entry_price"], sig_item["stop_price"]
+                qty, lev = sig_item["suggested_qty"], sig_item["suggested_leverage"]
+                tp_str = f"{target_px:.4f}" if target_px is not None else f"MA{fw.pullback_ma_period}收盘破位跟踪"
+                alert = self._emit_alert(
+                    dispatcher,
+                    push_webhooks,
+                    f"FW_ENTRY:{m.value}:{sym}:{sig.timestamp}:{sig.direction.value}",
+                    m.value,
+                    sym,
+                    "ENTRY_SIGNAL",
+                    "HIGH",
+                    f"[{sig.module}] {m.value} {sym} {sig.direction.value} ({tf.value})",
+                    (
+                        f"- **触发规则**: {sig.reason}\n"
+                        f"- **参考价**: `{entry_ref:.4f}` | **2×ATR止损**: `{stop_px:.4f}` | **止盈目标**: `{tp_str}`\n"
+                        f"- **风险定仓 ({fw.initial_risk_pct*100:.2f}%)**: 数量 `{qty}` | 杠杆 `{lev}x` | 当前组合总风险 `{current_open_risk_pct:.2f}% / {fw.max_portfolio_risk_pct*100:.1f}%`"
+                    ),
+                    sig_item,
+                )
+                if alert:
+                    new_alerts.append(alert)
 
-        entry_signals.sort(key=lambda x: (x["approved"], x["signal_date"]), reverse=True)
+        entry_signals.sort(key=lambda x: not x["approved"])
         return {
             "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "regimes": regime_summary,
@@ -677,6 +707,7 @@ class LiveSignalScanner:
             "portfolio_risk": {
                 "rule_version": fw.rule_version,
                 "exit_mode": fw.exit_mode,
+                "market_slots": slots,
                 "portfolio_equity_base": global_eq_base,
                 "current_open_risk_pct": round(current_open_risk_pct, 3),
                 "reserved_total_risk_pct": round(risk_book.total_committed_risk_pct, 3),

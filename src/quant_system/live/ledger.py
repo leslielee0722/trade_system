@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+from contextlib import nullcontext
 import secrets
 import sqlite3
 import uuid
@@ -21,7 +23,7 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class PortfolioLedger:
@@ -191,6 +193,10 @@ class PortfolioLedger:
                 """
             )
             cols_oms = [r["name"] for r in conn.execute("PRAGMA table_info(oms_orders)").fetchall()]
+            if "mirror_position_id" not in cols_oms:
+                conn.execute("ALTER TABLE oms_orders ADD COLUMN mirror_position_id TEXT")
+            if "mirror_entry" not in cols_oms:
+                conn.execute("ALTER TABLE oms_orders ADD COLUMN mirror_entry INTEGER NOT NULL DEFAULT 0")
             if "plan_json" not in cols_oms:
                 conn.execute("ALTER TABLE oms_orders ADD COLUMN plan_json TEXT")
             if "ref_price" not in cols_oms:
@@ -448,6 +454,7 @@ class PortfolioLedger:
         entry_atr: float = 0.0,
         notes: str = "",
         plan: dict[str, str] | None = None,
+        _transaction: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         m_cfg = self.config.markets[market]
         if direction == Direction.SHORT and not m_cfg.allow_short:
@@ -467,8 +474,10 @@ class PortfolioLedger:
         now = _utc_now_iso()
         est_atr = entry_atr if entry_atr > 0 else abs(entry_price - stop_price) / 2.0
 
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with (nullcontext(_transaction) if _transaction else self._connect()) as conn:
+            if _transaction is None:
+                conn.execute("BEGIN IMMEDIATE")
+                self._check_market_slot(conn, market, symbol)
             acct = conn.execute("SELECT * FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
             if acct and float(acct["active_cash"]) < margin_used:
                 raise ValueError(
@@ -1009,6 +1018,25 @@ class PortfolioLedger:
             self.save_okx_auto_config({"enabled": False})
         return payload
 
+    def _check_market_slot(self, conn: sqlite3.Connection, market: Market, symbol: str, inst_id: str = "") -> None:
+        """Caller holds a write transaction to serialize local and exchange reservations."""
+        pending = conn.execute(
+            "SELECT inst_id, symbol, market FROM oms_orders WHERE state IN "
+            "('CREATED','SUBMITTED','PARTIALLY_FILLED','PENDING_RECONCILIATION','UNKNOWN_NEED_CHECK')"
+        ).fetchall()
+        occupied = {r[0].upper() for r in conn.execute(
+            "SELECT DISTINCT symbol FROM positions WHERE market=? AND status='OPEN'", (market.value,)
+        )}
+        for row in pending:
+            if inst_id and inst_id.upper() == row["inst_id"].upper():
+                raise ValueError("该合约已有待确认委托")
+            if row["market"] == market.value:
+                if symbol.upper() == row["symbol"].upper():
+                    raise ValueError("该标的已有待确认委托")
+                occupied.add(row["symbol"].upper())
+        if symbol.upper() not in occupied and len(occupied) >= self.config.markets[market].max_open_positions:
+            raise ValueError("市场持仓名额已满（含待成交委托）")
+
     def create_oms_order(
         self,
         cl_ord_id: str,
@@ -1025,22 +1053,25 @@ class PortfolioLedger:
         ref_price: float = 0.0,
         ct_val: float = 1.0,
         plan: dict[str, str] | None = None,
+        mirror_entry: bool = False,
     ) -> dict[str, Any]:
         now = _utc_now_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_market_slot(conn, Market(market), symbol, inst_id)
             conn.execute(
                 """
                 INSERT INTO oms_orders (
                     cl_ord_id, created_at, updated_at, market, symbol, inst_id,
                     direction, order_type, requested_sz, stop_loss_price, leverage,
-                    state, simulated, source, ref_price, ct_val, plan_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?)
+                    state, simulated, source, ref_price, ct_val, plan_json, mirror_entry
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cl_ord_id, now, now, market, symbol, inst_id,
                     direction, order_type, requested_sz, stop_loss_price, leverage,
                     1 if simulated else 0, source, float(ref_price or 0.0), float(ct_val or 1.0),
-                    json.dumps(plan, ensure_ascii=False) if plan else None,
+                    json.dumps(plan, ensure_ascii=False) if plan else None, int(mirror_entry),
                 ),
             )
             row = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id = ?", (cl_ord_id,)).fetchone()
@@ -1058,9 +1089,14 @@ class PortfolioLedger:
     ) -> dict[str, Any]:
         now = _utc_now_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id = ?", (cl_ord_id,)).fetchone()
             if not cur:
                 raise KeyError(f"OMS order {cl_ord_id} not found")
+            if cur["state"] in {"FILLED", "CANCELED", "PARTIALLY_FILLED_CANCELED", "REJECTED"}:
+                return dict(cur)
+            if cur["filled_sz"] and (state == "SUBMITTED" or (filled_sz is not None and filled_sz < cur["filled_sz"])):
+                return dict(cur)
             conn.execute(
                 """
                 UPDATE oms_orders
@@ -1076,6 +1112,61 @@ class PortfolioLedger:
             )
             row = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id = ?", (cl_ord_id,)).fetchone()
         return dict(row)
+
+    def settle_entry(self, cl_ord_id: str, state: str, filled: float, price: float, fee: float,
+                     *, strategy_name: str = "okx_oms", conviction_tier: ConvictionTier = ConvictionTier.MEDIUM,
+                     conviction_score: float = 70.0) -> dict[str, Any]:
+        """Apply cumulative exchange fills and ledger updates atomically, including after restart."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id=?", (cl_ord_id,)).fetchone()
+            if not row or not row["mirror_entry"]:
+                raise ValueError("委托未关联首仓")
+            if row["state"] in {"FILLED", "CANCELED", "PARTIALLY_FILLED_CANCELED", "REJECTED"}:
+                return dict(row)
+            if not all(math.isfinite(v) for v in (filled, price, fee)) or not row["filled_sz"] <= filled <= row["requested_sz"]:
+                raise ValueError("交易所累计成交量异常")
+            if state == "FILLED" and not math.isclose(filled, row["requested_sz"]):
+                raise ValueError("成交终态与委托数量不一致")
+            pid = row["mirror_position_id"]
+            if filled > row["filled_sz"]:
+                qty = filled * row["ct_val"]
+                if price <= 0 or qty <= 0:
+                    raise ValueError("委托成交价或数量无效")
+                if not pid:
+                    position = self.open_manual_position(
+                        Market(row["market"]), row["symbol"], Direction(row["direction"]), price, qty,
+                        row["stop_loss_price"], leverage=row["leverage"], strategy_name=strategy_name,
+                        conviction_tier=conviction_tier, conviction_score=conviction_score,
+                        notes=f"[OMS:{row['source']}] clOrdId={cl_ord_id}", plan=json.loads(row["plan_json"] or "{}"),
+                        _transaction=conn,
+                    )
+                    pid = position["position_id"]
+                else:
+                    pos = conn.execute("SELECT * FROM positions WHERE position_id=? AND status='OPEN'", (pid,)).fetchone()
+                    if not pos or pos["adds_count"] or not math.isclose(pos["quantity"], row["filled_sz"] * row["ct_val"]):
+                        raise ValueError("部分成交后本地持仓已变化，请复核")
+                    margin = price * qty / row["leverage"]
+                    diff = margin - pos["margin_used"]
+                    updated = conn.execute(
+                        "UPDATE market_accounts SET active_cash=active_cash-? WHERE market=? AND active_cash>=?",
+                        (diff, row["market"], diff),
+                    )
+                    if not updated.rowcount:
+                        raise ValueError("本地可用资金不足，请核对成交")
+                    plan = json.loads(pos["plan_json"])
+                    plan.update(initial_entry=price, risk_amount=qty * abs(price-row["stop_loss_price"]))
+                    conn.execute(
+                        "UPDATE positions SET quantity=?,initial_quantity=?,avg_entry_price=?,margin_used=?,plan_json=? "
+                        "WHERE position_id=?", (qty, qty, price, margin, json.dumps(plan, ensure_ascii=False), pid),
+                    )
+            elif filled > 0 and not math.isclose(price, row["avg_fill_price"]):
+                raise ValueError("相同成交量的均价变化，请复核")
+            conn.execute(
+                "UPDATE oms_orders SET state=?,filled_sz=?,avg_fill_price=?,fee_paid=?,mirror_position_id=?,updated_at=? "
+                "WHERE cl_ord_id=?", (state, filled, price, fee, pid, _utc_now_iso(), cl_ord_id),
+            )
+            return dict(conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id=?", (cl_ord_id,)).fetchone())
 
     def get_oms_order(self, cl_ord_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -1107,7 +1198,7 @@ class PortfolioLedger:
             rows = conn.execute(
                 """
                 SELECT * FROM oms_orders
-                WHERE state IN ('SUBMITTED', 'PARTIALLY_FILLED', 'PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
+                WHERE state IN ('CREATED', 'SUBMITTED', 'PARTIALLY_FILLED', 'PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
                 ORDER BY created_at DESC
                 """
             ).fetchall()
@@ -1121,7 +1212,7 @@ class PortfolioLedger:
                 """
                 SELECT 1 FROM oms_orders
                 WHERE (UPPER(inst_id) = ? OR UPPER(symbol) = ?)
-                  AND state IN ('SUBMITTED', 'PARTIALLY_FILLED', 'PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
+                  AND state IN ('CREATED', 'SUBMITTED', 'PARTIALLY_FILLED', 'PENDING_RECONCILIATION', 'UNKNOWN_NEED_CHECK')
                 LIMIT 1
                 """,
                 (key, key),

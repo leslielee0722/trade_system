@@ -3,7 +3,7 @@
 Security & Risk Guardrails:
 - Credentials are stored ONLY in local `.env` (gitignored), never exposed in plain text to the frontend.
 - Defaults strictly to OKX Simulated/Demo Trading (`x-simulated-trading: 1`).
-- Enforces constitutional max leverage <= 5x and mandatory exchange-side stop-loss (`attachAlgoOrds`) on entries.
+- Enforces configured leverage ceilings and mandatory exchange-side stop-loss (`attachAlgoOrds`) on entries.
 - Supports configurable HTTP/HTTPS/SOCKS proxy for mainland networks.
 """
 
@@ -14,8 +14,10 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from pathlib import Path
@@ -34,6 +36,10 @@ from quant_system.execution.base import ExecutionAdapter, OrderAck, OrderIntent
 logger = logging.getLogger(__name__)
 
 OKX_BASE_URL = "https://www.okx.com"
+
+
+class OrderRejected(RuntimeError):
+    """The exchange explicitly declined the order, so the reservation can be released."""
 
 
 @dataclass
@@ -242,7 +248,10 @@ class OKXExecutionAdapter(ExecutionAdapter):
                     if isinstance(item, dict) and (item.get("sCode") or item.get("sMsg")):
                         sub_parts.append(f"[{item.get('sCode', '')}] {item.get('sMsg', '')}".strip())
             detail = " | ".join(p for p in ([top_msg] + sub_parts) if p) or "Unknown OKX error"
-            raise RuntimeError(f"OKX API error ({data.get('code', resp.status_code)}): {detail}")
+            reason = f"OKX API error ({data.get('code', resp.status_code)}): {detail}"
+            if path == "/api/v5/trade/order" and method == "POST" and str(data.get("code")) == "1":
+                raise OrderRejected(reason)
+            raise RuntimeError(reason)
         return data
 
     # --- Public Endpoints ---
@@ -307,12 +316,19 @@ class OKXExecutionAdapter(ExecutionAdapter):
         itype = "SWAP" if inst_id.upper().endswith("-SWAP") else "SPOT"
         res = self._request("GET", "/api/v5/public/instruments", params={"instType": itype, "instId": inst_id})
         row = res["data"][0] if res.get("data") else {}
-        tick_str = str(row.get("tickSz") or "0.01")
-        lot_str = str(row.get("lotSz") or "0.01")
+        required = ["tickSz", "lotSz", "minSz"]
+        if itype == "SWAP":
+            required.extend(["ctVal", "lever"])
+        if row.get("instId", inst_id) != inst_id or any(
+            not row.get(k) or not math.isfinite(float(row[k])) or float(row[k]) <= 0 for k in required
+        ):
+            raise ValueError(f"{inst_id} 合约规格缺失或无效")
+        tick_str = str(row["tickSz"])
+        lot_str = str(row["lotSz"])
         spec = {
-            "ct_val": float(row.get("ctVal", 1.0) or 1.0),
+            "ct_val": float(row["ctVal"]) if itype == "SWAP" else 1.0,
             "lot_sz": float(lot_str),
-            "min_sz": float(row.get("minSz", 0.01) or 0.01),
+            "min_sz": float(row["minSz"]),
             "tick_sz": float(tick_str),
             "tick_sz_str": tick_str,
             "lot_sz_str": lot_str,
@@ -349,14 +365,13 @@ class OKXExecutionAdapter(ExecutionAdapter):
         """Query & cache OKX account position mode ('long_short_mode' vs 'net_mode')."""
         if self._pos_mode_cache:
             return self._pos_mode_cache
-        try:
-            res = self._request("GET", "/api/v5/account/config", auth=True)
-            row = res["data"][0] if res.get("data") else {}
-            mode = str(row.get("posMode", "net_mode") or "net_mode")
-            self._pos_mode_cache = mode
-            return mode
-        except Exception:
-            return "net_mode"
+        res = self._request("GET", "/api/v5/account/config", auth=True)
+        row = res["data"][0] if res.get("data") else {}
+        mode = row.get("posMode")
+        if mode not in {"long_short_mode", "net_mode"}:
+            raise ValueError("无法确认账户持仓模式")
+        self._pos_mode_cache = mode
+        return mode
 
     @staticmethod
     def convert_base_qty_to_okx_sz(base_qty: float, ct_val: float, lot_sz: float, min_sz: float) -> float:
@@ -412,8 +427,10 @@ class OKXExecutionAdapter(ExecutionAdapter):
     def get_open_positions(self) -> list[dict[str, Any]]:
         res = self._request("GET", "/api/v5/account/positions", auth=True)
         out: list[dict[str, Any]] = []
-        for p in res.get("data", []):
-            pos_sz = float(p.get("pos", 0.0) or 0.0)
+        if not isinstance(res.get("data"), list):
+            raise RuntimeError("OKX 持仓列表无效")
+        for p in res["data"]:
+            pos_sz = float(p["pos"])
             if abs(pos_sz) <= 1e-12:
                 continue
             pos_side = str(p.get("posSide", "net")).lower()
@@ -483,16 +500,9 @@ class OKXExecutionAdapter(ExecutionAdapter):
         is_swap = inst_id.upper().endswith("-SWAP")
         mode = td_mode or (self.creds.td_mode if is_swap else "cash")
 
-        tick_sz_str = "0.01"
-        lot_sz_str = "0.01"
-        inst_max_lever = self.creds.max_leverage
-        try:
-            spec = self.get_instrument_spec(inst_id)
-            tick_sz_str = str(spec.get("tick_sz_str", "0.01"))
-            lot_sz_str = str(spec.get("lot_sz_str", "0.01"))
-            inst_max_lever = float(spec.get("max_lever", self.creds.max_leverage))
-        except Exception:
-            pass
+        spec = self.get_instrument_spec(inst_id)
+        tick_sz_str, lot_sz_str = spec["tick_sz_str"], spec["lot_sz_str"]
+        inst_max_lever = float(spec["max_lever"])
 
         pos_side: str | None = None
         if is_swap:
@@ -505,15 +515,16 @@ class OKXExecutionAdapter(ExecutionAdapter):
         eff_tp = take_profit_price
         if order_type.lower() == "market":
             live_px = self.get_ticker_price(inst_id)
-            if live_px and live_px > 0:
-                if direction == Direction.LONG and stop_loss_price >= live_px:
-                    raise ValueError(f"做多止损价 ({stop_loss_price}) 必须低于 OKX 当前市价 ({live_px})")
-                if direction == Direction.SHORT and stop_loss_price <= live_px:
-                    raise ValueError(f"做空止损价 ({stop_loss_price}) 必须高于 OKX 当前市价 ({live_px})")
-                if eff_tp and eff_tp > 0:
-                    if (direction == Direction.LONG and eff_tp <= live_px) or (direction == Direction.SHORT and eff_tp >= live_px):
-                        logger.warning("Dropping stale TP %s vs live %s for %s %s", eff_tp, live_px, inst_id, direction.value)
-                        eff_tp = None
+            if not live_px or not math.isfinite(live_px) or live_px <= 0:
+                raise ValueError("无法核实最新行情")
+            if direction == Direction.LONG and stop_loss_price >= live_px:
+                raise ValueError(f"做多止损价 ({stop_loss_price}) 必须低于 OKX 当前市价 ({live_px})")
+            if direction == Direction.SHORT and stop_loss_price <= live_px:
+                raise ValueError(f"做空止损价 ({stop_loss_price}) 必须高于 OKX 当前市价 ({live_px})")
+            if eff_tp and eff_tp > 0:
+                if (direction == Direction.LONG and eff_tp <= live_px) or (direction == Direction.SHORT and eff_tp >= live_px):
+                    logger.warning("Dropping stale TP %s vs live %s for %s %s", eff_tp, live_px, inst_id, direction.value)
+                    eff_tp = None
 
         sl_str = self.format_to_step(stop_loss_price, tick_sz_str, ROUND_HALF_UP)
         sz_str = self.format_to_step(size, lot_sz_str, ROUND_DOWN)
@@ -543,15 +554,20 @@ class OKXExecutionAdapter(ExecutionAdapter):
             body["posSide"] = pos_side
         if cl_ord_id:
             body["clOrdId"] = cl_ord_id[:32]
+            algo["attachAlgoClOrdId"] = "QSL" + uuid.uuid4().hex[:26]
         if order_type.lower() == "limit" and limit_price:
             body["px"] = self.format_to_step(limit_price, tick_sz_str, ROUND_HALF_UP)
 
         res = self._request("POST", "/api/v5/trade/order", body_obj=body, auth=True)
         row = res["data"][0] if res.get("data") else {}
-        if str(row.get("sCode", "0")) != "0":
-            raise RuntimeError(f"OKX 下单被拒 ({row.get('sCode')}): {row.get('sMsg')}")
+        if row.get("sCode") is None:
+            raise RuntimeError("下单回报缺失，请查询原委托")
+        if str(row["sCode"]) != "0":
+            raise OrderRejected(f"OKX 下单被拒 ({row.get('sCode')}): {row.get('sMsg')}")
+        if not row.get("ordId"):
+            raise RuntimeError("缺少交易所委托编号，请查询原委托")
         return OrderAck(
-            order_id=str(row.get("ordId", "")),
+            order_id=str(row["ordId"]),
             status="SUBMITTED",
             message=f"OKX {'模拟盘' if self.creds.simulated else '实盘'} 下单成功 (附带止损 {sl_str})",
         )
@@ -592,9 +608,7 @@ class OKXExecutionAdapter(ExecutionAdapter):
     ) -> dict[str, Any]:
         """Synchronously lift/replace exchange-hosted conditional stop-loss for the ENTIRE combined position.
 
-        Enforces Tony Pyramid Rule #2 ('加仓同步上移全仓止损') directly on OKX v5:
-        1. Cancel existing pending conditional/OCO algo stops for this instId (+ posSide).
-        2. Place a single reduce-only conditional stop-loss covering the full combined size at `new_stop_loss_price`.
+        Verify replacement before retiring managed stops. Never cancel unrelated orders.
         """
         if total_size <= 0 or new_stop_loss_price <= 0:
             raise ValueError("全仓止损数量与止损价必须为正数")
@@ -605,41 +619,32 @@ class OKXExecutionAdapter(ExecutionAdapter):
         if is_swap and not eff_pos_side and self.get_account_pos_mode() == "long_short_mode":
             eff_pos_side = "long" if direction == Direction.LONG else "short"
 
-        tick_sz_str, lot_sz_str = "0.01", "0.01"
-        try:
-            spec = self.get_instrument_spec(inst_id)
-            tick_sz_str = str(spec.get("tick_sz_str", "0.01"))
-            lot_sz_str = str(spec.get("lot_sz_str", "0.01"))
-        except Exception:
-            pass
+        spec = self.get_instrument_spec(inst_id)
+        tick_sz_str = spec["tick_sz_str"]
+        lot_sz_str = spec["lot_sz_str"]
+        def verify_position():
+            matches = [p for p in self.get_open_positions() if p["inst_id"] == inst_id
+                       and p["direction"] == direction.value and p["mgn_mode"] == mode
+                       and p["pos_side"] == (eff_pos_side or "net")]
+            if len(matches) != 1 or Decimal(str(matches[0]["quantity"])) != Decimal(str(total_size)):
+                raise RuntimeError("交易所持仓与全仓保护数量不符，保留原止损")
 
-        # 1. Cancel existing pending conditional/OCO stop orders on this instrument
-        canceled_ids: list[str] = []
-        for ord_type in ("conditional", "oco"):
-            try:
-                pending = self._request(
-                    "GET",
-                    "/api/v5/trade/orders-algo-pending",
-                    params={"instId": inst_id, "ordType": ord_type},
-                    auth=True,
-                )
-                to_cancel = []
-                for row in pending.get("data", []):
-                    aid = row.get("algoId")
-                    rps = str(row.get("posSide", "")).lower()
-                    if aid and (not eff_pos_side or not rps or rps in {"net", eff_pos_side}):
-                        to_cancel.append({"algoId": str(aid), "instId": inst_id})
-                if to_cancel:
-                    self._request("POST", "/api/v5/trade/cancel-algos", body_obj=to_cancel, auth=True)
-                    canceled_ids.extend([x["algoId"] for x in to_cancel])
-            except Exception as exc:
-                logger.debug("Cancel pending %s algos skipped for %s: %s", ord_type, inst_id, exc)
-
-        # 2. Submit unified full-position conditional stop-loss order
+        verify_position()
+        previous = self.get_pending_algo_orders(inst_id)
+        close_side = "sell" if direction == Direction.LONG else "buy"
+        old = [r for r in previous if r.get("instId") == inst_id and r.get("side") == close_side
+               and r.get("posSide", "net") == (eff_pos_side or "net") and r.get("tdMode") == mode
+               and str(r.get("algoClOrdId", "")).startswith("QSL") and r.get("algoId") and r.get("slTriggerPx")]
         sl_str = self.format_to_step(new_stop_loss_price, tick_sz_str, ROUND_HALF_UP)
         sz_str = self.format_to_step(total_size, lot_sz_str, ROUND_DOWN)
-        close_side = "sell" if direction == Direction.LONG else "buy"
+        if Decimal(sz_str) <= 0 or Decimal(sz_str) != Decimal(str(total_size)) or Decimal(sl_str) <= 0:
+            raise ValueError("保护数量或止损价格不符合合约步长")
+        for stop in old:
+            prior = Decimal(stop["slTriggerPx"])
+            if (Decimal(sl_str) < prior if direction == Direction.LONG else Decimal(sl_str) > prior):
+                raise ValueError("已有保护止损禁止放宽")
         body: dict[str, Any] = {
+            "algoClOrdId": "QSL" + uuid.uuid4().hex[:26],
             "instId": inst_id,
             "tdMode": mode,
             "side": close_side,
@@ -655,6 +660,20 @@ class OKXExecutionAdapter(ExecutionAdapter):
 
         res = self._request("POST", "/api/v5/trade/order-algo", body_obj=body, auth=True)
         row = res["data"][0] if res.get("data") else {}
+        if not row.get("algoId") or str(row.get("sCode")) != "0":
+            raise RuntimeError("新止损未获确认，保留原保护")
+        active = self.get_pending_algo_orders(inst_id)
+        if not any(r.get("algoId") == row["algoId"] and r.get("state") == "live"
+                   and r.get("instId") == inst_id and r.get("side") == close_side
+                   and r.get("posSide", "net") == (eff_pos_side or "net") and r.get("tdMode") == mode
+                   and ((eff_pos_side or "net") != "net" or str(r.get("reduceOnly")).lower() == "true")
+                   and Decimal(r["sz"]) == Decimal(sz_str) and Decimal(r["slTriggerPx"]) == Decimal(sl_str)
+                   for r in active):
+            raise RuntimeError("未查到足量新保护，保留原保护并复核")
+        verify_position()
+        canceled_ids = self._cancel_batches(old, algo=True)
+        if canceled_ids and any(r["algoId"] in canceled_ids for r in self.get_pending_algo_orders(inst_id)):
+            raise RuntimeError("原保护仍在场，请复核")
         return {
             "algo_id": str(row.get("algoId", "")),
             "inst_id": inst_id,
@@ -663,53 +682,69 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "canceled_algos": canceled_ids,
         }
 
-    def get_pending_algo_orders(self, inst_id: str | None = None) -> list[dict[str, Any]]:
-        """P1-9: Fetch active conditional/OCO stop-loss algo orders from OKX."""
+    def _pending_pages(self, inst_id: str | None, kind: str | None = None) -> list[dict]:
         if not self.creds.is_configured:
-            return []
-        out: list[dict[str, Any]] = []
-        any_succeeded = False
-        last_exc: Exception | None = None
-        for ord_type in ("conditional", "oco"):
-            params: dict[str, Any] = {"ordType": ord_type}
-            if inst_id:
-                params["instId"] = inst_id
-            try:
-                res = self._request("GET", "/api/v5/trade/orders-algo-pending", params=params, auth=True)
-                any_succeeded = True
-                for row in res.get("data", []):
-                    out.append(row)
-            except Exception as exc:
-                last_exc = exc
-                logger.debug("Pending algo query (%s) failed: %s", ord_type, exc)
-        if not any_succeeded and last_exc is not None:
-            raise last_exc
-        return out
+            raise RuntimeError("未配置 OKX")
+        path = "/api/v5/trade/orders-algo-pending" if kind else "/api/v5/trade/orders-pending"
+        id_key = "algoId" if kind else "ordId"
+        params = {"limit": "100"}
+        if inst_id:
+            params["instId"] = inst_id
+        if kind:
+            params["ordType"] = kind
+        rows = []
+        seen = set()
+        while True:
+            page = self._request("GET", path, params=dict(params), auth=True).get("data")
+            if not isinstance(page, list):
+                raise RuntimeError("无法确认委托列表")
+            for row in page:
+                if not row.get(id_key) or not row.get("instId") or row[id_key] in seen:
+                    raise RuntimeError("委托分页数据缺失或重复")
+                seen.add(row[id_key])
+                rows.append(row)
+            if len(page) < 100:
+                return rows
+            params["after"] = page[-1][id_key]
 
-    def cancel_all_pending_orders(self, inst_id: str | None = None) -> dict[str, Any]:
-        """P0-3: Cancel all pending regular and conditional/OCO algo orders before emergency flatten."""
-        canceled_regular: list[str] = []
-        canceled_algos: list[str] = []
-        if not self.creds.is_configured:
-            return {"canceled_regular": canceled_regular, "canceled_algos": canceled_algos}
-        try:
-            params = {"instId": inst_id} if inst_id else {}
-            pending = self._request("GET", "/api/v5/trade/orders-pending", params=params, auth=True)
-            batch = [{"instId": r["instId"], "ordId": r["ordId"]} for r in pending.get("data", []) if r.get("ordId")]
-            if batch:
-                self._request("POST", "/api/v5/trade/cancel-batch-orders", body_obj=batch[:20], auth=True)
-                canceled_regular = [b["ordId"] for b in batch[:20]]
-        except Exception as exc:
-            logger.warning("Cancel pending regular orders failed: %s", exc)
-        try:
-            algos = self.get_pending_algo_orders(inst_id=inst_id)
-            batch_a = [{"instId": r["instId"], "algoId": r["algoId"]} for r in algos if r.get("algoId")]
-            if batch_a:
-                self._request("POST", "/api/v5/trade/cancel-algos", body_obj=batch_a[:20], auth=True)
-                canceled_algos = [b["algoId"] for b in batch_a[:20]]
-        except Exception as exc:
-            logger.warning("Cancel pending algo orders failed: %s", exc)
-        return {"canceled_regular": canceled_regular, "canceled_algos": canceled_algos}
+    def get_pending_orders(self, inst_id: str | None = None) -> list[dict]:
+        return self._pending_pages(inst_id)
+
+    def get_pending_algo_orders(self, inst_id: str | None = None) -> list[dict]:
+        return [row for kind in ("conditional", "oco") for row in self._pending_pages(inst_id, kind)]
+
+    def all_pending_algos(self, inst_id: str | None = None) -> list[dict]:
+        kinds = ("trigger", "move_order_stop", "iceberg", "twap", "chase", "smart_iceberg")
+        return self.get_pending_algo_orders(inst_id) + [
+            row for kind in kinds for row in self._pending_pages(inst_id, kind)
+        ]
+
+    def _cancel_batches(self, rows: list[dict], *, algo: bool) -> list[str]:
+        key = "algoId" if algo else "ordId"
+        path = "/api/v5/trade/cancel-algos" if algo else "/api/v5/trade/cancel-batch-orders"
+        limit = 10 if algo else 20
+        accepted = []
+        for i in range(0, len(rows), limit):
+            batch = [{"instId": row["instId"], key: row[key]} for row in rows[i:i+limit]]
+            response = self._request("POST", path, body_obj=batch, auth=True)
+            successes = {r[key] for r in response["data"] if str(r.get("sCode")) == "0"}
+            if successes != {r[key] for r in batch}:
+                raise RuntimeError("撤单回报不完整或存在失败")
+            accepted.extend(row[key] for row in batch)
+        return accepted
+
+    def cancel_all_pending_orders(self, inst_id: str | None = None, *, preserve_protection: bool = False) -> dict:
+        regular = self.get_pending_orders(inst_id)
+        algos = self.all_pending_algos(inst_id)
+        if preserve_protection:
+            def opens_risk(row):
+                if str(row.get("reduceOnly")).lower() == "true" or row.get("closeFraction") == "1":
+                    return False
+                return (row.get("posSide"), row.get("side")) not in {("long", "sell"), ("short", "buy")}
+            regular = [r for r in regular if opens_risk(r)]
+            algos = [r for r in algos if opens_risk(r)]
+        return {"canceled_regular": self._cancel_batches(regular, algo=False),
+                "canceled_algos": self._cancel_batches(algos, algo=True)}
 
     def submit_order(self, intent: OrderIntent) -> OrderAck:
         if intent.market == Market.A_SHARE:

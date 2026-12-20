@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { StopCoverage } from "../components/RiskMetrics";
+import { useEffect, useState } from "react";
 import { AlertOctagon, CheckCheck, CheckCircle2, Database, RefreshCw, ShieldAlert, ShieldCheck, Unlock } from "lucide-react";
 import { api, type DashboardPayload, type DataQualityAuditPayload } from "../api";
 import {
@@ -34,8 +35,10 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
   const flatten = data.last_flatten;
   const flattenMeta = flatten ? FLATTEN_STATUS_META[flatten.status] || FLATTEN_STATUS_META.FLATTEN_FAILED : null;
 
-  const pendingOms = (data.oms_orders || []).filter((o) =>
-    ["PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"].includes(o.state)
+  const canFlatten = Boolean(data.okx_config?.configured && data.okx_config.simulated);
+  useEffect(() => { setFlattenConfirm(false); }, [canFlatten]);
+  const pendingOms = data.pending_oms ?? (data.oms_orders || []).filter((o) =>
+    ["CREATED", "UNKNOWN_NEED_CHECK", "PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"].includes(o.state)
   );
 
   const mergedAlerts = mergeAlertsByEvent(data.alerts || []);
@@ -79,7 +82,7 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
   };
 
   const handleEmergencyFlatten = async () => {
-    if (!flattenConfirm) return;
+    if (!canFlatten || !flattenConfirm) return;
     setBusy(true);
     try {
       const res = await api.triggerEmergencyFlatten(flattenReason || "手动紧急强平", false);
@@ -205,6 +208,8 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
           {rec?.summary || recMeta.description}
         </div>
 
+        <StopCoverage rows={rec?.coverage} stale={Boolean(perm?.reconcile_stale) || (recStatus !== "MATCHED" && recStatus !== "MISMATCH")} />
+
         {(rec?.discrepancies || []).length > 0 && (
           <div className="table-wrap">
             <table>
@@ -231,7 +236,7 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
         {/* Pending OMS Orders requiring reconciliation */}
         {pendingOms.length > 0 && (
           <div className="warn-box" style={{ marginTop: 10 }}>
-            <strong>存在 {pendingOms.length} 笔待确认委托 (PENDING_RECONCILIATION)：</strong>
+            <strong>存在 {pendingOms.length} 笔待确认委托：</strong>
             {pendingOms.map((o) => (
               <div key={o.cl_ord_id} className="mono" style={{ marginTop: 4, fontSize: 11.5 }}>
                 • {o.cl_ord_id} | {o.inst_id} {o.direction} | 已确认 {o.filled_sz} / 待确认 {Math.max(0, o.requested_sz - o.filled_sz)} | 状态 {o.state}
@@ -276,33 +281,37 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
         {/* B. Emergency Flatten Progress & Control */}
         <div className={`card ${flatten?.status === "FLATTEN_FAILED" ? "card-danger" : flatten ? "card-warn" : ""}`}>
           <div className="card-header">
-            <div className="card-title">② 紧急全平交易所仓位</div>
+            <div className="card-title">② 模拟盘紧急全平</div>
             {flattenMeta ? (
               <span className={`badge ${flattenMeta.badgeClass}`}>{flatten!.status}</span>
             ) : (
-              <span className="badge badge-neutral">无近期强平</span>
+              <span className="badge badge-neutral">暂无记录</span>
             )}
           </div>
           {flatten && (
             <div className={flatten.status === "FLATTEN_FAILED" ? "blocker-box" : "warn-box"} style={{ marginBottom: 10 }}>
               <div><strong>{flattenMeta?.label}</strong></div>
               <div style={{ marginTop: 4 }}>{flatten.message}</div>
+              {flatten.actions?.filter(a => a.status === "FAILED").map((a, i) =>
+                <div key={i} className="neg">{a.inst_id || a.action} · {a.error || "操作未确认"}</div>
+              )}
               <div className="mono" style={{ marginTop: 4, fontSize: 11 }}>
-                执行时间：{fmtTimeShort(flatten.executed_at)} · 交易所剩余仓位：{flatten.remaining_positions_count} · 对账：{flatten.reconcile_status}
+                执行时间：{fmtTimeShort(flatten.executed_at)} · 交易所剩余仓位 {flatten.remaining_positions_count ?? "未核实"} · 对账 {flatten.reconcile_status ?? "未执行"}
               </div>
             </div>
           )}
           <div className="field" style={{ marginBottom: 8 }}>
+            {!canFlatten && <div className="warn-box">仅限已配置的 OKX 模拟盘。当前不能通过此处撤单或平仓。</div>}
             <label>紧急平仓原因（写入审计日志）</label>
-            <input value={flattenReason} onChange={(e) => setFlattenReason(e.target.value)} />
+            <input disabled={!canFlatten} value={flattenReason} onChange={(e) => setFlattenReason(e.target.value)} />
           </div>
           <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11.5, marginBottom: 8, color: "var(--amber)" }}>
-            <input type="checkbox" checked={flattenConfirm} onChange={(e) => setFlattenConfirm(e.target.checked)} />
-            确认撤销全部挂单并市价清零 OKX 全部持仓
+            <input type="checkbox" disabled={!canFlatten} checked={flattenConfirm} onChange={(e) => setFlattenConfirm(e.target.checked)} />
+            确认撤销全部挂单并市价清零 OKX 模拟盘全部持仓
           </label>
           <button
             className="btn btn-danger-solid"
-            disabled={!flattenConfirm || busy}
+            disabled={!canFlatten || !flattenConfirm || busy}
             onClick={() => void handleEmergencyFlatten()}
           >
             执行紧急全平（撤单+平仓+复查）

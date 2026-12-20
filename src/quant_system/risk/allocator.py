@@ -117,3 +117,21 @@ class RiskReservationBook:
             total_risk_after_pct=round(new_total_pct, 3),
             available_risk_after_pct=round(max(0.0, port_cap_base / self.equity_safe * 100.0 - new_total_pct), 3),
         )
+
+
+def allocation_priority(signal) -> tuple[float, str, str]:
+    """Rank only on known signal data. Market and symbol break score ties."""
+    return (-float(signal.conviction_score), signal.market.value, signal.symbol)
+
+
+def strategy_leverage_cap(market, mc, fw, high_conviction: bool) -> float:
+    if fw.tony_canonical_mode:
+        return mc.max_leverage
+    if market == Market.US_STOCK and mc.margin_annual_rate > 0:
+        high_conviction = False
+    return mc.max_leverage if high_conviction else min(mc.max_leverage, mc.normal_leverage_cap)
+
+
+def excessive_gap(direction: Direction, price: float, close: float, atr: float, limit: float) -> bool:
+    adverse = (price - close) if direction == Direction.LONG else (close - price)
+    return limit > 0 and adverse > limit * max(atr, 0.0)

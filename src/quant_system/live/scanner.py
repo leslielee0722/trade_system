@@ -645,10 +645,10 @@ class LiveSignalScanner:
                     "block_reason": block_reason,
                     "reason": sig.reason,
                 }
-                candidates.append((sig, sig_item, actual_risk_base, est_cost_base, allow_heavy, margin_req))
+                candidates.append((sig, sig_item, actual_risk_base, est_cost_base, allow_heavy, margin_req, sig.timestamp == e_df.index[-1]))
 
         free_cash = {m: float(accounts.get(m.value, {}).get("active_cash", 0)) - pending_margin[m] for m in self.config.markets}
-        for sig, sig_item, risk, costs, allow_heavy, margin in sorted(candidates, key=lambda c: allocation_priority(c[0])):
+        for sig, sig_item, risk, costs, allow_heavy, margin, is_latest_bar in sorted(candidates, key=lambda c: allocation_priority(c[0])):
             m, sym, tf = sig.market, sig.symbol, sig.timeframe
             if not sig_item["block_reason"]:
                 if sym in occupied[m]:
@@ -671,7 +671,7 @@ class LiveSignalScanner:
             sig_item["reserved_portfolio_risk_pct"] = round(risk_book.total_committed_risk_pct, 3)
             sig_item["approved"] = not sig_item["block_reason"]
             entry_signals.append(sig_item)
-            if sig_item["approved"]:
+            if sig_item["approved"] and is_latest_bar:
                 target_px, entry_ref, stop_px = sig_item["target_price"], sig_item["entry_price"], sig_item["stop_price"]
                 qty, lev = sig_item["suggested_qty"], sig_item["suggested_leverage"]
                 tp_str = f"{target_px:.4f}" if target_px is not None else f"MA{fw.pullback_ma_period}收盘破位跟踪"

@@ -509,11 +509,16 @@ class LiveSignalScanner:
             core_sym_set = set(m_cfg.universe.all_symbols)
             sym_names: dict[str, str] = {}
             scan_syms = list(m_cfg.universe.all_symbols)
+            a_share_cutoff: pd.Timestamp | None = None
             if m == Market.A_SHARE and m_cfg.universe.dynamic_full_market:
                 sym_names = self.a_share_universe.load_symbol_names()
                 extra_a_syms = self.a_share_universe.load_eligible_symbols()
                 if extra_a_syms:
                     scan_syms = list(dict.fromkeys(scan_syms + extra_a_syms))
+                now_cst = as_of.tz_convert("Asia/Shanghai")
+                a_share_cutoff = (
+                    now_cst.normalize() if now_cst.hour >= 15 else (now_cst.normalize() - pd.Timedelta(days=1))
+                ).tz_localize(None)
 
             for sym in scan_syms:
                 if sym in open_syms:
@@ -524,21 +529,30 @@ class LiveSignalScanner:
                     if not p_path.exists():
                         continue
                     try:
-                        raw_d = normalize_ohlcv(pd.read_parquet(p_path))
+                        raw_d = pd.read_parquet(p_path)
                     except Exception:
                         continue
                     if raw_d.empty:
                         continue
-                    d_df_cur = raw_d.loc[(raw_d.index >= start_dt) & (raw_d.index <= end_dt)]
-                    d_df_cur = d_df_cur.loc[closes(d_df_cur.index, m, Timeframe.D1) <= as_of]
+                    if not isinstance(raw_d.index, pd.DatetimeIndex):
+                        raw_d = normalize_ohlcv(raw_d)
+                    upper_dt = min(end_dt, a_share_cutoff) if a_share_cutoff is not None else end_dt
+                    d_df_cur = raw_d.loc[(raw_d.index >= start_dt) & (raw_d.index <= upper_dt)]
                     if len(d_df_cur) < max(60, fw.bb_width_window):
                         continue
                     a_share_scanned_count += 1
                     # Exact zero-loss fast pre-filter for long-only A-share:
                     # if close <= MA60 on all 3 most recent bars, LONG_ONLY is mathematically impossible.
                     if not m_cfg.allow_short:
-                        ma_tail = d_df_cur["close"].rolling(fw.direction_ma_period).mean().iloc[-3:]
-                        if ma_tail.isna().any() or (d_df_cur["close"].iloc[-3:] <= ma_tail).all():
+                        c_arr = d_df_cur["close"].to_numpy(dtype=float, copy=False)
+                        p_ma = fw.direction_ma_period
+                        if len(c_arr) < p_ma + 2:
+                            continue
+                        if (
+                            c_arr[-1] <= c_arr[-p_ma:].mean()
+                            and c_arr[-2] <= c_arr[-p_ma - 1 : -1].mean()
+                            and c_arr[-3] <= c_arr[-p_ma - 2 : -2].mean()
+                        ):
                             continue
                     e_df = d_df_cur
                     d_dir = compute_daily_direction_series(

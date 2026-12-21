@@ -42,6 +42,7 @@ from quant_system.core.models import (
     PolicyStance,
     Timeframe,
 )
+from quant_system.data.a_share_universe import AShareUniverseManager
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import (
     EnvSecretStore,
@@ -363,6 +364,7 @@ def create_app(
     warehouse = DataWarehouse(data_dir=cfg.system.data_dir)
     ledger = PortfolioLedger(db_path=Path(cfg.system.data_dir) / "ledger.db", config=cfg)
     scanner = LiveSignalScanner(cfg, warehouse, ledger)
+    a_share_universe = scanner.a_share_universe
     asset_registry = AssetMasterRegistry(cfg)
     digest_reporter = DailyDigestReporter(cfg, ledger)
     if env_path is not None:
@@ -479,6 +481,23 @@ def create_app(
             sched = BackgroundScheduler()
             interval_min = int(ledger.get_webhook_config().get("scan_interval_minutes", 60))
             sched.add_job(_run_scheduled_scan, "interval", minutes=max(5, interval_min), id="live_scan")
+            if cfg.markets[Market.A_SHARE].enabled and cfg.markets[Market.A_SHARE].universe.dynamic_full_market:
+                def _run_a_share_post_close() -> None:
+                    try:
+                        a_share_universe.refresh_and_sync(force_full_history=False)
+                        _run_scheduled_scan()
+                    except Exception as exc:
+                        logger.warning("Scheduled A-share post-close sync failed: %s", exc)
+
+                sched.add_job(
+                    _run_a_share_post_close,
+                    "cron",
+                    day_of_week="mon-fri",
+                    hour=15,
+                    minute=18,
+                    timezone="Asia/Shanghai",
+                    id="a_share_post_close_sync",
+                )
             sched.add_job(
                 lambda: _run_daily_digest(force=False),
                 "cron",
@@ -1274,8 +1293,37 @@ def create_app(
                 "max_leverage": mc.max_leverage,
                 "routed_strategies": active_mods,
                 "symbols": list(dict.fromkeys([mc.benchmark] + mc.universe.all_symbols)),
+                "dynamic_full_market": mc.universe.dynamic_full_market,
             }
         return out
+
+    @app.get("/api/a-share/universe")
+    def get_a_share_universe(
+        q: str = Query(default="", max_length=32),
+        limit: int = Query(default=60, ge=1, le=200),
+    ) -> dict[str, Any]:
+        status = a_share_universe.get_status()
+        df = a_share_universe.load_universe_df()
+        items: list[dict[str, Any]] = []
+        if not df.empty:
+            view = df
+            term = q.strip().upper()
+            if term:
+                mask = (
+                    view["symbol"].astype(str).str.upper().str.contains(term, regex=False)
+                    | view["code"].astype(str).str.upper().str.contains(term, regex=False)
+                    | view["name"].astype(str).str.upper().str.contains(term, regex=False)
+                )
+                view = view.loc[mask]
+            cols = [c for c in ["symbol", "code", "name", "close", "change_pct", "float_mktcap_yi", "amount", "turnover_pct", "pe", "pb"] if c in view.columns]
+            items = view[cols].head(limit).to_dict(orient="records")
+        return {**status, "items": items}
+
+    @app.post("/api/a-share/sync")
+    def sync_a_share_universe(force_full_history: bool = Query(default=False)) -> dict[str, Any]:
+        if not cfg.markets[Market.A_SHARE].universe.dynamic_full_market:
+            raise HTTPException(status_code=400, detail="当前配置未开启全市场 A 股海选池")
+        return a_share_universe.start_background_sync(force_full_history=force_full_history)
 
     # --- Dashboard, Read-Only Snapshot & Live Scanner ---
 
@@ -1288,6 +1336,8 @@ def create_app(
         return {
             "has_scan": scan is not None,
             "scanned_at": scan["scanned_at"] if scan is not None else "",
+            "a_share_universe": a_share_universe.get_status(),
+            "a_share_scan_stats": (scan or {}).get("a_share_scan_stats"),
             "global": global_acct,
             "regimes": scan["regimes"] if scan is not None else {},
             "pending_exits": ledger.pending_exits(),

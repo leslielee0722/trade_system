@@ -387,6 +387,7 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <strong>{sig.symbol}</strong>
+                        {sig.symbol_name && <span className="muted" style={{ fontSize: 12 }}>{sig.symbol_name}</span>}
                         <span className={`badge ${sig.direction === "LONG" ? "badge-long" : "badge-short"}`}>{sig.direction}</span>
                         <span className={`badge ${sig.conviction_tier === "HIGH" ? "badge-high" : "badge-medium"}`}>
                           {sig.conviction_tier === "HIGH" ? "A级重仓" : "B级标准"}

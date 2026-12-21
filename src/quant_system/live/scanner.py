@@ -17,6 +17,8 @@ import pandas as pd
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
 from quant_system.core.models import Direction, DirectionState, Market, Timeframe
+from quant_system.data.a_share_universe import AShareUniverseManager
+from quant_system.data.providers.base import normalize_ohlcv
 from quant_system.data.store import DataWarehouse
 from quant_system.live.discipline import closes, evidence, observations
 from quant_system.live.ledger import PortfolioLedger
@@ -51,6 +53,7 @@ class LiveSignalScanner:
         self.ledger = ledger
         self.assets = AssetMasterRegistry(config)
         self.policy_retriever = policy_retriever or PolicyRetriever()
+        self.a_share_universe = AShareUniverseManager(config, warehouse)
 
     def _exec_tf(self, market: Market) -> Timeframe:
         raw = self.fw.execution_timeframes.get(market.value, "1D").upper()
@@ -112,6 +115,7 @@ class LiveSignalScanner:
 
         watchlist = []
         gaps = []
+        a_share_scanned_count = 0
         as_of = pd.Timestamp.now(tz="UTC")
         last_closed = self.ledger.last_exits()
 
@@ -500,12 +504,58 @@ class LiveSignalScanner:
                 )
 
             # 2. Scan fresh entry signals (last 3 execution bars)
-            for sym in m_cfg.universe.all_symbols:
+            # For A-share with dynamic_full_market enabled, stream all cached eligible stocks one-by-one
+            # (zero HTTP requests during scan, <20MB peak extra RAM, exact MA60 pre-filter skips downtrends).
+            core_sym_set = set(m_cfg.universe.all_symbols)
+            sym_names: dict[str, str] = {}
+            scan_syms = list(m_cfg.universe.all_symbols)
+            if m == Market.A_SHARE and m_cfg.universe.dynamic_full_market:
+                sym_names = self.a_share_universe.load_symbol_names()
+                extra_a_syms = self.a_share_universe.load_eligible_symbols()
+                if extra_a_syms:
+                    scan_syms = list(dict.fromkeys(scan_syms + extra_a_syms))
+
+            for sym in scan_syms:
                 if sym in open_syms:
                     continue
-                e_df = exec_cache.get((m, sym))
-                d_dir = dir_cache.get((m, sym))
-                if e_df is None or len(e_df) < 60 or d_dir is None or d_dir.empty:
+                is_dynamic_extra = m == Market.A_SHARE and sym not in core_sym_set
+                if is_dynamic_extra:
+                    p_path = self.warehouse._parquet_path(Market.A_SHARE, sym, Timeframe.D1)
+                    if not p_path.exists():
+                        continue
+                    try:
+                        raw_d = normalize_ohlcv(pd.read_parquet(p_path))
+                    except Exception:
+                        continue
+                    if raw_d.empty:
+                        continue
+                    d_df_cur = raw_d.loc[(raw_d.index >= start_dt) & (raw_d.index <= end_dt)]
+                    d_df_cur = d_df_cur.loc[closes(d_df_cur.index, m, Timeframe.D1) <= as_of]
+                    if len(d_df_cur) < max(60, fw.bb_width_window):
+                        continue
+                    a_share_scanned_count += 1
+                    # Exact zero-loss fast pre-filter for long-only A-share:
+                    # if close <= MA60 on all 3 most recent bars, LONG_ONLY is mathematically impossible.
+                    if not m_cfg.allow_short:
+                        ma_tail = d_df_cur["close"].rolling(fw.direction_ma_period).mean().iloc[-3:]
+                        if ma_tail.isna().any() or (d_df_cur["close"].iloc[-3:] <= ma_tail).all():
+                            continue
+                    e_df = d_df_cur
+                    d_dir = compute_daily_direction_series(
+                        d_df_cur,
+                        ma_period=fw.direction_ma_period,
+                        confirm_bars=fw.direction_confirm_bars,
+                        cross_lookback=fw.direction_cross_lookback,
+                        max_crosses=fw.direction_max_crosses,
+                        atr_period=fw.atr_period,
+                    )
+                else:
+                    e_df = exec_cache.get((m, sym))
+                    d_df_cur = daily_cache.get((m, sym))
+                    d_dir = dir_cache.get((m, sym))
+                    if m == Market.A_SHARE and e_df is not None and len(e_df) >= 60:
+                        a_share_scanned_count += 1
+                if e_df is None or d_df_cur is None or len(e_df) < 60 or d_dir is None or d_dir.empty:
                     continue
 
                 ind_df = prepare_execution_indicators(e_df, fw, market=m)
@@ -520,8 +570,11 @@ class LiveSignalScanner:
 
                 stale = m == Market.BTC and as_of - closes(e_df.index[-1:], m, tf)[0] >= pd.Timedelta(hours=4 if tf == Timeframe.H4 else 24)
                 if not stale and (not recent_hits or recent_hits[-1].timestamp != e_df.index[-1]):
-                    watchlist.extend(observations(m, sym, tf, e_df, daily_cache[(m, sym)], ind_df,
-                                                  aligned, fw, m_cfg.allow_short))
+                    obs_rows = observations(m, sym, tf, e_df, d_df_cur, ind_df, aligned, fw, m_cfg.allow_short)
+                    if sym_names.get(sym):
+                        for ob in obs_rows:
+                            ob["symbol_name"] = sym_names[sym]
+                    watchlist.extend(obs_rows)
                 if not recent_hits:
                     continue
                 sig = recent_hits[-1]
@@ -610,6 +663,7 @@ class LiveSignalScanner:
                     **evidence(sig, e_df, ind_df),
                     "market": m.value,
                     "symbol": sym,
+                    "symbol_name": sym_names.get(sym, ""),
                     "signal_date": str(sig.timestamp) if tf == Timeframe.H4 else str(sig.timestamp.date()),
                     "direction": sig.direction.value,
                     "timeframe": tf.value,
@@ -695,6 +749,31 @@ class LiveSignalScanner:
                     new_alerts.append(alert)
 
         entry_signals.sort(key=lambda x: not x["approved"])
+
+        # Bound A-share full-market payload size so UI polling stays snappy while keeping ALL approved signals
+        a_u_cfg = self.config.markets[Market.A_SHARE].universe
+        a_share_total_signals = sum(1 for x in entry_signals if x["market"] == Market.A_SHARE.value)
+        if a_u_cfg.dynamic_full_market:
+            max_sig = max(10, int(a_u_cfg.max_entry_signals))
+            kept_signals = []
+            a_seen = 0
+            for item in entry_signals:
+                if item["market"] == Market.A_SHARE.value:
+                    if item["approved"] or a_seen < max_sig:
+                        kept_signals.append(item)
+                        a_seen += 1
+                else:
+                    kept_signals.append(item)
+            entry_signals = kept_signals
+
+            max_obs = max(10, int(a_u_cfg.max_watchlist_observations))
+            non_a_obs = [w for w in watchlist if w.get("market") != Market.A_SHARE.value]
+            a_obs = sorted(
+                [w for w in watchlist if w.get("market") == Market.A_SHARE.value],
+                key=lambda x: x["distance_atr"],
+            )[:max_obs]
+            watchlist = non_a_obs + a_obs
+
         return {
             "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "regimes": regime_summary,
@@ -704,6 +783,11 @@ class LiveSignalScanner:
             "position_monitors": position_monitors,
             "new_alerts_count": len(new_alerts),
             "accounts": self.ledger.get_market_accounts(),
+            "a_share_scan_stats": {
+                "dynamic_enabled": a_u_cfg.dynamic_full_market,
+                "scanned_symbols": a_share_scanned_count if Market.A_SHARE in self.config.markets and self.config.markets[Market.A_SHARE].enabled else 0,
+                "total_signals_found": a_share_total_signals,
+            },
             "portfolio_risk": {
                 "rule_version": fw.rule_version,
                 "exit_mode": fw.exit_mode,

@@ -119,6 +119,14 @@ markets:
     universe:
       etfs: ["510300.SH", "510500.SH", "159915.SZ", "512010.SH", "512480.SH"]
       watchlist: ["600519.SH", "300750.SZ", "601318.SH", "000858.SZ", "600036.SH"]
+      dynamic_full_market: true      # 实盘扫描纳入全市场 A 股海选池（回测研究页仍用上方核心代表池防 OOM）
+      exclude_st: true               # 绝不染指 ST / *ST / 退市垃圾股
+      exclude_bse: true              # 排除北交所标的
+      min_float_mktcap_yi: 30.0      # 最低流通市值 30 亿元
+      min_daily_amount_wan: 5000.0   # 最低当日成交额 5000 万元
+      history_bars: 360              # 拉取约 1.5 年前复权日线（满足 MA60 + 120 日蓄势所需）
+      max_watchlist_observations: 60 # 扫描展示的 A 股等待观察池 Top 上限
+      max_entry_signals: 50          # 扫描展示的 A 股候选信号 Top 上限（已按评分降序）
 
   US_STOCK:
     enabled: true

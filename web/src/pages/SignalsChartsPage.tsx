@@ -34,6 +34,10 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
   const [showMA, setShowMA] = useState(true);
   const [showMarkers, setShowMarkers] = useState(true);
   const [universe, setUniverse] = useState<Record<string, { symbols: string[] }>>({});
+  const [aShareQuery, setAShareQuery] = useState("");
+  const [aShareMatches, setAShareMatches] = useState<{ symbol: string; name: string; float_mktcap_yi: number }[]>([]);
+  const [aShareSyncing, setAShareSyncing] = useState(false);
+  const [aShareSyncMsg, setAShareSyncMsg] = useState("");
   const [policyIntel, setPolicyIntel] = useState<PolicyIntelPayload | null>(null);
   const [policyOpen, setPolicyOpen] = useState(false);
   const [policyLoading, setPolicyLoading] = useState(false);
@@ -48,6 +52,46 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
   useEffect(() => {
     api.getUniverse().then((u) => setUniverse(u)).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const term = aShareQuery.trim();
+    if (selected.market !== "A_SHARE" || !term) {
+      setAShareMatches([]);
+      return;
+    }
+    let active = true;
+    const t = window.setTimeout(() => {
+      api
+        .getAShareUniverse(term, 15)
+        .then((res) => {
+          if (active) setAShareMatches(res.items || []);
+        })
+        .catch(() => {
+          if (active) setAShareMatches([]);
+        });
+    }, 200);
+    return () => {
+      active = false;
+      window.clearTimeout(t);
+    };
+  }, [selected.market, aShareQuery]);
+
+  const handleSyncAShare = async () => {
+    setAShareSyncing(true);
+    setAShareSyncMsg("");
+    try {
+      const res = await api.syncAShareUniverse(false);
+      setAShareSyncMsg(
+        res.status === "ALREADY_RUNNING"
+          ? `后台同步进行中：${res.synced_count}/${res.eligible_count}`
+          : "已启动全市场 A 股后台增量/拉取任务（不阻塞看盘）"
+      );
+    } catch (e: any) {
+      setAShareSyncMsg(e?.message || "启动同步失败");
+    } finally {
+      setAShareSyncing(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -117,10 +161,35 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
     });
   };
 
-  const symbolsInMarket = universe[selected.market]?.symbols || [selected.symbol];
+  const symbolsInMarket = Array.from(
+    new Set([...(universe[selected.market]?.symbols || []), selected.symbol])
+  );
+  const aUni = data.a_share_universe;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Full A-Share Screener Status Strip */}
+      {aUni?.enabled && (
+        <div className="card" style={{ padding: "10px 14px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12.5 }}>
+            <span className={`badge ${aUni.running ? "badge-warn" : aUni.synced_count > 0 ? "badge-ok" : "badge-neutral"}`}>
+              {aUni.running ? `A股同步中 (${aUni.phase})` : "A股全市场海选池"}
+            </span>
+            <span className="mono">
+              合格活跃股 <strong>{aUni.eligible_count.toLocaleString()}</strong> / {aUni.total_raw.toLocaleString()} 只 · 本地已就绪{" "}
+              <strong>{aUni.synced_count.toLocaleString()}</strong> 只
+            </span>
+            <span className="muted">
+              （已剔除 ST/退市/北交所/流通市值&lt;{aUni.rules?.min_float_mktcap_yi ?? 30}亿/成交&lt;{aUni.rules?.min_daily_amount_wan ?? 5000}万 · 盘后 15:18 自动增量）
+            </span>
+            {aShareSyncMsg && <span className="badge badge-accent">{aShareSyncMsg}</span>}
+          </div>
+          <button className="btn btn-sm" onClick={handleSyncAShare} disabled={aShareSyncing || aUni.running}>
+            <RefreshCw size={12} /> {aUni.running ? `同步中 ${aUni.backfill_done}/${aUni.backfill_total || aUni.eligible_count}` : "同步全市场 A 股"}
+          </button>
+        </div>
+      )}
+
       {/* Split Pane: Left Signal List + Right Interactive Chart (Preserves selection & filter!) */}
       <div className="split-pane">
         {/* Left: Candidate & Blocked Signals */}
@@ -186,6 +255,7 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <strong>{sig.symbol}</strong>
+                        {sig.symbol_name && <span className="muted" style={{ fontSize: 12 }}>{sig.symbol_name}</span>}
                         <span className={`badge ${sig.direction === "LONG" ? "badge-long" : "badge-short"}`}>{sig.direction}</span>
                         <span className="badge badge-neutral">{sig.timeframe}</span>
                         <span className={`badge ${sig.conviction_tier === "HIGH" ? "badge-high" : sig.conviction_tier === "LOW" ? "badge-low" : "badge-medium"}`}>
@@ -270,6 +340,37 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
                   <option key={sym} value={sym}>{sym}</option>
                 ))}
               </select>
+              {selected.market === "A_SHARE" && aUni?.enabled && (
+                <div style={{ position: "relative" }}>
+                  <input
+                    type="text"
+                    placeholder="搜全市场代码/简称..."
+                    value={aShareQuery}
+                    onChange={(e) => setAShareQuery(e.target.value)}
+                    style={{ background: "var(--bg-0)", color: "var(--text-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "5px 8px", fontSize: 12.5, width: 155 }}
+                  />
+                  {aShareMatches.length > 0 && (
+                    <div style={{ position: "absolute", top: "100%", left: 0, right: 0, zIndex: 30, background: "var(--bg-1)", border: "1px solid var(--border)", borderRadius: 6, marginTop: 4, maxHeight: 220, overflowY: "auto", minWidth: 210 }}>
+                      {aShareMatches.map((item) => (
+                        <button
+                          key={item.symbol}
+                          className="btn btn-sm"
+                          style={{ width: "100%", justifyContent: "space-between", border: "none", borderRadius: 0 }}
+                          onClick={() => {
+                            setSelected({ market: "A_SHARE", symbol: item.symbol });
+                            setSelectedSignal(null);
+                            setAShareQuery("");
+                            setAShareMatches([]);
+                          }}
+                        >
+                          <span className="mono">{item.symbol}</span>
+                          <span className="muted">{item.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               {chart && (
                 <>
                   <span className="badge badge-accent">{chart.timeframe} · {chart.timezone || "本地"}</span>

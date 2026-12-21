@@ -62,6 +62,7 @@ export interface EntrySignal {
   counterpoints?: string[];
   market: Market;
   symbol: string;
+  symbol_name?: string;
   signal_date: string;
   direction: Direction;
   timeframe: string;
@@ -420,12 +421,52 @@ export interface FrameworkConfig {
   execution_timeframes: Record<string, string>;
 }
 
+export interface AShareUniverseStatus {
+  enabled: boolean;
+  running: boolean;
+  phase: string;
+  updated_at?: string | null;
+  trade_date?: string | null;
+  total_raw: number;
+  eligible_count: number;
+  synced_count: number;
+  backfill_total: number;
+  backfill_done: number;
+  incremental_appended: number;
+  qfq_refreshed: number;
+  failed_count: number;
+  filter_stats?: Record<string, number>;
+  rules?: {
+    exclude_st: boolean;
+    exclude_bse: boolean;
+    min_float_mktcap_yi: number;
+    min_daily_amount_wan: number;
+    history_bars: number;
+  };
+  error?: string;
+}
+
+export interface AShareUniverseItem {
+  symbol: string;
+  code: string;
+  name: string;
+  close: number;
+  change_pct: number;
+  float_mktcap_yi: number;
+  amount: number;
+  turnover_pct: number;
+  pe: number;
+  pb: number;
+}
+
 export interface DashboardPayload {
   pending_exits?: Array<{position_id: string; symbol: string; market: Market; pending_exit: string}>;
-  watchlist?: Array<{ market: Market; symbol: string; timeframe: string; side: string; kind: string;
+  watchlist?: Array<{ market: Market; symbol: string; symbol_name?: string; timeframe: string; side: string; kind: string;
     level: number; distance_atr: number; stage: "WATCH" | "READY"; waiting_for: string; invalidation: string }>;
   data_gaps?: string[];
   has_scan?: boolean;
+  a_share_universe?: AShareUniverseStatus;
+  a_share_scan_stats?: { dynamic_enabled: boolean; scanned_symbols: number; total_signals_found: number } | null;
   scanned_at: string;
   global: {
     base_currency: string;
@@ -795,7 +836,16 @@ export const api = {
   getSnapshot: (refresh_okx = false) => request<DashboardPayload>(`/api/snapshot?refresh_okx=${refresh_okx}`),
   getDashboard: (refresh = false, scan = true) => request<DashboardPayload>(`/api/dashboard?refresh=${refresh}&scan=${scan}`),
   getSystemLogic: () => request<SystemLogicPayload>("/api/system-logic"),
-  getUniverse: () => request<Record<Market, { benchmark: string; currency: string; allow_short: boolean; max_leverage: number; routed_strategies: string[]; symbols: string[] }>>("/api/universe"),
+  getUniverse: () => request<Record<Market, { benchmark: string; currency: string; allow_short: boolean; max_leverage: number; routed_strategies: string[]; symbols: string[]; dynamic_full_market?: boolean }>>("/api/universe"),
+  getAShareUniverse: (q = "", limit = 40) =>
+    request<AShareUniverseStatus & { items: AShareUniverseItem[] }>(
+      `/api/a-share/universe?q=${encodeURIComponent(q)}&limit=${limit}`
+    ),
+  syncAShareUniverse: (force_full_history = false) =>
+    request<AShareUniverseStatus & { status: string }>(
+      `/api/a-share/sync?force_full_history=${force_full_history}`,
+      { method: "POST" }
+    ),
   triggerScan: (refresh = false, push_webhooks = false) =>
     request<{ scanned_at: string; signals_found: number; new_alerts: number }>("/api/scan", {
       method: "POST",

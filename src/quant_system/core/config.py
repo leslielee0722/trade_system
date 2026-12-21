@@ -16,6 +16,15 @@ from quant_system.core.models import Market, PolicyStance
 class UniverseConfig(BaseModel):
     etfs: list[str] = Field(default_factory=list)
     watchlist: list[str] = Field(default_factory=list)
+    # Optional dynamic full-market screener (used by live scanner; backtests still use etfs+watchlist to avoid OOM)
+    dynamic_full_market: bool = False
+    exclude_st: bool = True
+    exclude_bse: bool = True
+    min_float_mktcap_yi: float = 30.0
+    min_daily_amount_wan: float = 5000.0
+    history_bars: int = 360
+    max_watchlist_observations: int = 60
+    max_entry_signals: int = 50
 
     @property
     def all_symbols(self) -> list[str]:

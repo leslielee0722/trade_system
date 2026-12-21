@@ -165,6 +165,10 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
     new Set([...(universe[selected.market]?.symbols || []), selected.symbol])
   );
   const aUni = data.a_share_universe;
+  const aStats = data.a_share_scan_stats;
+  const aBenchState = aStats?.benchmark_direction_state || data.regimes?.A_SHARE?.direction_state;
+  const aGateEnabled = aStats?.benchmark_gate_enabled ?? fw?.enable_a_share_benchmark_gate ?? true;
+  const aGateOpen = aStats?.benchmark_gate_open ?? (aBenchState === "LONG_ONLY");
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -175,6 +179,14 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
             <span className={`badge ${aUni.running ? "badge-warn" : aUni.synced_count > 0 ? "badge-ok" : "badge-neutral"}`}>
               {aUni.running ? `A股同步中 (${aUni.phase})` : "A股全市场海选池"}
             </span>
+            {aGateEnabled && aBenchState && (
+              <span className={`badge ${aGateOpen ? "badge-ok" : "badge-warn"}`}>
+                {aGateOpen ? "沪深300闸门: 多头放行" : `沪深300闸门: 空仓拦截 (${aBenchState})`}
+              </span>
+            )}
+            {(aStats?.strength_ranking_enabled ?? fw?.enable_a_share_strength_ranking) && (
+              <span className="badge badge-neutral">S7 强度主排 (RS60+大资金)</span>
+            )}
             <span className="mono">
               合格活跃股 <strong>{aUni.eligible_count.toLocaleString()}</strong> / {aUni.total_raw.toLocaleString()} 只 · 本地已就绪{" "}
               <strong>{aUni.synced_count.toLocaleString()}</strong> 只
@@ -261,6 +273,13 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
                         <span className={`badge ${sig.conviction_tier === "HIGH" ? "badge-high" : sig.conviction_tier === "LOW" ? "badge-low" : "badge-medium"}`}>
                           {sig.conviction_tier}
                         </span>
+                        {sig.market === "A_SHARE" && sig.strength_score != null && (
+                          <span className="badge badge-accent mono" title="S7 主排序强度分 = 3.0*clip(RS60,-0.3,1.5) + 0.5*log10(成交额亿元)">
+                            强度 {sig.strength_score.toFixed(2)}
+                            {sig.rs60_pct != null ? ` · RS60 ${sig.rs60_pct >= 0 ? "+" : ""}${sig.rs60_pct.toFixed(1)}%` : ""}
+                            {sig.turnover_yi != null ? ` · ${sig.turnover_yi.toFixed(1)}亿` : ""}
+                          </span>
+                        )}
                       </div>
                       <button
                         className="btn btn-primary btn-sm"

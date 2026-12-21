@@ -119,9 +119,20 @@ class RiskReservationBook:
         )
 
 
-def allocation_priority(signal) -> tuple[float, str, str]:
-    """Rank only on known signal data. Market and symbol break score ties."""
-    return (-float(signal.conviction_score), signal.market.value, signal.symbol)
+def allocation_priority(signal) -> tuple[float, float, str, str]:
+    """Rank only on known signal data. Market and symbol break score ties.
+
+    For A-share signals carrying a validated S7 strength_score (RS60 + log10 turnover),
+    rank primarily by strength_score mapped monotonically onto the 0-100 conviction scale
+    (`50 + 10 * strength_score`), preserving exact within-A-share strength order while
+    staying directly comparable to cross-market conviction scores.
+    """
+    conv = float(signal.conviction_score)
+    strength = getattr(signal, "strength_score", None)
+    if getattr(signal, "market", None) == Market.A_SHARE and strength is not None:
+        primary = 50.0 + 10.0 * float(strength)
+        return (-primary, -conv, signal.market.value, signal.symbol)
+    return (-conv, -conv, signal.market.value, signal.symbol)
 
 
 def strategy_leverage_cap(market, mc, fw, high_conviction: bool) -> float:

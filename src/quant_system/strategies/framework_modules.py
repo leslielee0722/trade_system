@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 import numpy as np
@@ -50,6 +51,41 @@ class FrameworkEntrySignal:
     stop_price: float = 0.0
     stop_distance: float = 0.0
     strategy_version: str = ""
+    strength_score: float | None = None
+    rs60_pct: float | None = None
+    turnover_yi: float | None = None
+
+
+def compute_a_share_strength(
+    exec_df: pd.DataFrame,
+    i: int,
+    bench_ret60: float | None = 0.0,
+) -> tuple[float, float, float]:
+    """Single authoritative A-share S7 leadership strength score shared by backtest and live scanner.
+
+    Formula (zero-lookahead at completed bar `i`):
+      rs60 = (close[i] / close[i - 60] - 1) - bench_ret60[i]
+      turn_yi = max(turnover[i] / 1e8, 0.1)
+      strength_score = 3.0 * clip(rs60, -0.3, 1.5) + 0.5 * log10(turn_yi)
+    Returns `(strength_score, rs60_pct, turnover_yi)`.
+    """
+    close_s = exec_df["close"].astype(float)
+    close_i = float(close_s.iloc[i])
+    if i >= 60 and float(close_s.iloc[i - 60]) > 0:
+        stock_ret60 = close_i / float(close_s.iloc[i - 60]) - 1.0
+    else:
+        stock_ret60 = 0.0
+    b_ret = 0.0 if (bench_ret60 is None or pd.isna(bench_ret60)) else float(bench_ret60)
+    rs60 = stock_ret60 - b_ret
+
+    if "turnover" in exec_df.columns and pd.notna(exec_df["turnover"].iloc[i]) and float(exec_df["turnover"].iloc[i]) > 0:
+        turn_raw = float(exec_df["turnover"].iloc[i])
+    else:
+        vol_i = float(exec_df["volume"].iloc[i]) if "volume" in exec_df.columns and pd.notna(exec_df["volume"].iloc[i]) else 0.0
+        turn_raw = close_i * vol_i
+    turn_yi = max(turn_raw / 1e8, 0.1)
+    score = 3.0 * float(np.clip(rs60, -0.3, 1.5)) + 0.5 * math.log10(turn_yi)
+    return round(score, 6), round(rs60 * 100.0, 2), round(turn_raw / 1e8, 2)
 
 
 def compute_signal_stop(

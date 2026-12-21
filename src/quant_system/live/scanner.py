@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -30,6 +31,7 @@ from quant_system.regime.ma60_filter import (
 )
 from quant_system.risk.allocator import RiskReservationBook, allocation_priority, strategy_leverage_cap
 from quant_system.strategies.framework_modules import (
+    compute_a_share_strength,
     compute_signal_stop,
     detect_framework_signals_at_bar,
     detect_tony_pyramid_signal,
@@ -116,6 +118,8 @@ class LiveSignalScanner:
         watchlist = []
         gaps = []
         a_share_scanned_count = 0
+        a_bench_gate_open = True
+        a_bench_dir_state = ""
         as_of = pd.Timestamp.now(tz="UTC")
         last_closed = self.ledger.last_exits()
 
@@ -510,6 +514,14 @@ class LiveSignalScanner:
             sym_names: dict[str, str] = {}
             scan_syms = list(m_cfg.universe.all_symbols)
             a_share_cutoff: pd.Timestamp | None = None
+            a_bench_state: dict[pd.Timestamp, str] = {}
+            a_bench_ret60: dict[pd.Timestamp, float] = {}
+            if m == Market.A_SHARE:
+                a_bench_state = {idx.normalize(): str(v) for idx, v in bm_dir["direction_state"].items()}
+                bm_r60 = bm_df["close"].astype(float) / bm_df["close"].astype(float).shift(60) - 1.0
+                a_bench_ret60 = {idx.normalize(): (0.0 if pd.isna(v) else float(v)) for idx, v in bm_r60.items()}
+                a_bench_dir_state = dir_state
+                a_bench_gate_open = (dir_state == DirectionState.LONG_ONLY.value) or (not fw.enable_a_share_benchmark_gate)
             if m == Market.A_SHARE and m_cfg.universe.dynamic_full_market:
                 sym_names = self.a_share_universe.load_symbol_names()
                 extra_a_syms = self.a_share_universe.load_eligible_symbols()
@@ -575,15 +587,15 @@ class LiveSignalScanner:
                 ind_df = prepare_execution_indicators(e_df, fw, market=m)
                 aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
 
-                recent_hits = []
+                recent_hits: list[tuple[int, Any]] = []
                 start_i = max(0, len(e_df) - 3)
                 for i in range(start_i, len(e_df)):
                     sig = detect_framework_signals_at_bar(i, m, sym, tf, m_cfg.allow_short, e_df, ind_df, aligned, fw)
                     if sig is not None:
-                        recent_hits.append(sig)
+                        recent_hits.append((i, sig))
 
                 stale = m == Market.BTC and as_of - closes(e_df.index[-1:], m, tf)[0] >= pd.Timedelta(hours=4 if tf == Timeframe.H4 else 24)
-                if not stale and (not recent_hits or recent_hits[-1].timestamp != e_df.index[-1]):
+                if not stale and (not recent_hits or recent_hits[-1][1].timestamp != e_df.index[-1]):
                     obs_rows = observations(m, sym, tf, e_df, d_df_cur, ind_df, aligned, fw, m_cfg.allow_short)
                     if sym_names.get(sym):
                         for ob in obs_rows:
@@ -591,7 +603,12 @@ class LiveSignalScanner:
                     watchlist.extend(obs_rows)
                 if not recent_hits:
                     continue
-                sig = recent_hits[-1]
+                sig_idx, sig = recent_hits[-1]
+                if m == Market.A_SHARE and not fw.tony_canonical_mode and fw.enable_a_share_strength_ranking:
+                    s_score, rs60_pct, turn_yi = compute_a_share_strength(
+                        e_df, sig_idx, a_bench_ret60.get(sig.timestamp.normalize(), 0.0)
+                    )
+                    sig = replace(sig, strength_score=s_score, rs60_pct=rs60_pct, turnover_yi=turn_yi)
                 entry_ref = sig.signal_close
                 # P0-2: Consume the single authoritative stop_price from the strategy signal!
                 if sig.stop_price > 0 and sig.stop_distance > 0:
@@ -671,6 +688,15 @@ class LiveSignalScanner:
                     block_reason = "KILL_SWITCH_OR_RISK_HALT"
                 elif dd_block:
                     block_reason = dd_block
+                elif (
+                    m == Market.A_SHARE
+                    and not fw.tony_canonical_mode
+                    and fw.enable_a_share_benchmark_gate
+                    and a_bench_state
+                    and a_bench_state.get(sig.timestamp.normalize()) != DirectionState.LONG_ONLY.value
+                ):
+                    bm_st = a_bench_state.get(sig.timestamp.normalize(), "UNKNOWN")
+                    block_reason = f"A股大盘总闸门拦截（沪深300={bm_st}，非MA60多头）"
                 elif qty <= 0:
                     block_reason = "QTY_BELOW_MIN_LOT"
                 sig_item = {
@@ -687,6 +713,9 @@ class LiveSignalScanner:
                     "supporting_strategies": [sig.module],
                     "conviction_tier": sig.conviction_tier,
                     "conviction_score": sig.conviction_score,
+                    "strength_score": round(sig.strength_score, 2) if sig.strength_score is not None else None,
+                    "rs60_pct": sig.rs60_pct,
+                    "turnover_yi": sig.turnover_yi,
                     "risk_multiplier": round(conv_mult * dd_mult, 2),
                     "risk_budget_pct": round(actual_risk_pct, 3),
                     "reserved_portfolio_risk_pct": round(risk_book.total_committed_risk_pct, 3),
@@ -801,6 +830,10 @@ class LiveSignalScanner:
                 "dynamic_enabled": a_u_cfg.dynamic_full_market,
                 "scanned_symbols": a_share_scanned_count if Market.A_SHARE in self.config.markets and self.config.markets[Market.A_SHARE].enabled else 0,
                 "total_signals_found": a_share_total_signals,
+                "benchmark_gate_enabled": fw.enable_a_share_benchmark_gate,
+                "benchmark_gate_open": a_bench_gate_open,
+                "benchmark_direction_state": a_bench_dir_state,
+                "strength_ranking_enabled": fw.enable_a_share_strength_ranking,
             },
             "portfolio_risk": {
                 "rule_version": fw.rule_version,

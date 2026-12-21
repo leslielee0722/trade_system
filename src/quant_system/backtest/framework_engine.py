@@ -14,7 +14,7 @@ Implements:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -34,6 +34,7 @@ from quant_system.risk.allocator import allocation_priority, excessive_gap, stra
 from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
 from quant_system.strategies.framework_modules import (
     FrameworkEntrySignal,
+    compute_a_share_strength,
     compute_signal_stop,
     detect_framework_signals_at_bar,
     detect_tony_pyramid_signal,
@@ -179,6 +180,7 @@ class FrameworkPortfolioBacktester:
         exec_data: dict[Market, dict[str, pd.DataFrame]] | None = None,
         eval_start: str | pd.Timestamp | None = None,
         eval_end: str | pd.Timestamp | None = None,
+        benchmark_data: dict[Market, pd.DataFrame] | None = None,
     ) -> FrameworkBacktestResult:
         """Run unified multi-market, multi-timeframe simulation.
 
@@ -195,6 +197,28 @@ class FrameworkPortfolioBacktester:
         # 1. Precompute daily MA60 direction & execution indicators per (market, symbol)
         prepared: dict[tuple[Market, str], dict[str, Any]] = {}
         all_ts_set: set[pd.Timestamp] = set()
+
+        # Precompute A-share benchmark (000300.SH) MA60 regime gate & 60-day return for S7 parity
+        a_bench_state: dict[pd.Timestamp, str] = {}
+        a_bench_ret60: dict[pd.Timestamp, float] = {}
+        a_mc = self.config.markets.get(Market.A_SHARE)
+        if a_mc and a_mc.enabled:
+            a_bm_df = (benchmark_data or {}).get(Market.A_SHARE)
+            if a_bm_df is None or a_bm_df.empty:
+                a_bm_df = daily_data.get(Market.A_SHARE, {}).get(a_mc.benchmark)
+            if a_bm_df is not None and not a_bm_df.empty:
+                a_bm_dir = compute_daily_direction_series(
+                    a_bm_df,
+                    ma_period=fw.direction_ma_period,
+                    confirm_bars=fw.direction_confirm_bars,
+                    cross_lookback=fw.direction_cross_lookback,
+                    max_crosses=fw.direction_max_crosses,
+                    atr_period=fw.atr_period,
+                    exit_ma_period=fw.pullback_ma_period,
+                )
+                a_bench_state = {idx.normalize(): str(v) for idx, v in a_bm_dir["direction_state"].items()}
+                bm_r60 = a_bm_df["close"].astype(float) / a_bm_df["close"].astype(float).shift(60) - 1.0
+                a_bench_ret60 = {idx.normalize(): (0.0 if pd.isna(v) else float(v)) for idx, v in bm_r60.items()}
 
         for m, sym_dict in sorted(daily_data.items(), key=lambda item: item[0].value):
             mc = self.config.markets.get(m)
@@ -906,10 +930,23 @@ class FrameworkPortfolioBacktester:
                                     )
                     elif not cooldown[m]:
                         # FLAT -> look for new initial signal (Sec. 7 & 8)
+                        if (
+                            m == Market.A_SHARE
+                            and not fw.tony_canonical_mode
+                            and fw.enable_a_share_benchmark_gate
+                            and a_bench_state
+                            and a_bench_state.get(ts.normalize()) != DirectionState.LONG_ONLY.value
+                        ):
+                            continue
                         sig = detect_framework_signals_at_bar(
                             i, m, sym, p["timeframe"], mc.allow_short, p["exec_df"], p["ind_df"], p["aligned"], fw
                         )
                         if sig is not None:
+                            if m == Market.A_SHARE and not fw.tony_canonical_mode and fw.enable_a_share_strength_ranking:
+                                s_score, rs60_pct, turn_yi = compute_a_share_strength(
+                                    p["exec_df"], i, a_bench_ret60.get(ts.normalize(), 0.0)
+                                )
+                                sig = replace(sig, strength_score=s_score, rs60_pct=rs60_pct, turnover_yi=turn_yi)
                             pending_entries[key] = _PendingEntry(
                                 signal=sig,
                                 is_addon=False,

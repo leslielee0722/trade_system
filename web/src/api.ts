@@ -72,6 +72,9 @@ export interface EntrySignal {
   supporting_strategies: string[];
   conviction_tier: ConvictionTier;
   conviction_score: number;
+  strength_score?: number | null;
+  rs60_pct?: number | null;
+  turnover_yi?: number | null;
   risk_multiplier?: number;
   risk_budget_pct?: number;
   reserved_portfolio_risk_pct?: number;
@@ -391,6 +394,8 @@ export interface FrameworkConfig {
   enable_us_volume_confirm: boolean;
   volume_confirm_mult: number;
   volume_confirm_window: number;
+  enable_a_share_benchmark_gate?: boolean;
+  enable_a_share_strength_ranking?: boolean;
   enable_conviction_sizing?: boolean;
   high_conviction_score_threshold?: number;
   high_conviction_risk_mult?: number;
@@ -466,7 +471,15 @@ export interface DashboardPayload {
   data_gaps?: string[];
   has_scan?: boolean;
   a_share_universe?: AShareUniverseStatus;
-  a_share_scan_stats?: { dynamic_enabled: boolean; scanned_symbols: number; total_signals_found: number } | null;
+  a_share_scan_stats?: {
+    dynamic_enabled: boolean;
+    scanned_symbols: number;
+    total_signals_found: number;
+    benchmark_gate_enabled?: boolean;
+    benchmark_gate_open?: boolean;
+    benchmark_direction_state?: string;
+    strength_ranking_enabled?: boolean;
+  } | null;
   scanned_at: string;
   global: {
     base_currency: string;

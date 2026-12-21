@@ -117,6 +117,10 @@ class FrameworkConfig(BaseModel):
     volume_confirm_mult: float = 1.2
     volume_confirm_window: int = 20
 
+    # A-Share Full-Market Benchmark Gate & S7 Strength Priority (RS60 + Big-Money Turnover)
+    enable_a_share_benchmark_gate: bool = True
+    enable_a_share_strength_ranking: bool = True
+
     # High-Conviction 3-Tier Sizing ("高概率大机会果断重仓，高波乱市减半防守")
     enable_conviction_sizing: bool = True
     high_conviction_score_threshold: float = 65.0

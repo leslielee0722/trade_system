@@ -44,8 +44,9 @@ def run_variant_comparison(
     exec_data: dict[Market, dict[str, pd.DataFrame]],
     eval_start: str | None,
     eval_end: str | None,
+    benchmark_data: dict[Market, pd.DataFrame] | None = None,
 ) -> list[dict[str, Any]]:
-    """Compare YC_Trading v2.1 core baseline against key structural ablations."""
+    """Compare YC_Trading v2.7 core baseline against key structural ablations."""
 
     def _cfg(**fw_overrides: Any) -> AppConfig:
         c = copy.deepcopy(config)
@@ -54,9 +55,10 @@ def run_variant_comparison(
         return c
 
     scenarios: list[tuple[str, AppConfig]] = [
-        ("v2.2 核心主策略 (分市场突破 + A级2x重仓 + Tony 4:2:1滚仓 · 无时间止损)", _cfg()),
+        ("v2.7 核心主策略 (A股300闸门+S7强度主排 + A级2x重仓 + Tony 4:2:1滚仓)", _cfg()),
+        ("消融 · 关闭 A股沪深300闸门与S7强度主排", _cfg(enable_a_share_benchmark_gate=False, enable_a_share_strength_ranking=False)),
         ("消融 · 开启 10 根时间止损 (v2.1 旧版)", _cfg(enable_time_stop=True)),
-        ("对比 · 固定 2R 止盈 (vs MA20 趋势跟踪)", _cfg(exit_mode="FIXED_2R")),
+        ("对比 · 固定 2R 止盈 (vs MA30 趋势跟踪)", _cfg(exit_mode="FIXED_2R")),
         ("消融 · 结构止损 (±0.1ATR, ≤3ATR) 替代 2×ATR", _cfg(use_structural_stop=True)),
         ("消融 · 关闭 A级2x重仓 / 高波0.5x防守", _cfg(enable_conviction_sizing=False)),
         ("消融 · 关闭 Tony 4:2:1 滚仓 (仅首仓)", _cfg(enable_pyramiding=False)),
@@ -80,7 +82,9 @@ def run_variant_comparison(
 
     rows: list[dict[str, Any]] = []
     for name, c in scenarios:
-        res = FrameworkPortfolioBacktester(c).run(daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+        res = FrameworkPortfolioBacktester(c).run(
+            daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data
+        )
         gs = res.global_summary
         rows.append(
             {
@@ -111,6 +115,7 @@ def run_framework_walk_forward(
     eval_start: str | None,
     eval_end: str | None,
     n_splits: int = 3,
+    benchmark_data: dict[Market, pd.DataFrame] | None = None,
 ) -> list[dict[str, Any]]:
     """Rolling out-of-sample evaluation splits (Sec. 14.2)."""
     all_dates = sorted(
@@ -133,7 +138,9 @@ def run_framework_walk_forward(
         e_idx = len(all_dates) - 1 if k == n_splits - 1 else (k + 1) * chunk - 1
         s_str = str(all_dates[s_idx].date())
         e_str = str(all_dates[e_idx].date())
-        res = FrameworkPortfolioBacktester(config).run(daily_data, exec_data, eval_start=s_str, eval_end=e_str)
+        res = FrameworkPortfolioBacktester(config).run(
+            daily_data, exec_data, eval_start=s_str, eval_end=e_str, benchmark_data=benchmark_data
+        )
         gs = res.global_summary
         rows.append(
             {
@@ -157,6 +164,7 @@ def run_parameter_plateau_scan(
     exec_data: dict[Market, dict[str, pd.DataFrame]],
     eval_start: str | None,
     eval_end: str | None,
+    benchmark_data: dict[Market, pd.DataFrame] | None = None,
 ) -> list[dict[str, Any]]:
     """Coarse 1D neighborhood plateau stability scan across Sec. 15 parameter ranges."""
     grid_defs: list[tuple[str, str, list[Any], Any]] = [
@@ -170,7 +178,9 @@ def run_parameter_plateau_scan(
         for val in values:
             c = copy.deepcopy(config)
             setattr(c.framework, field_name, val)
-            res = FrameworkPortfolioBacktester(c).run(daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+            res = FrameworkPortfolioBacktester(c).run(
+                daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data
+            )
             gs = res.global_summary
             rows.append(
                 {
@@ -195,6 +205,7 @@ def run_framework_cost_stress(
     exec_data: dict[Market, dict[str, pd.DataFrame]],
     eval_start: str | None,
     eval_end: str | None,
+    benchmark_data: dict[Market, pd.DataFrame] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for mult in (1.0, 2.0, 3.0):
@@ -205,7 +216,9 @@ def run_framework_cost_stress(
             mc.slippage_bps *= mult
             mc.margin_annual_rate *= mult
             mc.funding_rate_8h *= mult
-        res = FrameworkPortfolioBacktester(c).run(daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+        res = FrameworkPortfolioBacktester(c).run(
+            daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data
+        )
         gs = res.global_summary
         wear_pct = round(gs.total_costs / max(gs.initial_capital, 1.0) * 100.0, 2)
         rows.append(
@@ -430,12 +443,23 @@ def run_framework_research(
     exec_data: dict[Market, dict[str, pd.DataFrame]],
     eval_start: str = "2021-01-01",
     eval_end: str = "2026-12-01",
+    benchmark_data: dict[Market, pd.DataFrame] | None = None,
 ) -> FrameworkResearchReport:
-    baseline = FrameworkPortfolioBacktester(config).run(daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
-    variants = run_variant_comparison(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
-    wfa = run_framework_walk_forward(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, n_splits=3)
-    plateau = run_parameter_plateau_scan(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
-    stress = run_framework_cost_stress(config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end)
+    baseline = FrameworkPortfolioBacktester(config).run(
+        daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data
+    )
+    variants = run_variant_comparison(
+        config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data
+    )
+    wfa = run_framework_walk_forward(
+        config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, n_splits=3, benchmark_data=benchmark_data
+    )
+    plateau = run_parameter_plateau_scan(
+        config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data
+    )
+    stress = run_framework_cost_stress(
+        config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data
+    )
     mc = run_framework_monte_carlo(config, baseline, n_sims=1000)
     checklist = evaluate_pass_criteria(config, baseline, wfa, plateau, stress_tests=stress)
     export_trades_csv(baseline.trades, Path(config.system.reports_dir) / "framework_trades.csv")

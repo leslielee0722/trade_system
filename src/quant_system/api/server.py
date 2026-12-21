@@ -1043,7 +1043,7 @@ def create_app(
                 return {"status": "ok"}
         return {
             "status": "ok",
-            "version": "2.6.0",
+            "version": "2.7.0",
             "rule_version": cfg.framework.rule_version,
             "config_hash": cfg.config_hash(),
             "deployment_commit": deploy_commit,
@@ -1270,13 +1270,22 @@ def create_app(
                     "takeaway": "以实证守住极简趋势骨架，放开 BTC/美股 15x 杠杆上限同时防止低波窄止损叠出高额融资利息",
                 },
                 {
-                    "round": "v2.6 组合分配与执行安全（当前上线）",
+                    "round": "v2.6 组合分配与执行安全",
                     "change": "统一评分排序、市场持仓名额上限、3连亏5K线冷静期、严格2%想法/4%子账户风控、OKX张数级止损覆盖与先建后撤保护、OMS累计成交原子结算",
                     "global_return": "+110.2% (2x摩擦 +72.6% / OOS +81.2%)",
                     "max_dd": "-10.2% (2x摩擦 -11.5% / 强平未模拟)",
                     "sharpe": "1.00 (OOS 1.35 · 卡玛 2.17)",
                     "pf": "单笔期望 +0.55R (OOS +0.66R) · 组合峰值总杠杆 1.50x",
-                    "takeaway": "彻底对齐回测与实盘风控口径，回撤压至 -10.2% 且期望提升至 +0.55R；更新后先完成对账与版本确认。",
+                    "takeaway": "彻底对齐回测与实盘风控口径，回撤压至 -10.2% 且期望提升至 +0.55R。",
+                },
+                {
+                    "round": "v2.7 A股全市场海选 + 沪深300闸门 + S7强度主排序（当前上线）",
+                    "change": "A股纳入全市场 3,016 只合规活跃股（剔除 ST/退市/北交所/小微/低流）；新增沪深300 MA60 多头总闸门（熊市空仓防守、存量仓位照常跟踪）；多标的突破竞争时启用 S7 强度主排序（3.0*clip(RS60,-0.3,1.5) + 0.5*log10(成交额亿元)），回测与实盘100%同源",
+                    "global_return": "A股3年全市场 +78.05% (2x摩擦 +75.61% · 沪深300 +17.85%)",
+                    "max_dd": "A股 -18.32% (2x摩擦 -18.12% · 沪深300 -22.95%)",
+                    "sharpe": "0.99 (2x摩擦 0.99 · 卡玛 1.17)",
+                    "pf": "4.04 (2x摩擦 4.09 · 唯一去Top5正收益 +1.0% / +0.8%)",
+                    "takeaway": "2x成本下仅微降 2.44%，2026熊市逆势 +16.0%/+14.0%；剔除放量追高(H4/F1-F3)过拟合陷阱，聚焦机构强势领涨主线。",
                 },
             ],
         }
@@ -2440,6 +2449,7 @@ def create_app(
         warm_start = (pd.Timestamp(req.start) - pd.Timedelta(days=150)).strftime("%Y-%m-%d")
         daily_data: dict[Market, dict[str, pd.DataFrame]] = {}
         exec_data: dict[Market, dict[str, pd.DataFrame]] = {}
+        benchmark_data: dict[Market, pd.DataFrame] = {}
 
         for m, mc in run_cfg.markets.items():
             if not mc.enabled:
@@ -2459,8 +2469,14 @@ def create_app(
                     e_map[sym] = e_df
             daily_data[m] = d_map
             exec_data[m] = e_map
+            if mc.benchmark:
+                bm_df = warehouse.load_ohlcv(m, mc.benchmark, start=warm_start, end=req.end, timeframe=Timeframe.D1, refresh=req.refresh)
+                if not bm_df.empty:
+                    benchmark_data[m] = bm_df
 
-        report = run_framework_research(run_cfg, daily_data, exec_data, eval_start=req.start, eval_end=req.end)
+        report = run_framework_research(
+            run_cfg, daily_data, exec_data, eval_start=req.start, eval_end=req.end, benchmark_data=benchmark_data
+        )
         payload = _serialize_framework_research(report, req.start, req.end)
         research_cache_path.parent.mkdir(parents=True, exist_ok=True)
         research_cache_path.write_text(json.dumps(payload, default=str, ensure_ascii=False), encoding="utf-8")

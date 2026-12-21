@@ -167,3 +167,106 @@ def test_streaming_scanner_discovers_dynamic_a_share_stock_and_exposes_api(tmp_p
     assert body["eligible_count"] == 2
     assert len(body["items"]) == 1
     assert body["items"][0]["symbol"] == "002475.SZ"
+
+
+def test_a_share_s7_strength_ranking_and_benchmark_gate_parity(tmp_path: Path) -> None:
+    """Verify S7 strength formula, priority ranking, and CSI 300 LONG_ONLY gate across backtest and live scanner."""
+    from quant_system.backtest.framework_engine import FrameworkPortfolioBacktester
+    from quant_system.core.models import Direction
+    from quant_system.risk.allocator import allocation_priority
+    from quant_system.strategies.framework_modules import FrameworkEntrySignal, compute_a_share_strength
+
+    # 1. Exact S7 formula verification: 3.0 * clip(RS60, -0.3, 1.5) + 0.5 * log10(turn_yi)
+    df_strong = _make_daily_bars(280, end="2026-12-18", base_close=100.0, breakout=True)
+    df_strong["turnover"] = 10e8  # 10亿元 -> log10(10) = 1.0
+    score, rs60_pct, turn_yi = compute_a_share_strength(df_strong, len(df_strong) - 1, bench_ret60=0.05)
+    expected_ret60 = float(df_strong["close"].iloc[-1]) / float(df_strong["close"].iloc[-61]) - 1.0
+    expected_rs60 = expected_ret60 - 0.05
+    expected_score = 3.0 * float(np.clip(expected_rs60, -0.3, 1.5)) + 0.5 * 1.0
+    assert score == pytest.approx(expected_score, abs=1e-5)
+    assert rs60_pct == pytest.approx(expected_rs60 * 100.0, abs=0.02)
+    assert turn_yi == pytest.approx(10.0, abs=0.02)
+
+    # 2. A-share allocation_priority ranks higher strength_score ahead of alphabetical symbol / conviction tie
+    base_kw = dict(
+        timestamp=pd.Timestamp("2026-12-18"),
+        market=Market.A_SHARE,
+        timeframe=Timeframe.D1,
+        module="TREND_BREAKOUT",
+        direction=Direction.LONG,
+        signal_close=50.0,
+        signal_bar_low=48.0,
+        signal_bar_high=51.0,
+        signal_atr=1.5,
+        ma20=49.0,
+        bb_width=0.05,
+        trend_state="LONG_ONLY",
+        market_regime="BULL",
+        volatility_regime="LOW_VOL",
+        reason="test",
+    )
+    weak_early = FrameworkEntrySignal(symbol="000001.SZ", conviction_tier="HIGH", conviction_score=85.0, strength_score=0.40, **base_kw)
+    strong_late = FrameworkEntrySignal(symbol="688981.SH", conviction_tier="MEDIUM", conviction_score=60.0, strength_score=2.20, **base_kw)
+    assert allocation_priority(strong_late) < allocation_priority(weak_early)
+
+    # 3. Backtest + Live Scanner parity for CSI 300 LONG_ONLY gate & S7 slot selection
+    cfg = load_config("config/default.yaml")
+    cfg.system.data_dir = str(tmp_path / "data_store")
+    cfg.markets[Market.US_STOCK].enabled = False
+    cfg.markets[Market.BTC].enabled = False
+    cfg.markets[Market.A_SHARE].max_open_positions = 1
+    cfg.markets[Market.A_SHARE].universe.etfs = ["000001.SZ"]
+    cfg.markets[Market.A_SHARE].universe.watchlist = ["688981.SH"]
+    cfg.markets[Market.A_SHARE].universe.dynamic_full_market = False
+
+    # Construct 2 A-share breakout stocks on the same date: 688981.SH has much higher RS60 + turnover than 000001.SZ
+    df_weak = _make_daily_bars(280, end="2026-12-18", base_close=20.0, breakout=True)
+    df_weak["turnover"] = 0.6e8  # 0.6亿
+    df_leader = _make_daily_bars(280, end="2026-12-18", base_close=80.0, breakout=True)
+    df_leader["turnover"] = 50.0e8  # 50亿 -> much higher S7 strength
+    # Give leader a steeper 60-day rise before the final 25-bar squeeze
+    df_leader.iloc[-70:-25, df_leader.columns.get_loc("close")] = np.linspace(55.0, 79.2, 45)
+    df_leader.iloc[-70:-25, df_leader.columns.get_loc("high")] = df_leader.iloc[-70:-25]["close"] * 1.005
+    df_leader.iloc[-70:-25, df_leader.columns.get_loc("low")] = df_leader.iloc[-70:-25]["close"] * 0.994
+    df_leader.iloc[-70:-25, df_leader.columns.get_loc("open")] = df_leader.iloc[-70:-25]["close"] * 0.998
+
+    # Bullish benchmark (LONG_ONLY) vs Bearish benchmark (SHORT_ONLY)
+    bm_bull = _make_daily_bars(280, end="2026-12-18", base_close=4000.0, breakout=False)
+    bm_bear = bm_bull.copy()
+    bear_c = np.linspace(4500.0, 3200.0, len(bm_bear))
+    bm_bear["close"] = bear_c
+    bm_bear["open"] = bear_c * 1.002
+    bm_bear["high"] = bear_c * 1.005
+    bm_bear["low"] = bear_c * 0.995
+
+    wh = DataWarehouse(cfg.system.data_dir)
+    wh.save_ohlcv(Market.A_SHARE, "000001.SZ", df_weak, Timeframe.D1)
+    wh.save_ohlcv(Market.A_SHARE, "688981.SH", df_leader, Timeframe.D1)
+    wh.save_ohlcv(Market.A_SHARE, "000300.SH", bm_bear, Timeframe.D1)
+
+    ledger = PortfolioLedger(tmp_path / "ledger_bear.db", cfg)
+    scan_bear = LiveSignalScanner(cfg, wh, ledger).scan_all(refresh=False, lookback_days=360, push_webhooks=False)
+    assert scan_bear["a_share_scan_stats"]["benchmark_gate_open"] is False
+    bear_sigs = {s["symbol"]: s for s in scan_bear["entry_signals"]}
+    assert "688981.SH" in bear_sigs
+    assert bear_sigs["688981.SH"]["approved"] is False
+    assert "沪深300" in bear_sigs["688981.SH"]["block_reason"]
+
+    # Backtester with bearish benchmark blocks all new A-share entries
+    bt_bear = FrameworkPortfolioBacktester(cfg).run(
+        {Market.A_SHARE: {"000001.SZ": df_weak, "688981.SH": df_leader}},
+        benchmark_data={Market.A_SHARE: bm_bear},
+        eval_start="2026-06-01",
+    )
+    assert bt_bear.global_summary.trade_count == 0
+
+    # Switch benchmark to bullish (LONG_ONLY): scanner approves stronger 688981.SH over 000001.SZ for the 1 slot
+    wh.save_ohlcv(Market.A_SHARE, "000300.SH", bm_bull, Timeframe.D1)
+    ledger_bull = PortfolioLedger(tmp_path / "ledger_bull.db", cfg)
+    scan_bull = LiveSignalScanner(cfg, wh, ledger_bull).scan_all(refresh=False, lookback_days=360, push_webhooks=False)
+    assert scan_bull["a_share_scan_stats"]["benchmark_gate_open"] is True
+    bull_sigs = {s["symbol"]: s for s in scan_bull["entry_signals"]}
+    assert bull_sigs["688981.SH"]["strength_score"] > bull_sigs["000001.SZ"]["strength_score"]
+    assert bull_sigs["688981.SH"]["approved"] is True
+    assert bull_sigs["000001.SZ"]["approved"] is False
+    assert "名额上限" in bull_sigs["000001.SZ"]["block_reason"]

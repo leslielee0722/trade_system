@@ -7,6 +7,9 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test-and-build:
     name: Backend Pytest & Frontend Build
@@ -23,10 +26,10 @@ jobs:
       - name: Set up Python 3.12 & sync dependencies
         run: |
           uv python install 3.12
-          uv sync --extra dev --extra web
+          uv sync --frozen --extra dev --extra web
 
       - name: Run full pytest suite
-        run: uv run pytest -q
+        run: uv run --frozen --extra dev --extra web pytest -q
 
       - name: Set up Node 22
         uses: actions/setup-node@v4
@@ -58,7 +61,8 @@ jobs:
             echo "Notice: DEPLOY_SSH_KEY GitHub Secret not set yet; skipping automated remote deploy."
           fi
 
-      - name: Pull latest main & restart Docker stack on cloud server
+      - uses: actions/checkout@v4
+      - name: Deploy tested commit with host verification
         if: steps.check_secret.outputs.configured == 'true'
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -66,23 +70,12 @@ jobs:
           SSH_PORT: ${{ secrets.DEPLOY_PORT || '2222' }}
           SSH_USER: ${{ secrets.DEPLOY_USER || 'ubuntu' }}
         run: |
+          set -euo pipefail
+          umask 077
           mkdir -p ~/.ssh
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -p "$SSH_PORT" -H "$SERVER_IP" >> ~/.ssh/known_hosts 2>/dev/null || true
-          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new "${SSH_USER}@${SERVER_IP}" '
-            set -euo pipefail
-            cd ~/quant-system
-            git fetch origin main
-            git pull --ff-only origin main
-            docker compose up -d --build
-            for i in $(seq 1 30); do
-              if curl -fsS http://127.0.0.1:8000/api/health >/dev/null 2>&1; then
-                echo "Cloud production health OK!"
-                exit 0
-              fi
-              sleep 2
-            done
-            docker compose logs --tail=50
-            exit 1
-          '
+          ssh-keyscan -t ed25519 -p "$SSH_PORT" -H "$SERVER_IP" > ~/.ssh/known_hosts
+          test "$(ssh-keygen -lf ~/.ssh/known_hosts | awk '{print $2}')" = "SHA256:xte6qB8JUUJ1p8m50WMzphMF2V7mwJUdA0WCxwvxKdY"
+          printf 'Host quant-cloud\n  HostName %s\n  Port %s\n  User %s\n  IdentityFile ~/.ssh/deploy_key\n' "$SERVER_IP" "$SSH_PORT" "$SSH_USER" > ~/.ssh/config
+          ./scripts/deploy_revision.sh "$GITHUB_SHA"

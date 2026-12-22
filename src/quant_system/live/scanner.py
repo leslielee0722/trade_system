@@ -23,6 +23,7 @@ from quant_system.data.providers.base import normalize_ohlcv
 from quant_system.data.store import DataWarehouse
 from quant_system.live.discipline import closes, evidence, observations
 from quant_system.live.ledger import PortfolioLedger
+from quant_system.live.market_clock import latest_bar
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.policy.retriever import PolicyRetriever
 from quant_system.regime.ma60_filter import (
@@ -90,13 +91,14 @@ class LiveSignalScanner:
                 )
         return self.ledger.get_policy_assessments()
 
-    def scan_all(self, refresh: bool = False, lookback_days: int = 360, push_webhooks: bool = True) -> dict[str, Any]:
+    def scan_all(self, refresh: bool = False, lookback_days: int = 360, push_webhooks: bool = True, *, as_of: pd.Timestamp | None = None) -> dict[str, Any]:
         fw = self.fw
-        end_dt = pd.Timestamp.now().normalize() + pd.Timedelta(days=1)
+        as_of = pd.Timestamp.now(tz="UTC") if as_of is None else as_of.tz_convert("UTC")
+        end_dt = as_of.tz_convert("Asia/Shanghai").tz_localize(None).normalize() + pd.Timedelta(days=1)
         start_dt = end_dt - pd.Timedelta(days=lookback_days)
 
         policy_cache = self.ledger.get_policy_assessments()
-        if refresh or not policy_cache:
+        if refresh:
             try:
                 policy_cache = self.refresh_policies(push_webhooks=push_webhooks)
             except Exception:
@@ -120,7 +122,8 @@ class LiveSignalScanner:
         a_share_scanned_count = 0
         a_bench_gate_open = True
         a_bench_dir_state = ""
-        as_of = pd.Timestamp.now(tz="UTC")
+        expected = {m: latest_bar(m, self._exec_tf(m), as_of) for m, mc in self.config.markets.items() if mc.enabled}
+        skipped_dynamic = 0
         last_closed = self.ledger.last_exits()
 
         # Preload data per market/symbol
@@ -138,7 +141,11 @@ class LiveSignalScanner:
             syms = list(dict.fromkeys([m_cfg.benchmark] + m_cfg.universe.all_symbols + list(open_syms)))
 
             for sym in syms:
-                d_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=refresh)
+                try:
+                    d_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=refresh)
+                except Exception as exc:
+                    gaps.append(f"{m.value} {sym} 日线加载失败 ({type(exc).__name__})")
+                    continue
                 if sym in open_syms and not d_df.empty and tf == Timeframe.D1:
                     live_bars[(m, sym)] = d_df.iloc[-1]
                 if not d_df.empty:
@@ -146,11 +153,11 @@ class LiveSignalScanner:
                 if d_df.empty:
                     gaps.append(f"{m.value} {sym} 日线缺失")
                     continue
-                e_df = (
-                    self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=tf, refresh=refresh)
-                    if tf == Timeframe.H4
-                    else d_df
-                )
+                try:
+                    e_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=tf, refresh=refresh) if tf == Timeframe.H4 else d_df
+                except Exception as exc:
+                    gaps.append(f"{m.value} {sym} 执行行情加载失败 ({type(exc).__name__})")
+                    continue
                 if e_df.empty:
                     gaps.append(f"{m.value} {sym} {tf.value} 缺失")
                     continue
@@ -162,8 +169,8 @@ class LiveSignalScanner:
                     gaps.append(f"{m.value} {sym} 历史数据不足")
                 if e_df.empty:
                     continue
-                if m == Market.BTC and as_of - closes(e_df.index[-1:], m, tf)[0] >= pd.Timedelta(hours=4 if tf == Timeframe.H4 else 24):
-                    gaps.append(f"{m.value} {sym} {tf.value} 行情滞后")
+                if e_df.index[-1] != expected[m]:
+                    gaps.append(f"{m.value} {sym} {tf.value} 行情滞后，应为 {expected[m]}，实际 {e_df.index[-1]}")
                 daily_cache[(m, sym)] = d_df
                 exec_cache[(m, sym)] = e_df
                 dir_cache[(m, sym)] = compute_daily_direction_series(
@@ -222,11 +229,13 @@ class LiveSignalScanner:
             elif (current_dd_pct / 100.0) >= fw.dd_tier1_pct:
                 portfolio_dd_mult = fw.dd_tier1_mult
         if dd_halt_triggered and (not ks.get("active", False) or ks.get("mode") != "EMERGENCY_FLATTEN"):
-            # P0-3: Set EMERGENCY_FLATTEN mode so independent flatten handler cancels orders & flattens exchange!
+            # A local paper drawdown must never enable exchange writes on a monitoring-only account.
+            armed = self.ledger.get_okx_auto_config()["enabled"] and not self.ledger.get_safe_mode().get("safe_mode")
+            mode = "EMERGENCY_FLATTEN" if armed else "BLOCK_NEW_ORDERS"
             self.ledger.set_kill_switch(
                 True,
-                f"回撤警戒线触发 ({current_dd_pct:.2f}% >= {halt_dd_threshold*100:.0f}%) — EMERGENCY_FLATTEN",
-                mode="EMERGENCY_FLATTEN",
+                f"回撤警戒线触发 ({current_dd_pct:.2f}% >= {halt_dd_threshold*100:.0f}%) — {mode}",
+                mode=mode,
             )
             self.ledger.save_okx_auto_config({"enabled": False})
             ks = self.ledger.get_kill_switch()
@@ -238,9 +247,9 @@ class LiveSignalScanner:
                 "PORTFOLIO",
                 "RISK_HALT",
                 "CRITICAL",
-                f"🔴 触发 {halt_dd_threshold*100:.0f}% 回撤强平警戒线 (EMERGENCY_FLATTEN)",
-                f"- **当前全局回撤**: `-{current_dd_pct:.2f}%`（阈值 `-{halt_dd_threshold*100:.0f}%`）\n- **系统动作**: 已切换至 EMERGENCY_FLATTEN 模式，触发独立强平流程并锁定新开仓！",
-                {"drawdown_pct": round(current_dd_pct, 2), "mode": "EMERGENCY_FLATTEN"},
+                f"🔴 触发 {halt_dd_threshold*100:.0f}% 回撤强平警戒线 ({mode})",
+                f"- **当前全局回撤**: `-{current_dd_pct:.2f}%`（阈值 `-{halt_dd_threshold*100:.0f}%`）\n- **系统动作**: 已锁定新开仓，当前模式 {mode}，请核实交易所仓位。",
+                {"drawdown_pct": round(current_dd_pct, 2), "mode": mode},
             )
 
         # P0-5 FIXED: Include unconfirmed OMS orders using stored ref_price + ct_val + remaining size!
@@ -305,6 +314,7 @@ class LiveSignalScanner:
                 continue
 
             tf = self._exec_tf(m)
+            benchmark_fresh = bm_df.index[-1] == latest_bar(m, Timeframe.D1, as_of)
             last_row = bm_dir.iloc[-1]
             dir_state = str(last_row["direction_state"])
             policy_stance = self.ledger.get_policy_stance(m)
@@ -392,6 +402,7 @@ class LiveSignalScanner:
                 tp_hit = (
                     (bar_end > entry_utc and fw.exit_mode == "FIXED_2R" and ((direction == Direction.LONG and mark >= tp_2r) or (direction == Direction.SHORT and mark <= tp_2r)))
                 )
+                stale_position = e_df.index[-1] != expected[m]
                 premise_invalid = bars_held > 0 and sym_dir_state != expected_dir
                 time_stop_due = fw.enable_time_stop and bars_held >= fw.time_stop_bars and u_r < fw.breakeven_trigger_r and not int(p["breakeven_activated"])
                 ma20_trail_exit = bars_held > 0 and fw.exit_mode == "MA20_TRAILING" and (
@@ -399,6 +410,9 @@ class LiveSignalScanner:
                 )
 
                 status_flags: list[str] = []
+                if stale_position:
+                    status_flags.append("STALE")
+                    stop_breached = premise_invalid = ma20_trail_exit = time_stop_due = tp_hit = False
                 if stop_breached or premise_invalid or ma20_trail_exit or time_stop_due or tp_hit:
                     reason = ("触及保护止损" if stop_breached else "方向失效" if premise_invalid else
                               f"MA{fw.pullback_ma_period} 收盘离场" if ma20_trail_exit else "时间止损" if time_stop_due else "达到目标")
@@ -435,7 +449,7 @@ class LiveSignalScanner:
                 if ma20_trail_exit:
                     status_flags.append("MA20_TRAILING_EXIT")
 
-                if not int(p["breakeven_activated"]) and u_r >= fw.breakeven_trigger_r:
+                if not stale_position and not int(p["breakeven_activated"]) and u_r >= fw.breakeven_trigger_r:
                     status_flags.append("BREAKEVEN_READY")
                     alert = self._emit_alert(
                         dispatcher, push_webhooks, f"BE:{p['position_id']}:{bar_key}",
@@ -456,7 +470,7 @@ class LiveSignalScanner:
                     else float(adds_cnt + 1)
                 )
                 if (
-                    fw.enable_pyramiding
+                    not stale_position and fw.enable_pyramiding
                     and adds_cnt < eff_max_adds
                     and int(p["breakeven_activated"]) == 1
                     and not p.get("pending_exit")
@@ -521,7 +535,7 @@ class LiveSignalScanner:
                 bm_r60 = bm_df["close"].astype(float) / bm_df["close"].astype(float).shift(60) - 1.0
                 a_bench_ret60 = {idx.normalize(): (0.0 if pd.isna(v) else float(v)) for idx, v in bm_r60.items()}
                 a_bench_dir_state = dir_state
-                a_bench_gate_open = (dir_state == DirectionState.LONG_ONLY.value) or (not fw.enable_a_share_benchmark_gate)
+                a_bench_gate_open = benchmark_fresh and (dir_state == DirectionState.LONG_ONLY.value or not fw.enable_a_share_benchmark_gate)
             if m == Market.A_SHARE and m_cfg.universe.dynamic_full_market:
                 sym_names = self.a_share_universe.load_symbol_names()
                 extra_a_syms = self.a_share_universe.load_eligible_symbols()
@@ -538,6 +552,7 @@ class LiveSignalScanner:
                 is_dynamic_extra = m == Market.A_SHARE and sym not in core_sym_set
                 if is_dynamic_extra:
                     p_path = self.warehouse._parquet_path(Market.A_SHARE, sym, Timeframe.D1)
+                    skipped_dynamic += 1
                     if not p_path.exists():
                         continue
                     try:
@@ -552,6 +567,9 @@ class LiveSignalScanner:
                     d_df_cur = raw_d.loc[(raw_d.index >= start_dt) & (raw_d.index <= upper_dt)]
                     if len(d_df_cur) < max(60, fw.bb_width_window):
                         continue
+                    if d_df_cur.index[-1] != expected[m]:
+                        continue
+                    skipped_dynamic -= 1
                     a_share_scanned_count += 1
                     # Exact zero-loss fast pre-filter for long-only A-share:
                     # if close <= MA60 on all 3 most recent bars, LONG_ONLY is mathematically impossible.
@@ -594,7 +612,7 @@ class LiveSignalScanner:
                     if sig is not None:
                         recent_hits.append((i, sig))
 
-                stale = m == Market.BTC and as_of - closes(e_df.index[-1:], m, tf)[0] >= pd.Timedelta(hours=4 if tf == Timeframe.H4 else 24)
+                stale = not benchmark_fresh or e_df.index[-1] != expected[m]
                 if not stale and (not recent_hits or recent_hits[-1][1].timestamp != e_df.index[-1]):
                     obs_rows = observations(m, sym, tf, e_df, d_df_cur, ind_df, aligned, fw, m_cfg.allow_short)
                     if sym_names.get(sym):
@@ -692,7 +710,6 @@ class LiveSignalScanner:
                     m == Market.A_SHARE
                     and not fw.tony_canonical_mode
                     and fw.enable_a_share_benchmark_gate
-                    and a_bench_state
                     and a_bench_state.get(sig.timestamp.normalize()) != DirectionState.LONG_ONLY.value
                 ):
                     bm_st = a_bench_state.get(sig.timestamp.normalize(), "UNKNOWN")
@@ -791,6 +808,8 @@ class LiveSignalScanner:
                 if alert:
                     new_alerts.append(alert)
 
+        if skipped_dynamic:
+            gaps.append(f"A 股跳过 {skipped_dynamic} 只，原因包括历史不足、缺失、过期或读取失败")
         entry_signals.sort(key=lambda x: not x["approved"])
 
         # Bound A-share full-market payload size so UI polling stays snappy while keeping ALL approved signals
@@ -828,6 +847,7 @@ class LiveSignalScanner:
             "accounts": self.ledger.get_market_accounts(),
             "a_share_scan_stats": {
                 "dynamic_enabled": a_u_cfg.dynamic_full_market,
+                "skipped_symbols": skipped_dynamic,
                 "scanned_symbols": a_share_scanned_count if Market.A_SHARE in self.config.markets and self.config.markets[Market.A_SHARE].enabled else 0,
                 "total_signals_found": a_share_total_signals,
                 "benchmark_gate_enabled": fw.enable_a_share_benchmark_gate,

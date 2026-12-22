@@ -154,7 +154,7 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
   const saveWh = async () => {
     setBusy(true);
     try {
-      await api.saveWebhooks(wh);
+      setWh(await api.saveWebhooks(wh));
       onToast("微信通知与定时扫描间隔已保存");
       onRefresh();
     } catch (e: any) {
@@ -226,7 +226,7 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
               </div>
               <div className="field">
                 <label>代理地址（海外服务器可留空）</label>
-                <input value={proxyUrl} onChange={(e) => setProxyUrl(e.target.value)} placeholder="http://127.0.0.1:7890" />
+                <input type="password" autoComplete="new-password" value={proxyUrl} onChange={(e) => setProxyUrl(e.target.value)} placeholder="http://127.0.0.1:7890" />
               </div>
               <div className="field">
                 <label>保证金模式</label>
@@ -405,20 +405,20 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
           </div>
           <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12, fontSize: 12.5 }}>
             <input type="checkbox" checked={wh.enabled} onChange={(e) => setWh({ ...wh, enabled: e.target.checked })} />
-            启用微信推送通道（仅在定时任务或手动勾选「同时推送新预警」时发送）
+            启用微信推送，包括持仓核对预警。已保存的密钥以星号显示，留空保存会清除。
           </label>
           <div className="form-grid">
             <div className="field">
               <label>企业微信机器人 Webhook URL</label>
-              <input value={wh.wecom_url} onChange={(e) => setWh({ ...wh, wecom_url: e.target.value })} placeholder="https://qyapi.weixin.qq.com/..." />
+              <input type="password" autoComplete="new-password" value={wh.wecom_url} onChange={(e) => setWh({ ...wh, wecom_url: e.target.value })} placeholder="https://qyapi.weixin.qq.com/..." />
             </div>
             <div className="field">
               <label>Server酱 SendKey</label>
-              <input value={wh.serverchan_key} onChange={(e) => setWh({ ...wh, serverchan_key: e.target.value })} />
+              <input type="password" autoComplete="new-password" value={wh.serverchan_key} onChange={(e) => setWh({ ...wh, serverchan_key: e.target.value })} />
             </div>
             <div className="field">
               <label>PushPlus Token</label>
-              <input value={wh.pushplus_token} onChange={(e) => setWh({ ...wh, pushplus_token: e.target.value })} />
+              <input type="password" autoComplete="new-password" value={wh.pushplus_token} onChange={(e) => setWh({ ...wh, pushplus_token: e.target.value })} />
             </div>
             <div className="field">
               <label>后台定时扫描间隔（分钟）</label>

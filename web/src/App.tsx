@@ -75,14 +75,10 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Initial mount: read-only snapshot first for instant render; if server has zero scan cache yet, run a silent local-cache scan (push_webhooks=false)
+  // Opening a dashboard must never start a scan.
   useEffect(() => {
     api.getAuthStatus().then((a) => setAuthInfo({ auth_enabled: a.auth_enabled, username: a.username })).catch(() => {});
-    void loadSnapshot(false).then((snap) => {
-      if (snap && !snap.has_scan) {
-        api.getDashboard(false, true).then(setData).catch(() => {});
-      }
-    });
+    void loadSnapshot(false);
   }, [loadSnapshot]);
 
   // Periodic background polling uses STRICTLY read-only /api/snapshot (never runs scan!)
@@ -164,7 +160,7 @@ export default function App() {
   } else if (safeModeActive) {
     banner = {
       urgent: true,
-      text: `安全模式锁定 (${data?.safe_mode?.status})：检测到策略或配置版本变更，自动交易已暂停，请对账确认后解锁。`,
+      text: `安全模式锁定 (${data?.safe_mode?.status})：检测到策略或配置版本变更，自动交易已暂停，请先核实待退出仓位、委托和保护单。`,
       target: "risk",
       cta: "前往核对解锁",
     };
@@ -185,7 +181,7 @@ export default function App() {
   } else if (recStatus === "STALE") {
     banner = {
       urgent: false,
-      text: `最近一次 OKX 对账已超过 6 小时（${fmtTimeShort(data?.last_reconcile?.checked_at)}），请重新对账后再提交新委托。`,
+      text: `最近一次 OKX 对账已超过 5 分钟（${fmtTimeShort(data?.last_reconcile?.checked_at)}），请重新对账后再提交新委托。`,
       target: "risk",
       cta: "立即对账",
     };

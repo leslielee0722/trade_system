@@ -465,6 +465,12 @@ export interface AShareUniverseItem {
 }
 
 export interface DashboardPayload {
+  operations?: {
+    monitor: { state: string; checked_at?: string; drawdown_pct?: number };
+    scan: { state: string; completed_at?: string; gaps?: number };
+    notifications: boolean;
+    research_running: boolean;
+  };
   pending_exits?: Array<{position_id: string; symbol: string; market: Market; pending_exit: string}>;
   watchlist?: Array<{ market: Market; symbol: string; symbol_name?: string; timeframe: string; side: string; kind: string;
     level: number; distance_atr: number; stage: "WATCH" | "READY"; waiting_for: string; invalidation: string }>;
@@ -748,7 +754,11 @@ export interface SystemLogicPayload {
   }[];
 }
 
+export type Venue = "okx" | "demo" | "stock";
 export interface ResearchPayload {
+  config_hash?: string;
+  deployment_commit?: string;
+  inputs?: { venue: Venue; scope: string; listings_as_of: string };
   big_winners?: Array<{ threshold: number; count: number; sample: number; profit_share_pct: number | null }>;
   start: string;
   end: string;
@@ -899,10 +909,10 @@ export const api = {
   saveWebhooks: (body: WebhookConfig) => request<WebhookConfig>("/api/webhooks", { method: "PUT", body: JSON.stringify(body) }),
   testWebhooks: () => request<{ delivered_channels: string[]; success: boolean }>("/api/webhooks/test", { method: "POST" }),
   getLatestResearch: () => request<ResearchPayload>("/api/research/latest"),
-  runResearch: (start: string, end: string, refresh = false, exit_mode?: string) =>
+  runResearch: (start: string, end: string, refresh = false, exit_mode?: string, venue: Venue = "okx") =>
     request<ResearchPayload>("/api/research/run", {
       method: "POST",
-      body: JSON.stringify({ start, end, refresh, exit_mode }),
+      body: JSON.stringify({ start, end, refresh, exit_mode, venue }),
     }),
   getFrameworkConfig: () => request<FrameworkConfig>("/api/framework/config"),
   updateFrameworkConfig: (body: {
@@ -947,7 +957,7 @@ export const api = {
       body: JSON.stringify({ reason, push_webhooks }),
     }),
   syncOKX: () => request<OKXSyncPayload>("/api/okx/sync"),
-  placeOKXOrder: (body: {
+  placeOKXOrder: (body: { simulated: boolean;
     plan: { reason: string; invalidation: string; exit_rule: string; override_reason: string; signal_date: string };
     market: Market;
     symbol: string;
@@ -961,7 +971,7 @@ export const api = {
     order_type?: string;
     limit_price?: number;
   }) => request<{ order_id: string; status: string; inst_id: string; simulated: boolean; message: string }>("/api/okx/order", { method: "POST", body: JSON.stringify(body) }),
-  closeOKXPosition: (body: { inst_id: string; mgn_mode: string; pos_side?: string }) =>
+  closeOKXPosition: (body: { simulated: boolean; inst_id: string; mgn_mode: string; pos_side?: string }) =>
     request<any>("/api/okx/close", { method: "POST", body: JSON.stringify(body) }),
   getOKXAuto: () => request<OKXAutoPayload>("/api/okx/auto"),
   saveOKXAuto: (body: Omit<OKXAutoConfig, "last_run_at" | "last_summary">) =>

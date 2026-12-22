@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-import hashlib
+import os
 import json
 import subprocess
 from dataclasses import asdict, dataclass
@@ -32,6 +32,8 @@ class FrameworkResearchReport:
 
 
 def _git_short_commit() -> str:
+    if os.environ.get("DEPLOYMENT_COMMIT"):
+        return os.environ["DEPLOYMENT_COMMIT"]
     try:
         return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, timeout=2).decode().strip()
     except Exception:
@@ -55,7 +57,7 @@ def run_variant_comparison(
         return c
 
     scenarios: list[tuple[str, AppConfig]] = [
-        ("v2.7 核心主策略 (A股300闸门+S7强度主排 + A级2x重仓 + Tony 4:2:1滚仓)", _cfg()),
+        ("v2.8 核心主策略 (A股300闸门+S7强度主排 + A级2x重仓 + Tony 4:2:1滚仓)", _cfg()),
         ("消融 · 关闭 A股沪深300闸门与S7强度主排", _cfg(enable_a_share_benchmark_gate=False, enable_a_share_strength_ranking=False)),
         ("消融 · 开启 10 根时间止损 (v2.1 旧版)", _cfg(enable_time_stop=True)),
         ("对比 · 固定 2R 止盈 (vs MA30 趋势跟踪)", _cfg(exit_mode="FIXED_2R")),
@@ -144,7 +146,7 @@ def run_framework_walk_forward(
         gs = res.global_summary
         rows.append(
             {
-                "fold": f"OOS Fold {k + 1}",
+                "fold": f"历史分段 {k + 1}",
                 "start": s_str,
                 "end": e_str,
                 "oos_return_pct": gs.total_return_pct,
@@ -320,7 +322,7 @@ def evaluate_pass_criteria(
     plateau: list[dict[str, Any]],
     stress_tests: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Strict OOS per-fold, sample-size, cost-stress & plateau verification checklist (P1-4)."""
+    """Historical subperiod, sample-size, cost-stress & plateau verification checklist (P1-4)."""
     gs = baseline.global_summary
     oos_all_pos = all(w["oos_expectancy_r"] > 0 for w in wfa) if wfa else False
     oos_no_catastrophic_fold = (
@@ -331,7 +333,7 @@ def evaluate_pass_criteria(
     oos_avg_r = float(np.mean([w["oos_expectancy_r"] for w in wfa])) if wfa else 0.0
     worst_fold_ret = min((w["oos_return_pct"] for w in wfa), default=0.0)
     stress_2x_ret = next((s["return_pct"] for s in (stress_tests or []) if s.get("multiplier") == 2.0), None)
-    stress_ok = True if stress_2x_ret is None else (stress_2x_ret > 0)
+    stress_ok = stress_2x_ret is not None and stress_2x_ret > 0
 
     # Check if top 2 winning trades dominate > 65% of net profit
     pnls = sorted([t.realized_pnl * config.fx_to_base(t.currency) for t in baseline.trades], reverse=True)
@@ -345,10 +347,10 @@ def evaluate_pass_criteria(
 
     return [
         {
-            "criterion": "1. 严格样本外逐折校验 + 2x 交易成本抗压",
+            "criterion": "1. 分段历史回放 + 2x 交易成本抗压",
             "passed": gs.expectancy_r > 0 and oos_avg_r > 0 and oos_no_catastrophic_fold and stress_ok,
             "detail": (
-                f"全局期望 {gs.expectancy_r:+.3f}R，OOS均值 {oos_avg_r:+.3f}R（最差折 {worst_fold_ret:+.1f}%，全部正期望: {'是' if oos_all_pos else '否'}）"
+                f"全局期望 {gs.expectancy_r:+.3f}R，分段均值 {oos_avg_r:+.3f}R（最差折 {worst_fold_ret:+.1f}%，全部正期望: {'是' if oos_all_pos else '否'}）"
                 + (f"，2x摩擦 {stress_2x_ret:+.1f}%" if stress_2x_ret is not None else "")
             ),
         },
@@ -360,7 +362,7 @@ def evaluate_pass_criteria(
         {
             "criterion": "3. 表现不依赖极少数交易 (Top2占比<65% 且样本≥30)",
             "passed": not_top2_dependent and gs.trade_count >= 30,
-            "detail": f"共 {gs.trade_count} 笔交易，前2大盈利单占净收益 {top2_share:.1f}%",
+            "detail": f"共 {gs.trade_count} 笔交易，前2大盈利单占已平仓净收益 {top2_share:.1f}%",
         },
         {
             "criterion": "4. 参数邻域平台稳健（非孤立尖峰）",
@@ -368,8 +370,8 @@ def evaluate_pass_criteria(
             "detail": f"全网格 {len(plateau)} 个参数点中 {pos_pts} 个正收益（稳定度 {plateau_ratio:.1f}%）",
         },
         {
-            "criterion": "5. 多空与多资产贡献平衡",
-            "passed": gs.long_pnl > 0 or gs.short_pnl > 0,
+            "criterion": "5. 多头与空头平仓净收益均为正",
+            "passed": gs.long_pnl > 0 and gs.short_pnl > 0,
             "detail": f"多头净盈亏 ¥{gs.long_pnl:,.0f} / 空头净盈亏 ¥{gs.short_pnl:,.0f}",
         },
     ]
@@ -389,7 +391,14 @@ def export_trades_csv(trades: list[Any], output_path: str | Path) -> Path:
         "execution_exception",
     ]
     rows = [{c: asdict(t).get(c) for c in cols} for t in trades]
-    pd.DataFrame(rows, columns=cols).to_csv(path, index=False, encoding="utf-8-sig")
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temp=Path(tmp.name)
+    try:
+        pd.DataFrame(rows, columns=cols).to_csv(temp, index=False, encoding="utf-8-sig")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
     return path
 
 
@@ -402,8 +411,7 @@ def record_framework_experiment(
     end: str,
     log_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    cfg_json = json.dumps(config.model_dump(mode="json"), sort_keys=True)
-    cfg_hash = hashlib.sha256(cfg_json.encode("utf-8")).hexdigest()[:10]
+    cfg_hash = config.config_hash()
     gs = baseline.global_summary
     stress_2x = next((s["return_pct"] for s in stress_tests if s.get("multiplier") == 2.0), None)
     rec = {

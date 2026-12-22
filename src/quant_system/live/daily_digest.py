@@ -41,7 +41,29 @@ class DailyDigestReporter:
 
         rec_str = reconcile_report.get("summary", "未执行") if reconcile_report else "未执行对账"
         dq_str = f"`{quality_audit.get('overall_status', 'UNKNOWN')}` (健康 {quality_audit.get('healthy_count', 0)}/{quality_audit.get('total_symbols', 0)})"
-        ks_str = "🔴 已开启急停" if ks.get("active") else "🟢 正常运行"
+        warnings = []
+        if ks.get("active"):
+            warnings.append("已开启急停")
+        if self.ledger.get_safe_mode().get("safe_mode"):
+            warnings.append("安全模式")
+        if not self.ledger.get_okx_auto_config()["enabled"]:
+            warnings.append("自动交易关闭")
+        if self.ledger.pending_exits():
+            warnings.append("存在待处理退出")
+        if not self.ledger.get_webhook_config()["enabled"]:
+            warnings.append("通知关闭")
+        if not reconcile_report or reconcile_report.get("status") != "MATCHED":
+            warnings.append("对账未通过")
+        else:
+            try:
+                checked = datetime.fromisoformat(reconcile_report["checked_at"].replace("Z","+00:00"))
+                if not 0 <= (datetime.now(checked.tzinfo)-checked).total_seconds() <= 360:
+                    warnings.append("对账过期")
+            except (ValueError,KeyError,TypeError):
+                warnings.append("对账时间未知")
+        if quality_audit.get("overall_status")!="HEALTHY" or global_summary.get("gap_count"):
+            warnings.append("行情需要核实")
+        ks_str = " · ".join(warnings) or "运行正常"
 
         exits = self.ledger.pending_exits()
         pending = "、".join(f"{x['symbol']} {x['pending_exit']}" for x in exits) or "无"

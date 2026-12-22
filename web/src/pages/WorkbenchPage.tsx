@@ -122,9 +122,32 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
     });
   };
 
+  const ops = data.operations;
+  const monitor = ops?.monitor;
+  const stale = !monitor?.checked_at || Date.now() - Date.parse(monitor.checked_at) > 300000;
+  const labels: Record<string, string> = {WAITING: "等待首次运行", UNKNOWN: "无法核实", DISABLED: "未启用", MATCHED: "核对一致", MISMATCH: "存在差异", RISK_BLOCK: "达到回撤上限", RUNNING: "扫描中", OK: "已完成", FAILED: "运行失败", DEGRADED: "行情不完整"};
+  const localTime = (stamp?:string) => stamp ? new Date(stamp).toLocaleString("zh-CN", {hour12: false}) : "暂无记录";
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* 1. Account Scope & 3-Way Readiness Hero */}
+      {ops && monitor && <section className="card" aria-label="运行状态">
+        <div className="grid-4">
+          <div><div className="kpi-label">持仓与保护单</div>
+            <strong className={stale || monitor.state !== "MATCHED" ? "neg" : "pos"}>{stale && monitor.checked_at ? "核对已超时" : labels[monitor.state] || monitor.state}</strong>
+            <div className="kpi-sub">{localTime(monitor.checked_at)}</div></div>
+          <div><div className="kpi-label">账户回撤</div>
+            <strong>{monitor.drawdown_pct == null ? "待核实" : monitor.drawdown_pct.toFixed(2) + "%"}</strong>
+            <div className="kpi-sub">按本账户已记录的权益峰值计算</div></div>
+          <div><div className="kpi-label">行情扫描</div>
+            <strong>{labels[ops.scan.state] || ops.scan.state} {ops.scan.gaps ? " · " + ops.scan.gaps + " 项缺口" : ""}</strong>
+            <div className="kpi-sub">{localTime(ops.scan.completed_at)}</div></div>
+          <div><div className="kpi-label">外部通知</div>
+            <strong>{ops.notifications ? "已启用" : "关闭"}</strong>
+            <div className="kpi-sub">{ops.notifications ? "送达需另行测试" : "请在看板查看预警"}</div></div>
+        </div>
+        {Boolean(data.data_gaps?.length) && <details style={{marginTop: 10}}><summary>最近扫描的行情缺口（前 20 项）</summary>
+          {data.data_gaps?.slice(0,20).map((gap,i) => <div key={i} className="muted">{gap}</div>)}</details>}
+      </section>}
       <div className={`card ${primaryCta?.urgent ? "card-danger" : primaryCta ? "card-warn" : ""}`}>
         <div className="card-header" style={{ marginBottom: 10 }}>
           <div>
@@ -140,7 +163,7 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
             <div className="card-subtitle" style={{ marginTop: 3 }}>
               {primaryCta
                 ? primaryCta.detail
-                : "通道连接、持仓保护对账与风控许可均正常，可按策略纪律审阅候选信号。"}
+                : "请结合下方持仓保护核对时间、扫描结果和风险限额审阅信号。"}
             </div>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>

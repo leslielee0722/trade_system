@@ -31,10 +31,10 @@ class WeComNotifier(Notifier):
             },
         }
         try:
-            resp = requests.post(self.webhook_url, json=payload, timeout=self.timeout)
-            return resp.status_code == 200
+            resp = requests.post(self.webhook_url, json=payload, timeout=self.timeout,allow_redirects=False)
+            return resp.status_code == 200 and resp.json().get("errcode")==0
         except Exception as exc:
-            logger.error("WeCom webhook failed: %s", exc)
+            logger.error("WeCom webhook failed: %s", type(exc).__name__)
             return False
 
 
@@ -58,9 +58,9 @@ class ServerChanNotifier(Notifier):
                 data={"title": f"[{level}] {title}"[:32], "desp": markdown_body},
                 timeout=self.timeout,
             )
-            return resp.status_code == 200
+            return resp.status_code == 200 and resp.json().get("code")==0
         except Exception as exc:
-            logger.error("ServerChan WeChat push failed: %s", exc)
+            logger.error("ServerChan WeChat push failed: %s", type(exc).__name__)
             return False
 
 
@@ -83,9 +83,9 @@ class PushPlusNotifier(Notifier):
         }
         try:
             resp = requests.post("https://www.pushplus.plus/send", json=payload, timeout=self.timeout)
-            return resp.status_code == 200
+            return resp.status_code == 200 and resp.json().get("code")==200
         except Exception as exc:
-            logger.error("PushPlus WeChat push failed: %s", exc)
+            logger.error("PushPlus WeChat push failed: %s", type(exc).__name__)
             return False
 
 

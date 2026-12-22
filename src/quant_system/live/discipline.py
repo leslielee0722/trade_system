@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from zoneinfo import ZoneInfo
 
+from quant_system.live.market_clock import calendar
+
 import pandas as pd
 
 from quant_system.core.models import Market, Timeframe
@@ -19,7 +21,11 @@ def closes(index, market, tf):
         ("Asia/Shanghai", 15) if market == Market.A_SHARE else ("America/New_York", 16)
     )
     local = dates.tz_localize(None).normalize() + pd.Timedelta(hours=hour)
-    return local.tz_localize(ZoneInfo(zone)).tz_convert("UTC")
+    regular=local.tz_localize(ZoneInfo(zone)).tz_convert("UTC")
+    if market == Market.US_STOCK:
+        actual = calendar(market).schedule["close"].reindex(dates.tz_localize(None).normalize())
+        return pd.DatetimeIndex(actual.where(actual.notna(), regular))
+    return regular
 
 
 def observations(market, symbol, tf, bars, daily, ind, aligned, fw, allow_short):

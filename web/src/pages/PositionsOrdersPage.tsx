@@ -201,6 +201,7 @@ export function PositionsOrdersPage({ data, onOpenOrder, onRefresh, onToast }: P
     setBusy(true);
     try {
       await api.closeOKXPosition({
+        simulated: data.okx_config?.simulated ?? true,
         inst_id: exPos.inst_id,
         mgn_mode: exPos.mgn_mode || "cross",
         pos_side: exPos.pos_side || undefined,

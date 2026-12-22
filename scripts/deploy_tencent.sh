@@ -4,10 +4,14 @@
 # 用法：
 #   ./scripts/deploy_tencent.sh
 #   SSH_USER=lighthouse ./scripts/deploy_tencent.sh
-#   SSH_USER=root ./scripts/deploy_tencent.sh --sync-data   # 首次部署可选：同步本地历史数据（不覆盖云端已有文件）
+#   SSH_USER=root ./scripts/deploy_tencent.sh --bootstrap --sync-data   # 首次部署可选：同步本地历史数据（不覆盖云端已有文件）
 
 set -euo pipefail
 
+if [[ "${1:-}" != "--bootstrap" ]]; then
+  exec "$(dirname "$0")/deploy_revision.sh" "$@"
+fi
+shift
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_IP="${SERVER_IP:-43.166.15.132}"
 DOMAIN="${DOMAIN:-yuchi-quant.duckdns.org}"
@@ -37,7 +41,7 @@ SSH_OPTS=(
   -o ControlPath="$CONTROL_PATH"
   -o ControlPersist=300
   -o ServerAliveInterval=30
-  -o StrictHostKeyChecking=accept-new
+  -o StrictHostKeyChecking=yes
 )
 TARGET="${SSH_USER}@${SERVER_IP}"
 
@@ -142,7 +146,7 @@ EOF
   echo "  ========================================================"
   echo "  [首次初始化] 已自动生成 Web 看板登录凭据（请立即保存）:"
   echo "    用户名: admin"
-  echo "    密  码: ${GEN_PASS}"
+  echo "    登录密码仅保存在远端受限的 .env 文件中"
   echo "  ========================================================"
   echo ""
 else
@@ -156,7 +160,7 @@ else
     echo "  ========================================================"
     echo "  [安全加固] 已为现有 .env 补齐 Web 看板密码（请立即保存）:"
     echo "    用户名: $(grep '^DASHBOARD_USER=' .env | cut -d= -f2-)"
-    echo "    密  码: ${GEN_PASS}"
+    echo "    登录密码仅保存在远端受限的 .env 文件中"
     echo "  ========================================================"
     echo ""
   else

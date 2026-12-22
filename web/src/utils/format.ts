@@ -43,7 +43,7 @@ export const RECONCILE_STATUS_META: Record<string, StatusMeta> = {
   STALE: {
     label: "对账过期 (STALE)",
     badgeClass: "badge-warn",
-    description: "距离上次成功对账超过 6 小时",
+    description: "距离上次成功对账超过 5 分钟",
     nextAction: "请先执行一次对账刷新状态后再提交新委托",
   },
   NEVER_RUN: {

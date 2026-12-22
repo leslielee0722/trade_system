@@ -147,7 +147,7 @@ def test_streaming_scanner_discovers_dynamic_a_share_stock_and_exposes_api(tmp_p
 
     ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
     scanner = LiveSignalScanner(cfg, wh, ledger)
-    scan = scanner.scan_all(refresh=False, lookback_days=360, push_webhooks=False)
+    scan = scanner.scan_all(refresh=False, lookback_days=360, push_webhooks=False, as_of=pd.Timestamp("2026-12-18 09:00Z"))
 
     assert scan["a_share_scan_stats"]["dynamic_enabled"] is True
     assert scan["a_share_scan_stats"]["scanned_symbols"] >= 3
@@ -245,7 +245,7 @@ def test_a_share_s7_strength_ranking_and_benchmark_gate_parity(tmp_path: Path) -
     wh.save_ohlcv(Market.A_SHARE, "000300.SH", bm_bear, Timeframe.D1)
 
     ledger = PortfolioLedger(tmp_path / "ledger_bear.db", cfg)
-    scan_bear = LiveSignalScanner(cfg, wh, ledger).scan_all(refresh=False, lookback_days=360, push_webhooks=False)
+    scan_bear = LiveSignalScanner(cfg, wh, ledger).scan_all(refresh=False, lookback_days=360, push_webhooks=False, as_of=pd.Timestamp("2026-12-18 09:00Z"))
     assert scan_bear["a_share_scan_stats"]["benchmark_gate_open"] is False
     bear_sigs = {s["symbol"]: s for s in scan_bear["entry_signals"]}
     assert "688981.SH" in bear_sigs
@@ -263,7 +263,7 @@ def test_a_share_s7_strength_ranking_and_benchmark_gate_parity(tmp_path: Path) -
     # Switch benchmark to bullish (LONG_ONLY): scanner approves stronger 688981.SH over 000001.SZ for the 1 slot
     wh.save_ohlcv(Market.A_SHARE, "000300.SH", bm_bull, Timeframe.D1)
     ledger_bull = PortfolioLedger(tmp_path / "ledger_bull.db", cfg)
-    scan_bull = LiveSignalScanner(cfg, wh, ledger_bull).scan_all(refresh=False, lookback_days=360, push_webhooks=False)
+    scan_bull = LiveSignalScanner(cfg, wh, ledger_bull).scan_all(refresh=False, lookback_days=360, push_webhooks=False, as_of=pd.Timestamp("2026-12-18 09:00Z"))
     assert scan_bull["a_share_scan_stats"]["benchmark_gate_open"] is True
     bull_sigs = {s["symbol"]: s for s in scan_bull["entry_signals"]}
     assert bull_sigs["688981.SH"]["strength_score"] > bull_sigs["000001.SZ"]["strength_score"]

@@ -65,7 +65,7 @@ class OKXCredentials:
             "has_secret": bool(self.api_secret.strip()),
             "has_passphrase": bool(self.passphrase.strip()),
             "simulated": self.simulated,
-            "proxy_url": self.proxy_url,
+            "proxy_url": "********" if self.proxy_url else "",
             "td_mode": self.td_mode,
             "max_leverage": self.max_leverage,
         }
@@ -128,7 +128,10 @@ class EnvSecretStore:
                 # Do not overwrite existing secret if UI sent empty string while preserving key
                 if field_name in {"api_key", "api_secret", "passphrase"} and val == "":
                     continue
-                cur[env_key] = val
+                if any(ch in val for ch in ("\n","\r","\x00")):
+                    raise ValueError("配置项只能为单行")
+                if field_name != "proxy_url" or val != "********":
+                    cur[env_key] = val
         if "simulated" in updates and updates["simulated"] is not None:
             cur["OKX_SIMULATED"] = "true" if bool(updates["simulated"]) else "false"
 
@@ -341,8 +344,8 @@ class OKXExecutionAdapter(ExecutionAdapter):
     def format_to_step(value: float, step_str: str, rounding: str = ROUND_HALF_UP) -> str:
         """Quantize a float strictly onto an OKX tickSz / lotSz step string without float artifacts."""
         step = Decimal(str(step_str or "0.01"))
-        if step <= 0:
-            return f"{value:.4f}".rstrip("0").rstrip(".")
+        if not step.is_finite() or step <= 0:
+            raise ValueError("无效的价格或数量步长")
         d_val = Decimal(str(value))
         units = (d_val / step).to_integral_value(rounding=rounding)
         q = (units * step).quantize(step)
@@ -509,7 +512,7 @@ class OKXExecutionAdapter(ExecutionAdapter):
             pos_mode = self.get_account_pos_mode()
             if pos_mode == "long_short_mode":
                 pos_side = "long" if direction == Direction.LONG else "short"
-            self.set_leverage(inst_id, leverage, mgn_mode=mode, pos_side=pos_side, inst_max_lever=inst_max_lever)
+
 
         # Validate SL/TP against live price for market orders so stale signal bars don't trigger cryptic OKX errors
         eff_tp = take_profit_price
@@ -558,6 +561,8 @@ class OKXExecutionAdapter(ExecutionAdapter):
         if order_type.lower() == "limit" and limit_price:
             body["px"] = self.format_to_step(limit_price, tick_sz_str, ROUND_HALF_UP)
 
+        if is_swap:
+            self.set_leverage(inst_id, leverage, mgn_mode=mode, pos_side=pos_side, inst_max_lever=inst_max_lever)
         res = self._request("POST", "/api/v5/trade/order", body_obj=body, auth=True)
         row = res["data"][0] if res.get("data") else {}
         if row.get("sCode") is None:
@@ -590,6 +595,13 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "fee": abs(float(row.get("fee", 0.0) or 0.0)),
             "raw": row,
         }
+
+    def get_exit_evidence(self, inst_id: str, order_id: str):
+        fills=self._request("GET","/api/v5/trade/fills-history",
+            params={"instType":"SWAP","instId":inst_id,"ordId":order_id},auth=True)["data"]
+        history=self._request("GET","/api/v5/account/positions-history",
+            params={"instType":"SWAP","instId":inst_id},auth=True)["data"]
+        return fills,history
 
     def close_okx_position(self, inst_id: str, mgn_mode: str = "cross", pos_side: str | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {"instId": inst_id, "mgnMode": mgn_mode, "autoCxl": True}

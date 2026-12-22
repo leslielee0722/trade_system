@@ -14,8 +14,10 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import numpy as np
 import pandas as pd
@@ -32,7 +34,9 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from quant_system import __version__
 from quant_system.backtest.framework_research import run_framework_research
+from quant_system.backtest.inputs import Venue, load_inputs
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig, load_config
 from quant_system.core.models import (
@@ -42,7 +46,6 @@ from quant_system.core.models import (
     PolicyStance,
     Timeframe,
 )
-from quant_system.data.a_share_universe import AShareUniverseManager
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import (
     EnvSecretStore,
@@ -54,9 +57,12 @@ from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
 from quant_system.live.daily_digest import DailyDigestReporter
 from quant_system.live.discipline import big_winners, portfolio_exposure
 from quant_system.live.ledger import PortfolioLedger
+from quant_system.live.market_clock import current_signal
 from quant_system.live.notifiers import NotificationDispatcher
+from quant_system.live.operations import Operations
 from quant_system.live.scanner import LiveSignalScanner
 from quant_system.regime.ma60_filter import compute_daily_direction_series
+from quant_system.risk.exchange import check_account
 from quant_system.risk.pre_trade import PreTradeRiskGate
 from quant_system.strategies.framework_modules import scan_series_signals
 
@@ -145,6 +151,7 @@ class ScanReq(BaseModel):
 
 
 class ResearchRunReq(BaseModel):
+    venue: Venue = "okx"
     start: str = "2021-01-01"
     end: str = "2026-12-01"
     refresh: bool = False
@@ -169,6 +176,7 @@ class OKXConfigReq(BaseModel):
 
 
 class OKXOrderReq(BaseModel):
+    simulated: bool = True
     plan: TradePlan | None = None
     market: Market
     symbol: str
@@ -184,6 +192,7 @@ class OKXOrderReq(BaseModel):
 
 
 class OKXCloseReq(BaseModel):
+    simulated: bool = True
     inst_id: str
     mgn_mode: str = "cross"
     pos_side: str | None = None
@@ -223,7 +232,7 @@ class EmergencyFlattenReq(BaseModel):
 
 class OKXAutoConfigReq(BaseModel):
     enabled: bool = False
-    min_tier: str = "MEDIUM"
+    min_tier: Literal["LOW","MEDIUM","HIGH"] = "MEDIUM"
     max_positions: int = Field(default=4, ge=1, le=10)
     max_daily_orders: int = Field(default=4, ge=1, le=20)
     max_leverage: float = Field(default=15.0, ge=1.0, le=15.0)
@@ -361,6 +370,9 @@ def create_app(
     env_path: str | Path | None = None,
 ) -> FastAPI:
     cfg: AppConfig = load_config(config_path)
+    if config_path is None and env_path is not None and not enable_scheduler:
+        cfg.system.data_dir=str(Path(env_path).parent/"data_store")
+        cfg.system.reports_dir=str(Path(env_path).parent/"reports")
     warehouse = DataWarehouse(data_dir=cfg.system.data_dir)
     ledger = PortfolioLedger(db_path=Path(cfg.system.data_dir) / "ledger.db", config=cfg)
     scanner = LiveSignalScanner(cfg, warehouse, ledger)
@@ -398,6 +410,27 @@ def create_app(
 
     state: dict[str, Any] = {"last_scan": None, "scheduler": None, "okx_funds_cache": None}
 
+    ops=Operations(cfg,ledger,env_store)
+
+    def exclusive(lock):
+        def decorate(fn):
+            @wraps(fn)
+            def call(*args,**kwargs):
+                if not lock.acquire(blocking=False):
+                    raise HTTPException(409,"已有操作正在处理，请稍后重试")
+                try:
+                    return fn(*args,**kwargs)
+                finally:
+                    lock.release()
+            return call
+        return decorate
+
+    def scan_once(**kwargs):
+        try:
+            return ops.scan(scanner,**kwargs)
+        except BlockingIOError as exc:
+            raise HTTPException(409,str(exc)) from exc
+
     def _market_symbols_map() -> dict[Market, list[str]]:
         return {
             m: list(dict.fromkeys([mc.benchmark] + mc.universe.all_symbols))
@@ -415,48 +448,52 @@ def create_app(
 
     def _run_scheduled_scan() -> None:
         try:
-            creds = env_store.load_okx()
-            if creds.is_configured and ledger.list_pending_oms_orders():
-                PositionReconciler(cfg, ledger, OKXExecutionAdapter(creds)).recover_pending_entries()
-            scan_res = scanner.scan_all(refresh=True, push_webhooks=True)
+            scan_res = scan_once(refresh=True, push_webhooks=True)
             state["last_scan"] = scan_res
             logger.info("Scheduled live scan completed.")
-            ks = ledger.get_kill_switch()
-            p_risk = scan_res.get("portfolio_risk", {})
+            with ops.execution:
+                _execute_scan(scan_res)
+        except Exception as exc:
+            logger.error("Scheduled live scan failed: %s",type(exc).__name__)
 
-            # P0-3: Independent EMERGENCY_FLATTEN MUST run BEFORE Kill Switch early return!
-            if (ks.get("active") and ks.get("mode") == "EMERGENCY_FLATTEN") or p_risk.get("risk_halt_triggered"):
-                if creds.simulated and creds.is_configured:
-                    adapter = OKXExecutionAdapter(creds)
-                    trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
-                    flat_res = trader.emergency_flatten_all(
-                        ks.get("reason") or "触发回撤强平警戒线",
-                        push_webhooks=True,
-                    )
-                    logger.warning("Independent emergency flatten completed: %s", flat_res.get("message"))
-                return
+    def _execute_scan(scan_res):
+        creds = env_store.load_okx()
+        ks = ledger.get_kill_switch()
+        if not scan_res:
+            return
 
-            # P0-1: Block automated execution in SAFE_MODE_VERSION_MISMATCH
-            if ledger.get_safe_mode().get("safe_mode"):
-                logger.warning("SAFE_MODE_VERSION_MISMATCH active: skipping scheduled OKX Demo Auto-Trader.")
-                return
-
-            # Respect BLOCK_NEW_ORDERS Kill Switch before any automated execution
-            if ks.get("active", False):
-                logger.warning("Global Kill Switch active: skipping scheduled OKX Demo Auto-Trader.")
-                return
-
-            auto_cfg = ledger.get_okx_auto_config()
-            if creds.simulated and auto_cfg.get("enabled", False):
+        # P0-3: Independent EMERGENCY_FLATTEN MUST run BEFORE Kill Switch early return!
+        if ks.get("active") and ks.get("mode") == "EMERGENCY_FLATTEN":
+            if creds.simulated and creds.is_configured:
                 adapter = OKXExecutionAdapter(creds)
                 trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
-                auto_res = trader.run_cycle(scan_result=scan_res, push_webhooks=True)
-                logger.info("Scheduled OKX Demo Auto-Trader result: %s", auto_res.get("message"))
-        except Exception as exc:
-            logger.error("Scheduled live scan failed: %s", exc)
+                flat_res = trader.emergency_flatten_all(
+                    ks.get("reason") or "触发回撤强平警戒线",
+                    push_webhooks=True,
+                )
+                logger.warning("Independent emergency flatten completed: %s", flat_res.get("message"))
+            return
+
+        # P0-1: Block automated execution in SAFE_MODE_VERSION_MISMATCH
+        if ledger.get_safe_mode().get("safe_mode"):
+            logger.warning("SAFE_MODE_VERSION_MISMATCH active: skipping scheduled OKX Demo Auto-Trader.")
+            return
+
+        # Respect BLOCK_NEW_ORDERS Kill Switch before any automated execution
+        if ks.get("active", False):
+            logger.warning("Global Kill Switch active: skipping scheduled OKX Demo Auto-Trader.")
+            return
+
+        auto_cfg = ledger.get_okx_auto_config()
+        if creds.simulated and auto_cfg.get("enabled", False):
+            adapter = OKXExecutionAdapter(creds)
+            trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
+            auto_res = trader.run_cycle(scan_result=scan_res, push_webhooks=True)
+            logger.info("Scheduled OKX Demo Auto-Trader result: %s", auto_res.get("message"))
+
 
     def _run_daily_digest(force: bool = False) -> dict[str, Any]:
-        scan = state["last_scan"] or scanner.scan_all(refresh=False, push_webhooks=False)
+        scan = state["last_scan"] or scan_once(refresh=False, push_webhooks=False)
         state["last_scan"] = scan
         global_acct = _compute_global_summary(scan)
         dq = warehouse.run_quality_audit(_market_symbols_map())
@@ -506,6 +543,8 @@ def create_app(
                 timezone="Asia/Shanghai",
                 id="daily_digest",
             )
+            sched.add_job(ops.watch,"interval",minutes=2,id="protect",max_instances=1,
+                          coalesce=True,next_run_time=datetime.now(timezone.utc))
             sched.start()
             state["scheduler"] = sched
         yield
@@ -514,6 +553,8 @@ def create_app(
 
     env_file_map = env_store._read_map()
     dashboard_password = (os.environ.get("DASHBOARD_PASSWORD") or env_file_map.get("DASHBOARD_PASSWORD") or "").strip()
+    if os.environ.get("REQUIRE_DASHBOARD_AUTH")=="1" and dashboard_password in ("","change_me_to_a_strong_password"):
+        raise RuntimeError("云端看板需要独立登录密码")
     dashboard_user = (os.environ.get("DASHBOARD_USER") or env_file_map.get("DASHBOARD_USER") or "admin").strip() or "admin"
     auth_max_failures = max(3, int(os.environ.get("AUTH_MAX_FAILURES") or env_file_map.get("AUTH_MAX_FAILURES") or "5"))
     auth_lockout_seconds = max(60, int(os.environ.get("AUTH_LOCKOUT_SECONDS") or env_file_map.get("AUTH_LOCKOUT_SECONDS") or "900"))
@@ -522,7 +563,7 @@ def create_app(
 
     app = FastAPI(
         title="私有量化交易系统 API",
-        version="0.2.0",
+        version=__version__,
         lifespan=lifespan,
         docs_url=None if dashboard_password else "/docs",
         redoc_url=None if dashboard_password else "/redoc",
@@ -610,6 +651,10 @@ def create_app(
 
     @app.middleware("http")
     async def _security_headers_middleware(request: Request, call_next: Any):
+        if request.method in {"POST","PUT","DELETE","PATCH"}:
+            origin=request.headers.get("origin")
+            if origin and origin != f"{'https' if _is_https_request(request) else 'http'}://{request.headers.get('host')}" and origin not in cors_origins:
+                return JSONResponse(status_code=403,content={"detail":"请求来源与看板不符"})
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -768,7 +813,7 @@ def create_app(
     cors_origins = (
         [o.strip() for o in raw_cors.split(",") if o.strip()]
         if raw_cors
-        else [
+        else [] if dashboard_password else [
             "http://localhost:5173",
             "http://127.0.0.1:5173",
             "http://localhost:8000",
@@ -872,7 +917,7 @@ def create_app(
             ch_status = "SYNC_FAILED"
             ch_label = f"OKX 同步失败: {okx_funds.get('error') or '请求异常'}"
 
-        # 2. Reconcile status & freshness (stale if > 6 hours old)
+        # 2. Reconcile status & freshness (stale after 5 minutes)
         rec_status = str((rec or {}).get("status") or "NEVER_RUN")
         rec_checked_at = (rec or {}).get("checked_at")
         rec_stale = False
@@ -882,7 +927,7 @@ def create_app(
                 ts = datetime.fromisoformat(str(rec_checked_at).replace("Z", "+00:00"))
                 age_sec = (datetime.now(timezone.utc) - ts).total_seconds()
                 rec_age_minutes = max(0, int(age_sec // 60))
-                if age_sec > 6 * 3600:
+                if age_sec < 0 or age_sec > 300:
                     rec_stale = True
             except Exception:
                 rec_stale = True
@@ -902,6 +947,10 @@ def create_app(
             common_blocks.append(f"触发全局回撤停机线 (-{pr.get('current_drawdown_pct', 0):.2f}%)")
 
         okx_blocks = list(common_blocks)
+        if ledger.pending_exits():
+            okx_blocks.append("存在待处理的退出，禁止增加风险")
+        if ops.monitor["state"] in {"UNKNOWN","RISK_BLOCK"}:
+            okx_blocks.append("账户核对异常或触发账户回撤限制")
         if ch_status == "DISCONNECTED":
             okx_blocks.append("OKX API 密钥未配置，无法向交易所下单")
         elif ch_status == "SYNC_FAILED":
@@ -1043,7 +1092,7 @@ def create_app(
                 return {"status": "ok"}
         return {
             "status": "ok",
-            "version": "2.7.0",
+            "version": __version__,
             "rule_version": cfg.framework.rule_version,
             "config_hash": cfg.config_hash(),
             "deployment_commit": deploy_commit,
@@ -1122,7 +1171,7 @@ def create_app(
             "framework_config": fw.model_dump(),
             "indicator_roles": indicator_roles,
             "philosophy": {
-                "core_motto": "只赚趋势的钱，不赚震荡的钱：日线 MA60 定方向，突破顺势入场，高概率大机会果断 2x 重仓，法师 Tony 正金字塔 4:2:1 滚仓同步抬止损，三档阶梯降仓永不爆仓",
+                "core_motto": "只赚趋势的钱，不赚震荡的钱：日线 MA60 定方向，突破顺势入场，高概率大机会果断 2x 重仓，法师 Tony 正金字塔 4:2:1 滚仓同步抬止损，回撤分级降仓，仍有强平风险",
                 "constitution": [
                     {
                         "title": "1. 极简纯净：一指标一职责，彻底剔除噪音策略",
@@ -1207,85 +1256,13 @@ def create_app(
             },
             "evolution_history": [
                 {
-                    "round": "v1.1 稳健突破校准",
-                    "change": "剔除高频回调与美股做空，采用收敛突破 + MA20 跟踪",
-                    "global_return": "+40.7% (年化 +5.9%)",
-                    "max_dd": "-9.1%",
-                    "sharpe": "0.66",
-                    "pf": "1.78 (盈亏比 3.85:1)",
-                    "takeaway": "低回撤高盈亏比，但长期空仓导致年化偏低",
-                },
-                {
-                    "round": "v2.0 高确定性重仓复利",
-                    "change": "OKX 13只主流美股科技龙头 + 纯BTC + 分市场突破 + A级2.0x重仓/高波0.5x防守 + 10/15/25%阶梯降仓",
-                    "global_return": "+150.7% (年化 +16.8%)",
-                    "max_dd": "-14.0%",
-                    "sharpe": "0.91 (卡玛 1.20)",
-                    "pf": "1.66 (盈亏比 3.08:1)",
-                    "takeaway": "大幅提升资金利用率，但尚缺正金字塔全仓同步移止损机制",
-                },
-                {
-                    "round": "v2.1 法师Tony正金字塔滚仓",
-                    "change": "融合 HH/HL 纯价格结构接力与加速 + 4:2:1(57%/29%/14%) 严格递减滚仓 + 加仓同步上移全仓止损，并清空废弃旧策略",
-                    "global_return": "+149.6% (年化 +16.7%)",
-                    "max_dd": "-13.8%",
-                    "sharpe": "0.89 (卡玛 1.21)",
-                    "pf": "1.65 (赔率 2.93:1)",
-                    "takeaway": "10根时间止损仍会过早洗出慢趋势；手工加仓与止损替换异常需进一步硬锁",
-                },
-                {
-                    "round": "v2.2 Tony原典深度融合",
-                    "change": "关闭10根时间止损让慢趋势奔跑 + 独立TonyCanonicalStrategy对照 + 4:2:1手工/自动双重硬锁 + 交易想法累计风险封顶 + 加仓①保本手续费滑点缓冲 + OKX止损同步失败自动急停冻结",
-                    "global_return": "+155.2% (年化 +17.1%)",
-                    "max_dd": "-14.8%",
-                    "sharpe": "0.90 (卡玛 1.15)",
-                    "pf": "1.64 ~ 1.70 (赔率 3.39~3.51:1)",
-                    "takeaway": "OOS收益跃升至 +114.8%，2倍交易摩擦抗压收益达 +113.5%，策略骨架基本定型",
-                },
-                {
-                    "round": "v2.3 执行安全、分市场加仓与交易纪律升级",
-                    "change": "四态紧急强平复查 + 撤单残余成交保留 + 同时间点组合HWM + 止损对账严校 + 正式启用 A1/US1/BTC2 分市场加仓 + 6页终端界面改版与观察池/交易计划/平仓复盘闭环",
-                    "global_return": "+157.2% (2x摩擦 +122.2% / OOS +117.5%)",
-                    "max_dd": "-14.8% (2x摩擦 -14.7%)",
-                    "sharpe": "0.91 (2x摩擦 0.80)",
-                    "pf": "67 CI + 9 专项验收全绿",
-                    "takeaway": "BTC 4H MA20 离场平均持仓仅 2.3 天偏向短波段，需通过高原测试验证拉长至日线中长线周期",
-                },
-                {
-                    "round": "v2.4 全日线 1D + MA30 长持升级",
-                    "change": "经 44 轮 MA25~MA35 四维高原实证，三市场统一日线 1D 20日突破买点 + MA30 趋势跟踪长持离场（保留 A1/US1/BTC2 正金字塔）",
-                    "global_return": "+199.1% (2x摩擦 +142.5% / OOS +139.0%)",
-                    "max_dd": "-12.0% (2x摩擦 -13.3% / OOS -11.7%)",
-                    "sharpe": "1.02 (2x摩擦 0.87 / OOS 1.44)",
-                    "pf": "卡玛 1.69 (OOS 2.92 · 交易减35%)",
-                    "takeaway": "在 1x、2x 摩擦、IS 与 OOS 四维全面夺冠；BTC 从 2.3 天短波段拉长至 15.8 天中线，美股收益翻倍至 +383.4%",
-                },
-                {
-                    "round": "v2.5 Tony+肥宅反例全量审计 & 15x 杠杆上限（旧回测口径）",
-                    "change": "完成 120 组四维消融（证伪剔除 ATR 收敛、假突破快撤、分层早退、过热拦加仓、5 档过早降仓、BTC 关空头）；BTC 与美股硬杠杆上限提至 15x（解耦常态定仓杠杆护栏 + OKX 合约实时限幅）；回测引擎固化 6 大趋势验收指标",
-                    "global_return": "+199.1% (2x摩擦 +142.5% / OOS +139.0%)",
-                    "max_dd": "-12.0% (2x摩擦 -13.3% / 强平未模拟)",
-                    "sharpe": "1.02 (2x摩擦 0.87 / OOS 1.44)",
-                    "pf": "去Top5 +85.4% · 加仓净赚 +72k · BTC大趋势 10/12",
-                    "takeaway": "以实证守住极简趋势骨架，放开 BTC/美股 15x 杠杆上限同时防止低波窄止损叠出高额融资利息",
-                },
-                {
-                    "round": "v2.6 组合分配与执行安全",
-                    "change": "统一评分排序、市场持仓名额上限、3连亏5K线冷静期、严格2%想法/4%子账户风控、OKX张数级止损覆盖与先建后撤保护、OMS累计成交原子结算",
-                    "global_return": "+110.2% (2x摩擦 +72.6% / OOS +81.2%)",
-                    "max_dd": "-10.2% (2x摩擦 -11.5% / 强平未模拟)",
-                    "sharpe": "1.00 (OOS 1.35 · 卡玛 2.17)",
-                    "pf": "单笔期望 +0.55R (OOS +0.66R) · 组合峰值总杠杆 1.50x",
-                    "takeaway": "彻底对齐回测与实盘风控口径，回撤压至 -10.2% 且期望提升至 +0.55R。",
-                },
-                {
-                    "round": "v2.7 A股全市场海选 + 沪深300闸门 + S7强度主排序（当前上线）",
-                    "change": "A股纳入全市场 3,016 只合规活跃股（剔除 ST/退市/北交所/小微/低流）；新增沪深300 MA60 多头总闸门（熊市空仓防守、存量仓位照常跟踪）；多标的突破竞争时启用 S7 强度主排序（3.0*clip(RS60,-0.3,1.5) + 0.5*log10(成交额亿元)），回测与实盘100%同源",
-                    "global_return": "A股3年全市场 +78.05% (2x摩擦 +75.61% · 沪深300 +17.85%)",
-                    "max_dd": "A股 -18.32% (2x摩擦 -18.12% · 沪深300 -22.95%)",
-                    "sharpe": "0.99 (2x摩擦 0.99 · 卡玛 1.17)",
-                    "pf": "4.04 (2x摩擦 4.09 · 唯一去Top5正收益 +1.0% / +0.8%)",
-                    "takeaway": "2x成本下仅微降 2.44%，2026熊市逆势 +16.0%/+14.0%；剔除放量追高(H4/F1-F3)过拟合陷阱，聚焦机构强势领涨主线。",
+                    "round": fw.rule_version,
+                    "change": "交易日历、行情时效、账户风控与独立保护单核对。回测采用静态研究池，美股支持合约上市日期过滤。",
+                    "global_return": "见回测与研究",
+                    "max_dd": "按报告区间计算",
+                    "sharpe": "按报告区间计算",
+                    "pf": "按报告区间计算",
+                    "takeaway": "核对报告版本、配置及市场范围。历史回放未模拟交易所强平。",
                 },
             ],
         }
@@ -1355,7 +1332,8 @@ def create_app(
             "entry_signals": scan["entry_signals"] if scan is not None else [],
             "position_monitors": scan["position_monitors"] if scan is not None else [],
             "alerts": ledger.list_alerts(limit=50),
-            "webhooks": ledger.get_webhook_config(),
+            "webhooks": redact_hooks(ledger.get_webhook_config()),
+            "operations": ops.summary(),
             "kill_switch": ledger.get_kill_switch(),
             "safe_mode": ledger.get_safe_mode(),
             "last_reconcile": ledger.get_last_reconcile_report(),
@@ -1368,7 +1346,7 @@ def create_app(
             "oms_orders": ledger.list_oms_orders(limit=40),
             "pending_oms": ledger.list_pending_oms_orders(),
             "runtime_meta": {
-                "version": "2.6.0",
+                "version": __version__,
                 "rule_version": cfg.framework.rule_version,
                 "config_hash": cfg.config_hash(),
                 "deployment_commit": deploy_commit,
@@ -1388,10 +1366,10 @@ def create_app(
     @app.get("/api/dashboard")
     def get_dashboard(
         refresh: bool = Query(default=False),
-        scan: bool = Query(default=True),
+        scan: bool = Query(default=False),
     ) -> dict[str, Any]:
         if scan or (state["last_scan"] is None and refresh):
-            state["last_scan"] = scanner.scan_all(refresh=refresh, push_webhooks=False)
+            state["last_scan"] = scan_once(refresh=refresh, push_webhooks=False)
         return _build_state_payload(state["last_scan"], force_okx_refresh=refresh)
 
     @app.get("/api/framework/config")
@@ -1399,15 +1377,21 @@ def create_app(
         return cfg.framework.model_dump()
 
     @app.put("/api/framework/config")
+    @exclusive(ops.execution)
+    @exclusive(ops.scanning)
+    @exclusive(ops.research)
     def update_framework_config(req: FrameworkConfigReq) -> dict[str, Any]:
         if req.exit_mode not in {"FIXED_2R", "MA20_TRAILING"}:
             raise HTTPException(status_code=400, detail="exit_mode 必须为 FIXED_2R 或 MA20_TRAILING")
+        nonlocal cfg_hash
         cfg.framework.exit_mode = req.exit_mode
         cfg.framework.enable_pyramiding = req.enable_pyramiding
         cfg.framework.enable_correlated_us_cap = req.enable_correlated_us_cap
         cfg.framework.enable_us_volume_confirm = req.enable_us_volume_confirm
         cfg.framework.max_entry_gap_atr = req.max_entry_gap_atr
         state["last_scan"] = None
+        cfg_hash = cfg.config_hash()
+        ledger.check_and_record_runtime_version(rule_version=cfg.framework.rule_version, config_hash=cfg_hash, deployment_commit=deploy_commit)
         return cfg.framework.model_dump()
 
     # --- P0/P1/P2 Institutional Control Endpoints ---
@@ -1421,7 +1405,13 @@ def create_app(
         return ledger.get_safe_mode()
 
     @app.post("/api/safe-mode/ack")
+    @exclusive(ops.execution)
     def acknowledge_safe_mode() -> dict[str, Any]:
+        if ledger.pending_exits() or ledger.list_pending_oms_orders():
+            raise HTTPException(409,"请先核实待退出仓位及未确认委托")
+        adapter=_okx_adapter()
+        if adapter.creds.is_configured and PositionReconciler(cfg,ledger,adapter).reconcile(push_wechat=False)["status"]!="MATCHED":
+            raise HTTPException(409,"交易所对账未通过")
         return ledger.acknowledge_safe_mode(
             rule_version=cfg.framework.rule_version,
             config_hash=cfg_hash,
@@ -1471,6 +1461,7 @@ def create_app(
         return rep
 
     @app.post("/api/okx/reconcile")
+    @exclusive(ops.execution)
     def run_reconcile() -> dict[str, Any]:
         try:
             reconciler = PositionReconciler(cfg, ledger, _okx_adapter())
@@ -1484,7 +1475,7 @@ def create_app(
 
     @app.post("/api/scan")
     def trigger_scan(req: ScanReq) -> dict[str, Any]:
-        state["last_scan"] = scanner.scan_all(refresh=req.refresh, push_webhooks=req.push_webhooks)
+        state["last_scan"] = scan_once(refresh=req.refresh, push_webhooks=req.push_webhooks)
         return {
             "status": "ok",
             "scanned_at": state["last_scan"]["scanned_at"],
@@ -1683,7 +1674,7 @@ def create_app(
         signal = next((s for s in (state["last_scan"] or {}).get("entry_signals", [])
                        if (s["market"], s["symbol"], s["direction"]) == key
                        and s["signal_date"] == plan.signal_date and s["approved"]), None)
-        if not signal or not signal.get("confirmed_at"):
+        if not signal or not signal.get("confirmed_at") or not current_signal(signal,market,Timeframe(signal["timeframe"])):
             raise HTTPException(status_code=400, detail="原信号已失效，请重新扫描")
         confirmed = pd.to_datetime(signal["confirmed_at"], utc=True)
         last_exit = ledger.last_exits().get(key)
@@ -1696,6 +1687,7 @@ def create_app(
         return signal
 
     @app.post("/api/positions")
+    @exclusive(ops.execution)
     def open_position(req: OpenPositionReq) -> dict[str, Any]:
         _validate_signal(req.plan, req.market, req.symbol, req.direction)
         # P0-6: Route manual open through the EXACT same PreTradeRiskGate as automated orders!
@@ -1741,6 +1733,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=exc.args[0]) from exc
 
     @app.post("/api/positions/{position_id}/add")
+    @exclusive(ops.execution)
     def pyramid_add(position_id: str, req: PyramidAddReq) -> dict[str, Any]:
         # P0-6: Route manual pyramid add through PreTradeRiskGate (Safe Mode, Kill Switch, Pending Rec Lock, Stop Geometry)!
         open_pos = next((p for p in ledger.list_positions(status="OPEN") if p["position_id"] == position_id), None)
@@ -1770,6 +1763,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.patch("/api/positions/{position_id}/stop")
+    @exclusive(ops.execution)
     def update_stop(position_id: str, req: UpdateStopReq) -> dict[str, Any]:
         try:
             return ledger.update_position_stop(position_id, req.new_stop_price, req.mark_breakeven)
@@ -1779,6 +1773,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/positions/{position_id}/close")
+    @exclusive(ops.execution)
     def close_position(position_id: str, req: ClosePositionReq) -> dict[str, Any]:
         try:
             return ledger.close_manual_position(position_id, req.exit_price, req.exit_reason, req.close_ratio)
@@ -1865,13 +1860,21 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    def redact_hooks(config):
+        return {k:("********" if k in {"wecom_url","serverchan_key","pushplus_token"} and v else v) for k,v in config.items()}
+
     @app.get("/api/webhooks")
     def get_webhooks() -> dict[str, Any]:
-        return ledger.get_webhook_config()
+        return redact_hooks(ledger.get_webhook_config())
 
     @app.put("/api/webhooks")
     def save_webhooks(req: WebhookConfigReq) -> dict[str, Any]:
-        saved = ledger.save_webhook_config(req.model_dump())
+        updates={k:v for k,v in req.model_dump().items() if v!="********"}
+        if updates.get("wecom_url"):
+            url=urlsplit(req.wecom_url)
+            if url.scheme!="https" or url.netloc!="qyapi.weixin.qq.com" or url.path!="/cgi-bin/webhook/send":
+                raise HTTPException(422,"请使用企业微信官方机器人地址")
+        saved = redact_hooks(ledger.save_webhook_config(updates))
         if state["scheduler"] is not None:
             try:
                 state["scheduler"].reschedule_job("live_scan", trigger="interval", minutes=req.scan_interval_minutes)
@@ -1902,8 +1905,19 @@ def create_app(
         return env_store.load_okx().masked_summary()
 
     @app.put("/api/okx/config")
+    @exclusive(ops.execution)
     def save_okx_config(req: OKXConfigReq) -> dict[str, Any]:
-        creds = env_store.save_okx(req.model_dump())
+        previous=env_store.load_okx()
+        if (req.simulated!=previous.simulated or req.api_key and req.api_key!=previous.api_key) and (
+            any(p["market"]!="A_SHARE" for p in ledger.list_positions(status="OPEN")) or ledger.list_pending_oms_orders()):
+            raise HTTPException(409,"仍有在途仓位或委托，禁止切换交易账户")
+        try:
+            creds = env_store.save_okx(req.model_dump())
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
+        ledger.save_okx_auto_config({"enabled":False})
+        ledger.save_reconcile_report({"status":"NEVER_RUN","summary":"配置已修改，请重新对账","discrepancies":[]})
+        ops.monitor={"state":"WAITING"}
         state["okx_funds_cache"] = None
         # Safety interlock: switching to LIVE mode automatically disables demo auto-trading!
         if not creds.simulated:
@@ -1931,11 +1945,22 @@ def create_app(
             "environment": "demo" if adapter.creds.simulated else "live",
         }
 
+    def validate_instrument(req):
+        inst = (req.inst_id or resolve_okx_inst_id(req.market, req.symbol, req.inst_type)).strip().upper()
+        if req.market==Market.A_SHARE or req.symbol not in cfg.markets[req.market].universe.all_symbols:
+            raise HTTPException(422,"标的不在当前 OKX 交易池")
+        base=req.symbol.split("/")[0].upper()
+        bases={base} if req.market==Market.BTC else {base,"X"+base}
+        suffix="-USDT-SWAP" if req.inst_type=="SWAP" else "-USDT"
+        if req.inst_type not in {"SWAP","SPOT"} or inst not in {b+suffix for b in bases}:
+            raise HTTPException(422,"市场、标的和合约不匹配")
+        return inst
+
     @app.post("/api/okx/order-preview")
     def preview_okx_order(req: OKXOrderPreviewReq) -> dict[str, Any]:
         """Authoritative server-side contract spec conversion, risk estimation & execution-permission preview."""
         adapter = _okx_adapter()
-        inst_id = (req.inst_id or resolve_okx_inst_id(req.market, req.symbol, req.inst_type)).strip().upper()
+        inst_id = validate_instrument(req)
         is_swap = inst_id.endswith("-SWAP") or req.inst_type.upper() == "SWAP"
         env_label = "demo" if adapter.creds.simulated else "live"
         okx_funds = _fetch_okx_demo_funds(force=False)
@@ -2058,6 +2083,11 @@ def create_app(
         okx_pct = 100 * scenario_loss_usd / okx_eq_usd if okx_eq_usd > 0 else 0.0
         added_risk_pct = 100 * scenario_loss_cny / denom_cny if denom_cny > 0 else 0.0
         post_risk_pct = 100 * (committed + scenario_loss_cny) / denom_cny if denom_cny > 0 else 0.0
+        if scenario_loss_usd>0 and okx_eq_usd>0:
+            try:
+                check_account(cfg,ledger,adapter.creds,okx_eq_usd,req.market,req.symbol,req.direction,scenario_loss_usd)
+            except ValueError as exc:
+                blocking.append(str(exc))
         if okx_pct > 100 * cfg.framework.max_sub_account_trade_risk_pct:
             blocking.append("本单止损情景损失超过 OKX 子账户风险上限")
         if idea + scenario_loss_cny > denom_cny * cfg.framework.idea_max_risk_pct:
@@ -2116,6 +2146,7 @@ def create_app(
         }
 
     @app.post("/api/okx/positions/stop")
+    @exclusive(ops.execution)
     def update_okx_exchange_stop(req: OKXUpdateStopReq) -> dict[str, Any]:
         """Explicitly update the OKX EXCHANGE protective stop-loss algo order (distinct from local ledger stop edit)."""
         adapter = _okx_adapter()
@@ -2155,6 +2186,7 @@ def create_app(
             raise HTTPException(status_code=502, detail=f"修改 OKX 交易所保护止损未确认，请重新对账。{exc}") from exc
 
     @app.post("/api/okx/emergency-flatten")
+    @exclusive(ops.execution)
     def trigger_emergency_flatten(req: EmergencyFlattenReq) -> dict[str, Any]:
         """Dedicated emergency flatten handler (distinct from BLOCK_NEW_ORDERS kill switch)."""
         adapter = _okx_adapter()
@@ -2185,8 +2217,11 @@ def create_app(
             raise HTTPException(status_code=502, detail=f"OKX 同步失败: {exc}") from exc
 
     @app.post("/api/okx/order")
+    @exclusive(ops.execution)
     def place_okx_order(req: OKXOrderReq) -> dict[str, Any]:
         adapter = _okx_adapter()
+        if req.simulated!=adapter.creds.simulated:
+            raise HTTPException(409,"账户环境已变化，请重新预览")
         # Server-side re-check: block OKX risk-increasing orders when reconcile has explicit discrepancy or unknown protection
         last_rec = ledger.get_last_reconcile_report()
         if last_rec and str(last_rec.get("status", "")) in {"MISMATCH", "UNKNOWN"}:
@@ -2194,7 +2229,7 @@ def create_app(
                 status_code=400,
                 detail=f"对账状态异常 ({last_rec.get('status')})，已禁止向 OKX 账户增加新风险，请先完成对账修复！",
             )
-        inst_id = req.inst_id or resolve_okx_inst_id(req.market, req.symbol, req.inst_type)
+        inst_id = validate_instrument(req)
         # Always fetch independent live market price for fat-finger limit deviation check (NEVER substitute limit_price!)
         try:
             ref_px = adapter.get_ticker_price(inst_id)
@@ -2265,12 +2300,16 @@ def create_app(
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/okx/close")
+    @exclusive(ops.execution)
     def close_okx_pos(req: OKXCloseReq) -> dict[str, Any]:
         adapter = _okx_adapter()
+        if req.simulated!=adapter.creds.simulated:
+            raise HTTPException(409,"账户环境已变化，请核实持仓")
         try:
+            cfg.assert_exchange_allowed(simulated=adapter.creds.simulated)
             res = adapter.close_okx_position(req.inst_id, mgn_mode=req.mgn_mode, pos_side=req.pos_side)
             state["okx_funds_cache"] = None
-            return {"status": "CLOSED", "inst_id": req.inst_id, "simulated": adapter.creds.simulated, "raw": res.get("data", [])}
+            return {"status": "PENDING_RECONCILIATION", "inst_id": req.inst_id, "simulated": adapter.creds.simulated, "raw": res.get("data", [])}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -2287,6 +2326,7 @@ def create_app(
         }
 
     @app.put("/api/okx/auto")
+    @exclusive(ops.execution)
     def save_okx_auto(req: OKXAutoConfigReq) -> dict[str, Any]:
         creds = env_store.load_okx()
         if req.enabled and not creds.simulated:
@@ -2294,10 +2334,17 @@ def create_app(
                 status_code=400,
                 detail="安全硬锁拦截：当前为 OKX 实盘模式，严禁开启全自动交易！请先切回「模拟盘 Demo」。",
             )
+        if req.enabled:
+            if ledger.get_safe_mode().get("safe_mode") or ledger.get_kill_switch().get("active") or ledger.pending_exits():
+                raise HTTPException(409,"当前存在安全锁或未处理退出，无法启用自动交易")
+            ops.watch()
+            if ops.monitor["state"]!="MATCHED":
+                raise HTTPException(409,"账户或保护单未核实，无法启用自动交易")
         saved = ledger.save_okx_auto_config(req.model_dump())
         return {"simulated_allowed": creds.simulated, "okx_configured": creds.is_configured, "config": saved}
 
     @app.post("/api/okx/auto/run")
+    @exclusive(ops.execution)
     def run_okx_auto(req: OKXAutoRunReq) -> dict[str, Any]:
         adapter = _okx_adapter()
         if not adapter.creds.simulated:
@@ -2305,7 +2352,7 @@ def create_app(
                 status_code=400,
                 detail="安全硬锁拦截：自动交易仅限 OKX 官方模拟盘 (simulated=true)，实盘严禁自动执行！",
             )
-        scan_res = scanner.scan_all(refresh=req.refresh, push_webhooks=False)
+        scan_res = scan_once(refresh=req.refresh, push_webhooks=False)
         state["last_scan"] = scan_res
         trader = OKXDemoAutoTrader(cfg, warehouse, ledger, scanner, adapter)
         state["okx_funds_cache"] = None
@@ -2436,9 +2483,10 @@ def create_app(
             cached = json.loads(research_cache_path.read_text(encoding="utf-8"))
             cached["experiments_history"] = _load_experiments_history()
             return cached
-        return run_research(ResearchRunReq(start="2021-01-01", end="2026-12-01", refresh=False))
+        raise HTTPException(404, "暂无回测缓存，请手动运行研究")
 
     @app.post("/api/research/run")
+    @exclusive(ops.research)
     def run_research(req: ResearchRunReq) -> dict[str, Any]:
         import copy
 
@@ -2446,40 +2494,19 @@ def create_app(
         if req.exit_mode in {"FIXED_2R", "MA20_TRAILING"}:
             run_cfg.framework.exit_mode = req.exit_mode
 
-        warm_start = (pd.Timestamp(req.start) - pd.Timedelta(days=150)).strftime("%Y-%m-%d")
-        daily_data: dict[Market, dict[str, pd.DataFrame]] = {}
-        exec_data: dict[Market, dict[str, pd.DataFrame]] = {}
-        benchmark_data: dict[Market, pd.DataFrame] = {}
-
-        for m, mc in run_cfg.markets.items():
-            if not mc.enabled:
-                continue
-            tf = Timeframe.H4 if run_cfg.framework.execution_timeframes.get(m.value, "1D").upper() == "4H" else Timeframe.D1
-            d_map: dict[str, pd.DataFrame] = {}
-            e_map: dict[str, pd.DataFrame] = {}
-            for sym in mc.universe.all_symbols:
-                d_df = warehouse.load_ohlcv(m, sym, start=warm_start, end=req.end, timeframe=Timeframe.D1, refresh=req.refresh)
-                e_df = (
-                    warehouse.load_ohlcv(m, sym, start=warm_start, end=req.end, timeframe=Timeframe.H4, refresh=req.refresh)
-                    if tf == Timeframe.H4
-                    else d_df
-                )
-                if not d_df.empty and not e_df.empty:
-                    d_map[sym] = d_df
-                    e_map[sym] = e_df
-            daily_data[m] = d_map
-            exec_data[m] = e_map
-            if mc.benchmark:
-                bm_df = warehouse.load_ohlcv(m, mc.benchmark, start=warm_start, end=req.end, timeframe=Timeframe.D1, refresh=req.refresh)
-                if not bm_df.empty:
-                    benchmark_data[m] = bm_df
-
+        try:
+            inputs=load_inputs(run_cfg,warehouse,req.start,req.end,req.refresh,req.venue)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         report = run_framework_research(
-            run_cfg, daily_data, exec_data, eval_start=req.start, eval_end=req.end, benchmark_data=benchmark_data
+            run_cfg, inputs.daily, inputs.execution, eval_start=req.start, eval_end=req.end, benchmark_data=inputs.benchmarks
         )
         payload = _serialize_framework_research(report, req.start, req.end)
+        payload.update(inputs=inputs.manifest, config_hash=run_cfg.config_hash(), deployment_commit=deploy_commit)
         research_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        research_cache_path.write_text(json.dumps(payload, default=str, ensure_ascii=False), encoding="utf-8")
+        temp=research_cache_path.with_suffix(".tmp")
+        temp.write_text(json.dumps(payload, default=str, ensure_ascii=False,allow_nan=False), encoding="utf-8")
+        temp.replace(research_cache_path)
         return payload
 
     # Serve production frontend build if present
@@ -2499,4 +2526,9 @@ def _clean_float(val: Any) -> float | None:
     return round(f, 4)
 
 
-app = create_app()
+def __getattr__(name: str):
+    # Keep the legacy ASGI import usable without opening an account on ordinary imports.
+    if name == "app":
+        globals()["app"] = create_app()
+        return globals()["app"]
+    raise AttributeError(name)

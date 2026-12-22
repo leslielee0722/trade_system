@@ -12,6 +12,7 @@ from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
 from quant_system.core.models import ConvictionTier, Direction, Market
 from quant_system.execution.okx_adapter import OKXExecutionAdapter, OrderRejected
+from quant_system.execution.settlement import recover_closures
 from quant_system.execution.protection import positive, protected_contracts
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
@@ -75,6 +76,10 @@ class OrderManagementSystem:
             retry_nonce = f"{nonce}:retry:{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
             cl_ord_id = make_idempotent_cl_ord_id("QSO", inst_id, direction.value, retry_nonce)
 
+        # Use exactly the same tick-normalized price for the gate, ledger and exchange.
+        spec = self.adapter.get_instrument_spec(inst_id)
+        if isinstance(spec, dict) and spec.get("tick_sz_str"):
+            stop_loss_price=float(OKXExecutionAdapter.format_to_step(stop_loss_price,spec["tick_sz_str"]))
         # 2. Mandatory Pre-Trade Risk Gate (includes P0-8 environment guardrail & P0-4 reconciliation lock)
         gate_res = self.risk_gate.check_order(
             market=market,
@@ -286,6 +291,11 @@ class PositionReconciler:
             if p["market"] in {"BTC", "US_STOCK"}
         ]
 
+        closures=recover_closures(self.ledger,self.adapter,local_positions,okx_positions)
+        if closures:
+            closed={r["position_id"] for r in closures}
+            local_positions=[p for p in local_positions if p["position_id"] not in closed]
+
         # Build comparable maps keyed by canonical symbol (BTC/USDT, NVDA, SPY, ...)
         ex_map: dict[str, dict[str, Any]] = {}
         ambiguous = set()
@@ -484,6 +494,7 @@ class PositionReconciler:
             "status": status,
             "simulated": self.adapter.creds.simulated,
             "matched_count": matched,
+            "settled": closures,
             "coverage": [{"inst_id": x["inst_id"], "direction": x["direction"], "contracts": x["contracts"],
                           "protected": x.get("protected_contracts"), "verified": k not in ambiguous
                           and x.get("protected_contracts", 0) >= x["contracts"] > 0}

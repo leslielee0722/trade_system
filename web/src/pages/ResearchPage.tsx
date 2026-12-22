@@ -1,7 +1,7 @@
 import { ExposureHistory } from "../components/RiskMetrics";
 import { useEffect, useState } from "react";
 import { AlertTriangle, Download, FlaskConical, Play } from "lucide-react";
-import { api, type DashboardPayload, type ResearchPayload } from "../api";
+import { api, type DashboardPayload, type ResearchPayload, type Venue } from "../api";
 import { EquityChart } from "../components/EquityChart";
 import { fmtNum, fmtPct, MARKET_LABELS } from "../utils/format";
 
@@ -14,6 +14,8 @@ export function ResearchPage({ data, onToast }: Props) {
   const [research, setResearch] = useState<ResearchPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
+  const [venue, setVenue] = useState<Venue>("demo");
+  const venues = {demo: "模拟合约上市后", okx: "正式合约上市后", stock: "股票全历史"};
   const [start, setStart] = useState("2021-01-01");
   const [end, setEnd] = useState("2026-12-16");
   const [exitMode, setExitMode] = useState<"MA20_TRAILING" | "FIXED_2R">("MA20_TRAILING");
@@ -31,7 +33,7 @@ export function ResearchPage({ data, onToast }: Props) {
   const handleRun = async () => {
     setRunning(true);
     try {
-      const res = await api.runResearch(start, end, false, exitMode);
+      const res = await api.runResearch(start, end, false, exitMode, venue);
       setResearch(res);
       onToast(`研究回测完成：${res.start} ~ ${res.end}（成交 ${res.trades_count ?? 0} 笔）`);
     } catch (e: any) {
@@ -47,7 +49,9 @@ export function ResearchPage({ data, onToast }: Props) {
   const tradesCount = research?.trades_count ?? Number(gs.trade_count || 0);
   const insufficient = Boolean(research?.insufficient_data || tradesCount === 0);
   const liveVersion = data.runtime_meta?.rule_version || data.framework_config?.rule_version;
-  const comparable = Boolean(hasExposure && research && liveVersion && research.rule_version === liveVersion);
+  const comparable = Boolean(hasExposure && research && liveVersion && research.rule_version === liveVersion &&
+    research.inputs?.venue === venue && research.config_hash === data.runtime_meta?.config_hash &&
+    research.deployment_commit === data.runtime_meta?.deployment_commit);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -72,6 +76,9 @@ export function ResearchPage({ data, onToast }: Props) {
               onChange={(e) => setEnd(e.target.value)}
               style={{ background: "var(--bg-0)", color: "var(--text-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }}
             />
+            <select aria-label="美股历史范围" value={venue} onChange={e => setVenue(e.target.value as Venue)}>
+              {Object.entries(venues).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            </select>
             <select
               value={exitMode}
               onChange={(e) => setExitMode(e.target.value as "MA20_TRAILING" | "FIXED_2R")}
@@ -88,6 +95,7 @@ export function ResearchPage({ data, onToast }: Props) {
             </a>
           </div>
         </div>
+        <div className="card-subtitle">美股按所选上市日限制开仓，价格仍取股票行情。A 股使用静态研究池。结果未模拟合约强平与实际成交深度，不能直接推算实盘收益。</div>
       </div>
 
       {loading ? (
@@ -108,15 +116,18 @@ export function ResearchPage({ data, onToast }: Props) {
                 {insufficient ? (
                   <span className="badge badge-danger"><AlertTriangle size={11} /> 数据不足 / 零样本</span>
                 ) : comparable ? (
-                  <span className="badge badge-ok">与当前运行版本可比</span>
+                  <span className="badge badge-ok">代码、配置与所选范围一致</span>
                 ) : (
-                  <span className="badge badge-warn">版本不一致（请重跑以对齐 {liveVersion}）</span>
+                  <span className="badge badge-warn">版本、配置或范围有差异，请重新运行</span>
                 )}
               </div>
               <span className="mono card-subtitle">
-                区间 {research.start} ~ {research.end} · 回测版本 {research.rule_version || "—"} · 离场 {research.exit_mode}
+                已缓存 · {research.inputs ? venues[research.inputs.venue] : "旧版范围未记录"} · 区间 {research.start} ~ {research.end} · 回测版本 {research.rule_version || "—"} · 离场 {research.exit_mode}
               </span>
             </div>
+            {gs.closed_net_pnl != null && <div className="card-subtitle" style={{marginBottom: 12}}>
+              已平仓净损益 ¥{fmtNum(Number(gs.closed_net_pnl))} · 期末持仓净损益 ¥{fmtNum(Number(gs.open_net_pnl))}（{gs.open_legs} 笔，已扣入场费和持有成本） · 期末权益 ¥{fmtNum(Number(gs.final_equity))}
+            </div>}
             <div className="grid-4">
               <div>
                 <div className="kpi-label"><span>有效成交分腿数</span></div>
@@ -148,7 +159,7 @@ export function ResearchPage({ data, onToast }: Props) {
           {/* 2. Headline Return & Risk KPIs (Explicitly Masked if Insufficient Data!) */}
           <div className="grid-4">
             <div className="card">
-              <div className="kpi-label"><span>组合累计收益 / 年化</span></div>
+              <div className="kpi-label"><span>组合累计收益（含浮盈亏）</span></div>
               <div className={`kpi-value mono ${!insufficient && Number(gs.total_return_pct) >= 0 ? "pos" : "muted"}`}>
                 {insufficient ? "数据不足" : fmtPct(Number(gs.total_return_pct))}
               </div>

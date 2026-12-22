@@ -148,7 +148,7 @@ def test_v23_safe_trial_risk_cap_is_strictly_respected(trader_env: OKXDemoAutoTr
         "risk_multiplier": 1.0,
         "risk_budget_pct": 0.45,
         "strategy": "TONY_CANONICAL",
-        "signal_date": "2025-01-02",
+        "signal_date": str((pd.Timestamp.now(tz="UTC").floor("4h") - pd.Timedelta(hours=4)).tz_localize(None)),
         "reason": "test",
         "signal_atr": 1000.0,
     }

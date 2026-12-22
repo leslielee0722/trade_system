@@ -23,7 +23,7 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class PortfolioLedger:
@@ -48,6 +48,11 @@ class PortfolioLedger:
         with self._connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS exchange_closures (
+                    event_key TEXT PRIMARY KEY,
+                    position_id TEXT NOT NULL UNIQUE,
+                    evidence TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS market_accounts (
                     market TEXT PRIMARY KEY,
                     currency TEXT NOT NULL,
@@ -626,18 +631,29 @@ class PortfolioLedger:
             updated = conn.execute("SELECT * FROM positions WHERE position_id = ?", (position_id,)).fetchone()
         return dict(updated)
 
+    def linked_entry(self, position_id):
+        with self._connect() as conn:
+            rows=conn.execute("SELECT * FROM oms_orders WHERE mirror_position_id=? AND mirror_entry=1", (position_id,)).fetchall()
+        return dict(rows[0]) if len(rows)==1 else None
+
+    def apply_closure(self, receipt):
+        return self.close_manual_position(receipt.position_id,receipt.price,receipt.reason,_receipt=receipt)
+
     def close_manual_position(
         self,
         position_id: str,
         exit_price: float,
         exit_reason: str = "MANUAL_EXIT",
         close_ratio: float = 1.0,
+        *, _receipt=None,
     ) -> dict[str, Any]:
         if exit_price <= 0 or not (0.0 < close_ratio <= 1.0):
             raise ValueError("Invalid exit_price or close_ratio")
-        now = _utc_now_iso()
+        now = _receipt.closed_at if _receipt else _utc_now_iso()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if _receipt and conn.execute("SELECT 1 FROM exchange_closures WHERE event_key=? OR position_id=?",(_receipt.key,position_id)).fetchone():
+                return {}
             row = conn.execute("SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'", (position_id,)).fetchone()
             if not row:
                 raise KeyError(f"Open position {position_id} not found")
@@ -649,6 +665,11 @@ class PortfolioLedger:
             close_qty = qty * close_ratio
             release_margin = margin_used * close_ratio
             pnl = (exit_price - avg_entry) * close_qty if direction == Direction.LONG else (avg_entry - exit_price) * close_qty
+            if _receipt:
+                if row["adds_count"] or row["realized_pnl"] or qty != _receipt.quantity:
+                    raise ValueError("对账期间仓位已变化")
+                conn.execute("INSERT INTO exchange_closures VALUES(?,?,?)",(_receipt.key,position_id,json.dumps(_receipt.evidence())))
+                pnl=_receipt.net
             market = row["market"]
             m_cfg = self.config.markets.get(Market(market))
             if m_cfg is not None and m_cfg.t_plus_one and exit_reason != "RISK_HALT":
@@ -659,15 +680,15 @@ class PortfolioLedger:
 
             conn.execute(
                 "UPDATE market_accounts SET active_cash = active_cash + ?, updated_at = ? WHERE market = ?",
-                (max(0.0, release_margin + pnl), now, market),
+                (release_margin + pnl, now, market),
             )
 
-            if close_ratio >= 0.999:
+            if close_ratio == 1:
                 total_realized = float(row["realized_pnl"]) + pnl
                 conn.execute(
                     """
                     UPDATE positions
-                    SET status = 'CLOSED', exit_time = ?, exit_price = ?, exit_reason = ?,
+                    SET status = 'CLOSED', pending_exit = NULL, exit_time = ?, exit_price = ?, exit_reason = ?,
                         realized_pnl = ?, quantity = 0.0, margin_used = 0.0
                     WHERE position_id = ?
                     """,
@@ -1058,6 +1079,8 @@ class PortfolioLedger:
         now = _utc_now_iso()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM oms_orders WHERE inst_id=? AND state NOT IN ('FILLED','CANCELED','REJECTED','PARTIALLY_FILLED_CANCELED')", (inst_id,)).fetchone():
+                raise ValueError("同一合约已有未完成委托，请先对账")
             self._check_market_slot(conn, Market(market), symbol, inst_id)
             conn.execute(
                 """

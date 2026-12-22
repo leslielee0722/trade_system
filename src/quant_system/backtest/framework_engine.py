@@ -144,6 +144,9 @@ class FrameworkSummary:
     max_effective_leverage: float = 0.0
     max_single_leg_leverage: float = 0.0
     liquidation_count: int | None = None
+    closed_net_pnl: float = 0.0
+    open_net_pnl: float = 0.0
+    open_legs: int = 0
 
 
 @dataclass
@@ -928,13 +931,12 @@ class FrameworkPortfolioBacktester:
                                         max_qty_cap=init_leg.quantity * qty_ratio,
                                         structural_stop_ref=struct_stop,
                                     )
-                    elif not cooldown[m]:
+                    elif not cooldown[m] and bool(bar.get("entry_eligible", True)):
                         # FLAT -> look for new initial signal (Sec. 7 & 8)
                         if (
                             m == Market.A_SHARE
                             and not fw.tony_canonical_mode
                             and fw.enable_a_share_benchmark_gate
-                            and a_bench_state
                             and a_bench_state.get(ts.normalize()) != DirectionState.LONG_ONLY.value
                         ):
                             continue
@@ -1007,6 +1009,24 @@ class FrameworkPortfolioBacktester:
             risk_halt_triggered=risk_halted,
         )
 
+        # Reconcile the terminal NAV independently of the cash and margin ledger.
+        # Open legs include paid entry fees and accrued funding, no hypothetical exit fee.
+        def attribute(summary, market=None):
+            legs = [leg for (m, _), rows in open_legs.items() if market is None or market == m for leg in rows]
+            closed = sum(t.realized_pnl * (self.config.fx_to_base(t.currency) if market is None else 1)
+                         for t in trades if market is None or t.asset_class == market.value)
+            marked = sum((leg.unrealized_pnl(last_close_price[key]) - leg.entry_fee - leg.funding_or_borrow_cost)
+                         * (self.config.fx_to_base(leg.currency) if market is None else 1)
+                         for key, rows in open_legs.items() if market is None or key[0] == market for leg in rows)
+            # CSV records use four decimals in the market currency.
+            tolerance = 0.02 + sum(0.00005 * self.config.fx_to_base(t.currency) for t in trades)
+            if abs(summary.initial_capital + closed + marked - summary.final_equity) > tolerance:
+                raise ValueError(f"{summary.scope} 期末权益与持仓、成交记录不符")
+            summary.closed_net_pnl=round(closed,2)
+            summary.open_net_pnl=round(marked,2)
+            summary.open_legs=len(legs)
+
+        attribute(global_summary)
         global_summary.max_effective_leverage = round(float(eq_df.gross_leverage.max()), 3)
         market_summaries: dict[Market, FrameworkSummary] = {}
         for m in active_markets:
@@ -1022,6 +1042,7 @@ class FrameworkPortfolioBacktester:
                 risk_halt_triggered=risk_halted,
             )
 
+            attribute(market_summaries[m],m)
             market_summaries[m].max_effective_leverage = round(float(m_curves[m].gross_leverage.max()), 3)
 
         grouped = self._build_grouped_stats(trades)

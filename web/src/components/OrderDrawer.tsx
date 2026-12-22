@@ -263,6 +263,7 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
         onClose();
       } else if (preview) {
         const res = await api.placeOKXOrder({
+          simulated: isDemo,
           plan,
           market,
           symbol: symbol.trim().toUpperCase(),

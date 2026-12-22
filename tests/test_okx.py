@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import pandas as pd
 
 from quant_system.core.config import load_config
 from quant_system.core.models import Direction, Market
@@ -142,7 +143,7 @@ def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) 
             {
                 "market": "BTC",
                 "symbol": "BTC/USDT",
-                "signal_date": "2026-12-17",
+                "signal_date": str((pd.Timestamp.now(tz="UTC").normalize()-pd.Timedelta(days=1)).date()),
                 "direction": "LONG",
                 "strategy": "TREND_BREAKOUT",
                 "conviction_tier": "HIGH",
@@ -186,7 +187,7 @@ def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) 
     assert len(demo_adapter.placed_orders) == 1
 
 
-def test_okx_auto_config_supports_10x_leverage_ceiling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_okx_auto_config_supports_15x_leverage_ceiling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi.testclient import TestClient
     from quant_system.api.server import create_app
 
@@ -196,10 +197,11 @@ def test_okx_auto_config_supports_10x_leverage_ceiling(tmp_path: Path, monkeypat
     app = create_app(enable_scheduler=False, env_path=tmp_path / ".env")
     client = TestClient(app)
 
+    assert client.put("/api/okx/auto", json={"enabled": True}).status_code == 409
     res = client.put(
         "/api/okx/auto",
         json={
-            "enabled": True,
+            "enabled": False,
             "min_tier": "MEDIUM",
             "max_positions": 4,
             "max_daily_orders": 4,

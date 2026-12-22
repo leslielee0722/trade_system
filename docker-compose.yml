@@ -12,6 +12,7 @@ services:
       - "127.0.0.1:8000:8000"
     environment:
       - TZ=Asia/Shanghai
+      - REQUIRE_DASHBOARD_AUTH=1
       - QUANT_ENV_FILE=/app/.env
     volumes:
       - ./.env:/app/.env

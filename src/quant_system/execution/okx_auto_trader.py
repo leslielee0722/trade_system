@@ -22,6 +22,8 @@ from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import OKXExecutionAdapter, resolve_okx_inst_id
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
 from quant_system.live.discipline import closes
+from quant_system.risk.exchange import check_account
+from quant_system.live.market_clock import current_signal, latest_bar
 from quant_system.risk.allocator import excessive_gap, strategy_leverage_cap
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
@@ -351,6 +353,7 @@ class OKXDemoAutoTrader:
         end_dt = pd.Timestamp.now().normalize() + pd.Timedelta(days=1)
         start_dt = end_dt - pd.Timedelta(days=260)
 
+        exit_required=bool(self.ledger.pending_exits())
         for inst_id, pos in open_inst_map.items():
             sym_guess, m_guess = self._reverse_map_symbol(inst_id)
             if m_guess is None or m_guess.value not in allowed_markets:
@@ -365,6 +368,9 @@ class OKXDemoAutoTrader:
             d_df = d_df.loc[closes(d_df.index, m_guess, Timeframe.D1) <= now_utc]
             e_df = e_df.loc[closes(e_df.index, m_guess, tf) <= now_utc]
             if d_df.empty or len(e_df) < max(self.fw.pullback_ma_period, 30):
+                continue
+            if e_df.index[-1]!=latest_bar(m_guess,tf,now_utc) or d_df.index[-1]!=latest_bar(m_guess,Timeframe.D1,now_utc):
+                actions.append({"action":"STALE","inst_id":inst_id,"reason":"行情滞后，保留交易所保护单"})
                 continue
             d_dir = compute_daily_direction_series(
                 d_df,
@@ -391,11 +397,12 @@ class OKXDemoAutoTrader:
                 (direction == Direction.LONG and confirmed < cur_ma20) or (direction == Direction.SHORT and confirmed > cur_ma20)
             )
             if premise_invalid or ma20_exit:
+                exit_required=True
                 reason = f"日线MA60方向变为 {sym_dir} (PREMISE_INVALIDATED)" if premise_invalid else f"MA{self.fw.pullback_ma_period}收盘破位趋势跟踪退出"
                 dedup = f"OKX_AUTO_CLOSE:{inst_id}:{today_str}"
                 if not self.ledger.has_alert_dedup(dedup):
                     self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
-                    act = {"action": "AUTO_CLOSE", "inst_id": inst_id, "direction": direction.value, "reason": reason, "status": "EXECUTED"}
+                    act = {"action": "AUTO_CLOSE", "inst_id": inst_id, "direction": direction.value, "reason": reason, "status": "PENDING_RECONCILIATION"}
                     orders_sent += 1
                     self._record_and_notify(
                         dispatcher, push_webhooks, dedup, m_guess.value, inst_id,
@@ -415,7 +422,7 @@ class OKXDemoAutoTrader:
             local_pos = local_open[0] if local_open else None
             adds_done = int(local_pos["adds_count"]) if local_pos else 0
             eff_max_adds, eff_pyr_ratios = self.fw.pyramiding_rules_for(m_guess)
-            if auto_pyramiding and adds_done < eff_max_adds and daily_sent + orders_sent < max_daily_orders:
+            if not exit_required and self.fw.enable_pyramiding and auto_pyramiding and adds_done < eff_max_adds and daily_sent + orders_sent < max_daily_orders:
                 req_r = (
                     self.fw.pyramid_trigger_r_steps[adds_done]
                     if adds_done < len(self.fw.pyramid_trigger_r_steps)
@@ -501,6 +508,12 @@ class OKXDemoAutoTrader:
                                     "reason": f"Tony滚仓{stage_tag} · 首仓达+{u_r:.1f}R · 全仓止损同步上移至 {lifted_sl:.2f}",
                                     "status": "EXECUTED",
                                 }
+                                try:
+                                    check_account(self.config,self.ledger,self.adapter.creds,okx_equity,m_guess,sym_guess,direction,
+                                                  add_sz*ct_val*(abs(mark-lifted_sl)+cost_buf))
+                                except ValueError as exc:
+                                    actions.append({"action":"SKIP_ADD","reason":str(exc)})
+                                    continue
                                 res_oms = self.oms.submit_okx_order(
                                     market=m_guess,
                                     symbol=sym_guess,
@@ -604,7 +617,10 @@ class OKXDemoAutoTrader:
                                 )
                                 actions.append(act)
 
-        # --- Phase 2: Auto-Entry on Approved YC_Trading v2.1 Breakout Signals (Mandatory Exchange SL) ---
+        if exit_required:
+            return {"executed_at":now_str,"status":"PENDING_RECONCILIATION","orders_sent":orders_sent,
+                    "message":"存在退出或待核实的平仓，本轮不再开仓","actions":actions}
+        # Phase 2: entries with mandatory exchange SL
         current_open_count = len(open_inst_map)
         for sig in scan.get("entry_signals", []):
             if self.ledger.list_pending_oms_orders():
@@ -619,6 +635,11 @@ class OKXDemoAutoTrader:
                 break
 
             m_enum = Market(m_str)
+            tf = Timeframe(self.fw.execution_timeframes.get(m_str, "1D"))
+            tiers = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+            if not current_signal(sig,m_enum,tf) or tiers.get(sig.get("conviction_tier","MEDIUM"),-1)<tiers.get(auto_cfg.get("min_tier"),1):
+                actions.append({"action":"SKIP_ENTRY","reason":"信号已过期或未达到最低等级","symbol":sig["symbol"]})
+                continue
             inst_id = resolve_okx_inst_id(m_enum, sig["symbol"], "SWAP", available_inst_ids)
             if available_inst_ids is not None and inst_id not in available_inst_ids:
                 continue
@@ -704,6 +725,8 @@ class OKXDemoAutoTrader:
             }
 
             try:
+                check_account(self.config,self.ledger,self.adapter.creds,okx_equity,m_enum,sig["symbol"],Direction(sig["direction"]),
+                              okx_sz*ct_val*(stop_dist+est_unit_friction))
                 oms_res = self.oms.submit_okx_order(
                     market=m_enum,
                     symbol=sig["symbol"],

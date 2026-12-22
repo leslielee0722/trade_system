@@ -1,34 +1,34 @@
-# 多市场自适应趋势量化交易系统 (Quant System)
+# 三市场趋势研究与模拟交易系统 · 2.8
 
-覆盖 **A股（CNY · 1x只做多）**、**美股（USD · 多空最高5x）**、**BTC（USDT · 多空最高5x）** 的插件化量化研究与信号风控系统，遵循**「先做加法，再做减法」**工程原则。
+默认配置见 [config/default.yaml](config/default.yaml)。日线 MA60 判断方向、20 日突破入场、MA30 跟踪离场。A 股与美股只做多，BTC 可双向。A 股使用本地账本，OKX 自动执行仅限模拟账户。系统按单个服务进程运行，调度器和并发锁均在该进程内。
 
-## 核心架构
-1. **底层风控宪法**：只做趋势不做震荡、绝不浮亏摊平、连亏 3 次强制冷静期、Profit Vault 提半留半利润金库、复利净值台阶降杠杆。
-2. **三层自适应大势状态机**：周线 MA20 牛熊尺 + 道氏结构 + Kaufman 效率比（ER）/ ADX 震荡过滤 + 指数高位乖离限仓 + 宏观流动性（DXY/US10Y/ETF）+ 人工政策开关。
-3. **分市场路由可插拔策略库**：
-   - A 股 / 美股：`S1 蓄势突破` + `S3 Kaufman KAMA 自适应趋势`；
-   - BTC：`S1 蓄势突破` + `S2 Vegas 隧道 (EMA 144/169)` + `S3 Kaufman KAMA`；
-   - （`S4 结构形态` 与 `S5 急跌回踩` 源码保留于插件库，随时可开关回归消融）。
-4. **三档确定性评分（低 / 中 / 高）**：低档（`<63`）过滤、中档（`63~72`）单仓位稳健复利、高档（`≥72`）试探起步 + 保本推损 + 浮盈金字塔加码（最高 5x）+ 加速赶顶分级止盈。
-5. **全栈 Web 看板与 Webhook 推送**：FastAPI + React + TradingView Lightweight Charts 专业 K 线与净值图 + SQLite 手工持仓账本 + 飞书 / 钉钉 / 企业微信群机器人卡片推送。
+## 本地开发
 
-## 本地快速启动（macOS / Linux）
+使用 Python 3.12、uv、Node 22。保护本地 .env，测试使用临时目录和模拟适配器。避免用同一套交易凭据同时启动多台调度器。
+
 ```bash
-# 1. 运行单元测试
-uv run pytest
-
-# 2. 运行三市场历史回测与 Kaufman 消融研究报告
-uv run qsys research --start 2021-01-01 --end 2026-12-01
-
-# 使用 Tony 原典规则模式进行回测
-uv run qsys backtest --config-path config/tony_canonical.yaml --start 2021-01-01 --end 2026-12-01
-
-# 3. 一键启动 Web 看板与后台定时扫描（http://127.0.0.1:8000）
+uv sync --frozen --extra web --extra dev
+uv run --frozen --extra web --extra dev pytest -q
+npm --prefix web ci --no-audit --no-fund
+npm --prefix web run build
 ./scripts/start_local.sh
 ```
 
-## Docker Compose 一键云端 7×24 部署
+看板监听 127.0.0.1:8000。进入页面只读快照。首次启动可手动扫描，也可以等待定时任务。看板的框架参数仅在本进程有效，长期调整请改版本控制中的配置。切换版本或持仓期间改变规则会触发安全锁。应先核对委托、持仓、退出提示与保护单。
+
+## 研究口径
+
 ```bash
-docker compose up -d --build
+uv run --frozen qsys backtest --start 2022-01-01 --end 2026-12-10 --venue demo
+uv run --frozen qsys research --start 2022-01-01 --end 2026-12-10 --venue demo
 ```
-访问 `http://<server-ip>:8000` 即可进入看板，数据缓存（`data_store/`）与报告（`reports/`）均通过卷持久化挂载。
+
+网页和命令行共享预热、沪深 300 基准和行情截止检查。美股 demo 与 okx 分别按模拟和正式合约上市日限制入场，stock 允许完整股票历史。上市日快照位于 [inputs.py](src/quant_system/backtest/inputs.py)，新增标的须先核对。三者均使用股票价格代理，未建模交易所强平、深度和真实资金费。A 股静态研究池与动态扫描范围有差异。分段回放使用固定参数。成交表只包含已平仓交易，期末权益另含未平仓损益。
+
+## 运行与恢复
+
+- 服务仅在回环地址暴露 8000，公网走 Caddy HTTPS。生产环境须设置独立的 DASHBOARD_PASSWORD。保留 .env、data_store 和 reports，禁止提交密钥及账户记录。
+- 保护单核对每两分钟执行一次，超过五分钟标记过期。对账异常、账户回撤超限或余额无法核实会暂停自动交易。账户峰值按环境与 API Key 区分，入金、出金和换密钥需人工复核。关闭通知时须主动查看预警。
+- 只有能唯一匹配开仓委托、成交和完整生命周期的单笔模拟仓位才自动结算。加仓、分批退出、旧账和缺失回执保留差异，须核对交易所记录。急停全平是独立的显式指令，须核对最终仓位。
+- 在已配置 SSH 主机 quant-cloud 的开发机执行 `./scripts/deploy_revision.sh`。仅发布已推送的 main 顶端提交。云端先锁定发布、保存旧镜像并验证 SQLite 备份，再用断网容器对副本演练迁移。仅重建应用，健康检查失败时回退镜像和代码，保留账本新增记录。CI 使用相同入口，需配置部署密钥及已核实的 SSH 主机指纹。
+- 云端仓库根目录执行 `python3 scripts/backup_ledger.py` 生成当天快照，按日期清理超过 14 天的日备份。发布前快照单独保留。恢复数据库前先停写并备份现状，核实恢复点之后的委托、成交、仓位与 WAL，禁止自动用旧库覆盖运行中的账本。单机本地备份无法覆盖主机丢失。

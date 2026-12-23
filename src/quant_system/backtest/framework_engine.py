@@ -526,9 +526,11 @@ class FrameworkPortfolioBacktester:
                     init_stop, stop_dist = stop_res
 
                     target_px: float | None = None
-                    if fw.exit_mode == "FIXED_2R":
+                    eff_exit_mode = fw.exit_mode_for(m)
+                    if eff_exit_mode == "FIXED_2R":
                         r_dist = abs(entry_px - init_stop)
-                        target_px = entry_px + fw.fixed_tp_r_mult * r_dist if sig.direction == Direction.LONG else entry_px - fw.fixed_tp_r_mult * r_dist
+                        eff_tp_r = fw.fixed_tp_r_mult_for(m)
+                        target_px = entry_px + eff_tp_r * r_dist if sig.direction == Direction.LONG else entry_px - eff_tp_r * r_dist
 
                     # Tiered drawdown anti-blowup throttle + High-conviction heavy sizing ("高概率大机会果断重仓")
                     dd_mult = 1.0
@@ -870,7 +872,7 @@ class FrameworkPortfolioBacktester:
                                 continue
 
                             # Check Trend MA Close Trailing Exit (uses consistent tony_trend_ma in canonical mode!)
-                            if fw.exit_mode == "MA20_TRAILING" and not np.isnan(exit_ma_val):
+                            if fw.exit_mode_for(m) == "MA20_TRAILING" and not np.isnan(exit_ma_val):
                                 trail_px = close_px if fw.tony_canonical_mode else exit_close_px
                                 if lg.direction == Direction.LONG and trail_px < exit_ma_val:
                                     lg.pending_exit_reason = (

@@ -1,0 +1,142 @@
+# YC_Trading v3.0 独立研究候选配置文件（严禁直接接入实盘下单）
+# 与冻结基线 config/default.yaml (v2.8-execution) 严格隔离，仅用于 v3.0 研究验证、高原测试与扩展归档
+# 核心升级（基于 M3 E1–E5 实证）：
+#   1. A股：全市场 S7 强度动态筛选 + 扩席位至 10 席防集中度 + 蓄势放宽至 q30/3根 + 0.55% 单笔风控 + 保留高确信 2x + MA30 长持跟踪
+#   2. BTC：日线 1D 双向 + 保留高确信 2x + 仅首仓 + 4R 固定止盈（防急拉暴跌回吐，6年 5年盈利）+ 3x 低杠杆硬封顶
+#   3. 美股：暂停 OKX 永续合约载体（策略逻辑有效，留待未来接入正规美股 1x 现货券商后再启用）
+
+system:
+  environment: "research"
+  base_currency: "CNY"
+  fx_rates:
+    CNY: 1.0
+    USD: 7.20
+    USDT: 7.20
+  data_dir: "data_store"
+  reports_dir: "reports"
+
+framework:
+  rule_version: "v3.0-candidate"
+  direction_ma_period: 60
+  direction_confirm_bars: 2
+  direction_cross_lookback: 20
+  direction_max_crosses: 3
+  pullback_ma_period: 30
+  use_daily_exit_for_intraday: false
+
+  bb_period: 20
+  bb_std: 2.0
+  bb_width_window: 120
+  bb_width_quantile: 0.30
+  bb_min_squeeze_bars: 3
+  market_bb_width_quantile:
+    A_SHARE: 0.30
+    US_STOCK: 1.00
+    BTC: 1.00
+  market_bb_min_squeeze_bars:
+    A_SHARE: 3
+    US_STOCK: 1
+    BTC: 1
+  breakout_lookback: 20
+  enable_us_volume_confirm: true
+  volume_confirm_mult: 1.2
+  volume_confirm_window: 20
+
+  enable_a_share_benchmark_gate: true
+  enable_a_share_strength_ranking: true
+
+  enable_conviction_sizing: true
+  high_conviction_score_threshold: 65.0
+  high_conviction_risk_mult: 2.0
+
+  atr_period: 14
+  initial_stop_atr_mult: 2.0
+  exit_mode: "MA20_TRAILING"
+  fixed_tp_r_mult: 4.0
+  market_exit_mode:
+    A_SHARE: "MA20_TRAILING"
+    BTC: "FIXED_2R"
+  market_fixed_tp_r_mult:
+    BTC: 4.0
+  breakeven_trigger_r: 1.0
+  enable_time_stop: false
+  time_stop_bars: 10
+  max_entry_gap_atr: 0.5
+  enforce_idea_risk_cap: true
+  breakeven_cost_buffer_mult: 1.0
+
+  idea_max_risk_pct: 0.0150
+  initial_risk_pct: 0.0055
+  addon_risk_pct: 0.0030
+  max_sub_account_trade_risk_pct: 0.03
+  enable_pyramiding: false
+  max_adds: 0
+  market_pyramiding:
+    A_SHARE:
+      max_adds: 0
+      ratios: []
+    US_STOCK:
+      max_adds: 0
+      ratios: []
+    BTC:
+      max_adds: 0
+      ratios: []
+  max_portfolio_risk_pct: 0.08
+  enable_tiered_dd_throttle: true
+  dd_tier1_pct: 0.10
+  dd_tier1_mult: 0.60
+  dd_tier2_pct: 0.15
+  dd_tier2_mult: 0.35
+  drawdown_halt_pct: 0.25
+
+  execution_timeframes:
+    A_SHARE: "1D"
+    US_STOCK: "1D"
+    BTC: "1D"
+
+markets:
+  A_SHARE:
+    enabled: true
+    currency: "CNY"
+    initial_capital: 200000.0
+    allow_short: false
+    max_leverage: 1.0
+    normal_leverage_cap: 1.0
+    t_plus_one: true
+    price_limit_pct: 0.10
+    commission_rate: 0.00025
+    stamp_duty_sell_rate: 0.0005
+    slippage_bps: 5.0
+    margin_annual_rate: 0.0
+    funding_rate_8h: 0.0
+    maintenance_margin_rate: 0.0
+    benchmark: "000300.SH"
+    policy_switch: "NEUTRAL"
+    max_open_positions: 10
+
+  US_STOCK:
+    enabled: false
+    currency: "USD"
+    initial_capital: 30000.0
+    allow_short: false
+    max_leverage: 1.0
+    normal_leverage_cap: 1.0
+
+  BTC:
+    enabled: true
+    currency: "USDT"
+    initial_capital: 15000.0
+    allow_short: true
+    max_leverage: 3.0
+    normal_leverage_cap: 3.0
+    t_plus_one: false
+    price_limit_pct: null
+    commission_rate: 0.0005
+    stamp_duty_sell_rate: 0.0
+    slippage_bps: 6.0
+    margin_annual_rate: 0.0
+    funding_rate_8h: 0.0001
+    maintenance_margin_rate: 0.03
+    benchmark: "BTC/USDT"
+    policy_switch: "NEUTRAL"
+    max_open_positions: 1

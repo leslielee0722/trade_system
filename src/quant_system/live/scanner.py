@@ -515,7 +515,9 @@ class LiveSignalScanner:
                 init_stop = float(p["initial_stop_price"])
                 first_entry = float((p.get("plan") or {}).get("initial_entry", avg_entry))
                 risk_unit = max(abs(first_entry - init_stop), 1e-6)
-                tp_2r = first_entry + (1 if direction == Direction.LONG else -1) * fw.fixed_tp_r_mult * risk_unit
+                eff_exit_mode = fw.exit_mode_for(m)
+                eff_tp_r = fw.fixed_tp_r_mult_for(m)
+                tp_2r = first_entry + (1 if direction == Direction.LONG else -1) * eff_tp_r * risk_unit
                 upnl = (mark - avg_entry) * qty if direction == Direction.LONG else (avg_entry - mark) * qty
                 u_r = (mark - first_entry if direction == Direction.LONG else first_entry - mark) / risk_unit
                 u_atr = ((mark - avg_entry) / max(cur_atr, 1e-6)) if direction == Direction.LONG else ((avg_entry - mark) / max(cur_atr, 1e-6))
@@ -536,12 +538,12 @@ class LiveSignalScanner:
                     stop_ref = float(last_bar["low" if direction == Direction.LONG else "high"])
                 stop_breached = bar_end > entry_utc and (stop_ref <= cur_stop if direction == Direction.LONG else stop_ref >= cur_stop)
                 tp_hit = (
-                    (bar_end > entry_utc and fw.exit_mode == "FIXED_2R" and ((direction == Direction.LONG and mark >= tp_2r) or (direction == Direction.SHORT and mark <= tp_2r)))
+                    (bar_end > entry_utc and eff_exit_mode == "FIXED_2R" and ((direction == Direction.LONG and mark >= tp_2r) or (direction == Direction.SHORT and mark <= tp_2r)))
                 )
                 stale_position = e_df.index[-1] != expected[m]
                 premise_invalid = bars_held > 0 and sym_dir_state != expected_dir
                 time_stop_due = fw.enable_time_stop and bars_held >= fw.time_stop_bars and u_r < fw.breakeven_trigger_r and not int(p["breakeven_activated"])
-                ma20_trail_exit = bars_held > 0 and fw.exit_mode == "MA20_TRAILING" and (
+                ma20_trail_exit = bars_held > 0 and eff_exit_mode == "MA20_TRAILING" and (
                     (direction == Direction.LONG and confirmed_close < cur_ma20) or (direction == Direction.SHORT and confirmed_close > cur_ma20)
                 )
 
@@ -648,7 +650,7 @@ class LiveSignalScanner:
                         "unrealized_atr": round(u_atr, 2),
                         "days_held": days_held,
                         "bars_held": bars_held,
-                        "target_2r_price": round(tp_2r, 4) if fw.exit_mode == "FIXED_2R" else None,
+                        "target_2r_price": round(tp_2r, 4) if eff_exit_mode == "FIXED_2R" else None,
                         "daily_direction": sym_dir_state,
                         "liquidation_price": None,
                         "suggested_breakeven_stop": round(avg_entry, 4),
@@ -926,9 +928,11 @@ class LiveSignalScanner:
                         }
                         continue
                     stop_px, stop_dist = s_res
+                eff_exit_mode_sig = fw.exit_mode_for(m)
+                eff_tp_r_sig = fw.fixed_tp_r_mult_for(m)
                 target_px = (
-                    (entry_ref + fw.fixed_tp_r_mult * stop_dist if sig.direction == Direction.LONG else entry_ref - fw.fixed_tp_r_mult * stop_dist)
-                    if fw.exit_mode == "FIXED_2R"
+                    (entry_ref + eff_tp_r_sig * stop_dist if sig.direction == Direction.LONG else entry_ref - eff_tp_r_sig * stop_dist)
+                    if eff_exit_mode_sig == "FIXED_2R"
                     else None
                 )
 
@@ -1036,7 +1040,7 @@ class LiveSignalScanner:
                     "signal_bar_low": round(sig.signal_bar_low, 4),
                     "signal_bar_high": round(sig.signal_bar_high, 4),
                     "signal_atr": round(sig.signal_atr, 4),
-                    "expected_rr": round(fw.fixed_tp_r_mult, 2) if fw.exit_mode == "FIXED_2R" else 0.0,
+                    "expected_rr": round(eff_tp_r_sig, 2) if eff_exit_mode_sig == "FIXED_2R" else 0.0,
                     "suggested_qty": round(qty, 4),
                     "suggested_margin": round(margin_req, 2),
                     "suggested_leverage": lev,

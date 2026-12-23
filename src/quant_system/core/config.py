@@ -131,6 +131,8 @@ class FrameworkConfig(BaseModel):
     initial_stop_atr_mult: float = 2.0
     exit_mode: str = "MA20_TRAILING"  # "MA20_TRAILING" (primary) or "FIXED_2R"
     fixed_tp_r_mult: float = 2.0
+    market_exit_mode: dict[str, str] = Field(default_factory=dict)  # Optional per-market override, e.g. {"BTC": "FIXED_2R", "A_SHARE": "MA20_TRAILING"}
+    market_fixed_tp_r_mult: dict[str, float] = Field(default_factory=dict)  # Optional per-market TP R multiple, e.g. {"BTC": 4.0}
     breakeven_trigger_r: float = 1.0
     time_stop_bars: int = 10
     max_entry_gap_atr: float = 0.5  # Reject entry if next-bar open slips unfavorably > 0.5 ATR
@@ -173,6 +175,14 @@ class FrameworkConfig(BaseModel):
             eff_ratios = [0.50, 0.25]
         return max(0, eff_max_adds), eff_ratios
 
+    def exit_mode_for(self, market: Market | str) -> str:
+        key = market.value if isinstance(market, Market) else str(market).upper()
+        return str(self.market_exit_mode.get(key, self.exit_mode))
+
+    def fixed_tp_r_mult_for(self, market: Market | str) -> float:
+        key = market.value if isinstance(market, Market) else str(market).upper()
+        return float(self.market_fixed_tp_r_mult.get(key, self.fixed_tp_r_mult))
+
 
 class SystemSectionConfig(BaseModel):
     environment: Literal["research", "paper", "shadow", "live"] = "paper"
@@ -192,7 +202,14 @@ class AppConfig(BaseModel):
         return self.system.fx_rates.get(currency, 1.0)
 
     def config_hash(self) -> str:
-        raw = json.dumps(self.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+        payload = self.model_dump(mode="json")
+        # Preserve frozen v2.8 config_hash bit-exactly when additive per-market exit overrides are empty
+        fw_dump = payload.get("framework")
+        if isinstance(fw_dump, dict):
+            for k in ("market_exit_mode", "market_fixed_tp_r_mult"):
+                if not fw_dump.get(k):
+                    fw_dump.pop(k, None)
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
     def assert_exchange_allowed(self, *, simulated: bool) -> None:

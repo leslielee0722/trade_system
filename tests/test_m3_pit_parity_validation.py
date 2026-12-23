@@ -236,3 +236,23 @@ def test_t13_extended_bundle_roundtrip_corruption_and_legacy_replay(tmp_path: Pa
     if legacy_zip.exists():
         leg = verify_bundle_offline(legacy_zip)
         assert leg["verified"] is True and leg["bundle_format"] == "v2.9-legacy" and leg["trades"] == 92
+
+
+def test_v3_candidate_per_market_exit_and_frozen_v28_hash() -> None:
+    from quant_system.core.config import load_config
+    from quant_system.core.models import Market
+
+    c28 = load_config("config/default.yaml")
+    assert c28.config_hash() == "fb03ac7a636e"
+    assert c28.framework.exit_mode_for(Market.A_SHARE) == "MA20_TRAILING"
+    assert c28.framework.exit_mode_for(Market.BTC) == "MA20_TRAILING"
+
+    c30 = load_config("config/v3_candidate.yaml")
+    assert c30.system.environment == "research"
+    assert c30.framework.rule_version == "v3.0-candidate"
+    assert c30.framework.exit_mode_for(Market.A_SHARE) == "MA20_TRAILING"
+    assert c30.framework.exit_mode_for(Market.BTC) == "FIXED_2R"
+    assert c30.framework.fixed_tp_r_mult_for(Market.BTC) == 4.0
+    assert c30.markets[Market.US_STOCK].enabled is False
+    with pytest.raises(ValueError, match="research"):
+        c30.assert_exchange_allowed(simulated=True)

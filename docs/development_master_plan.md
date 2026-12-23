@@ -428,25 +428,25 @@ G1 的离线决策样例来自 T35。T43 可先发布只读版本，再随其余
 
 ### 8.3 后续只更新这一份计划
 
-本表最近一次于 2026 年 12 月 23 日 18:37（北京时间）按实际交付与云端核验更新。本轮新增实现提交为 `0e25b85`、`3db8af7`、`c5a0339`、`09548f3`（衔接前序 `46a03b1`、`f8431ff`、`6dffda0`、`9e1157e`、`f17fc46`）。目标证据列表示验收时需要的材料，生成受控目录实验文件不代表 `reports/evidence/` 评审已接收。完整验收通过后再关闭对应任务。
+本表最近一次于 2026 年 12 月 23 日 18:51（北京时间）按实际交付与云端核验更新。本轮新增实现提交为 `5749ab0`（衔接前序 `0e25b85`、`3db8af7`、`c5a0339`、`09548f3`）。目标证据列表示验收时需要的材料，生成受控目录实验文件不代表 `reports/evidence/` 评审已接收。完整验收通过后再关闭对应任务。
 
 | 任务 | 实现情况 | 入口测试 | 云端或观察状态 | 下次复核条件 | 目标证据 |
 | --- | --- | --- | --- | --- | --- |
-| T29 | 干净副本可跑 | 173 通过、零跳过，另 9 项通过，冻结基线 `replay.zip` 校验通过 | 构建与 `npm run build` 通过 | 持续随新窗口补真实样例 | `entrypoint_matrix.csv` |
-| T30 | 尾部缺口修复，日历延长至 2027 年底；已分离普通扫描、启动补扫与跨版本重试预算；动态池滞后自动补拉与非法 CN 快照自愈已上线 | 跨年隔离、分层重试预算与自愈用例全通过 | `09548f3` 已上线；`scan_unfinished_count=0`；`A_SHARE 2026-12-23` 达 100% 覆盖、`BTC 2026-12-22` 达 100% 覆盖 | 核对上交所 2027 年正式休市通知，观察下个自然定时窗口 | `gap_regression.json` |
-| T31 | 三个入口已传意图编号，前端通过会话存储保存请求号 | 后端跨分钟复用与同分钟新意图测试通过 | 自动交易关闭，模拟空仓 | 浏览器超时、存储异常和重试验证 | `order_timeline.jsonl` |
-| T32 | 三入口显式启用新增风控 | 加仓全仓保护、过期和急停用例通过 | 未以真实模拟订单验证 | 从三个入口输出可复核证据 | `execution_safety.json` |
+| T29 | 干净副本可跑 | 176 通过、零跳过，另 9 项通过，冻结基线 `replay.zip` 校验通过 | 构建与 `npm run build` 通过 | 持续随新窗口补真实样例 | `entrypoint_matrix.csv` |
+| T30 | 尾部缺口修复，日历延长至 2027 年底；已分离普通扫描、启动补扫与跨版本重试预算；动态池滞后自动补拉与非法 CN 快照自愈已上线 | 跨年隔离、分层重试预算与自愈用例全通过 | `5749ab0` 已上线；`scan_unfinished_count=0`；`A_SHARE 2026-12-23` 达 100% 覆盖、`BTC 2026-12-22` 达 100% 覆盖 | 核对上交所 2027 年正式休市通知，观察下个自然定时窗口 | `gap_regression.json` |
+| T31 | 三入口已传意图编号；前端 `OrderDrawer` 已具备 `sessionStorage` + 内存 `Map` 双层回退、同步 `submitLockRef` 防连点及仅终态清草稿；后端 OMS 与 `PreTradeRiskGate` 双重阻断同标的 `UNKNOWN_FROZEN` 换号绕过 | 超时冻结、同号重试、换号绕过拦截、重启恢复及部分成交去重用例全通过 | 自动交易关闭，模拟空仓 | 浏览器实机超时/存储禁用端到端截图验证 | `order_timeline.jsonl` |
+| T32 | 三入口显式启用新增风控，成交后保护缺口立即冻结自动交易 | 加仓全仓保护、部分成交保护不足（3/5 张触发 `PROTECTION_MISSING`）、过期与急停用例全通过 | 未以真实模拟订单验证 | 从三个入口输出可复核模拟执行证据 | `execution_safety.json` |
 | T33 | 调账去重与只读核对已实现 | 两笔账务在舍入范围内 | 强平提示 1 项待核实 | 核对独立事件来源，禁止重复调账 | `legacy_issues.json` |
 | T34 | 已区分基准过期、标的过期和超时；A 股指数优先东财、ETF 优先腾讯规避推流限频与新浪收盘延迟；非法 `000858.SH` 快照已自愈清理 | 分类守恒、滞后动态股补拉及非法代码自愈用例全通过 | 云端 `A_SHARE 2026-12-23` 全池 2,864 只（含 5 只 ETF）零故障完结（`NO_SIGNAL=2840, SIGNAL_BLOCKED=1, SIGNAL_EXPIRED=9, WARMUP_INSUFFICIENT=14`） | 持续观察正常定时窗口数据更新时点与停牌分类 | `inputs_manifest.json` |
 | T35 | 已彻底消除快照阶段自比对：直接从真实扫描器落库的 `symbol_results` 构建 `observed_decisions.json`，按 `attempt_id` 不可变冻结全量动态池与 `input_sha256`，独立复算交叉核对账本 `scan_symbol_results` 并接入 `shadow-sync` 自动执行 | Codex T35 反例（修改 `scanner.scan_all` 输出）、删行、哈希篡改与全动态池回归全通过 | 云端 `A_SHARE 2026-12-23`（2,864 行，`att_eb1a27a140ab4755`）与 `BTC 2026-12-22`（1 行，`att_5391f1177b7e420c`）均达 `VERIFIED_ZERO_DIFF`；旧 v1.0 BTC 诊断快照被保留且自动拒签；受控汇总已写 `reports/integration/shadow_parity/.../decision_parity.json` | 人工复核受控 `decision_parity.json` 后决定是否放行至 `reports/evidence/` 过 G1 | `decision_parity.json` |
-| T36 | 归档提交标识已修复 | 云端报告记录五项核验通过 | 最新区间共 25 个周期 | 对固定区间与全候选独立复算 | `comparison.md` |
-| T37 | 已具备市场归因 | 最新报告 A 股 7、BTC 18 个周期 | 两市场样本不足，美股暂停 | BTC 暂停推进，补足前向及动态池样本 | `market_verdicts.json` |
+| T36 | 新增固定区间三因子分离研究入口 `run_separated_factor_study`，分离版本、股票池与 1x/2x 成本影响并如实披露退市/幸存者偏差 | 固定区间三因子分离与五轴离线复算用例全通过 | 云端 `2023-07-01 ~ 2026-12-22` 静态 10 池报告已落盘 `p1_factor_study_5749ab0`（`static_bundle_verified=true`，1x `+34.17%` / 2x `+27.89%`，版本差 `0.00%`，成本差 `-6.28%`） | 择机补跑缓存全动态池历史对照（保留幸存者偏差披露） | `comparison.md` |
+| T37 | 已具备分市场完整周期、块重采样置信区间、集中度与多空归因 | 固定区间静态 10 池结果可离线复算 | `2023-07-01 ~ 2026-12-22`：A 股 16 周期（均 R `+1.88`，置信下界 `+0.19`，样本不足 `INSUFFICIENT_EVIDENCE`）；BTC 33 周期（置信下界 `-0.1548`，维持 `PAUSE`）；美股停用 | BTC 维持暂停推进，A 股继续取样 | `market_verdicts.json` |
 | T38 | 已强制 `decision_parity.json` 覆盖全部已启用市场并校验 `LIVE_SCANNER_COMMITTED`、`attempt_id`、`input_sha256` 及全量行数 | 单市场 BTC 禁过双市场 G1、格式/撤销/时间/空清单测试全通过 | `qsys forward-review` 诚实报告 `ENTER_SHADOW`/`ENTER_DEMO_EXECUTION` 证据不足、`PRE_LIVE_REAL_FUNDS` 失败 | 待人工审核后移交双市场 `decision_parity.json` | `readiness_matrix.json` |
 | T39 | 已配置 15 分钟巡检，看门狗已接入日历 14 天到期预警与影子快照缺失/复算差异监控（`WATCHDOG_PARITY_MISSING_OR_FAILED`） | 本地接收器与 14 天到期告警已测 | 巡检全绿（`service_reachable=true, market_data_fresh=true, protection_valid=true, calendar_warning=false, parity_warning=false`），真实微信通知仍关闭 | 接入真实企业微信/微信渠道并验证主机失联与真实送达 | `alert_delivery.json` |
 | T40 | 已有恢复工具 | 同机隔离已测 | 缺独立第二台主机证据 | 异机完整恢复及失败重试 | `dr_rehearsal.json` |
 | T41 | 已增强权限与配置检查 | 匿名、只读、跨站和回滚用例通过 | 已有权限矩阵 | 发布凭据隔离与依赖可追溯性复核 | `permission_matrix.csv` |
-| T42 | 六页已存在 | 已有本地双视口 12/12 记录 | 未重跑本批云端降级/断网界面 | 补降级、数据过期、无批次和断网截图 | `browser_results.json` |
-| T43 | 已接入发布后只读恢复与同步后自动独立核验 | 云端应用运行 `09548f3`，容器健康、模拟空仓、`okx_auto=False` | 双市场已完结并完成影子同步与独立复算，待自然定时窗口验证 | 核实下个真实定时扫描、监控、同步与比对 | `release.md` |
+| T42 | 六页已存在，`OrderDrawer` 已完成存储禁用回退与同步防连点改造 | 已有本地双视口 12/12 记录 | 未重跑本批云端降级/断网/存储禁用界面截图 | 补降级、数据过期、无批次、存储禁用和断网浏览器截图 | `browser_results.json` |
+| T43 | 已接入发布后只读恢复与同步后自动独立核验 | 云端应用运行 `5749ab0`，前端 `npm run build` 通过、容器健康、模拟空仓、`okx_auto=False` | 双市场已完结并完成影子同步、独立复算与固定区间研究对照 | 核实下个真实定时扫描、监控、同步与比对 | `release.md` |
 | T44 | 只读采集与双市场独立复算回写已打通，正式观察仍待 G1 放行后起算 | 双市场真实窗口（2,864 + 1 行）达 `VERIFIED_ZERO_DIFF` | 本批 `A_SHARE 1/20`、`BTC 1/30`（自然日跨度 2/30，A 股 22 日旧版缺口保留） | 审核通过 G1、完成两次故障演练并累积满 30 个自然日 | `shadow_review.md` |
 | T45 | 有模拟适配器 | 新版本尚未获准执行 | G2 未通过 | 完整模拟周期和成本可核对 | `demo_cycles.csv` |
 | T46 | 评审可只读运行 | 能输出阻断原因 | 不具备资金评审条件 | 足够模拟样本和独立复核 | `review_decision.json` |

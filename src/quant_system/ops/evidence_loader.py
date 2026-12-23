@@ -270,28 +270,59 @@ def load_readiness_evidence(
     ev_markets = _load_bound_evidence("market_verdicts.json", require_config_match=True)
     ev_auth = _load_bound_evidence("authorizations.json", require_config_match=True)
 
-    # Evaluate each condition strictly from evidence (ZERO hardcoded True, ZERO pseudo-boolean truthiness!)
+    # Evaluate decision_parity.json strictly across ALL enabled markets (P0-1 / T38:
+    # partial single-market evidence such as BTC-only MUST NOT pass multi-market G1!)
     dec_data = ev_decision["data"] or {}
     dec_verified_raw = dec_data.get("verified")
-    decision_reproducible = (
-        ev_decision["status"] == "OK"
-        and _strict_bool(dec_verified_raw)
-        and isinstance(dec_data.get("compared_rows"), int)
-        and not isinstance(dec_data.get("compared_rows"), bool)
-        and int(dec_data.get("compared_rows", 0)) > 0
-        and isinstance(dec_data.get("unexplained_mismatches"), int)
-        and not isinstance(dec_data.get("unexplained_mismatches"), bool)
-        and int(dec_data.get("unexplained_mismatches", 1)) == 0
-    )
-    decision_reason = (
-        ""
-        if decision_reproducible
-        else (
-            f"决策比对字段类型非法 (verified={dec_verified_raw!r})"
-            if ev_decision["status"] == "OK" and _is_pseudo_bool(dec_verified_raw)
-            else (ev_decision["reason"] or "决策一致性比对未通过或样本为空")
-        )
-    )
+    dec_err_parts: list[str] = []
+    if ev_decision["status"] != "OK":
+        dec_err_parts.append(ev_decision["reason"])
+    elif _is_pseudo_bool(dec_verified_raw):
+        dec_err_parts.append(f"决策比对字段类型非法 (verified={dec_verified_raw!r})")
+    elif not _strict_bool(dec_verified_raw):
+        dec_err_parts.append("决策一致性比对未通过 (verified!=true)")
+    else:
+        raw_mkts = dec_data.get("markets")
+        per_market_entries: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_mkts, dict) and raw_mkts:
+            for mk, mv in raw_mkts.items():
+                if isinstance(mv, dict):
+                    per_market_entries[str(mk)] = mv
+        elif isinstance(dec_data.get("market"), str) and dec_data.get("market"):
+            per_market_entries[str(dec_data["market"])] = dec_data
+
+        missing_mkts = [m for m in enabled_markets if m not in per_market_entries]
+        if missing_mkts:
+            dec_err_parts.append(f"决策一致性证据缺少启用市场: {', '.join(missing_mkts)}")
+        else:
+            for m in enabled_markets:
+                me = per_market_entries[m]
+                m_ver = me.get("verified")
+                if not _strict_bool(m_ver):
+                    dec_err_parts.append(f"{m} 决策一致性未通过")
+                    continue
+                if str(me.get("observed_source", dec_data.get("observed_source", ""))) != "LIVE_SCANNER_COMMITTED":
+                    dec_err_parts.append(f"{m} 观测来源非真实扫描器提交 (observed_source 非 LIVE_SCANNER_COMMITTED)")
+                if not str(me.get("attempt_id", dec_data.get("attempt_id", ""))).strip():
+                    dec_err_parts.append(f"{m} 缺少任务尝试号 attempt_id")
+                if len(str(me.get("input_sha256", dec_data.get("input_sha256", ""))).strip()) < 16:
+                    dec_err_parts.append(f"{m} 缺少冻结输入摘要 input_sha256")
+                exp_r = me.get("expected_rows")
+                obs_r = me.get("observed_rows")
+                cmp_r = me.get("compared_rows")
+                mis_r = me.get("missing_rows", 0)
+                unexp = me.get("unexplained_mismatches")
+                for fname, val in (("expected_rows", exp_r), ("observed_rows", obs_r), ("compared_rows", cmp_r), ("missing_rows", mis_r), ("unexplained_mismatches", unexp)):
+                    if not isinstance(val, int) or isinstance(val, bool):
+                        dec_err_parts.append(f"{m} 字段 {fname} 类型非法")
+                        break
+                else:
+                    if exp_r <= 0 or obs_r != exp_r or cmp_r != exp_r or mis_r != 0 or unexp != 0:
+                        dec_err_parts.append(
+                            f"{m} 样本或比对未对齐 (expected={exp_r}, observed={obs_r}, compared={cmp_r}, missing={mis_r}, diffs={unexp})"
+                        )
+    decision_reproducible = (ev_decision["status"] == "OK") and (len(enabled_markets) > 0) and (len(dec_err_parts) == 0)
+    decision_reason = "; ".join(dec_err_parts) if not decision_reproducible else ""
 
     execution_write_isolated = (
         shadow_db_independent

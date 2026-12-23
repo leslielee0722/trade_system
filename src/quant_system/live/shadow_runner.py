@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -811,6 +812,12 @@ class ShadowObservationStore:
         next_bar_opens: dict[str, float] | None = None,
         global_dd_ratio: float = 0.0,
         market_dd_ratio: float = 0.0,
+        recovery_only: bool = False,
+        expected_symbol_count: int | None = None,
+        attempt_id: str = "",
+        job_id: str = "",
+        input_sha256: str = "",
+        observed_source: str = "LIVE_SCANNER_COMMITTED",
         batch_id: str | None = None,
         environment: str | None = None,
         rule_version: str | None = None,
@@ -818,8 +825,8 @@ class ShadowObservationStore:
         output_dir: str | Path | None = None,
     ) -> dict[str, Any]:
         """T35: Independently replay `decide_bar_portfolio` on frozen window inputs, diff against observed
-        decisions (refusing empty sets), write back `decision_diff_verified` & `replay_diffs_count`
-        into `shadow_ledger.db`, and optionally export `decision_diff.csv` + `decision_parity.json`."""
+        decisions (refusing empty sets or incomplete denominators), write back `decision_diff_verified`
+        & `replay_diffs_count` into `shadow_ledger.db`, and optionally export `decision_diff.csv` + `decision_parity.json`."""
         from quant_system.strategies.decision_kernel import (
             compare_decision_sets,
             decide_bar_portfolio,
@@ -844,6 +851,7 @@ class ShadowObservationStore:
             next_bar_opens=next_bar_opens,
             global_dd_ratio=global_dd_ratio,
             market_dd_ratio=market_dd_ratio,
+            recovery_only=recovery_only,
         )
 
         if output_dir is not None:
@@ -871,14 +879,24 @@ class ShadowObservationStore:
             mismatched_rows = diffs_cnt - missing_rows
             csv_path = None
 
-        # Refuse empty observed or expected sets as verified!
-        verified = (
-            len(expected_decisions) > 0
-            and len(observed_decisions) > 0
-            and compared_rows > 0
-            and diffs_cnt == 0
+        exp_denom = int(expected_symbol_count) if expected_symbol_count is not None else len(expected_decisions)
+        denom_ok = (
+            exp_denom > 0
+            and len(expected_decisions) == exp_denom
+            and len(observed_decisions) == exp_denom
+            and compared_rows == exp_denom
         )
-        status_label = "VERIFIED_ZERO_DIFF" if verified else ("EMPTY_COMPARISON_SET" if compared_rows == 0 or not observed_decisions else "MISMATCH")
+
+        # Refuse empty sets, incomplete denominators, or any mismatch as verified!
+        verified = denom_ok and diffs_cnt == 0 and missing_rows == 0 and mismatched_rows == 0
+        if verified:
+            status_label = "VERIFIED_ZERO_DIFF"
+        elif compared_rows == 0 or not observed_decisions:
+            status_label = "EMPTY_COMPARISON_SET"
+        elif not denom_ok and diffs_cnt == 0:
+            status_label = "DENOMINATOR_MISMATCH"
+        else:
+            status_label = "MISMATCH"
 
         # Write back into shadow_windows & shadow_intents for this exact (batch_id, market, target_close_date)
         with self._connect() as conn:
@@ -888,7 +906,7 @@ class ShadowObservationStore:
                 SET decision_diff_verified = ?, replay_diffs_count = ?
                 WHERE batch_id = ? AND market = ? AND target_close_date = ?
                 """,
-                (1 if verified else 0, diffs_cnt, eff_batch, market.value, target_close_date),
+                (1 if verified else 0, max(diffs_cnt, 0 if denom_ok else 1), eff_batch, market.value, target_close_date),
             )
             conn.execute(
                 """
@@ -909,7 +927,12 @@ class ShadowObservationStore:
             "batch_id": eff_batch,
             "market": market.value,
             "target_close_date": target_close_date,
-            "expected_rows": len(expected_decisions),
+            "job_id": job_id,
+            "attempt_id": attempt_id,
+            "input_sha256": input_sha256,
+            "observed_source": observed_source,
+            "recovery_only": bool(recovery_only),
+            "expected_rows": exp_denom,
             "observed_rows": len(observed_decisions),
             "compared_rows": compared_rows,
             "missing_rows": missing_rows,
@@ -923,6 +946,136 @@ class ShadowObservationStore:
                 encoding="utf-8",
             )
         return parity_payload
+
+    def verify_pending_snapshots(
+        self,
+        *,
+        snapshot_root: str | Path,
+        batch_id: str,
+        enabled_markets: list[str],
+        ledger_db_path: str | Path | None = None,
+        output_root: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """P0-3: Auto-verify all unverified completed windows in the active batch against frozen snapshots,
+        tracking missing snapshots and failed verifications explicitly."""
+        safe_batch = batch_id.replace(":", "_")
+        sroot = Path(snapshot_root) / safe_batch
+        with self._connect() as conn:
+            win_rows = conn.execute(
+                """
+                SELECT market, target_close_date, decision_diff_verified, replay_diffs_count
+                FROM shadow_windows
+                WHERE batch_id = ? AND (on_time = 1 OR delayed_recovered = 1)
+                ORDER BY market, target_close_date
+                """,
+                (batch_id,),
+            ).fetchall()
+
+        missing_snapshots: list[dict[str, str]] = []
+        failed_verifications: list[dict[str, Any]] = []
+        verified_windows: list[dict[str, Any]] = []
+        latest_by_market: dict[str, dict[str, Any]] = {}
+
+        for row in win_rows:
+            m_str = str(row["market"])
+            if m_str not in enabled_markets:
+                continue
+            d_str = str(row["target_close_date"])
+            win_dir = sroot / m_str / d_str
+            # Pick latest immutable attempt snapshot directory (or legacy direct dir if snapshot_meta.json exists)
+            snap_dir: Path | None = None
+            if (win_dir / "snapshot_meta.json").exists():
+                snap_dir = win_dir
+            elif win_dir.exists():
+                cand = sorted(
+                    (p for p in win_dir.iterdir() if p.is_dir() and (p / "snapshot_meta.json").exists()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if cand:
+                    snap_dir = cand[0]
+            if snap_dir is None:
+                missing_snapshots.append({"market": m_str, "target_close_date": d_str, "expected_dir": str(win_dir)})
+                continue
+
+            out_dir = (Path(output_root) / safe_batch / m_str / d_str) if output_root is not None else None
+            try:
+                ver = replay_frozen_window_snapshot(
+                    snapshot_dir=snap_dir,
+                    shadow_db_path=self.db_path,
+                    ledger_db_path=ledger_db_path,
+                    output_dir=out_dir,
+                )
+            except Exception as exc:
+                failed_verifications.append(
+                    {"market": m_str, "target_close_date": d_str, "snapshot_dir": str(snap_dir), "error": str(exc)}
+                )
+                continue
+
+            if ver.get("verified") is True:
+                verified_windows.append(ver)
+                latest_by_market[m_str] = ver
+            else:
+                failed_verifications.append(
+                    {
+                        "market": m_str,
+                        "target_close_date": d_str,
+                        "snapshot_dir": str(snap_dir),
+                        "status": ver.get("status"),
+                        "mismatched_rows": ver.get("mismatched_rows"),
+                        "missing_rows": ver.get("missing_rows"),
+                    }
+                )
+
+        # Write controlled multi-market aggregate summary (never auto-promotes into reports/evidence!)
+        agg_path: str | None = None
+        if output_root is not None and latest_by_market:
+            sample = next(iter(latest_by_market.values()))
+            all_covered = all(m in latest_by_market for m in enabled_markets)
+            agg_payload = {
+                "verified_at_utc": _utc_now(),
+                "environment": sample["environment"],
+                "rule_version": sample["rule_version"],
+                "config_hash": sample["config_hash"],
+                "batch_id": batch_id,
+                "verified": bool(all_covered and not failed_verifications and not missing_snapshots),
+                "enabled_markets": sorted(enabled_markets),
+                "covered_markets": sorted(latest_by_market.keys()),
+                "missing_markets": sorted(set(enabled_markets) - set(latest_by_market.keys())),
+                "observed_source": "LIVE_SCANNER_COMMITTED",
+                "compared_rows": sum(int(v.get("compared_rows", 0)) for v in latest_by_market.values()),
+                "expected_rows": sum(int(v.get("expected_rows", 0)) for v in latest_by_market.values()),
+                "observed_rows": sum(int(v.get("observed_rows", 0)) for v in latest_by_market.values()),
+                "missing_rows": sum(int(v.get("missing_rows", 0)) for v in latest_by_market.values()),
+                "mismatched_rows": sum(int(v.get("mismatched_rows", 0)) for v in latest_by_market.values()),
+                "unexplained_mismatches": sum(int(v.get("unexplained_mismatches", 0)) for v in latest_by_market.values()),
+                "markets": latest_by_market,
+            }
+            agg_file = Path(output_root) / safe_batch / "decision_parity.json"
+            agg_file.parent.mkdir(parents=True, exist_ok=True)
+            agg_file.write_text(json.dumps(agg_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            agg_path = str(agg_file)
+
+        return {
+            "batch_id": batch_id,
+            "verified_count": len(verified_windows),
+            "missing_snapshot_count": len(missing_snapshots),
+            "failed_verify_count": len(failed_verifications),
+            "missing_snapshot_windows": missing_snapshots,
+            "failed_verify_windows": failed_verifications,
+            "verified_windows": [
+                {
+                    "market": v["market"],
+                    "target_close_date": v["target_close_date"],
+                    "expected_rows": v["expected_rows"],
+                    "compared_rows": v["compared_rows"],
+                    "attempt_id": v.get("attempt_id", ""),
+                    "status": v["status"],
+                }
+                for v in verified_windows
+            ],
+            "aggregate_parity_path": agg_path,
+        }
 
     def export_artifacts(
         self,
@@ -1350,6 +1503,45 @@ def _assemble_report(
     }
 
 
+def _compute_snapshot_input_sha256(
+    *,
+    config_hash: str,
+    batch_id: str,
+    market: str,
+    target_close_date: str,
+    universe_snapshot_hash: str,
+    parity_context: dict[str, Any],
+    bars_file: Path | None,
+    bars_dir: Path | None,
+    benchmark_file: Path | None,
+) -> str:
+    h = hashlib.sha256()
+    header = json.dumps(
+        {
+            "config_hash": config_hash,
+            "batch_id": batch_id,
+            "market": market,
+            "target_close_date": target_close_date,
+            "universe_snapshot_hash": universe_snapshot_hash,
+            "parity_context": parity_context,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    h.update(header)
+    if benchmark_file is not None and benchmark_file.exists():
+        h.update(b"BENCHMARK:")
+        h.update(benchmark_file.read_bytes())
+    if bars_file is not None and bars_file.exists():
+        h.update(b"CONSOLIDATED_BARS:")
+        h.update(bars_file.read_bytes())
+    elif bars_dir is not None and bars_dir.exists():
+        for p in sorted(bars_dir.glob("*.parquet")):
+            h.update(p.name.encode("utf-8"))
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
 def save_frozen_window_snapshot(
     *,
     snapshot_root: str | Path,
@@ -1365,8 +1557,14 @@ def save_frozen_window_snapshot(
     open_risk_base: float = 0.0,
     global_dd_ratio: float = 0.0,
     market_dd_ratio: float = 0.0,
+    recovery_only: bool = False,
+    job_id: str = "",
+    attempt_id: str = "",
+    universe_snapshot_hash: str = "",
+    expected_symbol_count: int | None = None,
+    observed_source: str = "LIVE_SCANNER_COMMITTED",
 ) -> Path:
-    """P0-3: Freeze exact scan inputs + full BarDecision stream to disk for independent-process replay."""
+    """P0-1 / P0-3: Immutably freeze FULL scan inputs + REAL committed scanner decisions to disk."""
     from dataclasses import asdict
 
     env = config.system.environment
@@ -1374,18 +1572,40 @@ def save_frozen_window_snapshot(
     ch = config.config_hash()
     batch_id = make_batch_id(env, rv, ch)
     safe_batch = batch_id.replace(":", "_")
-    snap_dir = Path(snapshot_root) / safe_batch / market.value / target_close_date
-    bars_dir = snap_dir / "bars"
-    bars_dir.mkdir(parents=True, exist_ok=True)
+    eff_attempt = attempt_id.strip() or f"att_{uuid.uuid4().hex[:12]}"
+    snap_dir = Path(snapshot_root) / safe_batch / market.value / target_close_date / eff_attempt
+    if (snap_dir / "snapshot_meta.json").exists():
+        existing_meta = json.loads((snap_dir / "snapshot_meta.json").read_text(encoding="utf-8"))
+        if existing_meta.get("batch_id") != batch_id or existing_meta.get("attempt_id") != eff_attempt:
+            raise ValueError(f"禁止覆盖已有快照目录: {snap_dir}")
+    snap_dir.mkdir(parents=True, exist_ok=True)
 
+    # Consolidate all visible bars into ONE fast compressed parquet for full-universe (~2,904 stocks) scalability!
     saved_syms: list[str] = []
+    frames: list[pd.DataFrame] = []
+    keep_cols = ["open", "high", "low", "close", "volume", "turnover"]
     for sym, df in sorted(visible_bars.items()):
-        fname = sym.replace("/", "__").replace(".", "_") + ".parquet"
-        df.to_parquet(bars_dir / fname)
         saved_syms.append(sym)
+        if df is None or df.empty:
+            continue
+        sub = df.copy()
+        for col in keep_cols:
+            if col not in sub.columns:
+                sub[col] = 0.0
+        sub = sub[keep_cols].copy()
+        sub.insert(0, "bar_ts", pd.DatetimeIndex(sub.index).tz_localize(None))
+        sub.insert(0, "symbol", sym)
+        frames.append(sub.reset_index(drop=True))
+    bars_file = snap_dir / "visible_bars.parquet"
+    if frames:
+        pd.concat(frames, ignore_index=True).to_parquet(bars_file, index=False)
+    else:
+        pd.DataFrame(columns=["symbol", "bar_ts", *keep_cols]).to_parquet(bars_file, index=False)
+
+    bm_file = snap_dir / "benchmark.parquet"
     has_bm = False
     if benchmark_bars is not None and not benchmark_bars.empty:
-        benchmark_bars.to_parquet(snap_dir / "benchmark.parquet")
+        benchmark_bars.to_parquet(bm_file)
         has_bm = True
 
     obs_rows = [asdict(d) for d in observed_decisions]
@@ -1393,22 +1613,45 @@ def save_frozen_window_snapshot(
         json.dumps(obs_rows, ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
     )
-    meta = {
-        "captured_at_utc": _utc_now(),
-        "environment": env,
-        "rule_version": rv,
-        "config_hash": ch,
-        "batch_id": batch_id,
-        "market": market.value,
-        "target_close_date": target_close_date,
-        "symbols": saved_syms,
-        "has_benchmark": has_bm,
+    parity_ctx = {
         "global_equity_base": float(global_equity_base),
         "free_cash_ccy": float(free_cash_ccy),
         "open_symbols": sorted(open_symbols or set()),
         "open_risk_base": float(open_risk_base),
         "global_dd_ratio": float(global_dd_ratio),
         "market_dd_ratio": float(market_dd_ratio),
+        "recovery_only": bool(recovery_only),
+    }
+    input_sha256 = _compute_snapshot_input_sha256(
+        config_hash=ch,
+        batch_id=batch_id,
+        market=market.value,
+        target_close_date=target_close_date,
+        universe_snapshot_hash=universe_snapshot_hash,
+        parity_context=parity_ctx,
+        bars_file=bars_file,
+        bars_dir=None,
+        benchmark_file=bm_file if has_bm else None,
+    )
+    meta = {
+        "snapshot_version": "2.0",
+        "captured_at_utc": _utc_now(),
+        "observed_source": observed_source,
+        "environment": env,
+        "rule_version": rv,
+        "config_hash": ch,
+        "batch_id": batch_id,
+        "market": market.value,
+        "target_close_date": target_close_date,
+        "job_id": job_id,
+        "attempt_id": eff_attempt,
+        "universe_snapshot_hash": universe_snapshot_hash,
+        "expected_symbol_count": int(expected_symbol_count if expected_symbol_count is not None else len(saved_syms)),
+        "bars_format": "consolidated_parquet",
+        "input_sha256": input_sha256,
+        "symbols": saved_syms,
+        "has_benchmark": has_bm,
+        **parity_ctx,
         "config_payload": config.model_dump(mode="json"),
     }
     (snap_dir / "snapshot_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1419,9 +1662,10 @@ def replay_frozen_window_snapshot(
     *,
     snapshot_dir: str | Path,
     shadow_db_path: str | Path,
+    ledger_db_path: str | Path | None = None,
     output_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """P0-3: Independent-process replay of a frozen scan snapshot -> diff -> write back to shadow_ledger.db."""
+    """P0-1 / P0-3: Independent-process replay of a frozen scan snapshot -> integrity & ledger check -> diff -> write back."""
     from quant_system.core.config import AppConfig
     from quant_system.strategies.decision_kernel import BarDecision
 
@@ -1433,16 +1677,106 @@ def replay_frozen_window_snapshot(
 
     market = Market(meta["market"])
     target_close_date = str(meta["target_close_date"])
+    eff_batch = str(meta["batch_id"])
+    attempt_id = str(meta.get("attempt_id", ""))
+    job_id = str(meta.get("job_id", ""))
+    obs_source = str(meta.get("observed_source", ""))
+    exp_sym_count = int(meta.get("expected_symbol_count", len(meta.get("symbols", []))))
+    bars_file = sdir / "visible_bars.parquet"
     bars_dir = sdir / "bars"
-    vis_bars: dict[str, pd.DataFrame] = {}
-    for sym in meta.get("symbols", []):
-        fname = sym.replace("/", "__").replace(".", "_") + ".parquet"
-        p = bars_dir / fname
-        if p.exists():
-            df = pd.read_parquet(p)
-            df.index = pd.DatetimeIndex(df.index)
-            vis_bars[sym] = df
     bm_path = sdir / "benchmark.parquet"
+
+    def _fail_payload(status: str, detail: str, *, obs_cnt: int = 0) -> dict[str, Any]:
+        shadow = ShadowObservationStore(shadow_db_path)
+        with shadow._connect() as conn:
+            conn.execute(
+                """
+                UPDATE shadow_windows
+                SET decision_diff_verified = 0, replay_diffs_count = MAX(replay_diffs_count, 1)
+                WHERE batch_id = ? AND market = ? AND target_close_date = ?
+                """,
+                (eff_batch, market.value, target_close_date),
+            )
+        payload = {
+            "verified": False,
+            "status": status,
+            "detail": detail,
+            "verified_at_utc": _utc_now(),
+            "environment": str(meta["environment"]),
+            "rule_version": str(meta["rule_version"]),
+            "config_hash": str(meta["config_hash"]),
+            "batch_id": eff_batch,
+            "market": market.value,
+            "target_close_date": target_close_date,
+            "job_id": job_id,
+            "attempt_id": attempt_id,
+            "input_sha256": str(meta.get("input_sha256", "")),
+            "observed_source": obs_source,
+            "expected_rows": exp_sym_count,
+            "observed_rows": obs_cnt,
+            "compared_rows": 0,
+            "missing_rows": exp_sym_count,
+            "mismatched_rows": 0,
+            "unexplained_mismatches": 1,
+            "decision_diff_csv": None,
+        }
+        if output_dir is not None:
+            out_p = Path(output_dir)
+            out_p.mkdir(parents=True, exist_ok=True)
+            (out_p / "decision_parity.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return payload
+
+    # 1. Refuse non-scanner-committed snapshots (blocks self-comparison!)
+    if obs_source != "LIVE_SCANNER_COMMITTED":
+        return _fail_payload("UNTRUSTED_OBSERVED_SOURCE", f"快照观测来源非法: {obs_source!r}")
+
+    # 2. Verify cryptographic input hash to reject tampered bars/benchmark/context
+    expected_sha = str(meta.get("input_sha256", ""))
+    parity_ctx = {
+        "global_equity_base": float(meta.get("global_equity_base", 500000.0)),
+        "free_cash_ccy": float(meta.get("free_cash_ccy", 200000.0)),
+        "open_symbols": sorted(meta.get("open_symbols") or []),
+        "open_risk_base": float(meta.get("open_risk_base", 0.0)),
+        "global_dd_ratio": float(meta.get("global_dd_ratio", 0.0)),
+        "market_dd_ratio": float(meta.get("market_dd_ratio", 0.0)),
+        "recovery_only": bool(meta.get("recovery_only", False)),
+    }
+    actual_sha = _compute_snapshot_input_sha256(
+        config_hash=str(meta["config_hash"]),
+        batch_id=eff_batch,
+        market=market.value,
+        target_close_date=target_close_date,
+        universe_snapshot_hash=str(meta.get("universe_snapshot_hash", "")),
+        parity_context=parity_ctx,
+        bars_file=bars_file if bars_file.exists() else None,
+        bars_dir=bars_dir if (not bars_file.exists() and bars_dir.exists()) else None,
+        benchmark_file=bm_path if (meta.get("has_benchmark") and bm_path.exists()) else None,
+    )
+    if not expected_sha or actual_sha != expected_sha:
+        return _fail_payload("INPUT_HASH_MISMATCH", f"冻结输入摘要不匹配: expected={expected_sha[:12]} actual={actual_sha[:12]}")
+
+    # 3. Load frozen bars (consolidated parquet or legacy per-symbol parquets)
+    vis_bars: dict[str, pd.DataFrame] = {}
+    if bars_file.exists():
+        all_df = pd.read_parquet(bars_file)
+        if not all_df.empty:
+            for sym, grp in all_df.groupby("symbol", sort=False):
+                sub = grp.drop(columns=["symbol"]).copy()
+                sub.index = pd.DatetimeIndex(sub.pop("bar_ts"))
+                vis_bars[str(sym)] = sub.sort_index()
+        for sym in meta.get("symbols", []):
+            vis_bars.setdefault(str(sym), pd.DataFrame(columns=["open", "high", "low", "close", "volume", "turnover"]))
+    else:
+        for sym in meta.get("symbols", []):
+            fname = sym.replace("/", "__").replace(".", "_") + ".parquet"
+            p = bars_dir / fname
+            if p.exists():
+                df = pd.read_parquet(p)
+                df.index = pd.DatetimeIndex(df.index)
+                vis_bars[sym] = df
+            else:
+                vis_bars[sym] = pd.DataFrame(columns=["open", "high", "low", "close", "volume", "turnover"])
+
     bm_df = None
     if meta.get("has_benchmark") and bm_path.exists():
         bm_df = pd.read_parquet(bm_path)
@@ -1450,6 +1784,38 @@ def replay_frozen_window_snapshot(
 
     raw_obs = json.loads((sdir / "observed_decisions.json").read_text(encoding="utf-8"))
     observed_decisions = [BarDecision(**row) for row in raw_obs]
+
+    # 4. Optional read-only cross-check against committed scan_symbol_results in ledger.db
+    if ledger_db_path is not None and attempt_id and Path(ledger_db_path).exists():
+        lconn = sqlite3.connect(f"file:{Path(ledger_db_path).resolve()}?mode=ro", uri=True)
+        lconn.row_factory = sqlite3.Row
+        try:
+            lrows = lconn.execute(
+                "SELECT symbol, status, detail FROM scan_symbol_results WHERE attempt_id = ? AND market = ?",
+                (attempt_id, market.value),
+            ).fetchall()
+        finally:
+            lconn.close()
+        if lrows:
+            if len(lrows) != len(observed_decisions):
+                return _fail_payload(
+                    "LEDGER_SNAPSHOT_MISMATCH",
+                    f"账本 scan_symbol_results 行数({len(lrows)})与快照观测行数({len(observed_decisions)})不一致",
+                    obs_cnt=len(observed_decisions),
+                )
+            obs_map = {d.symbol: d for d in observed_decisions}
+            for lr in lrows:
+                sym = str(lr["symbol"])
+                st = str(lr["status"])
+                ob = obs_map.get(sym)
+                if ob is None:
+                    return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"快照缺少账本标的 {sym}", obs_cnt=len(observed_decisions))
+                if st == "SIGNAL_APPROVED" and ob.action != "ENTER":
+                    return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"{sym} 账本为 SIGNAL_APPROVED 但快照为 {ob.action}", obs_cnt=len(observed_decisions))
+                if st == "SIGNAL_BLOCKED" and ob.action != "BLOCKED":
+                    return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"{sym} 账本为 SIGNAL_BLOCKED 但快照为 {ob.action}", obs_cnt=len(observed_decisions))
+                if st == "NO_SIGNAL" and ob.action != "NO_SIGNAL":
+                    return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"{sym} 账本为 NO_SIGNAL 但快照为 {ob.action}", obs_cnt=len(observed_decisions))
 
     shadow = ShadowObservationStore(shadow_db_path)
     return shadow.verify_window_decision_parity(
@@ -1459,13 +1825,19 @@ def replay_frozen_window_snapshot(
         observed_decisions=observed_decisions,
         visible_bars=vis_bars,
         benchmark_bars=bm_df,
-        global_equity_base=float(meta.get("global_equity_base", 500000.0)),
-        free_cash_ccy=float(meta.get("free_cash_ccy", 200000.0)),
-        open_symbols=set(meta.get("open_symbols") or []),
-        open_risk_base=float(meta.get("open_risk_base", 0.0)),
-        global_dd_ratio=float(meta.get("global_dd_ratio", 0.0)),
-        market_dd_ratio=float(meta.get("market_dd_ratio", 0.0)),
-        batch_id=str(meta["batch_id"]),
+        global_equity_base=parity_ctx["global_equity_base"],
+        free_cash_ccy=parity_ctx["free_cash_ccy"],
+        open_symbols=set(parity_ctx["open_symbols"]),
+        open_risk_base=parity_ctx["open_risk_base"],
+        global_dd_ratio=parity_ctx["global_dd_ratio"],
+        market_dd_ratio=parity_ctx["market_dd_ratio"],
+        recovery_only=parity_ctx["recovery_only"],
+        expected_symbol_count=exp_sym_count,
+        attempt_id=attempt_id,
+        job_id=job_id,
+        input_sha256=actual_sha,
+        observed_source=obs_source,
+        batch_id=eff_batch,
         environment=str(meta["environment"]),
         rule_version=str(meta["rule_version"]),
         config_hash=str(meta["config_hash"]),

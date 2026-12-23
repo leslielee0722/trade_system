@@ -372,10 +372,12 @@ def test_t02_release_drain_blocks_new_claims_and_max_retries_exhausts(tmp_path: 
     coord.finish_release_drain()
     wh.load_ohlcv = Mock(side_effect=TimeoutError("persistent outage"))  # type: ignore[method-assign]
     r1 = coord.recover_on_startup(refresh=False)
-    assert r1["status"] == "RECOVERED"  # attempt #2 -> DEGRADED due to timeout
+    assert r1["status"] == "RECOVERED"  # recovery attempt #1 -> DEGRADED due to timeout
     r2 = coord.recover_on_startup(refresh=False)
-    assert r2["status"] == "NO_RECOVERY_NEEDED"
-    assert r2["exhausted_markets"] == ["US_STOCK"]
+    assert r2["status"] == "RECOVERED"  # recovery attempt #2 -> reaches max_retries=2 recovery budget
+    r3 = coord.recover_on_startup(refresh=False)
+    assert r3["status"] == "NO_RECOVERY_NEEDED"
+    assert r3["exhausted_markets"] == ["US_STOCK"]
     assert any(a["alert_type"] == "SCAN_RECOVERY_EXHAUSTED" for a in ledger.list_alerts(limit=10))
 
 

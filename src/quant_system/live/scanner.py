@@ -66,6 +66,7 @@ from quant_system.regime.ma60_filter import (
     compute_daily_direction_series,
 )
 from quant_system.risk.allocator import RiskReservationBook, allocation_priority, strategy_leverage_cap
+from quant_system.strategies.decision_kernel import compute_last_direction_state
 from quant_system.strategies.framework_modules import (
     compute_a_share_strength,
     compute_signal_stop,
@@ -840,11 +841,19 @@ class LiveSignalScanner:
                             and c_arr[-2] <= c_arr[-p_ma - 1 : -1].mean()
                             and c_arr[-3] <= c_arr[-p_ma - 2 : -2].mean()
                         ):
+                            fast_dir = compute_last_direction_state(
+                                d_df_cur,
+                                ma_period=fw.direction_ma_period,
+                                confirm_bars=fw.direction_confirm_bars,
+                                cross_lookback=fw.direction_cross_lookback,
+                                max_crosses=fw.direction_max_crosses,
+                            )
                             outcomes[sym] = {
                                 "symbol": sym,
                                 "status": SCAN_STATUS_NO_SIGNAL,
                                 "bar_count": bar_cnt,
                                 "last_bar_date": last_dt_str,
+                                "direction_state": fast_dir,
                                 "detail": "近3日收盘均未站上MA60，无多头信号",
                                 "rank_index": None,
                                 "signal": None,
@@ -906,6 +915,7 @@ class LiveSignalScanner:
                 last_dt_str = str(e_df.index[-1].date()) if tf == Timeframe.D1 else e_df.index[-1].isoformat()
                 ind_df = prepare_execution_indicators(e_df, fw, market=m)
                 aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
+                last_dir_state = str(aligned["direction_state"].iloc[-1]) if not aligned.empty else DirectionState.NO_TRADE.value
 
                 recent_hits: list[tuple[int, Any]] = []
                 start_i = max(0, len(e_df) - 3)
@@ -940,6 +950,7 @@ class LiveSignalScanner:
                         "status": out_st,
                         "bar_count": bar_cnt,
                         "last_bar_date": last_dt_str,
+                        "direction_state": last_dir_state,
                         "detail": out_dtl,
                         "rank_index": None,
                         "signal": None,
@@ -1027,28 +1038,38 @@ class LiveSignalScanner:
                 margin_req = notional / max(lev, 1.0)
 
                 block_reason = ""
+                block_code = ""
                 is_expired_sig = False
                 last_exit = last_closed.get((m.value, sym, sig.direction.value))
                 if recovery_only:
                     is_expired_sig = True
                     block_reason = "补扫恢复任务仅记录决策，信号已过期禁止入单"
+                    block_code = "RECOVERY_ONLY_EXPIRED"
                 elif symbol_stale:
                     block_reason = f"标的行情滞后（应为 {exp_dt_str}，实际 {last_dt_str}），请刷新后重新扫描"
+                    block_code = "STALE_DATA"
                 elif benchmark_stale:
                     block_reason = f"基准 {m_cfg.benchmark} 行情滞后（应为 {exp_dt_str}，基准实际 {bm_last_str}），暂停新增风险"
+                    block_code = "BENCHMARK_STALE"
                 elif sig.timestamp != e_df.index[-1]:
                     is_expired_sig = True
                     block_reason = "历史信号仅供复盘"
+                    block_code = "HISTORICAL_EXPIRED"
                 elif last_exit and closes([sig.timestamp], m, tf)[0] <= pd.to_datetime(last_exit, utc=True):
                     block_reason = "平仓后需等待新的同向信号"
+                    block_code = "POST_EXIT_COOLDOWN"
                 elif acct.get("cooldown_until"):
                     block_reason = "冷静期内禁止开仓和加仓"
+                    block_code = "ACCOUNT_COOLDOWN"
                 elif self.ledger.get_safe_mode().get("safe_mode"):
                     block_reason = "SAFE_MODE_VERSION_MISMATCH"
+                    block_code = "SAFE_MODE_VERSION_MISMATCH"
                 elif ks.get("active"):
                     block_reason = "KILL_SWITCH_OR_RISK_HALT"
+                    block_code = "PORTFOLIO_RISK_HALT" if dd_halt_triggered else "KILL_SWITCH_OR_RISK_HALT"
                 elif dd_block:
                     block_reason = dd_block
+                    block_code = "DD_TIER2_DEFENSE"
                 elif (
                     m == Market.A_SHARE
                     and not fw.tony_canonical_mode
@@ -1057,8 +1078,10 @@ class LiveSignalScanner:
                 ):
                     bm_st = a_bench_state.get(sig.timestamp.normalize(), "UNKNOWN")
                     block_reason = f"A股大盘总闸门拦截（沪深300={bm_st}，非MA60多头）"
+                    block_code = "A_SHARE_BENCHMARK_GATE"
                 elif qty <= 0:
                     block_reason = "QTY_BELOW_MIN_LOT"
+                    block_code = "QTY_BELOW_MIN_LOT"
                 sig_item = {
                     **evidence(sig, e_df, ind_df),
                     "market": m.value,
@@ -1066,6 +1089,7 @@ class LiveSignalScanner:
                     "symbol_name": sym_names.get(sym, ""),
                     "signal_date": str(sig.timestamp) if tf == Timeframe.H4 else str(sig.timestamp.date()),
                     "direction": sig.direction.value,
+                    "direction_state": last_dir_state,
                     "timeframe": tf.value,
                     "strategy": sig.module,
                     "setup_type": sig.setup_type,
@@ -1101,24 +1125,32 @@ class LiveSignalScanner:
                     "expired": is_expired_sig,
                     "confirmed_at": closes([sig.timestamp], m, tf)[0].isoformat(),
                     "block_reason": block_reason,
+                    "block_code": block_code,
                     "reason": sig.reason,
                 }
                 candidates.append((sig, sig_item, actual_risk_base, est_cost_base, allow_heavy, margin_req, sig.timestamp == e_df.index[-1], bar_cnt, last_dt_str, symbol_stale, benchmark_stale))
 
         free_cash = {m: float(accounts.get(m.value, {}).get("active_cash", 0)) - pending_margin[m] for m in self.config.markets}
         market_rank_seq: dict[Market, int] = {}
+        latest_bar_rank_seq: dict[Market, int] = {}
         for sig, sig_item, risk, costs, allow_heavy, margin, is_latest_bar, bar_cnt, last_dt_str, sig_sym_stale, sig_bm_stale in sorted(candidates, key=lambda c: allocation_priority(c[0])):
             m, sym, tf = sig.market, sig.symbol, sig.timeframe
             market_rank_seq[m] = market_rank_seq.get(m, 0) + 1
             rank_idx = market_rank_seq[m]
             sig_item["rank_index"] = rank_idx
+            if is_latest_bar:
+                latest_bar_rank_seq[m] = latest_bar_rank_seq.get(m, 0) + 1
+                sig_item["latest_bar_rank_index"] = latest_bar_rank_seq[m]
             if not sig_item["block_reason"]:
                 if sym in occupied[m]:
                     sig_item["block_reason"] = "该标的已有持仓或未完成委托"
+                    sig_item["block_code"] = "ALREADY_OCCUPIED"
                 elif len(occupied[m]) >= self.config.markets[m].max_open_positions:
                     sig_item["block_reason"] = "已达市场持仓名额上限（含预留）"
+                    sig_item["block_code"] = "MARKET_SLOT_CAP"
                 elif margin > free_cash[m]:
                     sig_item["block_reason"] = "可用保证金不足（含预留）"
+                    sig_item["block_code"] = "INSUFFICIENT_MARGIN"
                 else:
                     alloc = risk_book.try_reserve(
                         market=m, symbol=sym, direction=sig.direction, risk_base=risk, estimated_cost_base=costs,
@@ -1130,6 +1162,7 @@ class LiveSignalScanner:
                         free_cash[m] -= margin
                     else:
                         sig_item["block_reason"] = alloc.reason
+                        sig_item["block_code"] = alloc.reason
             sig_item["reserved_portfolio_risk_pct"] = round(risk_book.total_committed_risk_pct, 3)
             sig_item["approved"] = (not sig_item["block_reason"]) and (not recovery_only)
             entry_signals.append(sig_item)
@@ -1148,6 +1181,7 @@ class LiveSignalScanner:
                 "status": out_status,
                 "bar_count": bar_cnt,
                 "last_bar_date": last_dt_str,
+                "direction_state": sig_item["direction_state"],
                 "detail": sig_item["block_reason"] or sig_item["reason"],
                 "rank_index": rank_idx,
                 "signal": sig_item,

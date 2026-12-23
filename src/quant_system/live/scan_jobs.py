@@ -343,12 +343,13 @@ class ScanJobCoordinator:
         if affected_paused:
             result.setdefault("market_coverage", {}).update(affected_paused)
 
-        # P0-3: Automatically freeze parity snapshots for completed markets so an independent
-        # process (`qsys shadow-verify`) can replay `decide_bar_portfolio` on exact scan inputs!
+        # P0-1 / P0-3: Immutably freeze FULL universe inputs + REAL committed scanner decisions
+        # (STRICTLY NEVER re-generating observed decisions via decide_bar_portfolio!) so an
+        # independent process (`qsys shadow-verify`) can replay and catch any real divergence.
         parity_snapshots: dict[str, str] = {}
         try:
             from quant_system.live.shadow_runner import save_frozen_window_snapshot
-            from quant_system.strategies.decision_kernel import decide_bar_portfolio
+            from quant_system.strategies.decision_kernel import build_observed_decisions_from_scan
 
             p_ctx = result.get("parity_context") or {}
             snap_root = Path(self.config.system.data_dir) / "shadow_snapshots"
@@ -358,23 +359,37 @@ class ScanJobCoordinator:
                 m_enum = Market(m)
                 target_close = str(job_rec["target_close_date"])
                 m_cfg = self.config.markets[m_enum]
-                # Freeze core + signal symbols (compact & deterministic)
-                sig_syms = [str(s["symbol"]) for s in result.get("entry_signals", []) if s.get("market") == m]
-                snap_syms = list(dict.fromkeys(m_cfg.universe.all_symbols + sig_syms))
-                end_dt = pd.Timestamp(target_close) + pd.Timedelta(days=1)
+                cov = result.get("market_coverage", {}).get(m, {})
+                sym_results = list(cov.get("symbol_results", []))
+                if not sym_results:
+                    continue
+                # Freeze the FULL committed universe (including dynamic A-share pool), zero network calls!
+                snap_syms = list(
+                    dict.fromkeys(
+                        [str(s) for s in (cov.get("universe_symbols") or [])]
+                        + [str(r["symbol"]) for r in sym_results]
+                    )
+                )
+                end_dt = pd.Timestamp(target_close)
                 start_dt = end_dt - pd.Timedelta(days=360)
                 vis_bars: dict[str, pd.DataFrame] = {}
                 for sym in snap_syms:
-                    df_s = self.warehouse.load_ohlcv(m_enum, sym, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=False)
-                    if not df_s.empty:
-                        df_s = df_s.loc[df_s.index <= pd.Timestamp(target_close)]
-                        if not df_s.empty:
+                    p_path = self.warehouse._parquet_path(m_enum, sym, Timeframe.D1)
+                    if p_path.exists():
+                        try:
+                            df_s = self.warehouse.cached_ohlcv(m_enum, sym, Timeframe.D1)
+                            df_s = df_s.loc[(df_s.index >= start_dt) & (df_s.index <= end_dt)]
                             vis_bars[sym] = df_s
+                        except Exception:
+                            vis_bars[sym] = pd.DataFrame(columns=["open", "high", "low", "close", "volume", "turnover"])
+                    else:
+                        vis_bars[sym] = pd.DataFrame(columns=["open", "high", "low", "close", "volume", "turnover"])
                 bm_df = None
                 if m_cfg.benchmark:
-                    b0 = self.warehouse.load_ohlcv(m_enum, m_cfg.benchmark, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=False)
-                    if not b0.empty:
-                        bm_df = b0.loc[b0.index <= pd.Timestamp(target_close)]
+                    bm_path = self.warehouse._parquet_path(m_enum, m_cfg.benchmark, Timeframe.D1)
+                    if bm_path.exists():
+                        b0 = self.warehouse.cached_ohlcv(m_enum, m_cfg.benchmark, Timeframe.D1)
+                        bm_df = b0.loc[(b0.index >= start_dt) & (b0.index <= end_dt)]
                 if vis_bars:
                     g_eq = float(p_ctx.get("global_equity_base", 500000.0))
                     f_cash = float((p_ctx.get("free_cash_by_market") or {}).get(m, m_cfg.initial_capital))
@@ -382,17 +397,11 @@ class ScanJobCoordinator:
                     o_risk = float(p_ctx.get("open_risk_base", 0.0))
                     g_dd = float(p_ctx.get("global_dd_ratio", 0.0))
                     m_dd = float((p_ctx.get("market_dd_ratios") or {}).get(m, 0.0))
-                    obs_decs = decide_bar_portfolio(
+                    obs_decs = build_observed_decisions_from_scan(
                         config=self.config,
                         market=m_enum,
-                        visible_bars=vis_bars,
-                        benchmark_bars=bm_df,
-                        global_equity_base=g_eq,
-                        free_cash_ccy=f_cash,
-                        open_symbols=o_syms,
-                        open_risk_base=o_risk,
-                        global_dd_ratio=g_dd,
-                        market_dd_ratio=m_dd,
+                        target_close_date=target_close,
+                        symbol_results=sym_results,
                     )
                     snap_path = save_frozen_window_snapshot(
                         snapshot_root=snap_root,
@@ -408,6 +417,12 @@ class ScanJobCoordinator:
                         open_risk_base=o_risk,
                         global_dd_ratio=g_dd,
                         market_dd_ratio=m_dd,
+                        recovery_only=recovery_only,
+                        job_id=str(job_ids.get(m, "")),
+                        attempt_id=str(attempt_ids.get(m, "")),
+                        universe_snapshot_hash=str(job_rec.get("universe_snapshot_hash") or ""),
+                        expected_symbol_count=len(sym_results),
+                        observed_source="LIVE_SCANNER_COMMITTED",
                     )
                     parity_snapshots[m] = str(snap_path)
         except Exception as snap_exc:
@@ -464,7 +479,7 @@ class ScanJobCoordinator:
                 version_superseded.add(m)
             elif match["status"] == "COMPLETED" and match["is_complete_coverage"]:
                 continue
-            elif int(match.get("attempt_count") or 0) >= min(int(match.get("max_retries") or self.max_retries), self.max_retries):
+            elif int(match.get("recovery_attempts") or 0) >= min(int(match.get("max_retries") or self.max_retries), self.max_retries):
                 exhausted.append(m.value)
                 self.ledger.record_alert(
                     market=m.value,

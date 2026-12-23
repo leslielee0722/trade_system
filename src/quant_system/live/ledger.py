@@ -213,6 +213,9 @@ class PortfolioLedger:
                     attempt_no INTEGER NOT NULL,
                     trigger_type TEXT NOT NULL,
                     recovery_only INTEGER NOT NULL DEFAULT 0,
+                    rule_version TEXT NOT NULL DEFAULT '',
+                    config_hash TEXT NOT NULL DEFAULT '',
+                    version_superseded INTEGER NOT NULL DEFAULT 0,
                     lease_owner TEXT NOT NULL,
                     lease_token TEXT NOT NULL,
                     started_at TEXT NOT NULL,
@@ -441,6 +444,14 @@ class PortfolioLedger:
             ):
                 if col_name not in cols_alerts:
                     conn.execute(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_def}")
+            cols_attempts = [r["name"] for r in conn.execute("PRAGMA table_info(scan_attempts)").fetchall()]
+            for col_name, col_def in (
+                ("rule_version", "TEXT NOT NULL DEFAULT ''"),
+                ("config_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("version_superseded", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in cols_attempts:
+                    conn.execute(f"ALTER TABLE scan_attempts ADD COLUMN {col_name} {col_def}")
             conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('schema_version', ?, ?)",
                 (json.dumps({"version": SCHEMA_VERSION}), _utc_now_iso()),
@@ -1687,6 +1698,7 @@ class PortfolioLedger:
             if row is None:
                 job_id = f"scan_{market}_{target_close_date}_{uuid.uuid4().hex[:8]}"
                 attempt_no = 1
+                version_changed = False
                 conn.execute(
                     """
                     INSERT INTO scan_jobs (
@@ -1740,7 +1752,18 @@ class PortfolioLedger:
 
                 attempt_cnt = int(row["attempt_count"] or 0)
                 eff_max = int(row["max_retries"] or max_retries)
-                if recovery_only and not version_changed and attempt_cnt >= eff_max:
+                # P0-2: Separate RECOVERY retry budget from normal SCHEDULED/POST_CLOSE scans and old versions!
+                same_ver_rec_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM scan_attempts
+                    WHERE job_id = ? AND recovery_only = 1
+                      AND (config_hash = ? OR config_hash = '')
+                      AND (rule_version = ? OR rule_version = '')
+                    """,
+                    (job_id, config_hash, rule_version),
+                ).fetchone()
+                same_ver_rec_cnt = int(same_ver_rec_row["cnt"]) if same_ver_rec_row else 0
+                if recovery_only and not version_changed and same_ver_rec_cnt >= eff_max:
                     conn.execute(
                         """
                         UPDATE scan_jobs
@@ -1791,10 +1814,15 @@ class PortfolioLedger:
                 """
                 INSERT INTO scan_attempts (
                     attempt_id, job_id, attempt_no, trigger_type, recovery_only,
+                    rule_version, config_hash, version_superseded,
                     lease_owner, lease_token, started_at, heartbeat_at, status, end_reason, summary_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', '', '{}')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', '', '{}')
                 """,
-                (attempt_id, job_id, attempt_no, trigger_type, int(recovery_only), lease_owner, lease_token, now_iso, now_iso),
+                (
+                    attempt_id, job_id, attempt_no, trigger_type, int(recovery_only),
+                    rule_version, config_hash, int(version_changed),
+                    lease_owner, lease_token, now_iso, now_iso,
+                ),
             )
             conn.commit()
             return {
@@ -2067,6 +2095,17 @@ class PortfolioLedger:
         for a in attempts:
             a.pop("summary_json", None)
         d["attempts"] = attempts
+        cur_ch = str(d.get("config_hash") or "")
+        cur_rv = str(d.get("rule_version") or "")
+        d["scheduled_attempts"] = sum(1 for a in attempts if not a.get("recovery_only"))
+        d["recovery_attempts"] = sum(
+            1
+            for a in attempts
+            if a.get("recovery_only")
+            and (not a.get("config_hash") or a.get("config_hash") == cur_ch)
+            and (not a.get("rule_version") or a.get("rule_version") == cur_rv)
+        )
+        d["version_recovery_attempts"] = sum(1 for a in attempts if int(a.get("version_superseded") or 0) == 1)
         latest_aid = d.get("latest_attempt_id")
         counts: dict[str, int] = {}
         gaps: list[dict[str, Any]] = []

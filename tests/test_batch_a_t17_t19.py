@@ -52,15 +52,37 @@ def _seed_full_valid_evidence(
     rv = cfg.framework.rule_version
     ch = cfg.config_hash()
 
+    enabled_mkts = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
     (ev_dir / "decision_parity.json").write_text(
         json.dumps(
             {
                 "verified_at_utc": now_iso,
+                "environment": cfg.system.environment,
                 "rule_version": rv,
                 "config_hash": ch,
                 "verified": True,
-                "compared_rows": 42,
+                "observed_source": "LIVE_SCANNER_COMMITTED",
+                "expected_rows": 42 * max(1, len(enabled_mkts)),
+                "observed_rows": 42 * max(1, len(enabled_mkts)),
+                "compared_rows": 42 * max(1, len(enabled_mkts)),
+                "missing_rows": 0,
+                "mismatched_rows": 0,
                 "unexplained_mismatches": 0,
+                "markets": {
+                    m_name: {
+                        "verified": True,
+                        "observed_source": "LIVE_SCANNER_COMMITTED",
+                        "attempt_id": f"att_seed_{m_name.lower()}",
+                        "input_sha256": "a" * 64,
+                        "expected_rows": 42,
+                        "observed_rows": 42,
+                        "compared_rows": 42,
+                        "missing_rows": 0,
+                        "mismatched_rows": 0,
+                        "unexplained_mismatches": 0,
+                    }
+                    for m_name in enabled_mkts
+                },
             }
         ),
         encoding="utf-8",

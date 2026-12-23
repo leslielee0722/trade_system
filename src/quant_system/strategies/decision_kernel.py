@@ -91,6 +91,44 @@ def evaluate_intrabar_sl_tp(
     return IntrabarAmbiguityResult(False, "NONE", "NONE", None, None)
 
 
+def _is_suspended_bar_df(df: pd.DataFrame) -> bool:
+    if df is None or df.empty:
+        return False
+    last = df.iloc[-1]
+    vol = float(last.get("volume", 0.0) or 0.0)
+    return vol <= 0.0
+
+
+def compute_last_direction_state(
+    daily_df: pd.DataFrame,
+    *,
+    ma_period: int = 60,
+    confirm_bars: int = 2,
+    cross_lookback: int = 20,
+    max_crosses: int = 3,
+) -> str:
+    """Fast exact last-bar MA60 direction state matching `compute_daily_direction_series`."""
+    if daily_df is None or len(daily_df) < ma_period:
+        return DirectionState.NO_TRADE.value
+    tail_len = min(len(daily_df), ma_period + max(cross_lookback, confirm_bars) + 5)
+    sub = daily_df.iloc[-tail_len:]
+    close = sub["close"].astype(float)
+    ma = close.rolling(ma_period, min_periods=ma_period).mean()
+    if pd.isna(ma.iloc[-1]):
+        return DirectionState.NO_TRADE.value
+    side = np.where(close > ma, 1, np.where(close < ma, -1, 0))
+    side_s = pd.Series(side, index=sub.index).replace(0, np.nan).ffill().fillna(0)
+    crossed = ((side_s != side_s.shift(1)) & (side_s != 0) & (side_s.shift(1) != 0)).astype(int)
+    cross_cnt = int(crossed.iloc[-cross_lookback:].sum())
+    if cross_cnt >= max_crosses:
+        return DirectionState.NO_TRADE.value
+    if bool((close.iloc[-confirm_bars:] > ma.iloc[-confirm_bars:]).all()):
+        return DirectionState.LONG_ONLY.value
+    if bool((close.iloc[-confirm_bars:] < ma.iloc[-confirm_bars:]).all()):
+        return DirectionState.SHORT_ONLY.value
+    return DirectionState.NO_TRADE.value
+
+
 def decide_bar_portfolio(
     *,
     config: AppConfig,
@@ -106,6 +144,7 @@ def decide_bar_portfolio(
     next_bar_opens: dict[str, float] | None = None,
     global_dd_ratio: float = 0.0,
     market_dd_ratio: float = 0.0,
+    recovery_only: bool = False,
 ) -> list[BarDecision]:
     """Pure, deterministic portfolio-level bar decision shared by backtest and live scanner."""
     fw = config.framework
@@ -167,11 +206,30 @@ def decide_bar_portfolio(
 
     raw_candidates: list[tuple[FrameworkEntrySignal, str, str]] = []
     no_signal_decisions: list[BarDecision] = []
+    req_warmup = (
+        max(60, fw.bb_width_window)
+        if (market == Market.A_SHARE and fw.market_bb_width_quantile.get("A_SHARE", fw.bb_width_quantile) < 0.999)
+        else max(60, fw.direction_ma_period)
+    )
 
     for sym in sorted(visible_bars.keys()):
         df = visible_bars[sym]
-        min_warmup = max(fw.direction_ma_period, 60)
-        if df is None or df.empty or len(df) < min_warmup:
+        if sym in occupied:
+            no_signal_decisions.append(
+                BarDecision(
+                    market=market.value,
+                    symbol=sym,
+                    bar_date=str(df.index[-1].date()) if (df is not None and not df.empty) else "",
+                    direction_state="NO_TRADE",
+                    action="NO_SIGNAL",
+                    block_reason="ALREADY_OCCUPIED",
+                    rule_version=fw.rule_version,
+                    trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
+                )
+            )
+            continue
+        if df is None or df.empty or len(df) < req_warmup:
             no_signal_decisions.append(
                 BarDecision(
                     market=market.value,
@@ -180,6 +238,21 @@ def decide_bar_portfolio(
                     direction_state="NO_TRADE",
                     action="NO_SIGNAL",
                     block_reason="WARMUP_INSUFFICIENT",
+                    rule_version=fw.rule_version,
+                    trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
+                )
+            )
+            continue
+        if _is_suspended_bar_df(df):
+            no_signal_decisions.append(
+                BarDecision(
+                    market=market.value,
+                    symbol=sym,
+                    bar_date=str(df.index[-1].date()),
+                    direction_state="NO_TRADE",
+                    action="NO_SIGNAL",
+                    block_reason="SUSPENDED",
                     rule_version=fw.rule_version,
                     trailing_ma_period=fw.pullback_ma_period,
                     exit_mode=eff_exit_mode,
@@ -210,6 +283,7 @@ def decide_bar_portfolio(
                     action="NO_SIGNAL",
                     rule_version=fw.rule_version,
                     trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
                 )
             )
             continue
@@ -292,6 +366,9 @@ def decide_bar_portfolio(
             else None
         )
 
+        if not block and recovery_only:
+            block = "RECOVERY_ONLY_EXPIRED"
+
         if not block:
             if sym in occupied:
                 block = "ALREADY_OCCUPIED"
@@ -328,11 +405,11 @@ def decide_bar_portfolio(
                 entry_ref=round(open_ref, 4),
                 stop_price=round(stop_px, 4),
                 target_price=target_px,
-                quantity=qty,
+                quantity=round(qty, 4),
                 leverage=lev,
                 conviction_tier=sig.conviction_tier,
                 conviction_score=sig.conviction_score,
-                strength_score=sig.strength_score,
+                strength_score=round(sig.strength_score, 2) if sig.strength_score is not None else None,
                 block_reason=block,
                 rule_version=fw.rule_version,
                 trailing_ma_period=fw.pullback_ma_period,
@@ -341,6 +418,198 @@ def decide_bar_portfolio(
         )
 
     return decisions + no_signal_decisions
+
+
+def build_observed_decisions_from_scan(
+    *,
+    config: AppConfig,
+    market: Market,
+    target_close_date: str,
+    symbol_results: list[dict[str, Any]],
+) -> list[BarDecision]:
+    """P0-1 (T35): Translate REAL committed scanner `symbol_results` into `BarDecision` records.
+
+    STRICTLY NEVER invokes `decide_bar_portfolio` or strategy signal detectors. Any mutation
+    or discrepancy in the real scanner output flows verbatim into `observed_decisions.json`
+    so independent replay immediately catches it.
+    """
+    fw = config.framework
+    eff_exit_mode = fw.exit_mode_for(market)
+    out: list[BarDecision] = []
+    for row in sorted(symbol_results, key=lambda r: str(r.get("symbol", ""))):
+        sym = str(row.get("symbol", ""))
+        st = str(row.get("status", ""))
+        bar_date = str(row.get("last_bar_date") or target_close_date)[:10]
+        d_state = str(row.get("direction_state") or "NO_TRADE")
+        sig = row.get("signal") if isinstance(row.get("signal"), dict) else None
+
+        if st == "SIGNAL_APPROVED" and sig is not None:
+            out.append(
+                BarDecision(
+                    market=market.value,
+                    symbol=sym,
+                    bar_date=str(sig.get("signal_date") or bar_date)[:10],
+                    direction_state=str(sig.get("direction_state") or d_state),
+                    action="ENTER",
+                    direction=str(sig.get("direction") or "") or None,
+                    rank_index=int(sig["latest_bar_rank_index"]) if sig.get("latest_bar_rank_index") is not None else (int(row["rank_index"]) if row.get("rank_index") is not None else None),
+                    entry_ref=round(float(sig["entry_price"]), 4) if sig.get("entry_price") is not None else None,
+                    stop_price=round(float(sig["stop_price"]), 4) if sig.get("stop_price") is not None else None,
+                    target_price=round(float(sig["target_price"]), 4) if sig.get("target_price") is not None else None,
+                    quantity=round(float(sig.get("suggested_qty", 0.0) or 0.0), 4),
+                    leverage=float(sig.get("suggested_leverage", 1.0) or 1.0),
+                    conviction_tier=sig.get("conviction_tier"),
+                    conviction_score=float(sig["conviction_score"]) if sig.get("conviction_score") is not None else None,
+                    strength_score=round(float(sig["strength_score"]), 2) if sig.get("strength_score") is not None else None,
+                    block_reason="",
+                    rule_version=fw.rule_version,
+                    trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
+                )
+            )
+        elif st == "SIGNAL_BLOCKED":
+            blk = (
+                str(sig.get("block_code") or sig.get("block_reason") or row.get("detail") or "BLOCKED")
+                if sig is not None
+                else str(row.get("detail") or "BLOCKED")
+            )
+            out.append(
+                BarDecision(
+                    market=market.value,
+                    symbol=sym,
+                    bar_date=str((sig.get("signal_date") if sig else None) or bar_date)[:10],
+                    direction_state=str((sig.get("direction_state") if sig else None) or d_state),
+                    action="BLOCKED",
+                    direction=(str(sig.get("direction")) if sig and sig.get("direction") else None),
+                    rank_index=int(sig["latest_bar_rank_index"]) if (sig and sig.get("latest_bar_rank_index") is not None) else (int(row["rank_index"]) if row.get("rank_index") is not None else None),
+                    entry_ref=round(float(sig["entry_price"]), 4) if (sig and sig.get("entry_price") is not None) else None,
+                    stop_price=round(float(sig["stop_price"]), 4) if (sig and sig.get("stop_price") is not None) else None,
+                    target_price=round(float(sig["target_price"]), 4) if (sig and sig.get("target_price") is not None) else None,
+                    quantity=round(float(sig.get("suggested_qty", 0.0) or 0.0), 4) if sig else 0.0,
+                    leverage=float(sig.get("suggested_leverage", 1.0) or 1.0) if sig else 1.0,
+                    conviction_tier=sig.get("conviction_tier") if sig else None,
+                    conviction_score=float(sig["conviction_score"]) if (sig and sig.get("conviction_score") is not None) else None,
+                    strength_score=round(float(sig["strength_score"]), 2) if (sig and sig.get("strength_score") is not None) else None,
+                    block_reason=blk,
+                    rule_version=fw.rule_version,
+                    trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
+                )
+            )
+        elif st == "SIGNAL_EXPIRED":
+            sig_dt = str(sig.get("signal_date") or "")[:10] if sig is not None else ""
+            if sig is not None and sig_dt == target_close_date[:10]:
+                # Signal triggered ON target_close_date and expired due to recovery_only
+                blk = str(sig.get("block_code") or "RECOVERY_ONLY_EXPIRED")
+                out.append(
+                    BarDecision(
+                        market=market.value,
+                        symbol=sym,
+                        bar_date=sig_dt,
+                        direction_state=str(sig.get("direction_state") or d_state),
+                        action="BLOCKED",
+                        direction=str(sig.get("direction") or "") or None,
+                        rank_index=int(sig["latest_bar_rank_index"]) if sig.get("latest_bar_rank_index") is not None else (int(row["rank_index"]) if row.get("rank_index") is not None else None),
+                        entry_ref=round(float(sig["entry_price"]), 4) if sig.get("entry_price") is not None else None,
+                        stop_price=round(float(sig["stop_price"]), 4) if sig.get("stop_price") is not None else None,
+                        target_price=round(float(sig["target_price"]), 4) if sig.get("target_price") is not None else None,
+                        quantity=round(float(sig.get("suggested_qty", 0.0) or 0.0), 4),
+                        leverage=float(sig.get("suggested_leverage", 1.0) or 1.0),
+                        conviction_tier=sig.get("conviction_tier"),
+                        conviction_score=float(sig["conviction_score"]) if sig.get("conviction_score") is not None else None,
+                        strength_score=round(float(sig["strength_score"]), 2) if sig.get("strength_score") is not None else None,
+                        block_reason=blk,
+                        rule_version=fw.rule_version,
+                        trailing_ma_period=fw.pullback_ma_period,
+                        exit_mode=eff_exit_mode,
+                    )
+                )
+            else:
+                # 1-2 day old historical signal: on target_close_date itself there was NO signal
+                out.append(
+                    BarDecision(
+                        market=market.value,
+                        symbol=sym,
+                        bar_date=bar_date,
+                        direction_state=d_state,
+                        action="NO_SIGNAL",
+                        block_reason="",
+                        rule_version=fw.rule_version,
+                        trailing_ma_period=fw.pullback_ma_period,
+                        exit_mode=eff_exit_mode,
+                    )
+                )
+        elif st == "WARMUP_INSUFFICIENT":
+            out.append(
+                BarDecision(
+                    market=market.value,
+                    symbol=sym,
+                    bar_date=bar_date,
+                    direction_state="NO_TRADE",
+                    action="NO_SIGNAL",
+                    block_reason="WARMUP_INSUFFICIENT",
+                    rule_version=fw.rule_version,
+                    trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
+                )
+            )
+        elif st == "SUSPENDED":
+            out.append(
+                BarDecision(
+                    market=market.value,
+                    symbol=sym,
+                    bar_date=bar_date,
+                    direction_state="NO_TRADE",
+                    action="NO_SIGNAL",
+                    block_reason="SUSPENDED",
+                    rule_version=fw.rule_version,
+                    trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
+                )
+            )
+        elif st == "OPEN_POSITION":
+            out.append(
+                BarDecision(
+                    market=market.value,
+                    symbol=sym,
+                    bar_date=bar_date,
+                    direction_state="NO_TRADE",
+                    action="NO_SIGNAL",
+                    block_reason="ALREADY_OCCUPIED",
+                    rule_version=fw.rule_version,
+                    trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
+                )
+            )
+        elif st == "NO_SIGNAL":
+            out.append(
+                BarDecision(
+                    market=market.value,
+                    symbol=sym,
+                    bar_date=bar_date,
+                    direction_state=d_state,
+                    action="NO_SIGNAL",
+                    block_reason="",
+                    rule_version=fw.rule_version,
+                    trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
+                )
+            )
+        else:
+            out.append(
+                BarDecision(
+                    market=market.value,
+                    symbol=sym,
+                    bar_date=bar_date,
+                    direction_state=d_state,
+                    action="BLOCKED",
+                    block_reason=str(row.get("detail") or st or "UNKNOWN_STATUS"),
+                    rule_version=fw.rule_version,
+                    trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
+                )
+            )
+    return out
 
 
 def compare_decision_sets(

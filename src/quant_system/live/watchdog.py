@@ -321,6 +321,74 @@ class ExternalWatchdog:
                     now_dt=now,
                 )
 
+        # 7. P0-3 Shadow snapshot & parity writeback monitoring (missing snapshots or replay diffs)
+        shadow_parity_mon: dict[str, Any] = {
+            "missing_snapshot_windows": [],
+            "failed_verify_windows": [],
+            "unverified_windows": [],
+            "parity_warning": False,
+        }
+        try:
+            import sqlite3 as _sq
+            from quant_system.live.shadow_runner import make_batch_id
+
+            s_db = self.ledger.db_path.parent / "shadow_ledger.db"
+            s_root = self.ledger.db_path.parent / "shadow_snapshots"
+            if s_db.exists():
+                b_id = make_batch_id(
+                    self.ledger.config.system.environment,
+                    self.ledger.config.framework.rule_version,
+                    self.ledger.config.config_hash(),
+                )
+                safe_b = b_id.replace(":", "_")
+                en_m = {m.value for m, mc in self.ledger.config.markets.items() if mc.enabled}
+                sconn = _sq.connect(f"file:{s_db.resolve()}?mode=ro", uri=True)
+                sconn.row_factory = _sq.Row
+                try:
+                    wrows = sconn.execute(
+                        """
+                        SELECT market, target_close_date, decision_diff_verified, replay_diffs_count
+                        FROM shadow_windows
+                        WHERE batch_id = ? AND (on_time = 1 OR delayed_recovered = 1)
+                        """,
+                        (b_id,),
+                    ).fetchall()
+                finally:
+                    sconn.close()
+                for wr in wrows:
+                    mk = str(wr["market"])
+                    if mk not in en_m:
+                        continue
+                    dt_s = str(wr["target_close_date"])
+                    wdir = s_root / safe_b / mk / dt_s
+                    has_snap = (wdir / "snapshot_meta.json").exists() or (
+                        wdir.exists() and any((p / "snapshot_meta.json").exists() for p in wdir.iterdir() if p.is_dir())
+                    )
+                    if not has_snap:
+                        shadow_parity_mon["missing_snapshot_windows"].append(f"{mk}:{dt_s}")
+                    if int(wr["replay_diffs_count"] or 0) > 0:
+                        shadow_parity_mon["failed_verify_windows"].append(f"{mk}:{dt_s}")
+                    elif int(wr["decision_diff_verified"] or 0) == 0:
+                        shadow_parity_mon["unverified_windows"].append(f"{mk}:{dt_s}")
+                if shadow_parity_mon["missing_snapshot_windows"] or shadow_parity_mon["failed_verify_windows"]:
+                    shadow_parity_mon["parity_warning"] = True
+                    self.alerts.report_fault(
+                        fault_key="WATCHDOG:PARITY_MISSING_OR_FAILED",
+                        market="GLOBAL",
+                        symbol="SHADOW_PARITY",
+                        alert_type="WATCHDOG_PARITY_MISSING_OR_FAILED",
+                        severity="WARNING",
+                        title="影子快照缺失或独立复算失败",
+                        message=(
+                            f"缺失快照={shadow_parity_mon['missing_snapshot_windows']}，"
+                            f"复算差异={shadow_parity_mon['failed_verify_windows']}。"
+                        ),
+                        webhook_url=webhook_url,
+                        now_dt=now,
+                    )
+        except Exception:
+            pass
+
         return {
             "checked_at": now_s,
             "axes": {
@@ -338,6 +406,7 @@ class ExternalWatchdog:
             "scan_unfinished_count": unfinished_cnt,
             "calendar_coverage": cal_statuses,
             "calendar_warning": cal_warning,
+            "shadow_parity": shadow_parity_mon,
             "disk_used_pct": disk_pct,
             "disk_warning": disk_pct >= self.disk_warn_pct,
             "backup_age_hours": backup_age_hours,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
+from typing import Any
 
 import pandas as pd
 
@@ -65,91 +66,109 @@ class AShareAkShareProvider(DataProvider):
             import akshare as ak
 
             if timeframe == Timeframe.D1:
-                # 1. Index
-                if code in A_SHARE_INDEX_PREFIXES:
-                    for source, fn in zip(
-                        ("index:sina", "index:tencent", "index:eastmoney"),
-                        [
-                            lambda: ak.index_zh_daily_sina(symbol=prefixed),
-                            lambda: ak.index_zh_daily_tx(symbol=prefixed),
-                            lambda: ak.index_zh_daily_em(
-                                symbol=prefixed, start_date=start_str, end_date=end_str
-                            ),
-                        ],
-                        strict=True,
-                    ):
+                # Target date to decide whether a source is fresh enough to stop early
+                fresh_target = min(end_dt.normalize(), pd.Timestamp.now().normalize())
+
+                def _fetch_freshest(candidates: list[tuple[str, Any]], label: str) -> pd.DataFrame | None:
+                    best_df: pd.DataFrame | None = None
+                    best_max: pd.Timestamp | None = None
+                    for source, fn in candidates:
                         try:
                             raw = fn()
                             norm = normalize_ohlcv(_clean_cn_turnover(raw))
-                            if not norm.empty:
-                                return norm.assign(bar_source=source).loc[
-                                    (norm.index >= start_dt) & (norm.index <= end_dt)
-                                ]
+                            if norm.empty:
+                                continue
+                            sliced = norm.assign(bar_source=source).loc[
+                                (norm.index >= start_dt) & (norm.index <= end_dt)
+                            ]
+                            if sliced.empty:
+                                continue
+                            cur_max = pd.Timestamp(sliced.index.max()).normalize()
+                            if best_max is None or cur_max > best_max:
+                                best_df = sliced
+                                best_max = cur_max
+                            if cur_max >= fresh_target:
+                                return best_df
                         except Exception as exc:
-                            logger.debug("Index source failed for %s: %s", symbol, exc)
+                            logger.debug("%s source %s failed for %s: %s", label, source, symbol, exc)
+                    return best_df
+
+                # 1. Index: prefer EastMoney (fast & updates immediately after 15:00 CST), fallback Sina/Tencent
+                if code in A_SHARE_INDEX_PREFIXES:
+                    res = _fetch_freshest(
+                        [
+                            (
+                                "index:eastmoney",
+                                lambda: ak.index_zh_daily_em(
+                                    symbol=prefixed, start_date=start_str, end_date=end_str
+                                ),
+                            ),
+                            ("index:sina", lambda: ak.index_zh_daily_sina(symbol=prefixed)),
+                            ("index:tencent", lambda: ak.index_zh_daily_tx(symbol=prefixed)),
+                        ],
+                        "Index",
+                    )
+                    if res is not None:
+                        return res
 
                 # 2. ETF
                 elif code.startswith(A_SHARE_ETF_PREFIXES):
-                    for source, fn in zip(
-                        ("etf:sina", "etf:eastmoney:qfq"),
+                    res = _fetch_freshest(
                         [
-                            lambda: ak.fund_etf_hist_sina(symbol=prefixed),
-                            lambda: ak.fund_etf_hist_em(
-                                symbol=code,
-                                period="daily",
-                                start_date=start_str,
-                                end_date=end_str,
-                                adjust="qfq",
+                            (
+                                "etf:eastmoney:qfq",
+                                lambda: ak.fund_etf_hist_em(
+                                    symbol=code,
+                                    period="daily",
+                                    start_date=start_str,
+                                    end_date=end_str,
+                                    adjust="qfq",
+                                ),
                             ),
+                            ("etf:sina", lambda: ak.fund_etf_hist_sina(symbol=prefixed)),
                         ],
-                        strict=True,
-                    ):
-                        try:
-                            raw = fn()
-                            norm = normalize_ohlcv(_clean_cn_turnover(raw))
-                            if not norm.empty:
-                                return norm.assign(bar_source=source).loc[
-                                    (norm.index >= start_dt) & (norm.index <= end_dt)
-                                ]
-                        except Exception as exc:
-                            logger.debug("ETF source failed for %s: %s", symbol, exc)
+                        "ETF",
+                    )
+                    if res is not None:
+                        return res
 
                 # 3. Individual A-share stock (qfq forward adjusted)
                 else:
-                    for source, fn in zip(
-                        ("stock:tencent:qfq", "stock:sina:qfq", "stock:eastmoney:qfq"),
+                    res = _fetch_freshest(
                         [
-                            lambda: ak.stock_zh_a_hist_tx(
-                                symbol=prefixed,
-                                start_date=start_str,
-                                end_date=end_str,
-                                adjust="qfq",
+                            (
+                                "stock:tencent:qfq",
+                                lambda: ak.stock_zh_a_hist_tx(
+                                    symbol=prefixed,
+                                    start_date=start_str,
+                                    end_date=end_str,
+                                    adjust="qfq",
+                                ),
                             ),
-                            lambda: ak.stock_zh_a_hist_sina(
-                                symbol=prefixed,
-                                start_date=start_str,
-                                end_date=end_str,
-                                adjust="qfq",
+                            (
+                                "stock:eastmoney:qfq",
+                                lambda: ak.stock_zh_a_hist_em(
+                                    symbol=code,
+                                    period="daily",
+                                    start_date=start_str,
+                                    end_date=end_str,
+                                    adjust="qfq",
+                                ),
                             ),
-                            lambda: ak.stock_zh_a_hist_em(
-                                symbol=code,
-                                period="daily",
-                                start_date=start_str,
-                                end_date=end_str,
-                                adjust="qfq",
+                            (
+                                "stock:sina:qfq",
+                                lambda: ak.stock_zh_a_hist_sina(
+                                    symbol=prefixed,
+                                    start_date=start_str,
+                                    end_date=end_str,
+                                    adjust="qfq",
+                                ),
                             ),
                         ],
-                        strict=True,
-                    ):
-                        try:
-                            raw = fn()
-                            norm = normalize_ohlcv(_clean_cn_turnover(raw))
-                            if not norm.empty:
-                                return norm.assign(bar_source=source).loc[
-                                    (norm.index >= start_dt) & (norm.index <= end_dt)
-                                ]
-                        except Exception as exc:
-                            logger.debug("Stock source failed for %s: %s", symbol, exc)
+                        "Stock",
+                    )
+                    if res is not None:
+                        return res
 
             elif timeframe == Timeframe.H1:
                 raw = ak.stock_zh_a_hist_min_sina(

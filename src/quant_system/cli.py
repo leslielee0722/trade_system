@@ -225,10 +225,12 @@ def shadow_verify_cmd(
     from quant_system.live.shadow_runner import replay_frozen_window_snapshot
 
     cfg = load_config(config_path)
-    shadow_db = Path(cfg.system.data_dir) / "shadow_ledger.db"
+    data_dir = Path(cfg.system.data_dir)
+    shadow_db = data_dir / "shadow_ledger.db"
     res = replay_frozen_window_snapshot(
         snapshot_dir=snapshot_dir,
         shadow_db_path=shadow_db,
+        ledger_db_path=data_dir / "ledger.db",
         output_dir=output_dir,
     )
     console.print_json(data=res)
@@ -302,6 +304,14 @@ def shadow_sync_cmd(
         active_rule_version=cfg.framework.rule_version,
         active_config_hash=cfg.config_hash(),
     )
+    # P0-3: Auto-verify frozen snapshots for completed active-batch windows right after sync
+    parity_verify = shadow.verify_pending_snapshots(
+        snapshot_root=data_dir / "shadow_snapshots",
+        batch_id=batch_id,
+        enabled_markets=enabled_m,
+        ledger_db_path=data_dir / "ledger.db",
+        output_root=Path(cfg.system.reports_dir) / "integration" / "shadow_parity",
+    )
     drill_res = None
     if record_drill:
         drill_res = shadow.record_drill(
@@ -323,7 +333,7 @@ def shadow_sync_cmd(
         config_hash=cfg.config_hash(),
         batch_id=batch_id,
     )
-    console.print_json(data={"sync": sync_res, "drill": drill_res, "report": report})
+    console.print_json(data={"sync": sync_res, "parity_verification": parity_verify, "drill": drill_res, "report": report})
 
 
 @app.command("readiness-report")

@@ -111,10 +111,20 @@ class AShareAkShareProvider(DataProvider):
                     if res is not None:
                         return res
 
-                # 2. ETF
+                # 2. ETF: prefer Tencent (no push2 rate limit & immediate post-close update), fallback Sina/EastMoney
                 elif code.startswith(A_SHARE_ETF_PREFIXES):
                     res = _fetch_freshest(
                         [
+                            (
+                                "etf:tencent:qfq",
+                                lambda: ak.stock_zh_a_hist_tx(
+                                    symbol=prefixed,
+                                    start_date=start_str,
+                                    end_date=end_str,
+                                    adjust="qfq",
+                                ),
+                            ),
+                            ("etf:sina", lambda: ak.fund_etf_hist_sina(symbol=prefixed)),
                             (
                                 "etf:eastmoney:qfq",
                                 lambda: ak.fund_etf_hist_em(
@@ -125,7 +135,6 @@ class AShareAkShareProvider(DataProvider):
                                     adjust="qfq",
                                 ),
                             ),
-                            ("etf:sina", lambda: ak.fund_etf_hist_sina(symbol=prefixed)),
                         ],
                         "ETF",
                     )

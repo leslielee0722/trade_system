@@ -249,6 +249,28 @@ def dr_verify_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command("shadow-sync")
+def shadow_sync_cmd(
+    record_drill: str | None = typer.Option(
+        None, help="Optional drill type to record (PLANNED_RESTART or ISOLATED_DISCONNECT)"
+    ),
+    drill_notes: str = typer.Option("", help="Audit notes when recording a drill"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Strictly read-only sync of completed scan_jobs into isolated shadow_ledger.db (T15)."""
+    from quant_system.live.shadow_runner import ShadowObservationStore
+
+    cfg = load_config(config_path)
+    data_dir = Path(cfg.system.data_dir)
+    shadow = ShadowObservationStore(data_dir / "shadow_ledger.db")
+    sync_res = shadow.sync_from_ledger_readonly(data_dir / "ledger.db")
+    drill_res = None
+    if record_drill:
+        drill_res = shadow.record_drill(record_drill, passed=True, notes=drill_notes)
+    report = shadow.build_daily_report()
+    console.print_json(data={"sync": sync_res, "drill": drill_res, "report": report})
+
+
 @app.command("readiness-report")
 def readiness_report_cmd(
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),

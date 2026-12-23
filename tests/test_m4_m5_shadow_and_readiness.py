@@ -46,6 +46,57 @@ def test_t15_shadow_observation_isolation_delay_preservation_and_window_progress
     assert rep1["integrity"] == {"unexplained_missing": 0, "duplicate_intents": 0, "replay_diffs": 0}
 
 
+def test_t15_shadow_readonly_sync_from_ledger_scan_jobs(tmp_path: Path) -> None:
+    from quant_system.live.ledger import PortfolioLedger
+
+    cfg = load_config("config/default.yaml")
+    ledger_path = tmp_path / "ledger.db"
+    ledger = PortfolioLedger(ledger_path, cfg)
+
+    claim = ledger.claim_scan_job(
+        market="A_SHARE",
+        target_close_date="2026-12-22",
+        scheduled_at="2026-12-23T02:09:26Z",
+        rule_version=cfg.framework.rule_version,
+        config_hash=cfg.config_hash(),
+        trigger_type="RECOVERY",
+        lease_owner="test:1",
+        now_iso="2026-12-23T02:09:26Z",
+        recovery_only=True,
+        universe_known=True,
+        universe_symbols=["600519.SH", "300750.SZ"],
+    )
+    assert claim is not None
+    ledger.commit_scan_attempt(
+        job_id=claim["job_id"],
+        attempt_id=claim["attempt_id"],
+        lease_token=claim["lease_token"],
+        now_iso="2026-12-23T02:09:30Z",
+        status="COMPLETED",
+        end_reason="OK_RECOVERY",
+        universe_known=True,
+        universe_symbols=["600519.SH", "300750.SZ"],
+        is_complete_coverage=True,
+        symbol_results=[
+            {"market": "A_SHARE", "symbol": "600519.SH", "status": "SIGNAL_EXPIRED", "bar_count": 200, "last_bar_date": "2026-12-22", "detail": "recovery_only", "signal": {"direction": "LONG", "entry_price": 1500.0}},
+            {"market": "A_SHARE", "symbol": "300750.SZ", "status": "NO_SIGNAL", "bar_count": 200, "last_bar_date": "2026-12-22", "detail": ""},
+        ],
+        summary={"status_counts": {"SIGNAL_EXPIRED": 1, "NO_SIGNAL": 1}},
+    )
+
+    shadow = ShadowObservationStore(tmp_path / "shadow_ledger.db")
+    res1 = shadow.sync_from_ledger_readonly(ledger_path)
+    assert res1["synced_windows"] == 1
+    assert res1["synced_intents"] == 1
+    # Re-running sync is idempotent (0 duplicate intents)
+    res2 = shadow.sync_from_ledger_readonly(ledger_path)
+    assert res2["synced_intents"] == 0
+    rep = shadow.build_daily_report()
+    assert rep["markets"]["A_SHARE"]["on_time_completed"] == 0
+    assert rep["markets"]["A_SHARE"]["delayed_recovered"] == 1
+    assert rep["markets"]["A_SHARE"]["expired_signals"] == 1
+
+
 def test_t16_staged_readiness_gates_and_hard_live_lock(tmp_path: Path, monkeypatch) -> None:
     for key in ("DASHBOARD_USER", "DASHBOARD_PASSWORD", "REQUIRE_DASHBOARD_AUTH"):
         monkeypatch.delenv(key, raising=False)

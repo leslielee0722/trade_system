@@ -172,6 +172,100 @@ class ShadowObservationStore:
             )
         return {"drill_id": did, "drill_type": drill_type.upper(), "executed_at": now, "passed": passed}
 
+    def sync_from_ledger_readonly(self, ledger_db_path: str | Path) -> dict[str, Any]:
+        """Strictly read-only sync from `ledger.db` scan_jobs into isolated `shadow_ledger.db`.
+
+        Opens `ledger.db` via SQLite `mode=ro` URI so writes to live ledger are impossible.
+        Preserves original delay when a job completed via `RECOVERY` (`on_time=False, delayed_recovered=True`).
+        """
+        src = Path(ledger_db_path)
+        if not src.exists():
+            return {"synced_windows": 0, "synced_intents": 0, "source_missing": True}
+
+        ro_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=5.0)
+        ro_conn.row_factory = sqlite3.Row
+        try:
+            tables = {
+                str(r[0])
+                for r in ro_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "scan_jobs" not in tables:
+                return {"synced_windows": 0, "synced_intents": 0, "source_missing": False}
+            jobs = [
+                dict(r)
+                for r in ro_conn.execute(
+                    "SELECT * FROM scan_jobs ORDER BY target_close_date ASC, market ASC"
+                ).fetchall()
+            ]
+            synced_windows = 0
+            synced_intents = 0
+            for j in jobs:
+                status = str(j.get("status", ""))
+                if status in ("PENDING", "RUNNING"):
+                    continue
+                market = str(j["market"])
+                target_close = str(j["target_close_date"])
+                observed_date = str(j.get("completed_at") or j.get("updated_at") or _utc_now())[:10]
+                trigger = str(j.get("trigger_type", "SCHEDULED")).upper()
+                is_recovery = trigger == "RECOVERY" or bool(j.get("recovery_only"))
+                completed = status == "COMPLETED" and bool(j.get("is_complete_coverage"))
+                summary = json.loads(str(j.get("summary_json") or "{}"))
+                counts = summary.get("status_counts") or {}
+                self.record_window(
+                    observed_date=observed_date,
+                    market=market,
+                    target_close_date=target_close,
+                    on_time=(completed and not is_recovery),
+                    delayed_recovered=(completed and is_recovery),
+                    still_missing=(not completed),
+                    warmup_insufficient_count=int(counts.get("WARMUP_INSUFFICIENT", 0)),
+                    valid_signals_count=int(counts.get("SIGNAL_APPROVED", 0)),
+                    risk_rejected_count=int(counts.get("SIGNAL_BLOCKED", 0)),
+                    expired_signals_count=int(counts.get("SIGNAL_EXPIRED", 0)),
+                    detail={
+                        "job_id": j.get("job_id"),
+                        "trigger_type": trigger,
+                        "status": status,
+                        "universe_count": j.get("universe_count"),
+                        "universe_known": bool(j.get("universe_known")),
+                        "rule_version": j.get("rule_version"),
+                        "config_hash": j.get("config_hash"),
+                    },
+                )
+                synced_windows += 1
+
+                att_id = j.get("latest_attempt_id")
+                if att_id and "scan_symbol_results" in tables:
+                    sig_rows = ro_conn.execute(
+                        """
+                        SELECT symbol, status, signal_json, detail
+                        FROM scan_symbol_results
+                        WHERE attempt_id = ? AND status IN ('SIGNAL_APPROVED', 'SIGNAL_BLOCKED', 'SIGNAL_EXPIRED')
+                        """,
+                        (att_id,),
+                    ).fetchall()
+                    for sr in sig_rows:
+                        sig = json.loads(str(sr["signal_json"] or "{}"))
+                        inserted = self.record_shadow_intent(
+                            observed_date=target_close,
+                            market=market,
+                            symbol=str(sr["symbol"]),
+                            direction=str(sig.get("direction", "LONG")),
+                            signal_price=float(sig.get("entry_price") or sig.get("close") or 0.0),
+                            risk_decision=str(sr["status"]),
+                            missing_reason=str(sr["detail"] or ""),
+                        )
+                        if inserted:
+                            synced_intents += 1
+        finally:
+            ro_conn.close()
+
+        return {
+            "synced_windows": synced_windows,
+            "synced_intents": synced_intents,
+            "source_missing": False,
+        }
+
     def build_daily_report(
         self,
         *,

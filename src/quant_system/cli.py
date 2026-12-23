@@ -183,6 +183,34 @@ def replay(bundle: Path = typer.Argument(..., exists=True, dir_okay=False)):
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("release-drain")
+def release_drain(
+    action: str = typer.Option("status", help="start | clear | status"),
+    wait_seconds: float = typer.Option(30.0, help="Seconds to wait for in-flight scans when starting drain"),
+    reason: str = typer.Option("RELEASE_SWITCH", help="Drain audit reason"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Pause/resume scan job claiming during release switches while leaving protection monitoring unaffected (T02)."""
+    from quant_system.live.ledger import PortfolioLedger
+    from quant_system.live.scan_jobs import ScanJobCoordinator
+    from quant_system.live.scanner import LiveSignalScanner
+
+    cfg = load_config(config_path)
+    wh = DataWarehouse(cfg.system.data_dir)
+    ledger = PortfolioLedger(Path(cfg.system.data_dir) / "ledger.db", cfg)
+    coord = ScanJobCoordinator(cfg, wh, ledger, LiveSignalScanner(cfg, wh, ledger))
+    act = action.strip().lower()
+    if act == "start":
+        res = coord.start_release_drain(reason=reason, wait_seconds=wait_seconds)
+    elif act == "clear":
+        res = {"status": "CLEARED", "drain": coord.finish_release_drain(), "coverage": coord.coverage_summary()}
+    elif act == "status":
+        res = coord.coverage_summary()
+    else:
+        raise typer.BadParameter("action must be one of: start, clear, status")
+    console.print_json(data=res)
+
+
 @app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),

@@ -47,14 +47,19 @@ git fetch -q origin main
 [[ "$(git rev-parse FETCH_HEAD)" == "$target" && -z "$(git status --porcelain)" ]]
 git merge --ff-only "$target"
 docker tag "$image:$DEPLOYMENT_COMMIT" "$image:latest"
+# T02: Stop claiming new scans and wait for in-flight scans (or explicitly register INTERRUPTED) before container switch.
+# Protection monitoring (ops.watch) stays independent and uninterrupted.
+docker exec quant-system /app/.venv/bin/qsys release-drain --action start --wait-seconds 45 --reason "RELEASE_${DEPLOYMENT_COMMIT}" || true
 if docker compose up -d --no-deps --no-build --wait --wait-timeout 150 quant-system &&
    [[ "$(docker exec quant-system printenv DEPLOYMENT_COMMIT)" == "$DEPLOYMENT_COMMIT" ]] &&
    curl -fsS http://127.0.0.1:8000/api/health; then
+    docker exec quant-system /app/.venv/bin/qsys release-drain --action clear >/dev/null || true
     echo "Healthy at $DEPLOYMENT_COMMIT"
 else
     echo "Health check failed. Reverting application. Retaining all ledger writes." >&2
     docker tag "$running" "$image:latest"
     git reset --keep "$old"
     docker compose up -d --no-deps --no-build --wait --wait-timeout 150 quant-system
+    docker exec quant-system /app/.venv/bin/qsys release-drain --action clear >/dev/null || true
     exit 1
 fi

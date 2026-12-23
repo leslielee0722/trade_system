@@ -9,11 +9,44 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
+
+SCAN_STATUS_SIGNAL_APPROVED = "SIGNAL_APPROVED"
+SCAN_STATUS_SIGNAL_BLOCKED = "SIGNAL_BLOCKED"
+SCAN_STATUS_SIGNAL_EXPIRED = "SIGNAL_EXPIRED"
+SCAN_STATUS_NO_SIGNAL = "NO_SIGNAL"
+SCAN_STATUS_OPEN_POSITION = "OPEN_POSITION"
+SCAN_STATUS_WARMUP_INSUFFICIENT = "WARMUP_INSUFFICIENT"
+SCAN_STATUS_SUSPENDED = "SUSPENDED"
+SCAN_STATUS_STALE_DATA = "STALE_DATA"
+SCAN_STATUS_DOWNLOAD_TIMEOUT = "DOWNLOAD_TIMEOUT"
+SCAN_STATUS_STORAGE_ERROR = "STORAGE_ERROR"
+SCAN_STATUS_NOT_EVALUATED = "NOT_EVALUATED"
+
+SCAN_FAULT_STATUSES = {
+    SCAN_STATUS_DOWNLOAD_TIMEOUT,
+    SCAN_STATUS_STALE_DATA,
+    SCAN_STATUS_STORAGE_ERROR,
+    SCAN_STATUS_NOT_EVALUATED,
+}
+
+
+def _is_suspended_bar(df: pd.DataFrame) -> bool:
+    if df.empty:
+        return False
+    row = df.iloc[-1]
+    try:
+        vol = float(row.get("volume", 0.0) or 0.0)
+        op = float(row.get("open", 0.0) or 0.0)
+        cl = float(row.get("close", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return vol <= 0.0 or op <= 0.0 or cl <= 0.0
 
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
@@ -91,16 +124,31 @@ class LiveSignalScanner:
                 )
         return self.ledger.get_policy_assessments()
 
-    def scan_all(self, refresh: bool = False, lookback_days: int = 360, push_webhooks: bool = True, *, as_of: pd.Timestamp | None = None) -> dict[str, Any]:
+    def scan_all(
+        self,
+        refresh: bool = False,
+        lookback_days: int = 360,
+        push_webhooks: bool = True,
+        *,
+        as_of: pd.Timestamp | None = None,
+        markets: list[Market] | None = None,
+        recovery_only: bool = False,
+        frozen_universes: dict[Market, list[str]] | None = None,
+        heartbeat_cb: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         fw = self.fw
         as_of = pd.Timestamp.now(tz="UTC") if as_of is None else as_of.tz_convert("UTC")
         end_dt = as_of.tz_convert("Asia/Shanghai").tz_localize(None).normalize() + pd.Timedelta(days=1)
         start_dt = end_dt - pd.Timedelta(days=lookback_days)
+        target_markets = {
+            m for m, mc in self.config.markets.items() if mc.enabled and (markets is None or m in markets)
+        }
+        eff_push = push_webhooks and not recovery_only
 
         policy_cache = self.ledger.get_policy_assessments()
         if refresh:
             try:
-                policy_cache = self.refresh_policies(push_webhooks=push_webhooks)
+                policy_cache = self.refresh_policies(push_webhooks=eff_push)
             except Exception:
                 policy_cache = self.ledger.get_policy_assessments()
 
@@ -125,6 +173,8 @@ class LiveSignalScanner:
         expected = {m: latest_bar(m, self._exec_tf(m), as_of) for m, mc in self.config.markets.items() if mc.enabled}
         skipped_dynamic = 0
         last_closed = self.ledger.last_exits()
+        load_errors: dict[tuple[Market, str], tuple[str, str]] = {}
+        market_coverage: dict[str, dict[str, Any]] = {}
 
         # Preload data per market/symbol
         live_bars = {}
@@ -138,39 +188,69 @@ class LiveSignalScanner:
             tf = self._exec_tf(m)
             m_open = [p for p in open_positions if p["market"] == m.value]
             open_syms = {p["symbol"] for p in m_open}
-            syms = list(dict.fromkeys([m_cfg.benchmark] + m_cfg.universe.all_symbols + list(open_syms)))
+            in_target = m in target_markets
+            syms = (
+                list(dict.fromkeys([m_cfg.benchmark] + m_cfg.universe.all_symbols + list(open_syms)))
+                if in_target
+                else list(dict.fromkeys([m_cfg.benchmark] + list(open_syms)))
+            )
 
             for sym in syms:
+                if heartbeat_cb is not None:
+                    heartbeat_cb()
                 try:
-                    d_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=refresh)
+                    d_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=(refresh and in_target))
                 except Exception as exc:
-                    gaps.append(f"{m.value} {sym} 日线加载失败 ({type(exc).__name__})")
+                    err_status = (
+                        SCAN_STATUS_STORAGE_ERROR
+                        if isinstance(exc, (ValueError, KeyError))
+                        else SCAN_STATUS_DOWNLOAD_TIMEOUT
+                    )
+                    load_errors[(m, sym)] = (err_status, f"日线加载失败 ({type(exc).__name__})")
+                    if in_target:
+                        gaps.append(f"{m.value} {sym} 日线加载失败 ({type(exc).__name__})")
                     continue
                 if sym in open_syms and not d_df.empty and tf == Timeframe.D1:
                     live_bars[(m, sym)] = d_df.iloc[-1]
                 if not d_df.empty:
                     d_df = d_df.loc[closes(d_df.index, m, Timeframe.D1) <= as_of]
                 if d_df.empty:
-                    gaps.append(f"{m.value} {sym} 日线缺失")
+                    load_errors[(m, sym)] = (SCAN_STATUS_DOWNLOAD_TIMEOUT, "日线缺失")
+                    if in_target:
+                        gaps.append(f"{m.value} {sym} 日线缺失")
                     continue
                 try:
-                    e_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=tf, refresh=refresh) if tf == Timeframe.H4 else d_df
+                    e_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=tf, refresh=(refresh and in_target)) if tf == Timeframe.H4 else d_df
                 except Exception as exc:
-                    gaps.append(f"{m.value} {sym} 执行行情加载失败 ({type(exc).__name__})")
+                    err_status = (
+                        SCAN_STATUS_STORAGE_ERROR
+                        if isinstance(exc, (ValueError, KeyError))
+                        else SCAN_STATUS_DOWNLOAD_TIMEOUT
+                    )
+                    load_errors[(m, sym)] = (err_status, f"执行行情加载失败 ({type(exc).__name__})")
+                    if in_target:
+                        gaps.append(f"{m.value} {sym} 执行行情加载失败 ({type(exc).__name__})")
                     continue
                 if e_df.empty:
-                    gaps.append(f"{m.value} {sym} {tf.value} 缺失")
+                    load_errors[(m, sym)] = (SCAN_STATUS_DOWNLOAD_TIMEOUT, f"{tf.value} 行情缺失")
+                    if in_target:
+                        gaps.append(f"{m.value} {sym} {tf.value} 缺失")
                     continue
                 if tf == Timeframe.H4:
                     if sym in open_syms:
                         live_bars[(m, sym)] = e_df.iloc[-1]
                     e_df = e_df.loc[closes(e_df.index, m, tf) <= as_of]
-                if len(e_df) < 60 or len(d_df) < fw.direction_ma_period:
-                    gaps.append(f"{m.value} {sym} 历史数据不足")
                 if e_df.empty:
+                    load_errors[(m, sym)] = (SCAN_STATUS_STALE_DATA, f"{tf.value} 无已收盘K线")
                     continue
+                if len(e_df) < 60 or len(d_df) < fw.direction_ma_period:
+                    load_errors[(m, sym)] = (
+                        SCAN_STATUS_WARMUP_INSUFFICIENT,
+                        f"历史K线 {len(e_df)} 根，不足预热要求 {max(60, fw.direction_ma_period)} 根",
+                    )
                 if e_df.index[-1] != expected[m]:
-                    gaps.append(f"{m.value} {sym} {tf.value} 行情滞后，应为 {expected[m]}，实际 {e_df.index[-1]}")
+                    if in_target:
+                        gaps.append(f"{m.value} {sym} {tf.value} 行情滞后，应为 {expected[m]}，实际 {e_df.index[-1]}")
                 daily_cache[(m, sym)] = d_df
                 exec_cache[(m, sym)] = e_df
                 dir_cache[(m, sym)] = compute_daily_direction_series(
@@ -305,16 +385,72 @@ class LiveSignalScanner:
 
         active_modules = ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if fw.enable_pyramiding else ["TREND_BREAKOUT"]
 
+        symbol_outcomes: dict[Market, dict[str, dict[str, Any]]] = {}
+        universe_meta: dict[Market, dict[str, Any]] = {}
+
+        def _resolve_frozen_universe(m: Market, m_cfg: Any) -> tuple[bool, list[str], dict[str, str]]:
+            core = list(m_cfg.universe.all_symbols)
+            if frozen_universes is not None and m in frozen_universes:
+                names = self.a_share_universe.load_symbol_names() if m == Market.A_SHARE else {}
+                return True, list(dict.fromkeys(frozen_universes[m])), names
+            if m == Market.A_SHARE and m_cfg.universe.dynamic_full_market:
+                try:
+                    if not self.a_share_universe.universe_path.exists():
+                        gaps.append("A_SHARE 动态候选池文件缺失（分母未知，禁止显示全覆盖）")
+                        return False, core, {}
+                    uni_df = pd.read_parquet(self.a_share_universe.universe_path)
+                    if uni_df.empty or "symbol" not in uni_df.columns:
+                        gaps.append("A_SHARE 动态候选池为空或结构异常（分母未知，禁止显示全覆盖）")
+                        return False, core, {}
+                    extra = [str(s) for s in uni_df["symbol"].dropna().tolist()]
+                    if not extra:
+                        gaps.append("A_SHARE 动态候选池为空（分母未知，禁止显示全覆盖）")
+                        return False, core, {}
+                    names = (
+                        {str(r["symbol"]): str(r["name"]) for _, r in uni_df[["symbol", "name"]].iterrows()}
+                        if "name" in uni_df.columns
+                        else {}
+                    )
+                    return True, list(dict.fromkeys(core + extra)), names
+                except Exception as exc:
+                    gaps.append(f"A_SHARE 动态候选池加载失败 ({type(exc).__name__}，分母未知，禁止显示全覆盖)")
+                    return False, core, {}
+            return True, list(dict.fromkeys(core)), {}
+
         for m, m_cfg in self.config.markets.items():
-            if not m_cfg.enabled:
+            if not m_cfg.enabled or m not in target_markets:
                 continue
+            tf = self._exec_tf(m)
+            uni_known, scan_syms, sym_names = _resolve_frozen_universe(m, m_cfg)
+            universe_meta[m] = {
+                "universe_known": uni_known,
+                "universe_symbols": list(scan_syms) if uni_known else None,
+                "universe_count": len(scan_syms) if uni_known else None,
+                "target_close_date": str(expected[m].date()) if tf == Timeframe.D1 else expected[m].isoformat(),
+                "benchmark_fresh": False,
+            }
+            outcomes = symbol_outcomes.setdefault(m, {})
+
             bm_df = daily_cache.get((m, m_cfg.benchmark))
             bm_dir = dir_cache.get((m, m_cfg.benchmark))
             if bm_df is None or bm_df.empty or bm_dir is None or bm_dir.empty:
+                bm_err_status, bm_err_detail = load_errors.get(
+                    (m, m_cfg.benchmark), (SCAN_STATUS_DOWNLOAD_TIMEOUT, "基准行情缺失或加载失败")
+                )
+                for sym in scan_syms:
+                    outcomes[sym] = {
+                        "symbol": sym,
+                        "status": bm_err_status,
+                        "bar_count": 0,
+                        "last_bar_date": None,
+                        "detail": f"基准 {m_cfg.benchmark} {bm_err_detail}",
+                        "rank_index": None,
+                        "signal": None,
+                    }
                 continue
 
-            tf = self._exec_tf(m)
             benchmark_fresh = bm_df.index[-1] == latest_bar(m, Timeframe.D1, as_of)
+            universe_meta[m]["benchmark_fresh"] = benchmark_fresh
             last_row = bm_dir.iloc[-1]
             dir_state = str(last_row["direction_state"])
             policy_stance = self.ledger.get_policy_stance(m)
@@ -525,8 +661,6 @@ class LiveSignalScanner:
             # For A-share with dynamic_full_market enabled, stream all cached eligible stocks one-by-one
             # (zero HTTP requests during scan, <20MB peak extra RAM, exact MA60 pre-filter skips downtrends).
             core_sym_set = set(m_cfg.universe.all_symbols)
-            sym_names: dict[str, str] = {}
-            scan_syms = list(m_cfg.universe.all_symbols)
             a_share_cutoff: pd.Timestamp | None = None
             a_bench_state: dict[pd.Timestamp, str] = {}
             a_bench_ret60: dict[pd.Timestamp, float] = {}
@@ -537,39 +671,110 @@ class LiveSignalScanner:
                 a_bench_dir_state = dir_state
                 a_bench_gate_open = benchmark_fresh and (dir_state == DirectionState.LONG_ONLY.value or not fw.enable_a_share_benchmark_gate)
             if m == Market.A_SHARE and m_cfg.universe.dynamic_full_market:
-                sym_names = self.a_share_universe.load_symbol_names()
-                extra_a_syms = self.a_share_universe.load_eligible_symbols()
-                if extra_a_syms:
-                    scan_syms = list(dict.fromkeys(scan_syms + extra_a_syms))
                 now_cst = as_of.tz_convert("Asia/Shanghai")
                 a_share_cutoff = (
                     now_cst.normalize() if now_cst.hour >= 15 else (now_cst.normalize() - pd.Timedelta(days=1))
                 ).tz_localize(None)
 
-            for sym in scan_syms:
+            req_warmup = max(60, fw.bb_width_window) if (m == Market.A_SHARE and fw.market_bb_width_quantile.get("A_SHARE", fw.bb_width_quantile) < 0.999) else max(60, fw.direction_ma_period)
+
+            for sym_idx, sym in enumerate(scan_syms):
+                if heartbeat_cb is not None and (sym_idx % 200 == 0):
+                    heartbeat_cb()
                 if sym in open_syms:
+                    e_open = exec_cache.get((m, sym))
+                    outcomes[sym] = {
+                        "symbol": sym,
+                        "status": SCAN_STATUS_OPEN_POSITION,
+                        "bar_count": int(len(e_open)) if e_open is not None else 0,
+                        "last_bar_date": str(e_open.index[-1].date()) if e_open is not None and not e_open.empty else None,
+                        "detail": "已有持仓，转入持仓监控",
+                        "rank_index": None,
+                        "signal": None,
+                    }
                     continue
                 is_dynamic_extra = m == Market.A_SHARE and sym not in core_sym_set
                 if is_dynamic_extra:
                     p_path = self.warehouse._parquet_path(Market.A_SHARE, sym, Timeframe.D1)
-                    skipped_dynamic += 1
                     if not p_path.exists():
+                        skipped_dynamic += 1
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": SCAN_STATUS_DOWNLOAD_TIMEOUT,
+                            "bar_count": 0,
+                            "last_bar_date": None,
+                            "detail": "动态缓存文件缺失",
+                            "rank_index": None,
+                            "signal": None,
+                        }
                         continue
                     try:
                         raw_d = pd.read_parquet(p_path)
-                    except Exception:
+                    except Exception as exc:
+                        skipped_dynamic += 1
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": SCAN_STATUS_STORAGE_ERROR,
+                            "bar_count": 0,
+                            "last_bar_date": None,
+                            "detail": f"Parquet 读取失败 ({type(exc).__name__})",
+                            "rank_index": None,
+                            "signal": None,
+                        }
                         continue
                     if raw_d.empty:
+                        skipped_dynamic += 1
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": SCAN_STATUS_DOWNLOAD_TIMEOUT,
+                            "bar_count": 0,
+                            "last_bar_date": None,
+                            "detail": "行情文件为空",
+                            "rank_index": None,
+                            "signal": None,
+                        }
                         continue
                     if not isinstance(raw_d.index, pd.DatetimeIndex):
                         raw_d = normalize_ohlcv(raw_d)
                     upper_dt = min(end_dt, a_share_cutoff) if a_share_cutoff is not None else end_dt
                     d_df_cur = raw_d.loc[(raw_d.index >= start_dt) & (raw_d.index <= upper_dt)]
-                    if len(d_df_cur) < max(60, fw.bb_width_window):
+                    bar_cnt = int(len(d_df_cur))
+                    last_dt_str = str(d_df_cur.index[-1].date()) if bar_cnt > 0 else None
+                    if bar_cnt < req_warmup:
+                        skipped_dynamic += 1
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": SCAN_STATUS_WARMUP_INSUFFICIENT,
+                            "bar_count": bar_cnt,
+                            "last_bar_date": last_dt_str,
+                            "detail": f"仅有 {bar_cnt} 根日线，不足预热门槛 {req_warmup} 根",
+                            "rank_index": None,
+                            "signal": None,
+                        }
+                        continue
+                    if _is_suspended_bar(d_df_cur):
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": SCAN_STATUS_SUSPENDED,
+                            "bar_count": bar_cnt,
+                            "last_bar_date": last_dt_str,
+                            "detail": "目标交易日停牌或零成交",
+                            "rank_index": None,
+                            "signal": None,
+                        }
                         continue
                     if d_df_cur.index[-1] != expected[m]:
+                        skipped_dynamic += 1
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": SCAN_STATUS_STALE_DATA,
+                            "bar_count": bar_cnt,
+                            "last_bar_date": last_dt_str,
+                            "detail": f"行情滞后，应为 {expected[m].date()}，实际 {last_dt_str}",
+                            "rank_index": None,
+                            "signal": None,
+                        }
                         continue
-                    skipped_dynamic -= 1
                     a_share_scanned_count += 1
                     # Exact zero-loss fast pre-filter for long-only A-share:
                     # if close <= MA60 on all 3 most recent bars, LONG_ONLY is mathematically impossible.
@@ -577,12 +782,30 @@ class LiveSignalScanner:
                         c_arr = d_df_cur["close"].to_numpy(dtype=float, copy=False)
                         p_ma = fw.direction_ma_period
                         if len(c_arr) < p_ma + 2:
+                            outcomes[sym] = {
+                                "symbol": sym,
+                                "status": SCAN_STATUS_WARMUP_INSUFFICIENT,
+                                "bar_count": bar_cnt,
+                                "last_bar_date": last_dt_str,
+                                "detail": f"仅有 {bar_cnt} 根日线，不足 MA{p_ma} 预热",
+                                "rank_index": None,
+                                "signal": None,
+                            }
                             continue
                         if (
                             c_arr[-1] <= c_arr[-p_ma:].mean()
                             and c_arr[-2] <= c_arr[-p_ma - 1 : -1].mean()
                             and c_arr[-3] <= c_arr[-p_ma - 2 : -2].mean()
                         ):
+                            outcomes[sym] = {
+                                "symbol": sym,
+                                "status": SCAN_STATUS_NO_SIGNAL,
+                                "bar_count": bar_cnt,
+                                "last_bar_date": last_dt_str,
+                                "detail": "近3日收盘均未站上MA60，无多头信号",
+                                "rank_index": None,
+                                "signal": None,
+                            }
                             continue
                     e_df = d_df_cur
                     d_dir = compute_daily_direction_series(
@@ -597,11 +820,47 @@ class LiveSignalScanner:
                     e_df = exec_cache.get((m, sym))
                     d_df_cur = daily_cache.get((m, sym))
                     d_dir = dir_cache.get((m, sym))
-                    if m == Market.A_SHARE and e_df is not None and len(e_df) >= 60:
+                    if e_df is None or d_df_cur is None or d_dir is None or d_dir.empty:
+                        err_st, err_dtl = load_errors.get((m, sym), (SCAN_STATUS_DOWNLOAD_TIMEOUT, "行情加载失败"))
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": err_st,
+                            "bar_count": int(len(e_df)) if e_df is not None else 0,
+                            "last_bar_date": str(e_df.index[-1].date()) if e_df is not None and not e_df.empty else None,
+                            "detail": err_dtl,
+                            "rank_index": None,
+                            "signal": None,
+                        }
+                        continue
+                    bar_cnt = int(len(e_df))
+                    last_dt_str = str(e_df.index[-1].date()) if tf == Timeframe.D1 else e_df.index[-1].isoformat()
+                    if bar_cnt < max(60, fw.direction_ma_period):
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": SCAN_STATUS_WARMUP_INSUFFICIENT,
+                            "bar_count": bar_cnt,
+                            "last_bar_date": last_dt_str,
+                            "detail": f"仅有 {bar_cnt} 根K线，不足预热门槛 {max(60, fw.direction_ma_period)} 根",
+                            "rank_index": None,
+                            "signal": None,
+                        }
+                        continue
+                    if _is_suspended_bar(e_df):
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": SCAN_STATUS_SUSPENDED,
+                            "bar_count": bar_cnt,
+                            "last_bar_date": last_dt_str,
+                            "detail": "目标交易日停牌或零成交",
+                            "rank_index": None,
+                            "signal": None,
+                        }
+                        continue
+                    if m == Market.A_SHARE:
                         a_share_scanned_count += 1
-                if e_df is None or d_df_cur is None or len(e_df) < 60 or d_dir is None or d_dir.empty:
-                    continue
 
+                bar_cnt = int(len(e_df))
+                last_dt_str = str(e_df.index[-1].date()) if tf == Timeframe.D1 else e_df.index[-1].isoformat()
                 ind_df = prepare_execution_indicators(e_df, fw, market=m)
                 aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
 
@@ -620,6 +879,19 @@ class LiveSignalScanner:
                             ob["symbol_name"] = sym_names[sym]
                     watchlist.extend(obs_rows)
                 if not recent_hits:
+                    outcomes[sym] = {
+                        "symbol": sym,
+                        "status": SCAN_STATUS_STALE_DATA if stale else SCAN_STATUS_NO_SIGNAL,
+                        "bar_count": bar_cnt,
+                        "last_bar_date": last_dt_str,
+                        "detail": (
+                            f"行情滞后，应为 {expected[m]}，实际 {e_df.index[-1]}"
+                            if stale
+                            else "数据完整，未触发入场信号"
+                        ),
+                        "rank_index": None,
+                        "signal": None,
+                    }
                     continue
                 sig_idx, sig = recent_hits[-1]
                 if m == Market.A_SHARE and not fw.tony_canonical_mode and fw.enable_a_share_strength_ranking:
@@ -643,6 +915,15 @@ class LiveSignalScanner:
                         module=sig.module,
                     )
                     if s_res is None:
+                        outcomes[sym] = {
+                            "symbol": sym,
+                            "status": SCAN_STATUS_NO_SIGNAL,
+                            "bar_count": bar_cnt,
+                            "last_bar_date": last_dt_str,
+                            "detail": "止损距离超限或无效，放弃信号",
+                            "rank_index": None,
+                            "signal": None,
+                        }
                         continue
                     stop_px, stop_dist = s_res
                 target_px = (
@@ -691,10 +972,15 @@ class LiveSignalScanner:
                 margin_req = notional / max(lev, 1.0)
 
                 block_reason = ""
+                is_expired_sig = False
                 last_exit = last_closed.get((m.value, sym, sig.direction.value))
-                if stale:
+                if recovery_only:
+                    is_expired_sig = True
+                    block_reason = "补扫恢复任务仅记录决策，信号已过期禁止入单"
+                elif stale:
                     block_reason = "行情滞后，请刷新后重新扫描"
                 elif sig.timestamp != e_df.index[-1]:
+                    is_expired_sig = True
                     block_reason = "历史信号仅供复盘"
                 elif last_exit and closes([sig.timestamp], m, tf)[0] <= pd.to_datetime(last_exit, utc=True):
                     block_reason = "平仓后需等待新的同向信号"
@@ -755,15 +1041,20 @@ class LiveSignalScanner:
                     "suggested_margin": round(margin_req, 2),
                     "suggested_leverage": lev,
                     "approved": False,
+                    "expired": is_expired_sig,
                     "confirmed_at": closes([sig.timestamp], m, tf)[0].isoformat(),
                     "block_reason": block_reason,
                     "reason": sig.reason,
                 }
-                candidates.append((sig, sig_item, actual_risk_base, est_cost_base, allow_heavy, margin_req, sig.timestamp == e_df.index[-1]))
+                candidates.append((sig, sig_item, actual_risk_base, est_cost_base, allow_heavy, margin_req, sig.timestamp == e_df.index[-1], bar_cnt, last_dt_str, stale))
 
         free_cash = {m: float(accounts.get(m.value, {}).get("active_cash", 0)) - pending_margin[m] for m in self.config.markets}
-        for sig, sig_item, risk, costs, allow_heavy, margin, is_latest_bar in sorted(candidates, key=lambda c: allocation_priority(c[0])):
+        market_rank_seq: dict[Market, int] = {}
+        for sig, sig_item, risk, costs, allow_heavy, margin, is_latest_bar, bar_cnt, last_dt_str, sig_stale in sorted(candidates, key=lambda c: allocation_priority(c[0])):
             m, sym, tf = sig.market, sig.symbol, sig.timeframe
+            market_rank_seq[m] = market_rank_seq.get(m, 0) + 1
+            rank_idx = market_rank_seq[m]
+            sig_item["rank_index"] = rank_idx
             if not sig_item["block_reason"]:
                 if sym in occupied[m]:
                     sig_item["block_reason"] = "该标的已有持仓或未完成委托"
@@ -783,15 +1074,32 @@ class LiveSignalScanner:
                     else:
                         sig_item["block_reason"] = alloc.reason
             sig_item["reserved_portfolio_risk_pct"] = round(risk_book.total_committed_risk_pct, 3)
-            sig_item["approved"] = not sig_item["block_reason"]
+            sig_item["approved"] = (not sig_item["block_reason"]) and (not recovery_only)
             entry_signals.append(sig_item)
-            if sig_item["approved"] and is_latest_bar:
+            if sig_stale:
+                out_status = SCAN_STATUS_STALE_DATA
+            elif sig_item["approved"]:
+                out_status = SCAN_STATUS_SIGNAL_APPROVED
+            elif sig_item.get("expired") or recovery_only:
+                out_status = SCAN_STATUS_SIGNAL_EXPIRED
+            else:
+                out_status = SCAN_STATUS_SIGNAL_BLOCKED
+            symbol_outcomes.setdefault(m, {})[sym] = {
+                "symbol": sym,
+                "status": out_status,
+                "bar_count": bar_cnt,
+                "last_bar_date": last_dt_str,
+                "detail": sig_item["block_reason"] or sig_item["reason"],
+                "rank_index": rank_idx,
+                "signal": sig_item,
+            }
+            if sig_item["approved"] and is_latest_bar and not recovery_only:
                 target_px, entry_ref, stop_px = sig_item["target_price"], sig_item["entry_price"], sig_item["stop_price"]
                 qty, lev = sig_item["suggested_qty"], sig_item["suggested_leverage"]
                 tp_str = f"{target_px:.4f}" if target_px is not None else f"MA{fw.pullback_ma_period}收盘破位跟踪"
                 alert = self._emit_alert(
                     dispatcher,
-                    push_webhooks,
+                    eff_push,
                     f"FW_ENTRY:{m.value}:{sym}:{sig.timestamp}:{sig.direction.value}",
                     m.value,
                     sym,
@@ -808,8 +1116,39 @@ class LiveSignalScanner:
                 if alert:
                     new_alerts.append(alert)
 
-        if skipped_dynamic:
-            gaps.append(f"A 股跳过 {skipped_dynamic} 只，原因包括历史不足、缺失、过期或读取失败")
+        # Build exact per-market coverage summaries (distinguishing warmup/suspended vs real data faults!)
+        a_fault_skips = 0
+        a_warmup_skips = 0
+        a_suspended_skips = 0
+        for m in sorted(target_markets, key=lambda x: x.value):
+            meta = universe_meta.get(m, {"universe_known": False, "universe_symbols": None, "universe_count": None, "target_close_date": "", "benchmark_fresh": False})
+            out_map = symbol_outcomes.get(m, {})
+            results_list = list(out_map.values())
+            counts: dict[str, int] = {}
+            for r in results_list:
+                counts[r["status"]] = counts.get(r["status"], 0) + 1
+            fault_cnt = sum(counts.get(st, 0) for st in SCAN_FAULT_STATUSES)
+            is_complete = bool(meta["universe_known"]) and bool(meta["benchmark_fresh"]) and fault_cnt == 0
+            market_coverage[m.value] = {
+                "market": m.value,
+                "target_close_date": meta["target_close_date"],
+                "universe_known": bool(meta["universe_known"]),
+                "universe_count": meta["universe_count"],
+                "universe_symbols": meta["universe_symbols"],
+                "benchmark_fresh": bool(meta["benchmark_fresh"]),
+                "is_complete_coverage": is_complete,
+                "fault_count": fault_cnt,
+                "status_counts": counts,
+                "classified_total": len(results_list),
+                "symbol_results": results_list,
+            }
+            if m == Market.A_SHARE:
+                a_fault_skips = fault_cnt
+                a_warmup_skips = counts.get(SCAN_STATUS_WARMUP_INSUFFICIENT, 0)
+                a_suspended_skips = counts.get(SCAN_STATUS_SUSPENDED, 0)
+
+        if a_fault_skips > 0:
+            gaps.append(f"A 股存在 {a_fault_skips} 只数据故障/滞后标的（已与 {a_warmup_skips} 只预热不足、{a_suspended_skips} 只停牌分列）")
         entry_signals.sort(key=lambda x: not x["approved"])
 
         # Bound A-share full-market payload size so UI polling stays snappy while keeping ALL approved signals
@@ -836,19 +1175,27 @@ class LiveSignalScanner:
             )[:max_obs]
             watchlist = non_a_obs + a_obs
 
+        a_cov = market_coverage.get(Market.A_SHARE.value, {})
         return {
             "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "recovery_only": recovery_only,
             "regimes": regime_summary,
             "entry_signals": entry_signals,
             "watchlist": sorted(watchlist, key=lambda x: x["distance_atr"]),
             "data_gaps": gaps,
+            "market_coverage": market_coverage,
             "position_monitors": position_monitors,
             "new_alerts_count": len(new_alerts),
             "accounts": self.ledger.get_market_accounts(),
             "a_share_scan_stats": {
                 "dynamic_enabled": a_u_cfg.dynamic_full_market,
+                "universe_known": a_cov.get("universe_known", not a_u_cfg.dynamic_full_market),
+                "universe_count": a_cov.get("universe_count"),
                 "skipped_symbols": skipped_dynamic,
-                "scanned_symbols": a_share_scanned_count if Market.A_SHARE in self.config.markets and self.config.markets[Market.A_SHARE].enabled else 0,
+                "fault_symbols": a_fault_skips,
+                "warmup_insufficient_symbols": a_warmup_skips,
+                "suspended_symbols": a_suspended_skips,
+                "scanned_symbols": a_share_scanned_count if Market.A_SHARE in target_markets else 0,
                 "total_signals_found": a_share_total_signals,
                 "benchmark_gate_enabled": fw.enable_a_share_benchmark_gate,
                 "benchmark_gate_open": a_bench_gate_open,

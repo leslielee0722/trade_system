@@ -48,6 +48,10 @@ from quant_system.core.models import (
     Timeframe,
 )
 from quant_system.data.store import DataWarehouse
+from quant_system.execution.legacy_audit import (
+    audit_btc_legacy_position,
+    audit_nvda_legacy_position,
+)
 from quant_system.execution.okx_adapter import (
     EnvSecretStore,
     OKXExecutionAdapter,
@@ -57,10 +61,16 @@ from quant_system.execution.okx_auto_trader import OKXDemoAutoTrader
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
 from quant_system.live.daily_digest import DailyDigestReporter
 from quant_system.live.discipline import big_winners, portfolio_exposure
-from quant_system.live.ledger import PortfolioLedger
+from quant_system.live.ledger import (
+    PortfolioLedger,
+    ScanDrainActiveError,
+    ScanLeaseBusyError,
+    ScanLeaseLostError,
+)
 from quant_system.live.market_clock import current_signal
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.live.operations import Operations
+from quant_system.live.scan_jobs import ScanJobCoordinator
 from quant_system.live.scanner import LiveSignalScanner
 from quant_system.regime.ma60_filter import compute_daily_direction_series
 from quant_system.risk.exchange import check_account
@@ -377,6 +387,7 @@ def create_app(
     warehouse = DataWarehouse(data_dir=cfg.system.data_dir)
     ledger = PortfolioLedger(db_path=Path(cfg.system.data_dir) / "ledger.db", config=cfg)
     scanner = LiveSignalScanner(cfg, warehouse, ledger)
+    scan_coordinator = ScanJobCoordinator(cfg, warehouse, ledger, scanner)
     a_share_universe = scanner.a_share_universe
     asset_registry = AssetMasterRegistry(cfg)
     digest_reporter = DailyDigestReporter(cfg, ledger)
@@ -426,11 +437,18 @@ def create_app(
             return call
         return decorate
 
-    def scan_once(**kwargs):
+    def scan_once(*, trigger_type: str = "MANUAL", recovery_only: bool = False, **kwargs):
         try:
-            return ops.scan(scanner,**kwargs)
-        except BlockingIOError as exc:
-            raise HTTPException(409,str(exc)) from exc
+            return ops.scan(
+                scan_coordinator.run_scan,
+                trigger_type=trigger_type,
+                recovery_only=recovery_only,
+                **kwargs,
+            )
+        except (BlockingIOError, ScanLeaseBusyError, ScanDrainActiveError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ScanLeaseLostError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     def _market_symbols_map() -> dict[Market, list[str]]:
         return {
@@ -447,20 +465,33 @@ def create_app(
         except Exception:
             return []
 
-    def _run_scheduled_scan() -> None:
+    def _run_scheduled_scan(trigger_type: str = "SCHEDULED") -> None:
         try:
-            scan_res = scan_once(refresh=True, push_webhooks=True)
+            scan_res = scan_once(trigger_type=trigger_type, refresh=True, push_webhooks=True)
             state["last_scan"] = scan_res
-            logger.info("Scheduled live scan completed.")
+            logger.info("Scheduled live scan (%s) completed.", trigger_type)
             with ops.execution:
                 _execute_scan(scan_res)
         except Exception as exc:
-            logger.error("Scheduled live scan failed: %s",type(exc).__name__)
+            logger.error("Scheduled live scan (%s) failed: %s", trigger_type, type(exc).__name__)
+
+    def _run_startup_recovery() -> None:
+        try:
+            rec = scan_coordinator.recover_on_startup(refresh=True, push_webhooks=False)
+            if rec.get("scan_result"):
+                state["last_scan"] = rec["scan_result"]
+            logger.info("Startup scan recovery status=%s recovered=%s", rec.get("status"), rec.get("recovered_markets"))
+        except Exception as exc:
+            logger.error("Startup scan recovery failed: %s", type(exc).__name__)
 
     def _execute_scan(scan_res):
         creds = env_store.load_okx()
         ks = ledger.get_kill_switch()
         if not scan_res:
+            return
+        # T02 hard execution boundary: recovery backfill runs NEVER enter the order queue!
+        if scan_res.get("recovery_only"):
+            logger.info("Recovery-only scan completed: skipping automated execution queue.")
             return
 
         # P0-3: Independent EMERGENCY_FLATTEN MUST run BEFORE Kill Switch early return!
@@ -516,6 +547,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if enable_scheduler:
+            import threading
+
             sched = BackgroundScheduler()
             interval_min = int(ledger.get_webhook_config().get("scan_interval_minutes", 60))
             sched.add_job(_run_scheduled_scan, "interval", minutes=max(5, interval_min), id="live_scan")
@@ -523,7 +556,7 @@ def create_app(
                 def _run_a_share_post_close() -> None:
                     try:
                         a_share_universe.refresh_and_sync(force_full_history=False)
-                        _run_scheduled_scan()
+                        _run_scheduled_scan(trigger_type="POST_CLOSE")
                     except Exception as exc:
                         logger.warning("Scheduled A-share post-close sync failed: %s", exc)
 
@@ -548,6 +581,8 @@ def create_app(
                           coalesce=True,next_run_time=datetime.now(timezone.utc))
             sched.start()
             state["scheduler"] = sched
+            # T02: Check interrupted / missed scan windows asynchronously on startup (zero-order recovery only)
+            threading.Thread(target=_run_startup_recovery, name="scan-startup-recovery", daemon=True).start()
         yield
         if state["scheduler"] is not None:
             state["scheduler"].shutdown(wait=False)
@@ -1335,6 +1370,7 @@ def create_app(
             "alerts": ledger.list_alerts(limit=50),
             "webhooks": redact_hooks(ledger.get_webhook_config()),
             "operations": ops.summary(),
+            "scan_coverage": scan_coordinator.coverage_summary(),
             "kill_switch": ledger.get_kill_switch(),
             "safe_mode": ledger.get_safe_mode(),
             "last_reconcile": ledger.get_last_reconcile_report(),
@@ -1476,12 +1512,91 @@ def create_app(
 
     @app.post("/api/scan")
     def trigger_scan(req: ScanReq) -> dict[str, Any]:
-        state["last_scan"] = scan_once(refresh=req.refresh, push_webhooks=req.push_webhooks)
+        state["last_scan"] = scan_once(trigger_type="MANUAL", refresh=req.refresh, push_webhooks=req.push_webhooks)
         return {
             "status": "ok",
             "scanned_at": state["last_scan"]["scanned_at"],
             "signals_found": len(state["last_scan"]["entry_signals"]),
             "new_alerts": state["last_scan"]["new_alerts_count"],
+            "job_ids": state["last_scan"].get("job_ids", {}),
+            "attempt_ids": state["last_scan"].get("attempt_ids", {}),
+        }
+
+    @app.get("/api/scan/jobs")
+    def list_scan_jobs(
+        market: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+    ) -> dict[str, Any]:
+        """Read-only persisted scan jobs, attempts, and unfinished/interrupted audit history (T01)."""
+        return {
+            "jobs": ledger.list_scan_jobs(market=market, status=status, limit=limit),
+            "coverage": scan_coordinator.coverage_summary(),
+        }
+
+    @app.get("/api/scan/jobs/{job_id}")
+    def get_scan_job_detail(
+        job_id: str,
+        include_symbols: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        """Read-only scan job detail including per-symbol classification breakdown (T01)."""
+        try:
+            job = ledger.get_scan_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, f"扫描任务 {job_id} 不存在") from exc
+        if include_symbols and job.get("latest_attempt_id"):
+            job["symbol_results"] = ledger.list_scan_symbol_results(str(job["latest_attempt_id"]))
+        return job
+
+    @app.get("/api/scan/coverage")
+    def get_scan_coverage() -> dict[str, Any]:
+        """Read-only per-market last successful close date, expected window, and coverage gaps (T01)."""
+        return scan_coordinator.coverage_summary()
+
+    @app.get("/api/audit/legacy-positions")
+    def get_legacy_positions_audit() -> dict[str, Any]:
+        """Strictly read-only T03 audit view of legacy positions, MA20/MA30 comparison & ledger adjustments."""
+        all_pos = ledger.list_positions(status=None)
+        oms_orders = ledger.list_oms_orders(limit=200)
+        alerts = ledger.list_alerts(limit=200)
+        adjustments = ledger.list_ledger_adjustments()
+        out_items: list[dict[str, Any]] = []
+        for pos in all_pos:
+            sym = str(pos.get("symbol", ""))
+            if sym == "BTC/USDT":
+                out_items.append(
+                    audit_btc_legacy_position(
+                        position=pos,
+                        oms_orders=oms_orders,
+                        alerts=alerts,
+                        fills=[],
+                        algo_history=[],
+                        pos_history=[],
+                        evidence_source="local_ledger_readonly",
+                    )
+                )
+            elif sym == "NVDA":
+                end_d = pd.Timestamp.now().normalize() + pd.Timedelta(days=1)
+                start_d = end_d - pd.Timedelta(days=180)
+                nvda_df = warehouse.load_ohlcv(Market.US_STOCK, "NVDA", start=start_d, end=end_d, timeframe=Timeframe.D1, refresh=False)
+                out_items.append(
+                    audit_nvda_legacy_position(
+                        position=pos,
+                        oms_orders=oms_orders,
+                        alerts=alerts,
+                        open_exchange_positions=[],
+                        pending_algo_orders=[],
+                        daily_bars=nvda_df,
+                        evidence_source="local_ledger_readonly",
+                    )
+                )
+        return {
+            "audited_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "environment": cfg.system.environment,
+            "rule_version": cfg.framework.rule_version,
+            "blocks_release": any(i.get("blocks_release") for i in out_items),
+            "positions": out_items,
+            "adjustments": adjustments,
         }
 
     # --- K-Line & Overlay Chart API (TradingView Lightweight Charts) ---

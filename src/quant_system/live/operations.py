@@ -23,17 +23,24 @@ class Operations:
         self.scan_status = {"state": "WAITING"}
         self.monitor = {"state": "WAITING"}
 
-    def scan(self, scanner, **kwargs):
+    def scan(self, scanner_or_runner, **kwargs):
         if not self.scanning.acquire(blocking=False):
             raise BlockingIOError("已有扫描任务，请等待本轮结束")
         self.scan_status = {**self.scan_status, "state": "RUNNING", "started_at": now()}
         try:
-            result = scanner.scan_all(**kwargs)
+            result = (
+                scanner_or_runner.scan_all(**kwargs)
+                if hasattr(scanner_or_runner, "scan_all")
+                else scanner_or_runner(**kwargs)
+            )
             self.scan_status = {
-                "state": "DEGRADED" if result["data_gaps"] else "OK",
+                "state": "DEGRADED" if result.get("data_gaps") else "OK",
                 "completed_at": now(),
-                "gaps": len(result["data_gaps"]),
-                "candidates": len(result["entry_signals"]),
+                "gaps": len(result.get("data_gaps", [])),
+                "candidates": len(result.get("entry_signals", [])),
+                "trigger_type": result.get("trigger_type", "MANUAL"),
+                "recovery_only": bool(result.get("recovery_only", False)),
+                "job_ids": result.get("job_ids", {}),
             }
             return result
         except Exception as exc:

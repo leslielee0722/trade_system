@@ -23,7 +23,19 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+
+
+class ScanLeaseBusyError(RuntimeError):
+    """Raised when another active process/attempt currently holds a valid lease for the scan window."""
+
+
+class ScanLeaseLostError(RuntimeError):
+    """Raised when a worker attempts to heartbeat or commit after losing its execution lease."""
+
+
+class ScanDrainActiveError(RuntimeError):
+    """Raised when new scan job claims are paused for a release drain."""
 
 
 class PortfolioLedger:
@@ -164,6 +176,90 @@ class PortfolioLedger:
                     high_water_mark REAL NOT NULL,
                     drawdown_pct REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS scan_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    market TEXT NOT NULL,
+                    target_close_date TEXT NOT NULL,
+                    scheduled_at TEXT NOT NULL,
+                    rule_version TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    trigger_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    universe_known INTEGER NOT NULL DEFAULT 0,
+                    universe_count INTEGER,
+                    universe_snapshot_hash TEXT NOT NULL DEFAULT '',
+                    universe_snapshot_json TEXT NOT NULL DEFAULT '[]',
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    max_retries INTEGER NOT NULL DEFAULT 3,
+                    lease_owner TEXT,
+                    lease_token TEXT,
+                    lease_expires_at TEXT,
+                    heartbeat_at TEXT,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    end_reason TEXT NOT NULL DEFAULT '',
+                    recovery_only INTEGER NOT NULL DEFAULT 0,
+                    is_complete_coverage INTEGER NOT NULL DEFAULT 0,
+                    latest_attempt_id TEXT,
+                    summary_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(market, target_close_date)
+                );
+
+                CREATE TABLE IF NOT EXISTS scan_attempts (
+                    attempt_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    attempt_no INTEGER NOT NULL,
+                    trigger_type TEXT NOT NULL,
+                    recovery_only INTEGER NOT NULL DEFAULT 0,
+                    lease_owner TEXT NOT NULL,
+                    lease_token TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    heartbeat_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'RUNNING',
+                    end_reason TEXT NOT NULL DEFAULT '',
+                    summary_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE TABLE IF NOT EXISTS scan_symbol_results (
+                    attempt_id TEXT NOT NULL,
+                    job_id TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    bar_count INTEGER NOT NULL DEFAULT 0,
+                    last_bar_date TEXT,
+                    detail TEXT NOT NULL DEFAULT '',
+                    rank_index INTEGER,
+                    signal_json TEXT,
+                    PRIMARY KEY (attempt_id, market, symbol)
+                );
+
+                CREATE TABLE IF NOT EXISTS ledger_adjustments (
+                    adjustment_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    position_id TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    adjustment_type TEXT NOT NULL,
+                    currency TEXT NOT NULL,
+                    delta_amount REAL NOT NULL DEFAULT 0.0,
+                    reason TEXT NOT NULL,
+                    evidence_ref TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'PENDING_VERIFICATION',
+                    detail_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_scan_jobs_market_close
+                    ON scan_jobs(market, target_close_date DESC);
+                CREATE INDEX IF NOT EXISTS idx_scan_attempts_job
+                    ON scan_attempts(job_id, attempt_no DESC);
+                CREATE INDEX IF NOT EXISTS idx_scan_symbol_results_job_status
+                    ON scan_symbol_results(job_id, status);
+                CREATE INDEX IF NOT EXISTS idx_ledger_adjustments_pos
+                    ON ledger_adjustments(position_id, created_at DESC);
                 """
             )
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(market_accounts)").fetchall()]
@@ -1363,3 +1459,644 @@ class PortfolioLedger:
         d["delivered_channels"] = json.loads(d.get("delivered_channels", "[]"))
         d["resolved"] = int(d.get("resolved") or 0)
         return d
+
+    # --- T01 / T02: Persistent Scan Jobs, Leases, Coverage & Drain ---
+
+    def _connect_immediate(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def get_scan_drain(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'scan_drain'").fetchone()
+        if not row:
+            return {"active": False, "reason": "", "updated_at": None}
+        return json.loads(row["value_json"])
+
+    def set_scan_drain(self, active: bool, reason: str = "", *, now_iso: str | None = None) -> dict[str, Any]:
+        ts = now_iso or _utc_now_iso()
+        payload = {"active": bool(active), "reason": reason, "updated_at": ts}
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('scan_drain', ?, ?)",
+                (json.dumps(payload, ensure_ascii=False), ts),
+            )
+        return payload
+
+    def get_auto_recovery_config(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'auto_recovery'").fetchone()
+        if not row:
+            return {"enabled": True, "reason": "", "updated_at": None}
+        return json.loads(row["value_json"])
+
+    def set_auto_recovery_enabled(self, enabled: bool, reason: str = "", *, now_iso: str | None = None) -> dict[str, Any]:
+        ts = now_iso or _utc_now_iso()
+        payload = {"enabled": bool(enabled), "reason": reason, "updated_at": ts}
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('auto_recovery', ?, ?)",
+                (json.dumps(payload, ensure_ascii=False), ts),
+            )
+        return payload
+
+    def claim_scan_job(
+        self,
+        *,
+        market: str,
+        target_close_date: str,
+        scheduled_at: str,
+        rule_version: str,
+        config_hash: str,
+        trigger_type: str,
+        lease_owner: str,
+        now_iso: str,
+        lease_ttl_seconds: int = 300,
+        recovery_only: bool = False,
+        max_retries: int = 3,
+        universe_known: bool = False,
+        universe_symbols: list[str] | None = None,
+        allow_rerun_completed: bool = False,
+    ) -> dict[str, Any] | None:
+        """Atomically create or claim a scan window with TTL fencing lease.
+
+        Returns claim dict `{job_id, attempt_id, attempt_no, lease_token, lease_expires_at, frozen_symbols}`
+        or `None` when a recovery job is already completed or exhausted.
+        Raises `ScanDrainActiveError` if release drain is active, or `ScanLeaseBusyError` if another live lease holds it.
+        """
+        now_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
+        expires_iso = (now_dt + timedelta(seconds=max(1, int(lease_ttl_seconds)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lease_token = uuid.uuid4().hex
+        attempt_id = f"att_{uuid.uuid4().hex[:16]}"
+        snap_syms = list(dict.fromkeys(universe_symbols or []))
+        snap_json = json.dumps(snap_syms, ensure_ascii=False)
+        snap_hash = hashlib.sha256(snap_json.encode("utf-8")).hexdigest()[:16] if universe_known else ""
+        uni_count = len(snap_syms) if universe_known else None
+
+        conn = self._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            drain_row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'scan_drain'").fetchone()
+            if drain_row:
+                drain = json.loads(drain_row["value_json"])
+                if drain.get("active"):
+                    conn.rollback()
+                    raise ScanDrainActiveError(f"发布排水中，禁止领取新扫描任务 ({drain.get('reason', '')})")
+
+            row = conn.execute(
+                "SELECT * FROM scan_jobs WHERE market = ? AND target_close_date = ?",
+                (market, target_close_date),
+            ).fetchone()
+
+            if row is None:
+                job_id = f"scan_{market}_{target_close_date}_{uuid.uuid4().hex[:8]}"
+                attempt_no = 1
+                conn.execute(
+                    """
+                    INSERT INTO scan_jobs (
+                        job_id, market, target_close_date, scheduled_at, rule_version, config_hash,
+                        trigger_type, status, universe_known, universe_count, universe_snapshot_hash,
+                        universe_snapshot_json, attempt_count, max_retries, lease_owner, lease_token,
+                        lease_expires_at, heartbeat_at, started_at, completed_at, end_reason,
+                        recovery_only, is_complete_coverage, latest_attempt_id, summary_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL, '', ?, 0, ?, '{}', ?)
+                    """,
+                    (
+                        job_id, market, target_close_date, scheduled_at, rule_version, config_hash,
+                        trigger_type, int(universe_known), uni_count, snap_hash, snap_json,
+                        int(max_retries), lease_owner, lease_token, expires_iso, now_iso, now_iso,
+                        int(recovery_only), attempt_id, now_iso,
+                    ),
+                )
+                frozen = snap_syms if universe_known else None
+            else:
+                job_id = str(row["job_id"])
+                status = str(row["status"])
+                existing_exp = str(row["lease_expires_at"] or "")
+                if status == "RUNNING" and existing_exp > now_iso:
+                    conn.rollback()
+                    raise ScanLeaseBusyError(
+                        f"{market} {target_close_date} 正在由 {row['lease_owner']} 执行中（租约至 {existing_exp}）"
+                    )
+                if status == "RUNNING" and existing_exp <= now_iso:
+                    # Reclaim orphaned crashed attempt before creating a fresh attempt
+                    if row["latest_attempt_id"]:
+                        conn.execute(
+                            """
+                            UPDATE scan_attempts
+                            SET status = 'INTERRUPTED', finished_at = ?, end_reason = 'LEASE_EXPIRED_RECLAIMED'
+                            WHERE attempt_id = ? AND status = 'RUNNING'
+                            """,
+                            (now_iso, row["latest_attempt_id"]),
+                        )
+                elif status == "COMPLETED" and int(row["is_complete_coverage"] or 0) == 1 and not allow_rerun_completed:
+                    conn.commit()
+                    return None
+
+                attempt_cnt = int(row["attempt_count"] or 0)
+                eff_max = int(row["max_retries"] or max_retries)
+                if recovery_only and attempt_cnt >= eff_max:
+                    conn.execute(
+                        """
+                        UPDATE scan_jobs
+                        SET status = 'EXHAUSTED', end_reason = 'MAX_RETRIES_EXCEEDED', updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (now_iso, job_id),
+                    )
+                    conn.commit()
+                    return None
+
+                attempt_no = attempt_cnt + 1
+                # Preserve original frozen candidate snapshot if previously known; else capture new one
+                keep_known = bool(int(row["universe_known"] or 0))
+                if keep_known:
+                    frozen = json.loads(row["universe_snapshot_json"] or "[]")
+                    upd_known = 1
+                    upd_count = row["universe_count"]
+                    upd_hash = row["universe_snapshot_hash"]
+                    upd_json = row["universe_snapshot_json"]
+                else:
+                    frozen = snap_syms if universe_known else None
+                    upd_known = int(universe_known)
+                    upd_count = uni_count
+                    upd_hash = snap_hash
+                    upd_json = snap_json
+
+                conn.execute(
+                    """
+                    UPDATE scan_jobs
+                    SET rule_version = ?, config_hash = ?, trigger_type = ?, status = 'RUNNING',
+                        universe_known = ?, universe_count = ?, universe_snapshot_hash = ?,
+                        universe_snapshot_json = ?, attempt_count = ?, lease_owner = ?,
+                        lease_token = ?, lease_expires_at = ?, heartbeat_at = ?,
+                        started_at = COALESCE(started_at, ?), end_reason = '',
+                        recovery_only = ?, latest_attempt_id = ?, updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        rule_version, config_hash, trigger_type, upd_known, upd_count, upd_hash, upd_json,
+                        attempt_no, lease_owner, lease_token, expires_iso, now_iso, now_iso,
+                        int(recovery_only), attempt_id, now_iso, job_id,
+                    ),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO scan_attempts (
+                    attempt_id, job_id, attempt_no, trigger_type, recovery_only,
+                    lease_owner, lease_token, started_at, heartbeat_at, status, end_reason, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', '', '{}')
+                """,
+                (attempt_id, job_id, attempt_no, trigger_type, int(recovery_only), lease_owner, lease_token, now_iso, now_iso),
+            )
+            conn.commit()
+            return {
+                "job_id": job_id,
+                "attempt_id": attempt_id,
+                "attempt_no": attempt_no,
+                "market": market,
+                "target_close_date": target_close_date,
+                "lease_owner": lease_owner,
+                "lease_token": lease_token,
+                "lease_expires_at": expires_iso,
+                "recovery_only": recovery_only,
+                "frozen_symbols": frozen,
+            }
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def heartbeat_scan_attempt(
+        self,
+        *,
+        job_id: str,
+        attempt_id: str,
+        lease_token: str,
+        now_iso: str,
+        lease_ttl_seconds: int = 300,
+    ) -> str:
+        """Renew execution lease only if caller still holds the active fencing token."""
+        now_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
+        expires_iso = (now_dt + timedelta(seconds=max(1, int(lease_ttl_seconds)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = self._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, lease_token, lease_expires_at FROM scan_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if (
+                row is None
+                or str(row["status"]) != "RUNNING"
+                or str(row["lease_token"] or "") != lease_token
+                or str(row["lease_expires_at"] or "") <= now_iso
+            ):
+                conn.execute(
+                    """
+                    UPDATE scan_attempts
+                    SET status = 'LEASE_LOST', finished_at = ?, end_reason = 'LEASE_LOST_ON_HEARTBEAT'
+                    WHERE attempt_id = ? AND status = 'RUNNING'
+                    """,
+                    (now_iso, attempt_id),
+                )
+                conn.commit()
+                raise ScanLeaseLostError(f"扫描任务 {job_id} 执行权已失效，禁止继续提交")
+
+            conn.execute(
+                "UPDATE scan_jobs SET heartbeat_at = ?, lease_expires_at = ?, updated_at = ? WHERE job_id = ?",
+                (now_iso, expires_iso, now_iso, job_id),
+            )
+            conn.execute(
+                "UPDATE scan_attempts SET heartbeat_at = ? WHERE attempt_id = ?",
+                (now_iso, attempt_id),
+            )
+            conn.commit()
+            return expires_iso
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def commit_scan_attempt(
+        self,
+        *,
+        job_id: str,
+        attempt_id: str,
+        lease_token: str,
+        now_iso: str,
+        status: str,
+        end_reason: str,
+        universe_known: bool,
+        universe_symbols: list[str] | None,
+        symbol_results: list[dict[str, Any]],
+        is_complete_coverage: bool,
+        summary: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically persist symbol coverage results and finalize attempt iff lease token is still valid."""
+        snap_syms = list(dict.fromkeys(universe_symbols or []))
+        snap_json = json.dumps(snap_syms, ensure_ascii=False)
+        snap_hash = hashlib.sha256(snap_json.encode("utf-8")).hexdigest()[:16] if universe_known else ""
+        uni_count = len(snap_syms) if universe_known else None
+        if not universe_known:
+            is_complete_coverage = False
+
+        conn = self._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT market, status, lease_token, lease_expires_at FROM scan_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if (
+                row is None
+                or str(row["status"]) != "RUNNING"
+                or str(row["lease_token"] or "") != lease_token
+                or str(row["lease_expires_at"] or "") <= now_iso
+            ):
+                conn.execute(
+                    """
+                    UPDATE scan_attempts
+                    SET status = 'LEASE_LOST', finished_at = ?, end_reason = 'LEASE_LOST_ON_COMMIT'
+                    WHERE attempt_id = ? AND status = 'RUNNING'
+                    """,
+                    (now_iso, attempt_id),
+                )
+                conn.commit()
+                raise ScanLeaseLostError(f"旧进程失去任务 {job_id} 执行权，已拒绝提交结果")
+
+            if universe_known and status in {"COMPLETED", "DEGRADED"}:
+                result_syms = {str(r["symbol"]) for r in symbol_results}
+                if len(symbol_results) != len(result_syms) or result_syms != set(snap_syms):
+                    conn.rollback()
+                    raise ValueError(
+                        f"覆盖明细与冻结候选池不一致: expected={len(snap_syms)}, got={len(symbol_results)} (unique={len(result_syms)})"
+                    )
+
+            market = str(row["market"])
+            if symbol_results:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO scan_symbol_results (
+                        attempt_id, job_id, market, symbol, status, bar_count,
+                        last_bar_date, detail, rank_index, signal_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            attempt_id,
+                            job_id,
+                            market,
+                            str(r["symbol"]),
+                            str(r["status"]),
+                            int(r.get("bar_count") or 0),
+                            r.get("last_bar_date"),
+                            str(r.get("detail") or ""),
+                            r.get("rank_index"),
+                            json.dumps(r["signal"], ensure_ascii=False, default=str) if r.get("signal") is not None else None,
+                        )
+                        for r in symbol_results
+                    ],
+                )
+
+            summary_str = json.dumps(summary, ensure_ascii=False, default=str)
+            completed_at = now_iso if status in {"COMPLETED", "DEGRADED"} else None
+            conn.execute(
+                """
+                UPDATE scan_attempts
+                SET status = ?, finished_at = ?, heartbeat_at = ?, end_reason = ?, summary_json = ?
+                WHERE attempt_id = ?
+                """,
+                (status, now_iso, now_iso, end_reason, summary_str, attempt_id),
+            )
+            conn.execute(
+                """
+                UPDATE scan_jobs
+                SET status = ?, universe_known = ?, universe_count = ?, universe_snapshot_hash = ?,
+                    universe_snapshot_json = ?, heartbeat_at = ?,
+                    completed_at = COALESCE(?, completed_at), end_reason = ?,
+                    is_complete_coverage = ?, latest_attempt_id = ?, summary_json = ?,
+                    lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+                WHERE job_id = ?
+                """,
+                (
+                    status, int(universe_known), uni_count, snap_hash, snap_json, now_iso,
+                    completed_at, end_reason, int(is_complete_coverage), attempt_id,
+                    summary_str, now_iso, job_id,
+                ),
+            )
+            conn.commit()
+            return self._get_scan_job_with_conn(conn, job_id)
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def interrupt_stale_scan_jobs(
+        self,
+        *,
+        now_iso: str,
+        reason: str = "LEASE_EXPIRED_ON_STARTUP",
+        force_all_running: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Mark expired (or all in-flight during release drain) RUNNING scan jobs as INTERRUPTED."""
+        conn = self._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if force_all_running:
+                rows = conn.execute("SELECT * FROM scan_jobs WHERE status = 'RUNNING'").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM scan_jobs WHERE status = 'RUNNING' AND COALESCE(lease_expires_at, '') <= ?",
+                    (now_iso,),
+                ).fetchall()
+            interrupted: list[dict[str, Any]] = []
+            for r in rows:
+                jid = str(r["job_id"])
+                aid = r["latest_attempt_id"]
+                if aid:
+                    conn.execute(
+                        """
+                        UPDATE scan_attempts
+                        SET status = 'INTERRUPTED', finished_at = ?, end_reason = ?
+                        WHERE attempt_id = ? AND status = 'RUNNING'
+                        """,
+                        (now_iso, reason, aid),
+                    )
+                conn.execute(
+                    """
+                    UPDATE scan_jobs
+                    SET status = 'INTERRUPTED', end_reason = ?, lease_token = NULL,
+                        lease_expires_at = NULL, updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (reason, now_iso, jid),
+                )
+                interrupted.append(
+                    {
+                        "job_id": jid,
+                        "market": str(r["market"]),
+                        "target_close_date": str(r["target_close_date"]),
+                        "attempt_id": aid,
+                        "reason": reason,
+                    }
+                )
+            conn.commit()
+            return interrupted
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _get_scan_job_with_conn(self, conn: sqlite3.Connection, job_id: str) -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM scan_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Scan job {job_id} not found")
+        d = dict(row)
+        d["universe_known"] = bool(int(d.get("universe_known") or 0))
+        d["recovery_only"] = bool(int(d.get("recovery_only") or 0))
+        d["is_complete_coverage"] = bool(int(d.get("is_complete_coverage") or 0))
+        d["summary"] = json.loads(d.pop("summary_json", "{}") or "{}")
+        d.pop("universe_snapshot_json", None)
+        attempts = [
+            {
+                **dict(a),
+                "recovery_only": bool(int(a["recovery_only"] or 0)),
+                "summary": json.loads(a["summary_json"] or "{}"),
+            }
+            for a in conn.execute(
+                "SELECT * FROM scan_attempts WHERE job_id = ? ORDER BY attempt_no DESC",
+                (job_id,),
+            ).fetchall()
+        ]
+        for a in attempts:
+            a.pop("summary_json", None)
+        d["attempts"] = attempts
+        latest_aid = d.get("latest_attempt_id")
+        counts: dict[str, int] = {}
+        gaps: list[dict[str, Any]] = []
+        if latest_aid:
+            for cr in conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM scan_symbol_results WHERE attempt_id = ? GROUP BY status",
+                (latest_aid,),
+            ).fetchall():
+                counts[str(cr["status"])] = int(cr["cnt"])
+            for gr in conn.execute(
+                """
+                SELECT symbol, status, bar_count, last_bar_date, detail
+                FROM scan_symbol_results
+                WHERE attempt_id = ? AND status NOT IN ('NO_SIGNAL', 'SIGNAL_APPROVED', 'SIGNAL_BLOCKED', 'SIGNAL_EXPIRED', 'OPEN_POSITION')
+                ORDER BY status, symbol
+                LIMIT 200
+                """,
+                (latest_aid,),
+            ).fetchall():
+                gaps.append(dict(gr))
+        d["status_counts"] = counts
+        d["classified_total"] = sum(counts.values())
+        d["gap_symbols"] = gaps
+        return d
+
+    def get_scan_job(self, job_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            return self._get_scan_job_with_conn(conn, job_id)
+
+    def list_scan_jobs(
+        self,
+        *,
+        market: str | None = None,
+        status: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if market:
+            clauses.append("market = ?")
+            params.append(market)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT job_id FROM scan_jobs {where} ORDER BY target_close_date DESC, updated_at DESC LIMIT ?",
+                (*params, max(1, min(int(limit), 200))),
+            ).fetchall()
+            return [self._get_scan_job_with_conn(conn, str(r["job_id"])) for r in rows]
+
+    def list_scan_symbol_results(self, attempt_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM scan_symbol_results WHERE attempt_id = ? ORDER BY COALESCE(rank_index, 999999), symbol",
+                (attempt_id,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["signal"] = json.loads(d.pop("signal_json")) if d.get("signal_json") else None
+            out.append(d)
+        return out
+
+    def get_scan_coverage_summary(self, expected_by_market: dict[str, str] | None = None) -> dict[str, Any]:
+        """Read-only per-market last successful close date, active/unfinished jobs, and coverage gaps."""
+        expected_map = expected_by_market or {}
+        markets = sorted(set([m.value for m, mc in self.config.markets.items() if mc.enabled] + list(expected_map.keys())))
+        out: dict[str, Any] = {}
+        with self._connect() as conn:
+            for m_key in markets:
+                last_ok = conn.execute(
+                    """
+                    SELECT job_id, target_close_date, completed_at, universe_count, is_complete_coverage
+                    FROM scan_jobs
+                    WHERE market = ? AND status = 'COMPLETED' AND is_complete_coverage = 1
+                    ORDER BY target_close_date DESC LIMIT 1
+                    """,
+                    (m_key,),
+                ).fetchone()
+                latest = conn.execute(
+                    "SELECT job_id FROM scan_jobs WHERE market = ? ORDER BY target_close_date DESC, updated_at DESC LIMIT 1",
+                    (m_key,),
+                ).fetchone()
+                unfinished = [
+                    dict(u)
+                    for u in conn.execute(
+                        """
+                        SELECT job_id, target_close_date, status, attempt_count, end_reason, updated_at
+                        FROM scan_jobs
+                        WHERE market = ? AND status IN ('PENDING', 'RUNNING', 'INTERRUPTED', 'FAILED', 'DEGRADED', 'EXHAUSTED')
+                        ORDER BY target_close_date DESC LIMIT 10
+                        """,
+                        (m_key,),
+                    ).fetchall()
+                ]
+                latest_detail = self._get_scan_job_with_conn(conn, str(latest["job_id"])) if latest else None
+                exp_close = expected_map.get(m_key)
+                missing_expected = False
+                if exp_close:
+                    exp_row = conn.execute(
+                        "SELECT status, is_complete_coverage FROM scan_jobs WHERE market = ? AND target_close_date = ?",
+                        (m_key, exp_close),
+                    ).fetchone()
+                    missing_expected = (exp_row is None) or (
+                        str(exp_row["status"]) != "COMPLETED" or int(exp_row["is_complete_coverage"] or 0) != 1
+                    )
+                out[m_key] = {
+                    "market": m_key,
+                    "expected_close_date": exp_close,
+                    "last_successful_close_date": str(last_ok["target_close_date"]) if last_ok else None,
+                    "last_successful_at": str(last_ok["completed_at"]) if last_ok else None,
+                    "missing_or_incomplete_expected": missing_expected,
+                    "latest_job": latest_detail,
+                    "unfinished_jobs": unfinished,
+                }
+        return {
+            "drain": self.get_scan_drain(),
+            "auto_recovery": self.get_auto_recovery_config(),
+            "markets": out,
+        }
+
+    # --- T03: Append-Only Ledger Adjustment Records (Never Overwrite Original Orders/Positions) ---
+
+    def record_ledger_adjustment(
+        self,
+        *,
+        position_id: str,
+        market: str,
+        symbol: str,
+        adjustment_type: str,
+        currency: str,
+        delta_amount: float,
+        reason: str,
+        evidence_ref: str = "",
+        status: str = "PENDING_VERIFICATION",
+        detail: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        adj_id = f"adj_{uuid.uuid4().hex[:14]}"
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ledger_adjustments (
+                    adjustment_id, created_at, position_id, market, symbol,
+                    adjustment_type, currency, delta_amount, reason, evidence_ref, status, detail_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    adj_id, now, position_id, market, symbol, adjustment_type,
+                    currency, float(delta_amount), reason, evidence_ref, status,
+                    json.dumps(detail or {}, ensure_ascii=False, default=str),
+                ),
+            )
+            row = conn.execute("SELECT * FROM ledger_adjustments WHERE adjustment_id = ?", (adj_id,)).fetchone()
+        d = dict(row)
+        d["detail"] = json.loads(d.pop("detail_json", "{}"))
+        return d
+
+    def list_ledger_adjustments(self, position_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if position_id:
+                rows = conn.execute(
+                    "SELECT * FROM ledger_adjustments WHERE position_id = ? ORDER BY created_at DESC",
+                    (position_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM ledger_adjustments ORDER BY created_at DESC").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["detail"] = json.loads(d.pop("detail_json", "{}"))
+            out.append(d)
+        return out

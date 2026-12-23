@@ -1,0 +1,411 @@
+"""Persistent scan job orchestration, lease exclusivity, startup recovery & release drain (T01 / T02).
+
+Single authoritative entry point shared by:
+- Scheduled interval / post-close scans
+- Manual API / CLI scans
+- Startup missed & interrupted window recovery (STRICTLY read-only / zero order execution)
+- Release switch drain & post-switch handoff
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timezone
+import logging
+import os
+import socket
+import time
+from typing import Any
+
+import pandas as pd
+
+from quant_system.core.config import AppConfig
+from quant_system.core.models import Market, Timeframe
+from quant_system.data.store import DataWarehouse
+from quant_system.live.ledger import (
+    PortfolioLedger,
+    ScanDrainActiveError,
+    ScanLeaseBusyError,
+    ScanLeaseLostError,
+)
+from quant_system.live.market_clock import latest_bar
+from quant_system.live.scanner import (
+    SCAN_FAULT_STATUSES,
+    SCAN_STATUS_NOT_EVALUATED,
+    LiveSignalScanner,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _default_clock() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC")
+
+
+def _ts_to_iso(ts: pd.Timestamp) -> str:
+    utc = ts.tz_convert("UTC") if ts.tzinfo else ts.tz_localize("UTC")
+    return utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _target_close_str(bar_ts: pd.Timestamp, tf: Timeframe) -> str:
+    return str(bar_ts.date()) if tf == Timeframe.D1 else bar_ts.isoformat()
+
+
+class ScanJobCoordinator:
+    """Coordinates persistent, crash-recoverable, lease-fenced multi-market scans."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        warehouse: DataWarehouse,
+        ledger: PortfolioLedger,
+        scanner: LiveSignalScanner,
+        *,
+        clock: Callable[[], pd.Timestamp] | None = None,
+        worker_id: str | None = None,
+        lease_ttl_seconds: int = 300,
+        max_retries: int = 3,
+    ) -> None:
+        self.config = config
+        self.warehouse = warehouse
+        self.ledger = ledger
+        self.scanner = scanner
+        self.clock = clock or _default_clock
+        self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}"
+        self.lease_ttl_seconds = max(5, int(lease_ttl_seconds))
+        self.max_retries = max(1, int(max_retries))
+
+    def _exec_tf(self, market: Market) -> Timeframe:
+        raw = self.config.framework.execution_timeframes.get(market.value, "1D").upper()
+        return Timeframe.H4 if raw == "4H" else Timeframe.D1
+
+    def expected_windows(self, as_of: pd.Timestamp | None = None) -> dict[Market, tuple[pd.Timestamp, str]]:
+        now_ts = self.clock() if as_of is None else as_of
+        now_utc = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
+        out: dict[Market, tuple[pd.Timestamp, str]] = {}
+        for m, mc in self.config.markets.items():
+            if not mc.enabled:
+                continue
+            tf = self._exec_tf(m)
+            bar_ts = latest_bar(m, tf, now_utc)
+            out[m] = (bar_ts, _target_close_str(bar_ts, tf))
+        return out
+
+    def coverage_summary(self, as_of: pd.Timestamp | None = None) -> dict[str, Any]:
+        expected = {m.value: close_str for m, (_ts, close_str) in self.expected_windows(as_of).items()}
+        return self.ledger.get_scan_coverage_summary(expected_by_market=expected)
+
+    def run_scan(
+        self,
+        *,
+        trigger_type: str = "MANUAL",
+        refresh: bool = False,
+        lookback_days: int = 360,
+        push_webhooks: bool = False,
+        markets: list[Market] | None = None,
+        recovery_only: bool = False,
+        as_of: pd.Timestamp | None = None,
+        allow_rerun_completed: bool = True,
+    ) -> dict[str, Any]:
+        """Claim per-market leases, execute scan with heartbeats, and commit coverage atomically."""
+        now_ts = self.clock() if as_of is None else as_of
+        now_utc = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
+        now_iso = _ts_to_iso(now_utc)
+        windows = self.expected_windows(now_utc)
+        selected_markets = [
+            m for m in sorted(windows.keys(), key=lambda x: x.value) if markets is None or m in markets
+        ]
+
+        cfg_hash = self.config.config_hash()
+        rule_version = self.config.framework.rule_version
+        claims: dict[Market, dict[str, Any]] = {}
+        frozen_universes: dict[Market, list[str]] = {}
+        skipped_markets: list[str] = []
+
+        for m in selected_markets:
+            _bar_ts, target_close = windows[m]
+            claim = self.ledger.claim_scan_job(
+                market=m.value,
+                target_close_date=target_close,
+                scheduled_at=now_iso,
+                rule_version=rule_version,
+                config_hash=cfg_hash,
+                trigger_type=trigger_type,
+                lease_owner=self.worker_id,
+                now_iso=now_iso,
+                lease_ttl_seconds=self.lease_ttl_seconds,
+                recovery_only=recovery_only,
+                max_retries=self.max_retries,
+                universe_known=False,
+                universe_symbols=None,
+                allow_rerun_completed=(allow_rerun_completed and not recovery_only),
+            )
+            if claim is None:
+                skipped_markets.append(m.value)
+                continue
+            claims[m] = claim
+            if claim.get("frozen_symbols"):
+                frozen_universes[m] = list(claim["frozen_symbols"])
+
+        if not claims:
+            return {
+                "scanned_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                "recovery_only": recovery_only,
+                "trigger_type": trigger_type,
+                "skipped_markets": skipped_markets,
+                "job_ids": {},
+                "attempt_ids": {},
+                "regimes": {},
+                "entry_signals": [],
+                "watchlist": [],
+                "data_gaps": [],
+                "market_coverage": {},
+                "position_monitors": [],
+                "new_alerts_count": 0,
+                "accounts": self.ledger.get_market_accounts(),
+            }
+
+        def _heartbeat() -> None:
+            hb_iso = _ts_to_iso(self.clock() if as_of is None else now_utc)
+            for cl in claims.values():
+                self.ledger.heartbeat_scan_attempt(
+                    job_id=cl["job_id"],
+                    attempt_id=cl["attempt_id"],
+                    lease_token=cl["lease_token"],
+                    now_iso=hb_iso,
+                    lease_ttl_seconds=self.lease_ttl_seconds,
+                )
+
+        try:
+            result = self.scanner.scan_all(
+                refresh=refresh,
+                lookback_days=lookback_days,
+                push_webhooks=(push_webhooks and not recovery_only),
+                as_of=now_utc,
+                markets=list(claims.keys()),
+                recovery_only=recovery_only,
+                frozen_universes=frozen_universes or None,
+                heartbeat_cb=_heartbeat,
+            )
+        except ScanLeaseLostError:
+            raise
+        except Exception as exc:
+            err_iso = _ts_to_iso(self.clock() if as_of is None else now_utc)
+            for m, cl in claims.items():
+                frozen = cl.get("frozen_symbols")
+                not_eval = (
+                    [
+                        {
+                            "symbol": s,
+                            "status": SCAN_STATUS_NOT_EVALUATED,
+                            "bar_count": 0,
+                            "last_bar_date": None,
+                            "detail": f"扫描异常中断: {type(exc).__name__}",
+                            "rank_index": None,
+                            "signal": None,
+                        }
+                        for s in frozen
+                    ]
+                    if frozen
+                    else []
+                )
+                try:
+                    self.ledger.commit_scan_attempt(
+                        job_id=cl["job_id"],
+                        attempt_id=cl["attempt_id"],
+                        lease_token=cl["lease_token"],
+                        now_iso=err_iso,
+                        status="FAILED",
+                        end_reason=f"{type(exc).__name__}: {str(exc)[:160]}",
+                        universe_known=bool(frozen),
+                        universe_symbols=frozen,
+                        symbol_results=not_eval,
+                        is_complete_coverage=False,
+                        summary={"error": type(exc).__name__},
+                    )
+                except ScanLeaseLostError:
+                    pass
+            raise
+
+        commit_iso = _ts_to_iso(self.clock() if as_of is None else now_utc)
+        job_ids: dict[str, str] = {}
+        attempt_ids: dict[str, str] = {}
+        persisted_jobs: dict[str, dict[str, Any]] = {}
+
+        for m, cl in claims.items():
+            cov = result.get("market_coverage", {}).get(m.value, {})
+            uni_known = bool(cov.get("universe_known", False))
+            uni_syms = cov.get("universe_symbols")
+            sym_results = list(cov.get("symbol_results", []))
+            is_complete = bool(cov.get("is_complete_coverage", False))
+            status_counts = dict(cov.get("status_counts", {}))
+            fault_cnt = int(cov.get("fault_count", 0))
+            if not uni_known:
+                final_status = "DEGRADED"
+                end_reason = "UNIVERSE_LOAD_FAILED"
+            elif is_complete:
+                final_status = "COMPLETED"
+                end_reason = "OK_RECOVERY" if recovery_only else "OK"
+            else:
+                final_status = "DEGRADED"
+                end_reason = f"DATA_GAPS:{fault_cnt}"
+
+            summary = {
+                "trigger_type": trigger_type,
+                "recovery_only": recovery_only,
+                "benchmark_fresh": bool(cov.get("benchmark_fresh", False)),
+                "status_counts": status_counts,
+                "fault_count": fault_cnt,
+                "signals_total": sum(1 for s in result.get("entry_signals", []) if s.get("market") == m.value),
+                "signals_approved": sum(
+                    1 for s in result.get("entry_signals", []) if s.get("market") == m.value and s.get("approved")
+                ),
+            }
+            job_rec = self.ledger.commit_scan_attempt(
+                job_id=cl["job_id"],
+                attempt_id=cl["attempt_id"],
+                lease_token=cl["lease_token"],
+                now_iso=commit_iso,
+                status=final_status,
+                end_reason=end_reason,
+                universe_known=uni_known,
+                universe_symbols=uni_syms,
+                symbol_results=sym_results,
+                is_complete_coverage=is_complete,
+                summary=summary,
+            )
+            job_ids[m.value] = cl["job_id"]
+            attempt_ids[m.value] = cl["attempt_id"]
+            persisted_jobs[m.value] = job_rec
+
+        result["trigger_type"] = trigger_type
+        result["recovery_only"] = recovery_only
+        result["job_ids"] = job_ids
+        result["attempt_ids"] = attempt_ids
+        result["persisted_jobs"] = persisted_jobs
+        result["skipped_markets"] = skipped_markets
+        return result
+
+    def recover_on_startup(
+        self,
+        *,
+        refresh: bool = True,
+        as_of: pd.Timestamp | None = None,
+        push_webhooks: bool = False,
+    ) -> dict[str, Any]:
+        """Detect expired/interrupted/missed scan windows and run zero-order recovery backfill."""
+        auto_rec = self.ledger.get_auto_recovery_config()
+        if not auto_rec.get("enabled", True):
+            return {"status": "DISABLED", "reason": auto_rec.get("reason", ""), "recovered_markets": []}
+
+        drain = self.ledger.get_scan_drain()
+        if drain.get("active"):
+            return {"status": "DRAIN_ACTIVE", "reason": drain.get("reason", ""), "recovered_markets": []}
+
+        now_ts = self.clock() if as_of is None else as_of
+        now_utc = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
+        now_iso = _ts_to_iso(now_utc)
+
+        interrupted = self.ledger.interrupt_stale_scan_jobs(
+            now_iso=now_iso,
+            reason="LEASE_EXPIRED_ON_STARTUP",
+            force_all_running=False,
+        )
+
+        windows = self.expected_windows(now_utc)
+        needed: list[Market] = []
+        exhausted: list[str] = []
+        for m, (_bar_ts, close_str) in sorted(windows.items(), key=lambda x: x[0].value):
+            existing = self.ledger.list_scan_jobs(market=m.value, limit=5)
+            match = next((j for j in existing if j["target_close_date"] == close_str), None)
+            if match is None:
+                needed.append(m)
+            elif match["status"] == "COMPLETED" and match["is_complete_coverage"]:
+                continue
+            elif match["status"] == "RUNNING":
+                # Active healthy lease held by another process
+                continue
+            elif int(match.get("attempt_count") or 0) >= min(int(match.get("max_retries") or self.max_retries), self.max_retries):
+                exhausted.append(m.value)
+                self.ledger.record_alert(
+                    market=m.value,
+                    symbol=self.config.markets[m].benchmark or m.value,
+                    alert_type="SCAN_RECOVERY_EXHAUSTED",
+                    severity="WARNING",
+                    title=f"扫描补扫达到重试上限 | {m.value} ({close_str})",
+                    message=f"窗口 `{close_str}` 补扫已达最大重试次数，仍存在缺口，保留人工复核。",
+                    detail={"market": m.value, "target_close_date": close_str, "job_id": match["job_id"]},
+                    dedup_key=f"SCAN_EXHAUSTED:{m.value}:{close_str}",
+                )
+            else:
+                needed.append(m)
+
+        if not needed:
+            return {
+                "status": "NO_RECOVERY_NEEDED",
+                "interrupted_reclaimed": interrupted,
+                "recovered_markets": [],
+                "exhausted_markets": exhausted,
+            }
+
+        try:
+            scan_res = self.run_scan(
+                trigger_type="RECOVERY",
+                refresh=refresh,
+                push_webhooks=False,
+                markets=needed,
+                recovery_only=True,
+                as_of=now_utc,
+                allow_rerun_completed=False,
+            )
+            return {
+                "status": "RECOVERED",
+                "interrupted_reclaimed": interrupted,
+                "recovered_markets": [m.value for m in needed],
+                "exhausted_markets": exhausted,
+                "job_ids": scan_res.get("job_ids", {}),
+                "approved_orders": sum(1 for s in scan_res.get("entry_signals", []) if s.get("approved")),
+                "scan_result": scan_res,
+            }
+        except (ScanLeaseBusyError, ScanDrainActiveError) as exc:
+            return {
+                "status": "SKIPPED_CONTENTION",
+                "reason": str(exc),
+                "interrupted_reclaimed": interrupted,
+                "recovered_markets": [],
+                "exhausted_markets": exhausted,
+            }
+
+    def start_release_drain(
+        self,
+        *,
+        reason: str = "RELEASE_SWITCH",
+        wait_seconds: float = 30.0,
+        poll_interval: float = 0.5,
+    ) -> dict[str, Any]:
+        """Pause new scan claims, wait for in-flight scans or explicitly mark INTERRUPTED.
+
+        Protection monitoring (`ops.watch`) stays completely independent and uninterrupted.
+        """
+        now_iso = _ts_to_iso(self.clock())
+        self.ledger.set_scan_drain(True, reason, now_iso=now_iso)
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        while True:
+            running = self.ledger.list_scan_jobs(status="RUNNING", limit=20)
+            if not running:
+                return {"status": "DRAINED_CLEAN", "interrupted": [], "drain": self.ledger.get_scan_drain()}
+            if time.monotonic() >= deadline:
+                interrupted = self.ledger.interrupt_stale_scan_jobs(
+                    now_iso=_ts_to_iso(self.clock()),
+                    reason=f"INTERRUPTED_BY_{reason}",
+                    force_all_running=True,
+                )
+                return {
+                    "status": "DRAINED_WITH_INTERRUPT",
+                    "interrupted": interrupted,
+                    "drain": self.ledger.get_scan_drain(),
+                }
+            time.sleep(max(0.05, min(poll_interval, 1.0)))
+
+    def finish_release_drain(self) -> dict[str, Any]:
+        return self.ledger.set_scan_drain(False, "RELEASE_COMPLETE", now_iso=_ts_to_iso(self.clock()))

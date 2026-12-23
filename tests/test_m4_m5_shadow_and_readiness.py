@@ -1,0 +1,93 @@
+"""Comprehensive M4 (T14, T15) & M5 (T16) Shadow Observation & Staged Readiness Gate Tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import yaml
+
+from quant_system.api.server import create_app
+from quant_system.core.config import load_config
+from quant_system.live.shadow_runner import ShadowObservationStore
+from quant_system.ops.readiness_report import GateStatus, evaluate_readiness_report
+
+
+def test_t15_shadow_observation_isolation_delay_preservation_and_window_progress(tmp_path: Path) -> None:
+    shadow = ShadowObservationStore(tmp_path / "shadow_ledger.db")
+
+    # Day 1 delayed, then recovered -> MUST preserve original delay (on_time=False, delayed_recovered=True)!
+    shadow.record_window(observed_date="2026-12-01", market="US_STOCK", target_close_date="2026-11-30", on_time=False, still_missing=True)
+    rec = shadow.record_window(observed_date="2026-12-01", market="US_STOCK", target_close_date="2026-11-30", on_time=True, still_missing=False)
+    assert rec["on_time"] is False and rec["delayed_recovered"] is True
+
+    # Idempotent shadow intent recording
+    assert shadow.record_shadow_intent(observed_date="2026-12-01", market="US_STOCK", symbol="NVDA", direction="LONG", signal_price=140.0, first_executable_price=140.2) is True
+    assert shadow.record_shadow_intent(observed_date="2026-12-01", market="US_STOCK", symbol="NVDA", direction="LONG", signal_price=140.0) is False
+
+    # Not enough days yet -> shadow_acceptance_met MUST be False
+    rep0 = shadow.build_daily_report()
+    assert rep0["execution_write_isolated"] is True
+    assert rep0["shadow_acceptance_met"] is False
+    assert rep0["markets"]["US_STOCK"]["on_time_rate_pct"] == 0.0
+    assert rep0["markets"]["US_STOCK"]["final_coverage_rate_pct"] == 100.0
+
+    # Fill 30 calendar days (>=20 A-share & >=20 US) + both drills -> meets shadow acceptance!
+    for day in range(1, 31):
+        d_str = f"2026-12-{day:02d}"
+        shadow.record_window(observed_date=d_str, market="A_SHARE", target_close_date=d_str, on_time=True)
+        shadow.record_window(observed_date=d_str, market="US_STOCK", target_close_date=d_str, on_time=True)
+        shadow.record_window(observed_date=d_str, market="BTC", target_close_date=d_str, on_time=True)
+    shadow.record_drill("PLANNED_RESTART", passed=True, notes="verified zero duplicate intents")
+    shadow.record_drill("ISOLATED_DISCONNECT", passed=True, notes="verified recovery backfill")
+
+    rep1 = shadow.build_daily_report()
+    assert rep1["shadow_acceptance_met"] is True
+    assert rep1["integrity"] == {"unexplained_missing": 0, "duplicate_intents": 0, "replay_diffs": 0}
+
+
+def test_t16_staged_readiness_gates_and_hard_live_lock(tmp_path: Path, monkeypatch) -> None:
+    for key in ("DASHBOARD_USER", "DASHBOARD_PASSWORD", "REQUIRE_DASHBOARD_AUTH"):
+        monkeypatch.delenv(key, raising=False)
+
+    # Gate 1 passes, Gate 2 blocked by legacy audit & unverified alerts, Gate 4 hard-locked
+    rep = evaluate_readiness_report(
+        rule_version="v2.8-execution",
+        date_range="2022-01-01 ~ 2026-12-10",
+        decision_reproducible=True,
+        clock_inputs_traceable=True,
+        execution_write_isolated=True,
+        shadow_db_independent=True,
+        legacy_audit_blocks_release=True,
+        open_discrepancies_count=1,
+        duplicate_and_protection_tests_passed=True,
+        alert_delivery_verified=False,
+        dr_rehearsal_recorded=True,
+        shadow_acceptance_met=False,
+        market_validations={
+            "A_SHARE": {"verdict": "INSUFFICIENT_EVIDENCE", "reason": "19 cycles < 30", "caveats": ["静态10标的代表池"]},
+            "BTC": {"verdict": "PAUSE", "reason": "CI95 lower bound < 0", "caveats": []},
+            "US_STOCK": {"verdict": "INSUFFICIENT_EVIDENCE", "reason": "15 cycles < 30", "caveats": ["股票代理行情"]},
+        },
+        real_funds_authorized=False,
+    )
+    assert rep["auto_modifies_config"] is False and rep["auto_enables_trading"] is False
+    gates = {g["gate"]: g for g in rep["gates"]}
+    assert gates["ENTER_SHADOW"]["status"] == GateStatus.PASSED.value
+    assert gates["ENTER_DEMO_EXECUTION"]["status"] == GateStatus.FAILED.value
+    assert gates["PRE_LIVE_REAL_FUNDS"]["status"] == GateStatus.FAILED.value
+    assert rep["markets"]["BTC"]["status"] == GateStatus.FAILED.value
+    assert rep["markets"]["A_SHARE"]["status"] == GateStatus.INSUFFICIENT_EVIDENCE.value
+    assert rep["overall_recommendation"] == "READY_FOR_SHADOW_OBSERVATION"
+
+    # Verify read-only /api/shadow/report and /api/readiness/report endpoints
+    cfg = load_config("config/default.yaml")
+    cfg.system.data_dir = str(tmp_path / "data_store")
+    cfg.system.reports_dir = str(tmp_path / "reports")
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg.model_dump(mode="json")), encoding="utf-8")
+    client = TestClient(create_app(config_path=cfg_path, enable_scheduler=False, env_path=tmp_path / ".env"))
+    assert client.get("/api/shadow/report").status_code == 200
+    r_ready = client.get("/api/readiness/report")
+    assert r_ready.status_code == 200
+    assert r_ready.json()["auto_enables_trading"] is False

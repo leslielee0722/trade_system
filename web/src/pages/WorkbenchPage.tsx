@@ -532,6 +532,72 @@ export function WorkbenchPage({ data, onNavigate, onOpenOrder, onRunScan, scanni
           </div>
         </div>
       </div>
+
+      {/* T14 Evidence Chain: Per-Market Scan Windows & Coverage Status */}
+      {data.scan_coverage && (
+        <div className="card">
+          <div className="card-header">
+            <div className="card-title">
+              <CheckCircle2 size={15} /> 三市场扫描窗口覆盖与任务追踪
+            </div>
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+              {data.scan_coverage.drain?.active && (
+                <span className="badge badge-warn">发布排水中 ({data.scan_coverage.drain.reason})</span>
+              )}
+              <button className="btn btn-sm" onClick={() => onNavigate("signals")}>查看信号与缺口</button>
+            </div>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>市场</th>
+                  <th>应跑收盘日</th>
+                  <th>最后完整收盘日</th>
+                  <th>最新任务状态</th>
+                  <th>覆盖分母</th>
+                  <th>未覆盖/异常</th>
+                </tr>
+              </thead>
+              <tbody>
+                {marketRows.map((m) => {
+                  const cov = data.scan_coverage?.markets?.[m];
+                  const job = cov?.latest_job;
+                  const statusCls =
+                    job?.status === "COMPLETED" && job?.is_complete_coverage
+                      ? "badge-ok"
+                      : job?.status === "RUNNING"
+                      ? "badge-accent"
+                      : "badge-warn";
+                  const denomText = !job
+                    ? "尚无记录"
+                    : !job.universe_known || job.universe_count == null
+                    ? "分母未知"
+                    : `${job.classified_total} / ${job.universe_count}`;
+                  const warmupCnt = job?.status_counts?.WARMUP_INSUFFICIENT || 0;
+                  return (
+                    <tr key={m}>
+                      <td><strong>{MARKET_LABELS[m]}</strong></td>
+                      <td className="mono">{cov?.expected_close_date || "—"}</td>
+                      <td className="mono">{cov?.last_successful_close_date || "尚未完成"}</td>
+                      <td>
+                        <span className={`badge ${statusCls}`}>
+                          {job ? `${job.status} (${job.trigger_type})` : "PENDING"}
+                        </span>
+                      </td>
+                      <td className="mono">{denomText}</td>
+                      <td style={{ fontSize: 11.5 }}>
+                        {job?.end_reason || (cov?.missing_or_incomplete_expected ? "待补扫" : "完整")}
+                        {warmupCnt > 0 ? ` · 预热不足 ${warmupCnt}` : ""}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -464,7 +464,36 @@ export interface AShareUniverseItem {
   pb: number;
 }
 
+export interface ScanCoverageMarket {
+  market: string;
+  expected_close_date?: string | null;
+  last_successful_close_date?: string | null;
+  last_successful_at?: string | null;
+  missing_or_incomplete_expected: boolean;
+  latest_job?: {
+    job_id: string;
+    status: string;
+    trigger_type: string;
+    target_close_date: string;
+    universe_known: boolean;
+    universe_count: number | null;
+    classified_total: number;
+    is_complete_coverage: boolean;
+    attempt_count: number;
+    end_reason: string;
+    status_counts: Record<string, number>;
+  } | null;
+  unfinished_jobs: { job_id: string; target_close_date: string; status: string; end_reason: string }[];
+}
+
+export interface ScanCoveragePayload {
+  drain: { active: boolean; reason: string; updated_at: string | null };
+  auto_recovery: { enabled: boolean; reason: string; updated_at: string | null };
+  markets: Record<string, ScanCoverageMarket>;
+}
+
 export interface DashboardPayload {
+  scan_coverage?: ScanCoveragePayload;
   operations?: {
     monitor: { state: string; checked_at?: string; drawdown_pct?: number };
     scan: { state: string; completed_at?: string; gaps?: number };
@@ -1010,4 +1039,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ force }),
     }),
+  getScanJobs: (market?: string, limit = 30) =>
+    request<{ jobs: any[]; coverage: ScanCoveragePayload }>(
+      `/api/scan/jobs?limit=${limit}${market ? `&market=${encodeURIComponent(market)}` : ""}`
+    ),
+  getScanJobDetail: (jobId: string, includeSymbols = false) =>
+    request<any>(`/api/scan/jobs/${encodeURIComponent(jobId)}?include_symbols=${includeSymbols}`),
+  getScanCoverage: () => request<ScanCoveragePayload>("/api/scan/coverage"),
+  getLegacyAudit: () => request<any>("/api/audit/legacy-positions"),
+  getExecutionCycles: () => request<any>("/api/execution/cycles"),
+  getWatchdog: () => request<any>("/api/ops/watchdog"),
+  getConfigAudit: (limit = 30) => request<any>(`/api/config/audit?limit=${limit}`),
+  getShadowReport: () => request<any>("/api/shadow/report"),
+  getReadinessReport: () => request<any>("/api/readiness/report"),
 };

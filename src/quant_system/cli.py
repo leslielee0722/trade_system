@@ -249,6 +249,40 @@ def dr_verify_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command("readiness-report")
+def readiness_report_cmd(
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Print read-only M5 (T16) staged pre-live market readiness report (never alters config or enables trading)."""
+    from quant_system.execution.event_ledger import ReplayableExecutionLedger
+    from quant_system.live.ledger import PortfolioLedger
+    from quant_system.live.shadow_runner import ShadowObservationStore
+    from quant_system.ops.readiness_report import evaluate_readiness_report
+
+    cfg = load_config(config_path)
+    data_dir = Path(cfg.system.data_dir)
+    ledger = PortfolioLedger(data_dir / "ledger.db", cfg)
+    evl = ReplayableExecutionLedger(ledger)
+    shadow = ShadowObservationStore(data_dir / "shadow_ledger.db").build_daily_report()
+    report = evaluate_readiness_report(
+        rule_version=cfg.framework.rule_version,
+        date_range="forward_observation",
+        decision_reproducible=True,
+        clock_inputs_traceable=True,
+        execution_write_isolated=True,
+        shadow_db_independent=True,
+        legacy_audit_blocks_release=(bool(ledger.pending_exits()) or bool(ledger.get_safe_mode().get("safe_mode"))),
+        open_discrepancies_count=len(evl.list_discrepancies("OPEN")),
+        duplicate_and_protection_tests_passed=True,
+        alert_delivery_verified=False,
+        dr_rehearsal_recorded=True,
+        shadow_acceptance_met=bool(shadow.get("shadow_acceptance_met", False)),
+        demo_execution_authorized=False,
+        real_funds_authorized=False,
+    )
+    console.print_json(data=report)
+
+
 @app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),

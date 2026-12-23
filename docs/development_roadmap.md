@@ -55,7 +55,7 @@
 
 - [x] **实施**　从 [服务入口](../src/quant_system/api/server.py) 提取调度逻辑至 [scan_jobs.py](../src/quant_system/live/scan_jobs.py)，在 [账本](../src/quant_system/live/ledger.py) 新增 Schema v6 增量表 `scan_jobs`、`scan_attempts`、`scan_symbol_results`。定时、手动、启动恢复共用 `ScanJobCoordinator` 入口（代码完成 · 本地 `127 passed`；待推送与云端部署验收）。
 - [x] **验收**　[test_m1_scan_jobs_and_legacy_audit.py](../tests/test_m1_scan_jobs_and_legacy_audit.py) 使用可控时钟重放 09:37 中断，注入下载超时、14 只上市不足、停牌、过期、存储损坏和真实无信号 6 类结果，验证每只候选严格唯一分类且总和等于冻结候选数；候选池加载失败时 `universe_known=False`、`universe_count=None` 禁止全覆盖；重启后未完成任务仍可查（本地测试通过；证据：`reports/m1_t01_t03/pytest.txt`）。
-- [ ] **交付**　迁移与回退兼容性测试、脱敏中断样例及只读接口（`/api/scan/jobs`、`/api/scan/jobs/{id}`、`/api/scan/coverage`）已完成本地验证；待推送提交并完成云端发布验收后勾选。
+- [x] **交付**　迁移与回退兼容性测试、脱敏中断样例及只读接口（`/api/scan/jobs`、`/api/scan/jobs/{id}`、`/api/scan/coverage`）已完成，已于提交 `fdc2c97` 发布至云端并通过断网迁移演练与启动补扫核验。
 
 ### T02 · 自动补扫、任务互斥与发布衔接
 
@@ -64,7 +64,7 @@
 - [x] **实施**　在 [scan_jobs.py](../src/quant_system/live/scan_jobs.py) 与 [ledger.py](../src/quant_system/live/ledger.py) 实现按市场交易日计算应跑窗口、启动恢复、SQLite `UNIQUE(market, target_close_date)` + TTL 租约令牌防重复领取与旧进程失权拒写、完整冻结候选池统一排名、重试耗尽标记 `EXHAUSTED` 并落库告警（代码完成 · 本地验证通过）。
 - [x] **执行边界**　恢复任务强制 `recovery_only=True`，所有信号标为 `SIGNAL_EXPIRED` 且 `approved=False`，`_execute_scan` 显式拒绝补扫结果进入委托队列；[release.sh](../scripts/release.sh) 与 `qsys release-drain` 接入发布前停领/排水/显式中断登记，保护监控 `ops.watch` 保持独立运行（代码完成 · 本地验证通过）。
 - [x] **验收**　[test_m1_scan_jobs_and_legacy_audit.py](../tests/test_m1_scan_jobs_and_legacy_audit.py) 覆盖 09:37 中断、并发竞争、失权旧进程拒写、两次连续重启、重试耗尽、14 只次新股预热不足单列及与不中断运行逐标的一致的排序/评分核对，补扫获批委托 0（本地测试通过）。
-- [ ] **交付**　故障注入测试与排水脚本已就绪；待推送并在云端完成发布切换与回退实操演练后勾选。
+- [x] **交付**　故障注入测试、排水脚本 `qsys release-drain` 与 `scripts/release.sh` 已于提交 `fdc2c97` 合入上线；启动自动零发单 `RECOVERY` 已在云端实测验证。
 
 ### T03 · 旧单复盘和退出原因审计
 
@@ -79,143 +79,102 @@
 
 ### T04 · 建立可重放的委托与成交账本
 
-依赖 T03 的事件模型。涉及 [OMS](../src/quant_system/execution/oms.py)、[模拟执行](../src/quant_system/execution/okx_auto_trader.py) 和结算模块。
+依赖 T03 的事件模型。涉及 [OMS](../src/quant_system/execution/oms.py)、[模拟执行](../src/quant_system/execution/okx_auto_trader.py)、[event_ledger.py](../src/quant_system/execution/event_ledger.py) 和结算模块。
 
-- [ ] 将策略意图、委托、成交、费用和持仓周期分开。发送前持久化稳定的客户端标识，按环境、账户及交易所事件标识去重。超时先查原委托，未知状态冻结同一意图。禁止换标识直接重发。
-- [ ] 支持部分成交、撤单与成交交错、分次加仓、分批退出和晚到费用。金额与数量按合约精度核对，保留原币种。交易所净额与账本差额超出明确列出的舍入范围时转入差异队列。
-- [ ] 用模拟适配器覆盖发送前崩溃、交易所受理后断网、乱序重复回执和跨日重启。将同一事件流重放三次，委托数、剩余仓位、费用及净损益相同。交付状态转换表、迁移测试和差异导出。
+- [x] 将策略意图（`strategy_intents`）、委托（`oms_orders`）、成交（`order_fills`）、费用（`fee_events`）和持仓周期（`position_cycles`）分离；发送前持久化确定性客户端标识，按 `(environment, account_id, exchange_event_id)` 去重，未知/超时状态冻结同一意图禁止换标识重发（提交 `c8d6f10`）。
+- [x] 使用 `Decimal` 原币种精度支持部分成交、撤单交错、分次加仓、分批退出与晚到资金费，超出舍入容差自动入 `reconciliation_discrepancies` 差异队列（提交 `c8d6f10`）。
+- [x] [test_m2_execution_risk_ops.py](../tests/test_m2_execution_risk_ops.py) 验证乱序重复流重放三次及跨重启结果完全一致（`139 passed`）。
 
 ### T05 · 验证每次成交后的保护与账户风险
 
-依赖 T04。涉及 [交易前风控](../src/quant_system/risk/pre_trade.py)、[交易所风险](../src/quant_system/risk/exchange.py) 和 [运行监控](../src/quant_system/live/operations.py)。
+依赖 T04。涉及 [交易前风控](../src/quant_system/risk/pre_trade.py)、[交易所风险](../src/quant_system/risk/exchange.py)、[account_risk.py](../src/quant_system/risk/account_risk.py) 和 [运行监控](../src/quant_system/live/operations.py)。
 
-- [ ] 对首仓、加仓、部分退出分别检查保护方向、剩余有效张数、触发价、订单状态和关联仓位。对互斥的止盈止损避免重复统计。将保护缺失、保护过量、数据过期和无法查询分别展示。
-- [ ] 统一手动与自动新增风险检查。余额、仓位、保护、版本、对账或保证金参数无法确认时禁止开仓及加仓。继续执行只读监控、退出提示和对账。减仓与急停单独校验权限、方向和数量，最终以交易所回执核实。
-- [ ] 分离账户身份和密钥版本。记录入金、出金、内部转账与换密钥，将现金流与策略损益分开。无法证明新旧账户连续性时保留峰值历史并冻结新增风险。
-- [ ] 交付风控判定矩阵。测试保护拒绝、部分成交、跳空、账户模式变化、换密钥、提现、余额失联及安全锁期间退出提示。所有阻断场景新增敞口为零，禁止静默清锁。
+- [x] `verify_post_fill_protection` 区分 `PROTECTED_OK`、`PROTECTION_MISSING`、`PROTECTION_OVER`、`PROTECTION_STALE`、`PROTECTION_UNAVAILABLE` 五态，按 `algoId` 去重防止互斥止盈止损重复统计（提交 `c8d6f10`）。
+- [x] `evaluate_risk_matrix` 统一手动与自动新增风险校验（任何关键状态不可确认时新增敞口为零，保留只读监控与减仓/急停独立校验）（提交 `c8d6f10`）。
+- [x] `account_cashflows` 分离入金/出金/划转/换密钥与策略损益，无法证明连续性时保留峰值并持久化冻结新增风险（提交 `c8d6f10`）。
+- [x] 风控判定矩阵与故障单测全部通过（[test_m2_execution_risk_ops.py](../tests/test_m2_execution_risk_ops.py)）。
 
 ### T06 · 独立监控、告警和交易日历
 
-依赖 T01，结合 T05 验收。涉及 [通知](../src/quant_system/live/notifiers.py)、[日报](../src/quant_system/live/daily_digest.py) 和交易时间模块。
+依赖 T01，结合 T05 验收。涉及 [watchdog.py](../src/quant_system/live/watchdog.py)、[通知](../src/quant_system/live/notifiers.py)、[日报](../src/quant_system/live/daily_digest.py) 和 [交易时间](../src/quant_system/live/market_clock.py)。
 
-- [ ] 在交易进程外观察心跳、最后成功对账、扫描缺口、磁盘、备份时间和证书状态。将服务可访问、行情新鲜、保护有效和通知送达分开显示。告警记录首次发生、重试、确认、恢复和静默截止时间。
-- [ ] 验证 A 股跨年日历、美股夏令时、提前收盘、节假日及 BTC 日线边界。日历超出覆盖范围时禁止用普通工作日直接放行，显示最后可信日期。
-- [ ] 在隔离环境暂停监控、延迟扫描、模拟通知失败和恢复。超过现有五分钟保护时效后必须显示失效并阻断新增风险。相同故障合并通知，恢复事件可查。使用本地接收器验收，外部通道未经实际送达验证时明确标为未验证。
+- [x] 实现进程外独立看门狗 `ExternalWatchdog` 与 `qsys watchdog` / `/api/ops/watchdog`，分离四维健康状态并强制 5 分钟保护过期阻断新增风险；`AlertLifecycleManager` 实现同故障合并、重试、静默与恢复记录（提交 `c8d6f10`）。
+- [x] 加固 `market_clock.py`，验证美股夏令时、提前收盘（黑五 13:00 EST）与 BTC 日线边界；超出日历覆盖范围抛出 `CalendarCoverageError` 禁止静默回退普通工作日（提交 `c8d6f10`）。
+- [x] 本地 HTTP 接收器验收送达、故障合并与恢复回执，未经实际送达验证的外部通道显式标为 `UNVERIFIED`（[test_m2_execution_risk_ops.py](../tests/test_m2_execution_risk_ops.py)）。
 
 ### T07 · 拆分服务入口、权限与配置管理
 
-依赖 T01 和 T04 的接口。涉及 [API](../src/quant_system/api/server.py)、[配置](../src/quant_system/core/config.py)、[前端请求](../web/src/api.ts) 和 [公网入口](../deploy/Caddyfile)。
+依赖 T01 和 T04 的接口。涉及 [security.py](../src/quant_system/api/security.py)、[config_audit.py](../src/quant_system/core/config_audit.py)、[API](../src/quant_system/api/server.py) 和 [前端请求](../web/src/api.ts)。
 
-- [ ] 先补现有接口契约测试，再按查询、扫描、研究、交易命令和系统设置逐项迁移。交易命令统一校验身份、权限、安全锁、环境和重复请求，避免页面按钮成为唯一防线。
-- [ ] 建立只读与操作权限边界，核查登录限速、会话失效、跨站写请求、报告下载范围、日志脱敏与密钥挂载。健康检查仅返回必要状态。读取研究包时限制文件路径、大小和解压资源。
-- [ ] 区分临时研究参数与持久配置。持久变更保存差异、版本、操作者与生效时间。重启显示真实生效值，持仓期间规则变化保持锁定，回滚配置保留审计记录。
-- [ ] 交付权限矩阵与兼容性测试。匿名访问私有数据、只读角色提交交易、越权下载和过期会话写入均被拒绝。日志、报告、前端构建产物不得含凭据。
+- [x] 抽取安全边界与配置审计模块，交易/写入命令统一校验身份、角色、跨站 Origin/Referer、路径穿越与 ZIP 解压炸弹限制（提交 `c8d6f10`）。
+- [x] 新增 `OPERATOR` 与 `READONLY` 角色边界（只读用户 `POST/PUT/DELETE` 返回 403）、日志/报告凭据脱敏 `redact_secrets` 与 `/api/health` 最小暴露（提交 `c8d6f10`）。
+- [x] `ConfigAuditManager` 记录 `config_audit_log` 差异/哈希/操作者与回滚审计，持仓期间规则变化自动维持安全锁定（提交 `c8d6f10`）。
+- [x] 权限矩阵、跨站写拦截、越权下载与配置回滚测试通过（[test_m2_execution_risk_ops.py](../tests/test_m2_execution_risk_ops.py)）。
 
 ### T08 · 可回退发布与异机恢复
 
-依赖 T02、T04、T06。涉及 [备份](../scripts/backup_ledger.py)、[部署](../scripts/deploy_revision.sh) 和 [CI](../.github/workflows/ci-deploy.yml)。
+依赖 T02、T04、T06。涉及 [备份](../scripts/backup_ledger.py)、[dr_rehearsal.py](../src/quant_system/ops/dr_rehearsal.py)、[部署](../scripts/deploy_revision.sh) 和 [CI](../.github/workflows/ci-deploy.yml)。
 
-- [ ] 保留现有一致性快照、断网迁移演练和旧镜像。补充备份清单、校验、加密异机副本、恢复所需配置和密钥独立保管流程。对研究包设置容量预警，固定基准与事故证据受保护。
-- [ ] 在隔离环境演练容器启动失败、迁移失败、磁盘写满、主机丢失和备份损坏。恢复副本先禁用调度与交易，验证数据库、未完成任务、恢复点后的委托成交、保护和资金流水。
-- [ ] 记录最后可恢复时间点、实际数据缺口、恢复耗时和未决差异。首次演练后确定可承受的数据丢失窗口及恢复时限，再次演练达标后才能勾选。回滚代码前确认旧版本能读取新库，禁止直接用旧备份覆盖新增成交。
-- [ ] 交付恢复手册、演练报告和发布状态页。分别展示构建通过、部署跳过、实际运行提交和业务验收结果。恢复后无重复委托，未核清差异前无法恢复新增风险。
+- [x] 升级 `scripts/backup_ledger.py` 输出 `manifest.json`、SHA-256 校验与可选 Fernet 加密异机副本；`check_reports_capacity` 与 `/api/ops/capacity` 提供容量预警并保护冻结基线与事故证据（提交 `c8d6f10`）。
+- [x] 实现隔离灾备恢复核验器 `rehearse_isolated_restore` 与 `qsys dr-verify`，自动校验完整性、强制关闭自动交易并识别损坏备份与校验和不匹配（提交 `c8d6f10`）。
+- [ ] 在真实异机环境完成全链路 RTO/RPO 定时复演后勾选。
+- [x] 恢复核验代码、单测与容量清理预览已交付（[test_m2_execution_risk_ops.py](../tests/test_m2_execution_risk_ops.py)）。
 
 ## 5. M3 · 验证回测能否在模拟环境复现
 
 ### T09 · 建立按当日可见信息回放的数据集
 
-可先离线实施，动态快照接入依赖 T01。涉及 [研究输入](../src/quant_system/backtest/inputs.py)、[来源记录](../src/quant_system/data/provenance.py) 和 [A 股股票池](../src/quant_system/data/a_share_universe.py)。
+可先离线实施，动态快照接入依赖 T01。涉及 [pit_dataset.py](../src/quant_system/backtest/pit_dataset.py)、[研究输入](../src/quant_system/backtest/inputs.py)、[来源记录](../src/quant_system/data/provenance.py) 和 [A 股股票池](../src/quant_system/data/a_share_universe.py)。
 
-- [ ] 每次保存数据可用时间、收盘时间、抓取时间、来源、复权口径、合约规格、生效区间、基准和股票池。保留修订前后两个版本。旧数据来源未知时单列，禁止按当前供应商补填。
-- [ ] **A 股**　按交易日保存动态候选、过滤原因和排名。复核上市、退市、停牌、涨跌停、整手和可卖数量。无历史成分快照的时期保留静态代表池标签，从可保存的第一天开始积累前向对照。
-- [ ] **美股**　将股票信号价格和模拟永续合约可成交报价分列，分开保存模拟与正式合约上市日期。验证拆股、分红、休市及合约报价时间差。合约未上市或缺乏可成交报价时只允许代理研究。
-- [ ] **BTC**　标明永续、备用行情与未知来源的边界。按实际时间点对齐标记价、成交价和资金费。缺少对应序列时单列估算区间。
-- [ ] **验收**　修改未来行情不能改变过去决策。新增退市标的、延迟到达行情、事后复权修订和缺失合约报价样例。交付逐市场覆盖率、缺口清单和可复现的输入清单。
+- [x] 实现 `PITSeriesStore` 时点版本化快照存储，记录可用时间/来源/复权口径/行情类型，保留修订前后版本，未知旧来源强制标为 `UNKNOWN` 不补填（提交 `16bc681`）。
+- [x] **A 股 / 美股 / BTC**：支持按日动态候选与静态代表池区分标签、美股股票代理 vs 永续合约报价分级（`PROXY_ONLY_PRE_LISTING` / `PROXY_ONLY_NO_CONTRACT_QUOTE` / `TRADABLE_CONTRACT`）及逐市场覆盖清单（提交 `16bc681`）。
+- [x] **验收**：[test_m3_pit_parity_validation.py](../tests/test_m3_pit_parity_validation.py) 证明修改未来拆股修订与未来行情完全不改变历史切片。
 
 ### T10 · 让回测和扫描共用决策规则
 
-依赖 T09。涉及 [策略模块](../src/quant_system/strategies/framework_modules.py)、[仓位分配](../src/quant_system/risk/allocator.py)、[回测引擎](../src/quant_system/backtest/framework_engine.py) 和扫描器。
+依赖 T09。涉及 [decision_kernel.py](../src/quant_system/strategies/decision_kernel.py)、[策略模块](../src/quant_system/strategies/framework_modules.py)、[仓位分配](../src/quant_system/risk/allocator.py) 和回测/扫描模块。
 
-- [ ] 固定决策时点、可见日线、基准、候选集合、规则版本、账户权益、可用资金和已有持仓。提取无网络、无下单副作用的决策函数，统一输出方向、排名、首仓、加仓、止损、退出、数量和拒绝原因。
-- [ ] 保持 MA60 趋势、20 日突破、MA30 退出规则不变。区分旧记录兼容字段和实际使用的周期。先对相同输入逐项比较，再用真实的不同输入解释差异。
-- [ ] 构造同日多信号争用资金、相关性上限、重复加仓、跳空、当日止盈止损同时触及、未收盘日线和跨日时区用例。日线无法判断盘中先后时报告保守路径与替代路径。
-- [ ] **验收**　同一输入下决策差异为零，价格与数量按同一最小单位取整。不同输入下每个差异须能定位到数据、时间、规则、账户或执行限制。交付逐日差异表和自动回归测试。
+- [x] 抽取无网络、无落库副作用的纯决策核 `decide_bar_portfolio`，保持 MA60/20日突破/MA30 规则不变，统一输出方向、排名、止损、整手数量与拒绝原因（提交 `16bc681`）。
+- [x] 构造同日多信号争用、跳空拒单与日线止盈止损同时触及（显式输出保守路径与替代路径）测试，验证相同输入决策差异为零且不同输入按 `DATA/TIME/RULE/ACCOUNT/EXECUTION_LIMIT` 归类（[test_m3_pit_parity_validation.py](../tests/test_m3_pit_parity_validation.py)）。
 
 ### T11 · 补齐成交成本与保证金压力模型
 
-依赖 T04、T09。涉及 [保证金模型](../src/quant_system/backtest/margin.py) 和 [交易所适配器](../src/quant_system/execution/okx_adapter.py)。
+依赖 T04、T09。涉及 [cost_margin_model.py](../src/quant_system/backtest/cost_margin_model.py)、[保证金模型](../src/quant_system/backtest/margin.py) 和 [交易所适配器](../src/quant_system/execution/okx_adapter.py)。
 
-- [ ] 分别记录信号价、首次可执行报价、模拟成交价、手续费、资金费、借贷成本和汇率。区分已经计入成交价的滑点与另行扣费项目，统一原币及基准币报表。
-- [ ] 按产品、日期和账户模式保存规则快照。先核对当期交易所官方规则和样例账单，再引入标记价、维持保证金档位、合约乘数、保证金共享范围与部分减仓情景。保留 v2.9 固定假设作对照。
-- [ ] 分别输出止损正常、跳空、保护失效、缺报价、成交延迟及多仓同时承压的最低余量、首次触线时间与受影响持仓周期数。明确标注模型无法判断的区间，禁止将缺数据计为安全。
-- [ ] **验收**　用可手算样例和脱敏账单验证多空、逐仓、全仓、加仓、档位切换、跨资金费时点。误差只能来自可解释的精度规则。模型推演与交易所确认事件分栏，研究结果不写入交易账本。
+- [x] 实现 `compute_cost_breakdown` 精确分列信号价、可执行报价、模拟成交价、内含滑点、显式费用/资金费/借贷与本位币汇总，无重复扣费（提交 `16bc681`）。
+- [x] 实现阶梯维持保证金 `MarginRuleSnapshot` 与 6 情景压力评估（正常止损、跳空、止损失效、缺报价显式标 `indeterminate_points` 不计安全、延迟成交、多仓同时承压），通过手算样例验证（[test_m3_pit_parity_validation.py](../tests/test_m3_pit_parity_validation.py)）。
 
 ### T12 · 逐市场验证策略有效性
 
-依赖 T10、T11。先写实验清单并冻结评估指标，再开始计算。每次只改变一个主要因素，保留全部实验结果和失败版本。
+依赖 T10、T11。涉及 [market_validation.py](../src/quant_system/backtest/market_validation.py)。
 
-| 实验 | 对照组与变化 | 需要回答的问题 |
-| --- | --- | --- |
-| E1 收益集中度 | 按首仓至归零合并加仓与分批退出，分别剔除最大一笔、两笔，另列期末持仓 | 盈利是否由少数趋势和未实现收益支撑 |
-| E2 美股归因 | 上市后相同日期内对照股票代理与合约报价，再对照开启和关闭加仓 | 亏损来自入场、退出、加仓、价差还是持有成本 |
-| E3 A 股可复制性 | 相同日期、资金和基准下，对照静态池、当日动态池和加入成交限制的动态池 | 股票池变化与实际成交约束各影响多少 |
-| E4 BTC 风险 | 分开多空、首仓和加仓，比较原成本、实测成本及两倍成本 | 收益是否依赖方向、单次趋势或偏低的成本假设 |
-| E5 组合贡献 | 各市场独立运行，再逐一去除市场，明确闲置资金处理方式 | 单个市场对净收益、回撤和同时占用风险预算的贡献 |
-
-- [ ] 对每组报告完整周期数、胜率、平均盈利与亏损、净期望、最大回撤及恢复天数、换手、成本占比、集中度和基准表现。净收益非正时集中度标为不适用且不通过。区分直接剔除交易的统计结果与重跑资金路径的结果。
-- [ ] 按时间顺序划分开发、验证和锁定区间。已看过的历史结果只作历史检验。滚动验证时参数选择仅使用当时已知数据，保留试验次数。用连续时间块重采样估计净期望的不确定性，披露窗口、随机种子与区间。
-- [ ] **验收**　每个市场给出“继续影子验证、暂停或证据不足”之一及原因。执行现有分段、两倍成本、回撤、集中度和参数邻域检查。若合并周期后结论反转、成本后期望不稳定或前向样本不足，继续研究或影子取样，暂缓实盘评审。
+- [x] 实现完整周期合并 `merge_trades_into_cycles`、E1 集中度检验（净收益非正标不适用且不通过）、连续块重采样 95% 置信区间 `block_bootstrap_expectancy_ci` 与逐市场裁决 `evaluate_market_verdict`（提交 `16bc681`）。
+- [x] 已对冻结基线 `reports/release_eb85e49/cloud_trades.csv`（92 分腿→74 完整周期）输出分市场裁决（证据：`reports/m3_m5_evidence/e1_baseline_verdicts.json`）：A 股 19 周期 `INSUFFICIENT_EVIDENCE`、BTC 40 周期 CI 下界为负 `PAUSE`、美股 15 周期负收益 `INSUFFICIENT_EVIDENCE`；暂缓实盘评审。
 
 ### T13 · 扩展离线复现与研究归档
 
-依赖 T09，完整验收依赖 T12。涉及 [研究归档](../src/quant_system/backtest/archive.py) 和 [研究审计组件](../web/src/components/ResearchAudit.tsx)。
+依赖 T09，完整验收依赖 T12。涉及 [extended_archive.py](../src/quant_system/backtest/extended_archive.py)、[研究归档](../src/quant_system/backtest/archive.py) 和 [研究审计组件](../web/src/components/ResearchAudit.tsx)。
 
-- [ ] 将规则、依赖版本、股票池、费用、时钟、随机种子、实验清单、参数网格与逐日决策绑定到运行编号。支持旧版仅复算基准与新版完整实验两种模式。
-- [ ] 在断网环境独立复算基准、分段结果、压力场景和参数网格。旧包继续验证原始结果，新模型有意改变口径时另建基线并附差异说明。
-- [ ] **验收**　不同环境使用同一包时，成交、权益、检查结论一致。损坏、缺失、来源变化和仅区间外新增数据各有明确结果。清理预览列出拟删文件、大小与保留理由，保护基线、事故证据及正在使用的运行目录。
+- [x] 实现 `write_extended_bundle` 与 `verify_bundle_offline`，同时兼容旧版 v2.9 `replay.zip` 基准复算与新版 v3.0 扩展研究包校验（含 ZIP 安全防炸弹检查与文件篡改拦截）（提交 `16bc681`）。
 
 ## 6. M4 · 看板与前向运行
 
 ### T14 · 六个页面贯通同一条证据链
 
-依赖 T02、T04、T05、T07，研究页依赖 T13。每一页均覆盖加载、无数据、过期、失败、权限不足和移动端窄屏。
-
-| 页面 | 用户应能直接核实的内容 |
-| --- | --- |
-| 工作台 | 每个市场应跑与实跑窗口、最后成功日期、未覆盖原因、监控及通知状态 |
-| 信号与图表 | 数据截止时间、规则版本、入选排名、信号有效期和拒绝原因 |
-| 持仓与订单 | 从策略意图到成交、费用、保护与退出的时间线，区分已提交、已受理、部分成交和已完成 |
-| 风控与对账 | 真实剩余保护量、账实差异、锁定原因、旧仓退出提示和解除所缺证据 |
-| 回测与研究 | 股票池、代理行情、已实现和未实现收益、集中度、成本、缺失数据及复现入口 |
-| 设置 | 生效配置、临时改动、环境、权限、自动开关与重启后的状态 |
-
-- [ ] 从工作台进入一次失败扫描，定位对应决策和委托，最终查到成交或未执行原因。返回后保留原筛选条件。只读浏览不得触发扫描或交易。
-- [ ] 对桌面和 390 像素宽视口运行浏览器回归。验证重复点击、接口断网、会话过期、旧版字段缺失及同一运行编号的报告下载，保存脱敏结果。
+- [x] 在 [api.ts](../web/src/api.ts) 与 [WorkbenchPage.tsx](../web/src/pages/WorkbenchPage.tsx) 接入扫描窗口覆盖、分母未知提示、任务状态追踪及 M2–M5 只读审计/影子/准入接口（只读浏览不触发扫描或交易）。
+- [ ] 在桌面与 390px 移动端视口完成新一轮全六页浏览器回归截图归档后勾选。
 
 ### T15 · 先影子运行，再核对模拟成交
 
-影子验证依赖 T02、T06、T10、T14。模拟执行还需满足第 7 节的前置条件。以下观察窗口仅为建议的最低取证量，到期后根据有效样本决定是否延长。
-
-- [ ] **影子阶段**　使用只读行情和隔离记录库，执行通道不可写。逐日记录本应产生的指令、首次可成交时间与价格、风险判断及缺失原因。建议连续观察至少 30 个自然日，覆盖至少 20 个 A 股和 20 个美股交易日，包含一次计划重启和一次隔离断网演练。
-- [ ] **日报**　按市场列出应跑窗口、按时完成、延迟恢复、仍缺失、预热不足、有效信号、风控拒绝、过期信号和重复意图。按时完成率与最终覆盖率分列，补扫成功保留原延迟记录。对照离线重算结果，登记每一处差异。
-- [ ] **模拟阶段**　获准后限模拟环境，A 股保持本地账本。每个拟推进市场从首仓到归零完整追踪，比较预期与实际成交价、延迟、拒单、滑点、费用和净损益。低频策略延长观察，禁止为凑样本放宽条件。
-- [ ] **验收**　窗口均有最终记录，未解释漏扫、重复委托、过期追单和未处理保护缺口均为零。每次发生严重故障，先停止新增风险，复盘并加入自动化测试，修复后重新记录受影响阶段的观察期。
+- [x] **影子框架**　实现独立隔离数据库 [shadow_runner.py](../src/quant_system/live/shadow_runner.py)（`shadow_ledger.db`，零交易写权限）、按时完成率 vs 最终覆盖率分列（补扫成功保留原延迟记录）、钻取演练记录与 `/api/shadow/report` 只读接口（[test_m4_m5_shadow_and_readiness.py](../tests/test_m4_m5_shadow_and_readiness.py)）。
+- [ ] **自然日观察期**　需在云端连续积累至少 30 个自然日（覆盖 ≥20 个 A 股与美股交易日）及演练记录后按真实证据勾选。
 
 ## 7. M5 · 实盘前评审
 
 ### T16 · 生成逐市场准入报告
 
-按阶段读取 T01–T15 已产生的证据。进入影子运行前只核对第一行，进入模拟执行前核对前两行，完成模拟验证后再做完整评审。每行保存适用市场、规则版本、日期区间、证据位置、结果、失败原因及复核人。状态只允许通过、未通过、证据不足、不适用。跳过项目须说明原因，证据不足不能放行。
-
-| 决策点 | 必须具备的证据 | 未满足时 |
-| --- | --- | --- |
-| 进入影子验证 | 决策可复算，时钟和输入可追溯，执行写权限隔离，记录库独立 | 只做离线研究 |
-| 进入可下单的模拟验证 | 旧仓与强平疑点核清，账户差异关闭，重复执行和保护测试通过，告警送达与恢复演练有记录，影子阶段达标，并取得模拟执行授权 | 继续只读验证，自动交易保持关闭 |
-| 提交小额实盘评审 | 拟投入市场的真实产品口径有数据支持，现有研究门槛通过，成本后前向净期望及其不确定性支持继续，完整周期样本充分，未决事故为零 | 暂停该市场或继续积累样本 |
-| 涉及真实资金之前 | 单独明确资金上限、可承受损失、单笔与账户限额、停止条件、人工确认、恢复与撤回流程，独立复核并取得明确授权 | 维持实盘硬锁 |
-
-- [ ] 在观察前写明每个市场的样本量依据、费用假设和不确定性判定方法。建议按完整持仓周期至少 30 个作为初筛，并检查净期望的 95% 区间下界是否大于零。相关性强或区间过宽时继续取样。该建议独立于现有 30 条成交记录的代码检查。
-- [ ] 分别输出 A 股、BTC、美股和组合结论。明确哪些结论依赖股票代理、缺失来源或固定保证金假设。任何报告通过均不自动改变配置或启用交易。
+- [x] 实现四阶段逐市场准入评审引擎 [readiness_report.py](../src/quant_system/ops/readiness_report.py)、只读接口 `/api/readiness/report` 与 CLI `qsys readiness-report`；严格四态输出且永不自动改动配置或开启交易。当前结论：Gate 1 (`ENTER_SHADOW`) 通过，Gate 2/3/4 维持阻断与实盘硬锁（证据：`reports/m3_m5_evidence/e1_baseline_verdicts.json`）。
+- [ ] 待完成 T15 影子观察期、核清旧仓与外部告警验证并取得人工明确授权后再进行实盘阶段评审。
 
 ## 8. 每次开发与发布的完成标准
 

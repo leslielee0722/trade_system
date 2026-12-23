@@ -1,459 +1,908 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Download, FlaskConical, Play } from "lucide-react";
+import { api, type DashboardPayload, type Market, type ResearchPayload, type Venue } from "../api";
+import { EquityChart } from "../components/EquityChart";
 import { ResearchAudit } from "../components/ResearchAudit";
 import { ExposureHistory } from "../components/RiskMetrics";
-import { useEffect, useState } from "react";
-import { AlertTriangle, Download, FlaskConical, Play } from "lucide-react";
-import { api, type DashboardPayload, type ResearchPayload, type Venue } from "../api";
-import { EquityChart } from "../components/EquityChart";
-import { fmtNum, fmtPct, MARKET_LABELS } from "../utils/format";
+import { TimeText } from "../components/TimeText";
+import type { DisplayTimezone, ResearchPageState } from "../types/navigation";
+import { fmtCloseDate, fmtNum, fmtPct, fmtSignedNum, MARKET_LABELS } from "../utils/format";
 
 interface Props {
-  data: DashboardPayload;
+  data: DashboardPayload | null;
+  tz: DisplayTimezone;
+  state: ResearchPageState;
+  setState: React.Dispatch<React.SetStateAction<ResearchPageState>>;
   onToast: (msg: string, isError?: boolean) => void;
 }
 
-export function ResearchPage({ data, onToast }: Props) {
+const VENUE_LABELS: Record<Venue, string> = {
+  demo: "按模拟合约上市日限制入场（股票价格代理）",
+  okx: "按正式合约上市日限制入场（股票价格代理）",
+  stock: "股票全历史（不按合约上市日截断）",
+};
+
+const STRESS_PHASES: Record<string, string> = {
+  gap: "开盘跳空",
+  before_stop: "止损前/成交时",
+  failed_stop: "止损失效",
+};
+
+export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
   const [research, setResearch] = useState<ResearchPayload | null>(null);
+  const [universeCount, setUniverseCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
-  const [venue, setVenue] = useState<Venue>("demo");
-  const venues = {demo: "模拟合约上市后", okx: "正式合约上市后", stock: "股票全历史"};
-  const [start, setStart] = useState("2022-01-01");
-  const [end, setEnd] = useState("2026-12-10");
-  const [exitMode, setExitMode] = useState<"MA20_TRAILING" | "FIXED_2R">("MA20_TRAILING");
-  const [subTab, setSubTab] = useState<"overview" | "stress" | "experiments">("overview");
+  const initializedRef = useRef(false);
+  const runSeqRef = useRef(0);
+
+  useEffect(() => {
+    api
+      .getUniverse()
+      .then((u) => {
+        const syms = new Set<string>();
+        (["A_SHARE", "US_STOCK", "BTC"] as Market[]).forEach((m) => {
+          const entry = u[m];
+          if (!entry) return;
+          if (entry.benchmark) syms.add(`${m}:${entry.benchmark}`);
+          (entry.symbols || []).forEach((s) => syms.add(`${m}:${s}`));
+        });
+        setUniverseCount(syms.size);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     setLoading(true);
+    const seq = ++runSeqRef.current;
     api
       .getLatestResearch()
       .then((res) => {
+        if (seq !== runSeqRef.current) return;
         setResearch(res);
-        setStart(res.start);
-        setEnd(res.end);
-        if (res.inputs) setVenue(res.inputs.venue);
-        if (res.exit_mode === "FIXED_2R") setExitMode(res.exit_mode);
+        if (!initializedRef.current) {
+          initializedRef.current = true;
+          setState((prev) => ({
+            ...prev,
+            start: res.start || prev.start,
+            end: res.end || prev.end,
+            venue: res.inputs?.venue || prev.venue,
+            exitMode: res.exit_mode === "FIXED_2R" ? "FIXED_2R" : "MA20_TRAILING",
+          }));
+        }
       })
-      .catch(() => setResearch(null))
-      .finally(() => setLoading(false));
+      .catch(() => {
+        if (seq === runSeqRef.current) setResearch(null);
+      })
+      .finally(() => {
+        if (seq === runSeqRef.current) setLoading(false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Recompute strictly clears stale in-flight assumptions and binds result to new batch!
   const handleRun = async () => {
+    const seq = ++runSeqRef.current;
     setRunning(true);
     try {
-      const res = await api.runResearch(start, end, false, exitMode, venue);
+      const res = await api.runResearch(state.start, state.end, false, state.exitMode, state.venue);
+      if (seq !== runSeqRef.current) return;
       setResearch(res);
-      onToast(`研究回测完成：${res.start} ~ ${res.end}（成交 ${res.trades_count ?? 0} 笔）`);
+      onToast(
+        `研究批次已重算完成：${res.experiment_record?.run_id || "最新批次"} · ${res.start} ~ ${res.end}（已平仓成交 ${res.trades_count ?? 0} 笔）`
+      );
     } catch (e: any) {
-      onToast(e?.message || "运行研究回测失败", true);
+      if (seq !== runSeqRef.current) return;
+      onToast(e?.message || "运行研究回测失败（当前仍保留上一有效批次，未覆盖）", true);
     } finally {
-      setRunning(false);
+      if (seq === runSeqRef.current) setRunning(false);
     }
   };
 
   const gs = research?.global_summary || {};
-  const noAdd = research?.variant_comparison?.find(v => v.variant?.includes("仅首仓"));
-  const hasExposure = gs.max_single_leg_leverage != null && gs.max_effective_leverage != null;
+  const runId: string | null = research?.experiment_record?.run_id || null;
+  const hasReplay = Boolean(research?.experiment_record?.replay && runId);
+  const batchKey = `${runId || "legacy"}:${research?.inputs?.data_hash || ""}:${research?.start || ""}:${research?.end || ""}`;
+
+  // Detect whether form parameters differ from the currently loaded batch!
+  const formDiffersFromBatch = Boolean(
+    research &&
+      (research.start !== state.start ||
+        research.end !== state.end ||
+        (research.inputs?.venue && research.inputs.venue !== state.venue) ||
+        (research.exit_mode && research.exit_mode !== state.exitMode))
+  );
+
+  // Requested vs Loaded Symbol Series count
+  const seriesStats = useMemo(() => {
+    const seriesObj = research?.inputs?.series;
+    if (!seriesObj) {
+      return { loadedSymbols: null, loadedSeries: null, unknownSourceSeries: 0 };
+    }
+    const keys = Object.keys(seriesObj);
+    const uniqueSymbols = new Set(
+      keys.map((k) => {
+        const parts = k.split(":");
+        return parts.length >= 2 ? `${parts[0]}:${parts[1]}` : k;
+      })
+    );
+    const unknownSourceSeries = Object.values(seriesObj).filter((s) => s.sources?.unknown).length;
+    return {
+      loadedSymbols: uniqueSymbols.size,
+      loadedSeries: keys.length,
+      unknownSourceSeries,
+    };
+  }, [research?.inputs?.series]);
+
   const tradesCount = research?.trades_count ?? Number(gs.trade_count || 0);
   const insufficient = Boolean(research?.insufficient_data || tradesCount === 0);
-  const liveVersion = data.runtime_meta?.rule_version || data.framework_config?.rule_version;
-  const runId = research?.experiment_record?.replay ? research.experiment_record.run_id : null;
-  const comparable = Boolean(hasExposure && research && liveVersion && research.rule_version === liveVersion &&
-    research.start === start && research.end === end && research.exit_mode === exitMode &&
-    research.inputs?.venue === venue && research.config_hash === data.runtime_meta?.config_hash &&
-    research.deployment_commit === data.runtime_meta?.deployment_commit);
+  const hasExposure = gs.max_single_leg_leverage != null && gs.max_effective_leverage != null;
+  const liveVersion = data?.runtime_meta?.rule_version || data?.framework_config?.rule_version;
+  const comparableToLive = Boolean(
+    hasExposure &&
+      research &&
+      liveVersion &&
+      research.rule_version === liveVersion &&
+      !formDiffersFromBatch &&
+      research.config_hash === data?.runtime_meta?.config_hash &&
+      research.deployment_commit === data?.runtime_meta?.deployment_commit
+  );
+
+  const isBusy = loading || running || Boolean(data?.operations?.research_running);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Run Control Header */}
-      <div className="card">
-        <div className="card-header">
+    <div className="stack">
+      {/* 1. First-Screen Batch Control & Parameter Binding Header */}
+      <section className="panel" aria-label="回测批次与重算控制">
+        <div className="between" style={{ marginBottom: 12 }}>
           <div>
-            <div className="card-title"><FlaskConical size={16} /> 历史回测与研究实验室</div>
-            <div className="card-subtitle">优先校验数据完整性、版本可比性与停机/空仓期，再审阅收益与回撤</div>
+            <div className="row" style={{ gap: 8 }}>
+              <FlaskConical size={18} />
+              <h2>研究批次与参数范围</h2>
+              {research && (
+                <span className="chip blue mono">
+                  当前批次：{runId || "缓存批次（无 run_id）"}
+                </span>
+              )}
+            </div>
+            <small>研究批次独立于当前实盘/模拟账户快照；切换参数后必须重算，绝不沿用上一批次结果</small>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+
+          <div className="row" style={{ gap: 8 }}>
             <input
               type="date"
-              value={start}
-              onChange={(e) => setStart(e.target.value)}
-              style={{ background: "var(--bg-0)", color: "var(--text-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }}
+              aria-label="回测起始日期"
+              className="control-input"
+              style={{ width: "auto" }}
+              value={state.start}
+              onChange={(e) => setState((p) => ({ ...p, start: e.target.value }))}
             />
             <span className="muted">至</span>
             <input
               type="date"
-              value={end}
-              onChange={(e) => setEnd(e.target.value)}
-              style={{ background: "var(--bg-0)", color: "var(--text-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }}
+              aria-label="回测结束日期"
+              className="control-input"
+              style={{ width: "auto" }}
+              value={state.end}
+              onChange={(e) => setState((p) => ({ ...p, end: e.target.value }))}
             />
-            <select aria-label="美股历史范围" value={venue} onChange={e => setVenue(e.target.value as Venue)}>
-              {Object.entries(venues).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            <select
+              aria-label="美股价格代理范围"
+              className="control-input"
+              style={{ width: "auto" }}
+              value={state.venue}
+              onChange={(e) => setState((p) => ({ ...p, venue: e.target.value as Venue }))}
+            >
+              <option value="demo">模拟合约上市后</option>
+              <option value="okx">正式合约上市后</option>
+              <option value="stock">股票全历史</option>
             </select>
             <select
-              value={exitMode}
-              onChange={(e) => setExitMode(e.target.value as "MA20_TRAILING" | "FIXED_2R")}
-              style={{ background: "var(--bg-0)", color: "var(--text-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "5px 8px", fontSize: 12 }}
+              aria-label="离场规则模式"
+              className="control-input"
+              style={{ width: "auto" }}
+              value={state.exitMode}
+              onChange={(e) =>
+                setState((p) => ({ ...p, exitMode: e.target.value as "MA20_TRAILING" | "FIXED_2R" }))
+              }
             >
-              <option value="MA20_TRAILING">MA{data.framework_config?.pullback_ma_period ?? 30} 跟踪（主方案）</option>
+              <option value="MA20_TRAILING">
+                MA{data?.framework_config?.pullback_ma_period ?? 30} 跟踪（主方案）
+              </option>
               <option value="FIXED_2R">固定 2R 对照组</option>
             </select>
-            <button className="btn btn-primary" disabled={loading || running || data.operations?.research_running} onClick={() => void handleRun()}>
-              <Play size={13} /> {running || data.operations?.research_running ? "回测运行中..." : "运行研究回测"}
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={isBusy}
+              onClick={() => void handleRun()}
+            >
+              <Play size={13} /> {isBusy ? "重算中..." : formDiffersFromBatch ? "按新参数重算批次" : "重算研究批次"}
             </button>
-            {research && <a className="btn" href={runId ? `/api/research/trades.csv?run_id=${runId}` : "/api/research/trades.csv"}>
-              <Download size={13} /> 导出本次成交
-            </a>}
+
+            {research && !isBusy && !formDiffersFromBatch && (
+              <a
+                className="btn"
+                href={
+                  hasReplay && runId
+                    ? `/api/research/trades.csv?run_id=${encodeURIComponent(runId)}`
+                    : "/api/research/trades.csv"
+                }
+              >
+                <Download size={13} /> 导出本批成交 ({runId ? runId.slice(0, 8) : "当前缓存"})
+              </a>
+            )}
           </div>
         </div>
-        <div className="card-subtitle">美股按所选上市日限制开仓，价格仍取股票行情。A 股使用静态研究池。收益曲线未计入假设强平及真实成交深度，不能直接推算实盘收益。</div>
-      </div>
+
+        {/* Strict Batch Mismatch Guard: Disables misleading exports when form inputs changed without recomputing! */}
+        {formDiffersFromBatch && research && (
+          <div className="warn-box between" role="status" style={{ marginBottom: 12 }}>
+            <span>
+              <strong>参数已切换但尚未重算：</strong>上方输入已改为{" "}
+              <span className="mono">
+                {state.start} ~ {state.end} · {state.venue} · {state.exitMode}
+              </span>
+              ，下方展示的仍是已载入批次{" "}
+              <span className="mono">
+                {runId || "旧缓存"} ({research.start} ~ {research.end})
+              </span>
+              。为防止串批次，已暂停导出按钮，请点击「按新参数重算批次」或还原参数。
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() =>
+                setState((p) => ({
+                  ...p,
+                  start: research.start,
+                  end: research.end,
+                  venue: research.inputs?.venue || p.venue,
+                  exitMode: research.exit_mode === "FIXED_2R" ? "FIXED_2R" : "MA20_TRAILING",
+                }))
+              }
+            >
+              还原为当前批次参数
+            </button>
+          </div>
+        )}
+
+        {/* First-Screen Metadata Strip: Batch, Time Range, Requested vs Loaded, Rule, Price Proxy & Cost */}
+        {research && (
+          <div className="grid-3">
+            <div className="record-card">
+              <div className="between">
+                <small>批次与时间范围</small>
+                <span className={`chip ${insufficient ? "red" : comparableToLive ? "green" : "amber"}`}>
+                  {insufficient
+                    ? "零样本/数据不足"
+                    : comparableToLive
+                    ? "与线上代码一致"
+                    : "与线上配置有差异"}
+                </span>
+              </div>
+              <strong className="mono">
+                {fmtCloseDate(research.start)} ~ {fmtCloseDate(research.end)}
+              </strong>
+              <small className="mono">
+                批次 {runId || "未记录"} · 规则 {research.rule_version || "—"} · 离场 {research.exit_mode || "—"}
+              </small>
+            </div>
+
+            <div className="record-card">
+              <div className="between">
+                <small>请求与载入行情数</small>
+                <span
+                  className={`chip ${
+                    seriesStats.loadedSymbols === null
+                      ? "amber"
+                      : universeCount !== null && seriesStats.loadedSymbols < universeCount
+                      ? "amber"
+                      : "green"
+                  }`}
+                >
+                  {seriesStats.loadedSymbols === null
+                    ? "旧缓存未记录"
+                    : universeCount !== null && seriesStats.loadedSymbols < universeCount
+                    ? `缺 ${universeCount - seriesStats.loadedSymbols} 个标的`
+                    : "已载入校验"}
+                </span>
+              </div>
+              <strong className="mono">
+                {seriesStats.loadedSymbols !== null
+                  ? universeCount !== null
+                    ? `已载入 ${seriesStats.loadedSymbols} / 请求池 ${universeCount} 标的`
+                    : `已载入 ${seriesStats.loadedSymbols} 个标的`
+                  : "未记录行情清单"}
+              </strong>
+              <small>
+                {seriesStats.loadedSeries !== null
+                  ? `共 ${seriesStats.loadedSeries} 组时间序列${
+                      seriesStats.unknownSourceSeries > 0
+                        ? `（${seriesStats.unknownSourceSeries} 组来源未记录）`
+                        : ""
+                    }`
+                  : "重新运行回测后生成完整输入清单"}
+              </small>
+            </div>
+
+            <div className="record-card">
+              <div className="between">
+                <small>美股价格代理与摩擦成本</small>
+                <span className="chip">
+                  磨损 {insufficient ? "—" : `${Number(gs.wear_pct_of_initial || 0).toFixed(2)}%`}
+                </span>
+              </div>
+              <strong style={{ fontSize: 13.5 }}>
+                {research.inputs?.venue ? VENUE_LABELS[research.inputs.venue] : "价格代理范围未记录"}
+              </strong>
+              <small>
+                含手续费与滑点总成本{" "}
+                <span className="mono">
+                  {gs.total_costs != null ? `${fmtNum(Number(gs.total_costs))} CNY` : "已计入净损益"}
+                </span>{" "}
+                · A 股使用静态研究池
+              </small>
+            </div>
+          </div>
+        )}
+      </section>
 
       {loading ? (
-        <div className="card"><div className="empty-state">正在加载最近研究回测缓存...</div></div>
-      ) : !research ? (
-        <div className="card">
+        <section className="panel">
+          <div className="empty-state">正在加载研究批次报告...</div>
+        </section>
+      ) : running ? (
+        <section className="panel">
           <div className="empty-state">
-            尚未生成研究回测缓存。请点击上方「运行研究回测」生成最新对照报告。
+            正在按参数（{state.start} ~ {state.end} · {state.venue} · {state.exitMode}）重新计算研究批次，请稍候...
           </div>
-        </div>
+        </section>
+      ) : !research ? (
+        <section className="panel">
+          <div className="empty-state">
+            尚未生成研究回测批次。请点击上方「重算研究批次」生成报告。
+          </div>
+        </section>
       ) : (
         <>
-          {/* 1. First-Screen Auditability Banner: Data Completeness, Comparability, Last Trade, Longest Flat/Halt */}
-          <div className={`card ${insufficient ? "card-danger" : !comparable ? "card-warn" : ""}`}>
-            <div className="card-header" style={{ marginBottom: 10 }}>
-              <div className="card-title">
-                数据完整性、版本可比性与停机审计
-                {insufficient ? (
-                  <span className="badge badge-danger"><AlertTriangle size={11} /> 数据不足 / 零样本</span>
-                ) : comparable ? (
-                  <span className="badge badge-ok">代码、配置与所选范围一致</span>
-                ) : (
-                  <span className="badge badge-warn">版本、配置或范围有差异，请重新运行</span>
+          {/* 2. Side-by-Side Equity Curve & Complete Trade Cycles ("净值与完整交易周期并列") */}
+          <div className="workbench-grid">
+            {/* Left: Portfolio Equity Curve + Headline Return/Risk Metrics */}
+            <section className="panel" aria-label="组合净值与收益指标">
+              <div className="between" style={{ marginBottom: 12 }}>
+                <div>
+                  <h2>组合净值曲线（人民币 CNY 口径）</h2>
+                  <small>
+                    {gs.closed_net_pnl != null
+                      ? `已平仓净损益 ${fmtSignedNum(Number(gs.closed_net_pnl))} CNY · 期末未平仓浮盈亏 ${fmtSignedNum(Number(gs.open_net_pnl))} CNY（${gs.open_legs ?? 0} 笔）`
+                      : "净值曲线未计入假设强平与盘口深度，不可直接外推实盘收益"}
+                  </small>
+                </div>
+                {insufficient && (
+                  <span className="chip red">
+                    <AlertTriangle size={12} /> 数据不足
+                  </span>
                 )}
               </div>
-              <span className="mono card-subtitle">
-                已缓存 · {research.inputs ? venues[research.inputs.venue] : "旧版范围未记录"} · 区间 {research.start} ~ {research.end} · 回测版本 {research.rule_version || "—"} · 离场 {research.exit_mode}
-              </span>
-            </div>
-            {gs.closed_net_pnl != null && <div className="card-subtitle" style={{marginBottom: 12}}>
-              已平仓净损益 ¥{fmtNum(Number(gs.closed_net_pnl))} · 期末持仓净损益 ¥{fmtNum(Number(gs.open_net_pnl))}（{gs.open_legs} 笔，已扣入场费和持有成本） · 期末权益 ¥{fmtNum(Number(gs.final_equity))}
-            </div>}
-            <div className="grid-4">
-              <div>
-                <div className="kpi-label"><span>有效成交分腿数</span></div>
-                <div className="kpi-value mono">{insufficient ? "数据不足 (0)" : `${tradesCount} 笔`}</div>
-                <div className="kpi-sub">绝不将零样本渲染为 0.00% 收益</div>
-              </div>
-              <div>
-                <div className="kpi-label"><span>最近一次成交离场</span></div>
-                <div className="kpi-value mono" style={{ fontSize: 16 }}>{research.last_trade_exit_time || "无成交"}</div>
-                <div className="kpi-sub">用于核查是否存在长期停机死锁</div>
-              </div>
-              <div>
-                <div className="kpi-label"><span>末次离场后空仓/停机天数</span></div>
-                <div className={`kpi-value mono ${(research.longest_flat_days ?? 0) > 180 ? "warn" : ""}`}>
-                  {research.longest_flat_days ?? 0} 天
-                </div>
-                <div className="kpi-sub">风险硬熔断时刻：{research.risk_halt_time || "全程未触发"}</div>
-              </div>
-              <div>
-                <div className="kpi-label"><span>本次回测加仓次数上限</span></div>
-                <div className="kpi-value mono" style={{ fontSize: 16 }}>
-                  {gs.max_adds_by_market ? ["A_SHARE", "US_STOCK", "BTC"].map(m => gs.max_adds_by_market[m] ?? "—").join(" / ") : "需重新回测"}
-                </div>
-                <div className="kpi-sub">A 股 / 美股 / BTC · 0 表示关闭</div>
-              </div>
-            </div>
-          </div>
 
-          {/* 2. Headline Return & Risk KPIs (Explicitly Masked if Insufficient Data!) */}
-          <div className="grid-4">
-            <div className="card">
-              <div className="kpi-label"><span>组合累计收益（含浮盈亏）</span></div>
-              <div className={`kpi-value mono ${!insufficient && Number(gs.total_return_pct) >= 0 ? "pos" : "muted"}`}>
-                {insufficient ? "数据不足" : fmtPct(Number(gs.total_return_pct))}
-              </div>
-              <div className="kpi-sub">年化 CAGR：{insufficient ? "—" : fmtPct(Number(gs.cagr_pct))}</div>
-            </div>
-            <div className="card">
-              <div className="kpi-label"><span>最大回撤 / 卡玛比率</span></div>
-              <div className="kpi-value mono neg">
-                {insufficient ? "数据不足" : `${Number(gs.max_drawdown_pct || 0).toFixed(2)}%`}
-              </div>
-              <div className="kpi-sub">Calmar：{insufficient ? "—" : fmtNum(Number(gs.calmar_ratio))}</div>
-            </div>
-            <div className="card">
-              <div className="kpi-label"><span>Sharpe / 盈亏比 (PF)</span></div>
-              <div className="kpi-value mono">
-                {insufficient ? "数据不足" : `${fmtNum(Number(gs.sharpe_ratio))} / ${fmtNum(Number(gs.profit_factor))}`}
-              </div>
-              <div className="kpi-sub">胜率：{insufficient ? "—" : `${Number(gs.win_rate_pct || 0).toFixed(1)}%`}</div>
-            </div>
-            <div className="card">
-              <div className="kpi-label"><span>平均 R 倍数 / 总摩擦磨损</span></div>
-              <div className="kpi-value mono">
-                {insufficient ? "数据不足" : `${Number(gs.expectancy_r || 0).toFixed(2)}R`}
-              </div>
-              <div className="kpi-sub">摩擦占初始资金：{insufficient ? "—" : `${Number(gs.wear_pct_of_initial || 0).toFixed(2)}%`}</div>
-            </div>
-          </div>
-
-          <ResearchAudit key={runId || "legacy"} report={research} />
-
-          {/* 2b. Sec. 7.2 Tony + BitFatty 6-Category Trend Diagnostics */}
-          {!insufficient && (
-            <div className="grid-4">
-              <div className="card">
-                <div className="kpi-label"><span>去前 5 大单收益 (肥尾检验)</span></div>
-                <div className={`kpi-value mono ${Number(gs.ex_top5_return_pct) >= 0 ? "pos" : "neg"}`}>
-                  {gs.ex_top5_return_pct == null ? "—" : fmtPct(Number(gs.ex_top5_return_pct))}
-                </div>
-                <div className="kpi-sub">
-                  ≥3R / 5R / 10R：{gs.r3_plus_count ?? 0} / {gs.r5_plus_count ?? 0} / {gs.r10_plus_count ?? 0} 笔
-                </div>
-              </div>
-              <div className="card">
-                <div className="kpi-label"><span>加仓分腿已实现损益</span></div>
-                <div className={`kpi-value mono ${Number(gs.addon_net_pnl || 0) >= 0 ? "pos" : "neg"}`}>
-                  ¥{Number(gs.addon_net_pnl || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}
-                </div>
-                <div className="kpi-sub">{gs.addon_trade_count ?? 0} 笔
-                  {noAdd?.return_pct != null && gs.total_return_pct != null &&
-                    <> · 组合收益较仅首仓 {Number(gs.total_return_pct - noAdd.return_pct).toFixed(2)} 个百分点</>}</div>
-              </div>
-              <div className="card">
-                <div className="kpi-label"><span>试错成本 / 最大连亏</span></div>
-                <div className="kpi-value mono">
-                  {Number(gs.avg_loss_r || 0).toFixed(2)}R / {gs.max_consecutive_losses ?? 0} 连亏
-                </div>
-                <div className="kpi-sub">平均持仓：{Number(gs.avg_holding_days || 0).toFixed(1)} 天</div>
-              </div>
-              <div className="card">
-                <div className="kpi-label"><span>组合总杠杆峰值（日末）</span></div>
-                <div className="kpi-value mono">{hasExposure ? Number(gs.max_effective_leverage).toFixed(2) + "×" : "需重新回测"}</div>
-                <div className="kpi-sub">
-                  {hasExposure && <>单笔峰值 {Number(gs.max_single_leg_leverage).toFixed(2)}× · </>}
-                  {research.margin_stress?.length ? "另见保证金压力测试" : "未进行保证金压力测试"}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Sub-navigation inside Research */}
-          <div className="pill-group">
-            <button className={`pill-btn ${subTab === "overview" ? "active" : ""}`} onClick={() => setSubTab("overview")}>
-              资金曲线、分市场归因与基线对照
-            </button>
-            <button className={`pill-btn ${subTab === "stress" ? "active" : ""}`} onClick={() => setSubTab("stress")}>
-              成本压力、时间分段与蒙特卡洛
-            </button>
-            <button className={`pill-btn ${subTab === "experiments" ? "active" : ""}`} onClick={() => setSubTab("experiments")}>
-              参数邻域与实验台账 ({research.experiments_history?.length ?? 0})
-            </button>
-          </div>
-
-          {subTab === "overview" && (
-            <>
-              {!insufficient && hasExposure && <ExposureHistory research={research} />}
-              {!!research.big_winners?.length && (
-                <div className="card">
-                  <div className="card-header">
-                    <div className="card-title">大盈利交易的贡献</div>
-                    <div className="card-subtitle">仅计算首仓，按基准货币汇总 · 各档累计，不能相加</div>
-                  </div>
-                  <div className="grid-3">
-                    {research.big_winners.map(row => <div key={row.threshold} className="info-box">
-                      <strong>≥ {row.threshold}R　{row.count} / {row.sample} 笔</strong>
-                      <div>占首仓盈利总额 {row.profit_share_pct == null ? "—" : row.profit_share_pct + "%"}</div>
-                    </div>)}
-                  </div>
-                </div>
-              )}
-              {!insufficient && research.global_equity_curve.length > 0 && (
-                <div className="card">
-                  <div className="card-header">
-                    <div className="card-title">跨市场组合净值曲线（人民币口径）</div>
-                  </div>
-                  <EquityChart data={research.global_equity_curve} />
-                </div>
+              {!insufficient && research.global_equity_curve.length > 0 ? (
+                <EquityChart data={research.global_equity_curve} />
+              ) : (
+                <div className="empty-state">零样本或数据不足，不绘制误导性的 0.00% 平直线。</div>
               )}
 
-              <div className="grid-2">
-                <div className="card">
-                  <div className="card-header">
-                    <div className="card-title">分市场收益归因与成交分腿</div>
-                  </div>
-                  <div className="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>市场</th>
-                          <th className="num">累计收益</th>
-                          <th className="num">最大回撤</th>
-                          <th className="num">Sharpe</th>
-                          <th className="num">持仓峰值 / 上限</th>
-                          <th className="num">成交数</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(research.market_summaries || []).map((m: any) => (
-                          <tr key={m.market || m.scope}>
-                            <td><strong>{MARKET_LABELS[(m.market || m.scope) as keyof typeof MARKET_LABELS] || m.market || m.scope}</strong></td>
-                            <td className={`num ${Number(m.total_return_pct) >= 0 ? "pos" : "neg"}`}>{fmtPct(Number(m.total_return_pct))}</td>
-                            <td className="num neg">{Number(m.max_drawdown_pct || 0).toFixed(2)}%</td>
-                            <td className="num">{fmtNum(Number(m.sharpe_ratio))}</td>
-                            <td className={`num ${m.peak_open_symbols > m.max_open_positions ? "neg" : ""}`}>{m.peak_open_symbols ?? "—"} / {m.max_open_positions ?? "—"}</td>
-                            <td className="num">{m.trade_count ?? 0}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+              <div className="grid-4" style={{ marginTop: 14 }}>
+                <div className="record-card">
+                  <small>累计收益 / 年化</small>
+                  <strong className={`mono ${!insufficient && Number(gs.total_return_pct) >= 0 ? "green" : "red"}`}>
+                    {insufficient ? "数据不足" : fmtPct(Number(gs.total_return_pct))}
+                  </strong>
+                  <small className="mono">
+                    CAGR {insufficient ? "—" : fmtPct(Number(gs.cagr_pct))}
+                  </small>
                 </div>
-
-                <div className="card">
-                  <div className="card-header">
-                    <div className="card-title">固定基线 vs 消融候选对照</div>
-                  </div>
-                  <div className="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>对照方案</th>
-                          <th className="num">收益</th>
-                          <th className="num">回撤</th>
-                          <th className="num">Sharpe</th>
-                          <th className="num">成交</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(research.variant_comparison || []).map((v: any, idx: number) => (
-                          <tr key={idx}>
-                            <td><strong>{v.variant || v.name}</strong></td>
-                            <td className={`num ${Number(v.total_return_pct ?? v.return_pct) >= 0 ? "pos" : "neg"}`}>
-                              {fmtPct(Number(v.total_return_pct ?? v.return_pct))}
-                            </td>
-                            <td className="num neg">{Number(v.max_drawdown_pct ?? v.max_dd_pct ?? 0).toFixed(2)}%</td>
-                            <td className="num">{fmtNum(Number(v.sharpe ?? v.sharpe_ratio))}</td>
-                            <td className="num">{v.trades ?? v.trade_count ?? "—"}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                <div className="record-card">
+                  <small>最大回撤 / Calmar</small>
+                  <strong className="mono red">
+                    {insufficient ? "数据不足" : `−${Math.abs(Number(gs.max_drawdown_pct || 0)).toFixed(2)}%`}
+                  </strong>
+                  <small className="mono">
+                    Calmar {insufficient ? "—" : fmtNum(Number(gs.calmar_ratio))}
+                  </small>
+                </div>
+                <div className="record-card">
+                  <small>Sharpe / 盈亏比</small>
+                  <strong className="mono">
+                    {insufficient
+                      ? "数据不足"
+                      : `${fmtNum(Number(gs.sharpe_ratio))} / ${fmtNum(Number(gs.profit_factor))}`}
+                  </strong>
+                  <small className="mono">
+                    胜率 {insufficient ? "—" : `${Number(gs.win_rate_pct || 0).toFixed(1)}%`}
+                  </small>
+                </div>
+                <div className="record-card">
+                  <small>期望 R / 杠杆峰值</small>
+                  <strong className="mono">
+                    {insufficient ? "数据不足" : `${fmtSignedNum(Number(gs.expectancy_r || 0), 2)}R`}
+                  </strong>
+                  <small className="mono">
+                    峰值杠杆 {hasExposure ? `${Number(gs.max_effective_leverage).toFixed(2)}×` : "未记录"}
+                  </small>
                 </div>
               </div>
-            </>
-          )}
+            </section>
 
-          {subTab === "stress" && (
-            <div className="grid-2">
-              <div className="card">
-                <div className="card-header"><div className="card-title">交易成本与滑点压力测试</div></div>
-                <div className="table-wrap">
-                  <table>
+            {/* Right: Complete Trade Cycles & Representative Cycle Table */}
+            <section className="panel" aria-label="完整交易周期与成交样本">
+              <div className="between" style={{ marginBottom: 10 }}>
+                <div>
+                  <h2>完整交易周期与肥尾分布 ({insufficient ? 0 : tradesCount} 笔)</h2>
+                  <small>历史成交表仅统计已平仓完整周期；期末在途持仓单独列示</small>
+                </div>
+              </div>
+
+              <div className="queue-list">
+                <div className="queue-item">
+                  <div className="queue-item-main">
+                    <b>最近离场时间与最长空仓天数</b>
+                    <small>用于排查策略停机死锁；风险熔断时刻：{research.risk_halt_time || "全程未触发"}</small>
+                  </div>
+                  <div style={{ textAlign: "right" }}>
+                    <strong className="mono">{research.last_trade_exit_time || "无成交"}</strong>
+                    <div
+                      className={`mono ${(research.longest_flat_days ?? 0) > 180 ? "amber" : "muted"}`}
+                      style={{ fontSize: 12 }}
+                    >
+                      末次后空仓 {research.longest_flat_days ?? 0} 天
+                    </div>
+                  </div>
+                </div>
+
+                {!insufficient && (
+                  <>
+                    <div className="queue-item">
+                      <div className="queue-item-main">
+                        <b>大盈利周期贡献（去前 5 大单后收益）</b>
+                        <small>
+                          ≥3R / 5R / 10R：{gs.r3_plus_count ?? 0} / {gs.r5_plus_count ?? 0} /{" "}
+                          {gs.r10_plus_count ?? 0} 笔
+                        </small>
+                      </div>
+                      <strong
+                        className={`mono ${Number(gs.ex_top5_return_pct ?? 0) >= 0 ? "green" : "red"}`}
+                      >
+                        {gs.ex_top5_return_pct == null ? "—" : fmtPct(Number(gs.ex_top5_return_pct))}
+                      </strong>
+                    </div>
+
+                    <div className="queue-item">
+                      <div className="queue-item-main">
+                        <b>正金字塔加仓分腿贡献</b>
+                        <small>
+                          加仓成交 {gs.addon_trade_count ?? 0} 笔 · 平均持仓{" "}
+                          {Number(gs.avg_holding_days || 0).toFixed(1)} 天 · 最大连亏{" "}
+                          {gs.max_consecutive_losses ?? 0} 次
+                        </small>
+                      </div>
+                      <strong className={`mono ${Number(gs.addon_net_pnl || 0) >= 0 ? "green" : "red"}`}>
+                        {fmtSignedNum(Number(gs.addon_net_pnl || 0), 0)} CNY
+                      </strong>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Representative Closed Trade Cycles Sample */}
+              {Array.isArray(research.reviews) && research.reviews.length > 0 && (
+                <div style={{ marginTop: 10, maxHeight: 235, overflowY: "auto" }}>
+                  <table className="resp-table">
                     <thead>
                       <tr>
-                        <th>情景</th>
-                        <th className="num">收益</th>
-                        <th className="num">最大回撤</th>
-                        <th className="num">Sharpe</th>
-                        <th className="num">摩擦磨损</th>
+                        <th>标的 / 阶段</th>
+                        <th>入场 ~ 离场</th>
+                        <th>R 倍数</th>
+                        <th style={{ textAlign: "right" }}>净损益</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {research.reviews.slice(0, 12).map((tr: any, idx: number) => (
+                        <tr key={tr.trade_id || idx}>
+                          <td>
+                            <strong>{tr.symbol}</strong>{" "}
+                            <span className={`chip ${tr.direction === "LONG" ? "green" : "red"}`}>
+                              {tr.direction}
+                            </span>{" "}
+                            <small>{tr.conviction_tier}</small>
+                          </td>
+                          <td data-label="周期" className="mono" style={{ fontSize: 11.5 }}>
+                            {String(tr.entry_time || "").slice(0, 10)} ~{" "}
+                            {String(tr.exit_time || "").slice(0, 10)}
+                          </td>
+                          <td
+                            data-label="R 倍数"
+                            className={`mono ${Number(tr.r_multiple) >= 0 ? "green" : "red"}`}
+                          >
+                            {fmtSignedNum(Number(tr.r_multiple), 2)}R
+                          </td>
+                          <td
+                            data-label="净损益"
+                            className={`mono ${Number(tr.net_pnl) >= 0 ? "green" : "red"}`}
+                          >
+                            {fmtSignedNum(Number(tr.net_pnl), 0)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* 3. Grouped Sections: Attribution & Exposure / Stress Tests / Stability & Reproducibility */}
+          <div className="segment" role="group" aria-label="研究分析分组">
+            <button
+              type="button"
+              aria-pressed={state.subTab === "attribution"}
+              onClick={() => setState((p) => ({ ...p, subTab: "attribution" }))}
+            >
+              分市场归因与基线对照
+            </button>
+            <button
+              type="button"
+              aria-pressed={state.subTab === "stress"}
+              onClick={() => setState((p) => ({ ...p, subTab: "stress" }))}
+            >
+              压力测试（成本·保证金·蒙特卡洛）
+            </button>
+            <button
+              type="button"
+              aria-pressed={state.subTab === "repro"}
+              onClick={() => setState((p) => ({ ...p, subTab: "repro" }))}
+            >
+              稳定性与复现详情 ({research.experiments_history?.length ?? 0})
+            </button>
+          </div>
+
+          {state.subTab === "attribution" && (
+            <div className="stack">
+              <div className="grid-2">
+                <section className="panel">
+                  <h2 style={{ marginBottom: 12 }}>分市场收益归因与持仓峰值</h2>
+                  <table className="resp-table">
+                    <thead>
+                      <tr>
+                        <th>市场</th>
+                        <th>累计收益</th>
+                        <th>最大回撤</th>
+                        <th>持仓峰值 / 上限</th>
+                        <th style={{ textAlign: "right" }}>Sharpe / 成交</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(research.market_summaries || []).map((m: any) => (
+                        <tr key={m.market || m.scope}>
+                          <td>
+                            <strong>
+                              {MARKET_LABELS[(m.market || m.scope) as Market] || m.market || m.scope}
+                            </strong>
+                          </td>
+                          <td
+                            data-label="累计收益"
+                            className={`mono ${Number(m.total_return_pct) >= 0 ? "green" : "red"}`}
+                          >
+                            {fmtPct(Number(m.total_return_pct))}
+                          </td>
+                          <td data-label="最大回撤" className="mono red">
+                            −{Math.abs(Number(m.max_drawdown_pct || 0)).toFixed(2)}%
+                          </td>
+                          <td
+                            data-label="峰值 / 上限"
+                            className={`mono ${m.peak_open_symbols > m.max_open_positions ? "red" : ""}`}
+                          >
+                            {m.peak_open_symbols ?? "—"} / {m.max_open_positions ?? "—"}
+                          </td>
+                          <td className="mono">
+                            {fmtNum(Number(m.sharpe_ratio))} · {m.trade_count ?? 0} 笔
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+
+                <section className="panel">
+                  <h2 style={{ marginBottom: 12 }}>固定基线 vs 消融方案对照</h2>
+                  <table className="resp-table">
+                    <thead>
+                      <tr>
+                        <th>对照方案</th>
+                        <th>收益</th>
+                        <th>最大回撤</th>
+                        <th style={{ textAlign: "right" }}>Sharpe / 成交</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(research.variant_comparison || []).map((v: any, idx: number) => (
+                        <tr key={idx}>
+                          <td>
+                            <strong>{v.variant || v.name}</strong>
+                          </td>
+                          <td
+                            data-label="收益"
+                            className={`mono ${
+                              Number(v.total_return_pct ?? v.return_pct) >= 0 ? "green" : "red"
+                            }`}
+                          >
+                            {fmtPct(Number(v.total_return_pct ?? v.return_pct))}
+                          </td>
+                          <td data-label="最大回撤" className="mono red">
+                            −{Math.abs(Number(v.max_drawdown_pct ?? v.max_dd_pct ?? 0)).toFixed(2)}%
+                          </td>
+                          <td className="mono">
+                            {fmtNum(Number(v.sharpe ?? v.sharpe_ratio))} ·{" "}
+                            {v.trades ?? v.trade_count ?? "—"} 笔
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              </div>
+
+              {!insufficient && hasExposure && <ExposureHistory research={research} />}
+            </div>
+          )}
+
+          {state.subTab === "stress" && (
+            <div className="stack">
+              <div className="grid-2">
+                <section className="panel">
+                  <h2 style={{ marginBottom: 12 }}>交易成本与滑点倍增压力测试</h2>
+                  <table className="resp-table">
+                    <thead>
+                      <tr>
+                        <th>成本情景</th>
+                        <th>累计收益</th>
+                        <th>最大回撤</th>
+                        <th style={{ textAlign: "right" }}>Sharpe / 磨损</th>
                       </tr>
                     </thead>
                     <tbody>
                       {(research.stress_tests || []).map((s) => (
                         <tr key={s.scenario}>
-                          <td><strong>{s.scenario}</strong> ({s.multiplier}x)</td>
-                          <td className={`num ${s.return_pct >= 0 ? "pos" : "neg"}`}>{fmtPct(s.return_pct)}</td>
-                          <td className="num neg">{s.max_dd_pct.toFixed(2)}%</td>
-                          <td className="num">{fmtNum(s.sharpe)}</td>
-                          <td className="num">{s.wear_pct.toFixed(2)}%</td>
+                          <td>
+                            <strong>{s.scenario}</strong> ({s.multiplier}×)
+                          </td>
+                          <td
+                            data-label="累计收益"
+                            className={`mono ${s.return_pct >= 0 ? "green" : "red"}`}
+                          >
+                            {fmtPct(s.return_pct)}
+                          </td>
+                          <td data-label="最大回撤" className="mono red">
+                            −{Math.abs(s.max_dd_pct).toFixed(2)}%
+                          </td>
+                          <td className="mono">
+                            {fmtNum(s.sharpe)} · 磨损 {s.wear_pct.toFixed(2)}%
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
-                </div>
+                </section>
+
+                <section className="panel">
+                  <h2 style={{ marginBottom: 12 }}>路径依赖蒙特卡洛与准入核对清单</h2>
+                  {research.monte_carlo && (
+                    <div className="info-box" style={{ marginBottom: 10 }}>
+                      <div className="metric-row">
+                        <span>模拟轮次 / 抽样笔数</span>
+                        <span className="mono">
+                          {research.monte_carlo.iterations} / {research.monte_carlo.sample_trades}
+                        </span>
+                      </div>
+                      <div className="metric-row">
+                        <span>收益中位数 (P05 ~ P95)</span>
+                        <span className="mono">
+                          {fmtPct(research.monte_carlo.median_return_pct)} (
+                          {fmtPct(research.monte_carlo.p05_return_pct)} ~{" "}
+                          {fmtPct(research.monte_carlo.p95_return_pct)})
+                        </span>
+                      </div>
+                      <div className="metric-row">
+                        <span>95% / 99% 尾部最大回撤</span>
+                        <span className="mono red">
+                          −{Math.abs(research.monte_carlo.p95_worst_dd_pct).toFixed(2)}% / −
+                          {Math.abs(research.monte_carlo.p99_worst_dd_pct).toFixed(2)}%
+                        </span>
+                      </div>
+                      <div className="metric-row">
+                        <span>正收益概率</span>
+                        <strong className="mono green">
+                          {research.monte_carlo.prob_profitable_pct.toFixed(1)}%
+                        </strong>
+                      </div>
+                    </div>
+                  )}
+                  {(research.pass_checklist || []).map((c, i) => (
+                    <div key={i} className="metric-row">
+                      <span>{c.criterion}</span>
+                      <span className={`chip ${c.passed ? "green" : "red"}`}>
+                        {c.passed ? "通过" : "未通过"}
+                      </span>
+                    </div>
+                  ))}
+                </section>
               </div>
 
-              <div className="card">
-                <div className="card-header"><div className="card-title">路径依赖蒙特卡洛与通过核对清单</div></div>
-                {research.monte_carlo && (
-                  <div className="info-box" style={{ marginBottom: 10 }}>
-                    <div className="metric-row"><span>模拟次数 / 样本笔数</span><span className="mono">{research.monte_carlo.iterations} / {research.monte_carlo.sample_trades}</span></div>
-                    <div className="metric-row"><span>收益中位数 (P05 ~ P95)</span><span className="mono">{fmtPct(research.monte_carlo.median_return_pct)} ({fmtPct(research.monte_carlo.p05_return_pct)} ~ {fmtPct(research.monte_carlo.p95_return_pct)})</span></div>
-                    <div className="metric-row"><span>95% / 99% 极端回撤</span><span className="mono neg">{research.monte_carlo.p95_worst_dd_pct.toFixed(2)}% / {research.monte_carlo.p99_worst_dd_pct.toFixed(2)}%</span></div>
-                    <div className="metric-row"><span>正收益概率</span><strong className="mono pos">{research.monte_carlo.prob_profitable_pct.toFixed(1)}%</strong></div>
+              {Boolean(research.margin_stress?.length) && (
+                <section className="panel">
+                  <div style={{ marginBottom: 10 }}>
+                    <h2>保证金维持线压力测试</h2>
+                    <small>
+                      统计触及维持保证金线的检查点（同一持仓可多次触线，不等同实际强平笔数；压力结果不回写净值曲线）
+                    </small>
                   </div>
-                )}
-                {(research.pass_checklist || []).map((c, i) => (
-                  <div key={i} className="metric-row">
-                    <span>{c.criterion}</span>
-                    <span className={`badge ${c.passed ? "badge-ok" : "badge-danger"}`}>{c.passed ? "通过" : "未通过"}</span>
-                  </div>
-                ))}
-              </div>
+                  <table className="resp-table">
+                    <thead>
+                      <tr>
+                        <th>保证金假设</th>
+                        <th>检查点</th>
+                        <th>开盘 / 止损前 / 止损失效触线</th>
+                        <th>最低余量</th>
+                        <th style={{ textAlign: "right" }}>最不利时点</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {research.margin_stress!.map((s) => (
+                        <tr key={`${s.mode}-${String(s.leverage)}`}>
+                          <td>
+                            <strong>
+                              {s.mode === "cross"
+                                ? "分市场全仓"
+                                : s.leverage
+                                ? `逐仓 ${s.leverage}×`
+                                : "逐仓 · 原分配"}
+                            </strong>
+                          </td>
+                          <td data-label="检查点" className="mono">
+                            {s.samples}
+                            {s.incomplete > 0 && <span className="red"> (缺 {s.incomplete})</span>}
+                          </td>
+                          <td data-label="触线次数" className="mono">
+                            {s.samples ? `${s.gap} / ${s.before_stop} / ${s.failed_stop}` : "—"}
+                          </td>
+                          <td
+                            data-label="最低余量"
+                            className={`mono ${(s.minimum_buffer_pct ?? 1) <= 0 ? "red" : ""}`}
+                          >
+                            {s.minimum_buffer_pct == null ? "—" : `${s.minimum_buffer_pct.toFixed(2)}%`}
+                          </td>
+                          <td data-label="最不利时点">
+                            {s.worst
+                              ? `${s.worst.time.slice(0, 16)} · ${s.worst.symbols.join("/")} (${
+                                  STRESS_PHASES[s.worst.phase] || s.worst.phase
+                                })`
+                              : "无样本"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              )}
             </div>
           )}
 
-          {subTab === "experiments" && (
-            <div className="grid-2">
-              <div className="card">
-                <div className="card-header"><div className="card-title">参数高原稳定性扫描</div></div>
-                <div className="table-wrap">
-                  <table>
+          {state.subTab === "repro" && (
+            <div className="stack">
+              {/* Keyed by batchKey so cache check state NEVER leaks across batches! */}
+              <ResearchAudit key={batchKey} report={research} disabled={formDiffersFromBatch} />
+
+              <div className="grid-2">
+                <section className="panel">
+                  <h2 style={{ marginBottom: 12 }}>参数高原邻域稳定性扫描</h2>
+                  <table className="resp-table">
                     <thead>
                       <tr>
                         <th>参数</th>
-                        <th className="num">取值</th>
-                        <th className="num">收益</th>
-                        <th className="num">回撤</th>
-                        <th className="num">Sharpe</th>
+                        <th>取值</th>
+                        <th>收益</th>
+                        <th style={{ textAlign: "right" }}>回撤 / Sharpe</th>
                       </tr>
                     </thead>
                     <tbody>
                       {(research.parameter_plateau || []).map((p, i) => (
                         <tr key={i} className={p.is_default ? "row-selected" : ""}>
-                          <td>{p.parameter} {p.is_default && <span className="badge badge-accent">默认</span>}</td>
-                          <td className="num">{p.value}</td>
-                          <td className={`num ${p.return_pct >= 0 ? "pos" : "neg"}`}>{fmtPct(p.return_pct)}</td>
-                          <td className="num neg">{p.max_dd_pct.toFixed(2)}%</td>
-                          <td className="num">{fmtNum(p.sharpe)}</td>
+                          <td>
+                            {p.parameter} {p.is_default && <span className="chip blue">当前默认</span>}
+                          </td>
+                          <td data-label="取值" className="mono">
+                            {p.value}
+                          </td>
+                          <td
+                            data-label="收益"
+                            className={`mono ${p.return_pct >= 0 ? "green" : "red"}`}
+                          >
+                            {fmtPct(p.return_pct)}
+                          </td>
+                          <td className="mono">
+                            −{Math.abs(p.max_dd_pct).toFixed(2)}% · {fmtNum(p.sharpe)}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
-                </div>
-              </div>
+                </section>
 
-              <div className="card">
-                <div className="card-header"><div className="card-title">历史实验台账</div></div>
-                {(research.experiments_history || []).length === 0 ? (
-                  <div className="empty-state">暂无历史实验台账。</div>
-                ) : (
-                  <div className="table-wrap">
-                    <table>
+                <section className="panel">
+                  <h2 style={{ marginBottom: 12 }}>历史实验批次台账（各自独立绑定复现包）</h2>
+                  {(research.experiments_history || []).length === 0 ? (
+                    <div className="empty-state">暂无历史实验台账记录。</div>
+                  ) : (
+                    <table className="resp-table">
                       <thead>
                         <tr>
-                          <th>时间 / 版本</th>
-                          <th>区间与行情批次</th>
-                          <th className="num">收益</th>
-                          <th className="num">回撤</th>
+                          <th>批次 / 版本</th>
+                          <th>区间与价格代理</th>
+                          <th>收益 / 回撤</th>
+                          <th style={{ textAlign: "right" }}>绑定下载</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {(research.experiments_history || []).slice(0, 15).map((e: any, i: number) => (
-                          <tr key={i}>
-                            <td style={{ fontSize: 11.5 }}>{e.rule_version || "—"}<div className="muted">{e.timestamp_utc || e.recorded_at || e.timestamp || ""}</div></td>
-                            <td className="mono" style={{ fontSize: 11 }}>{e.window || [e.start, e.end].filter(Boolean).join(" ~ ")}
-                            {e.replay && <div><a href={`/api/research/replay.zip?run_id=${e.run_id}`}>{e.venue} · {e.data_hash?.slice(0,12)} · 下载复现包</a></div>}</td>
-                            <td className="num">{fmtPct(Number(e.total_return_pct ?? e.return_pct ?? 0))}</td>
-                            <td className="num neg">{Number(e.max_drawdown_pct ?? e.max_dd_pct ?? 0).toFixed(2)}%</td>
-                          </tr>
-                        ))}
+                        {(research.experiments_history || []).slice(0, 15).map((e: any, i: number) => {
+                          const eRunId = e.run_id;
+                          const isCurrent = Boolean(runId && eRunId === runId);
+                          return (
+                            <tr key={eRunId || i} className={isCurrent ? "row-selected" : ""}>
+                              <td>
+                                <strong className="mono">{eRunId || e.rule_version || "历史记录"}</strong>
+                                {isCurrent && <span className="chip blue" style={{ marginLeft: 6 }}>当前批次</span>}
+                                <div className="muted" style={{ fontSize: 11.5 }}>
+                                  <TimeText
+                                    value={e.timestamp_utc || e.recorded_at || e.timestamp}
+                                    tz={tz}
+                                    assumeUtc={Boolean(e.timestamp_utc)}
+                                    emptyLabel="时间未记录"
+                                  />
+                                </div>
+                              </td>
+                              <td data-label="区间" className="mono" style={{ fontSize: 12 }}>
+                                {e.window || [e.start, e.end].filter(Boolean).join(" ~ ")}
+                                {e.venue && <div className="muted">{e.venue}</div>}
+                              </td>
+                              <td data-label="收益 / 回撤" className="mono">
+                                <span className={Number(e.total_return_pct ?? e.return_pct ?? 0) >= 0 ? "green" : "red"}>
+                                  {fmtPct(Number(e.total_return_pct ?? e.return_pct ?? 0))}
+                                </span>{" "}
+                                /{" "}
+                                <span className="red">
+                                  −{Math.abs(Number(e.max_drawdown_pct ?? e.max_dd_pct ?? 0)).toFixed(2)}%
+                                </span>
+                              </td>
+                              <td>
+                                {e.replay && eRunId ? (
+                                  <a
+                                    className="link-btn"
+                                    href={`/api/research/replay.zip?run_id=${encodeURIComponent(eRunId)}`}
+                                  >
+                                    下载 {String(eRunId).slice(0, 8)}
+                                  </a>
+                                ) : (
+                                  <small>无复现包</small>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
-                  </div>
-                )}
+                  )}
+                </section>
               </div>
             </div>
           )}

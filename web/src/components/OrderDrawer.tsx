@@ -8,18 +8,21 @@ import {
   type Market,
   type OrderPreviewResponse,
 } from "../api";
+import type { DisplayTimezone } from "../types/navigation";
 import { fmtNum, fmtPrice, fmtTimeShort, MARKET_LABELS, resolveDefaultInstId } from "../utils/format";
 
-// P1-1: Durable in-memory fallback when window.sessionStorage is disabled or throws SecurityError/QuotaExceededError.
+// Durable in-memory fallback when window.sessionStorage is disabled or throws SecurityError/QuotaExceededError.
 // Ensures cross-minute / post-timeout retries still reuse the exact same client intent_id.
 const memoryDraftIntents = new Map<string, string>();
 const TERMINAL_ORDER_STATUSES = new Set(["FILLED", "REJECTED", "CANCELED", "IDEMPOTENT_REPLAY"]);
+const QUOTE_TTL_MS = 90_000;
 
 function resolveDraftIntentId(draftKey: string): string {
   const mint = () => {
-    const rnd = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    const rnd =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
     return `ui_${rnd}`;
   };
   try {
@@ -68,12 +71,13 @@ export interface OrderDrawerSeed {
 interface Props {
   seed: OrderDrawerSeed | null;
   snapshot: DashboardPayload;
+  tz?: DisplayTimezone;
   onClose: () => void;
   onSubmitted: (msg: string) => void;
   onError: (msg: string) => void;
 }
 
-export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: Props) {
+export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onSubmitted, onError }: Props) {
   const isDemo = snapshot.okx_config?.simulated ?? true;
   const currentEnv: "demo" | "live" = isDemo ? "demo" : "live";
 
@@ -101,9 +105,45 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
   const [preview, setPreview] = useState<OrderPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewErr, setPreviewErr] = useState("");
+  const [quoteReverifyRequired, setQuoteReverifyRequired] = useState(false);
+  const [quoteExpiredNotice, setQuoteExpiredNotice] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
   const submitLockRef = useRef(false);
   const reqSeqRef = useRef(0);
+  const triggerElRef = useRef<HTMLElement | null>(null);
+  const dialogHeadingRef = useRef<HTMLDivElement | null>(null);
+
+  const closeAndRestoreFocus = () => {
+    const prevEl = triggerElRef.current;
+    onClose();
+    window.requestAnimationFrame(() => {
+      if (prevEl && typeof prevEl.focus === "function" && document.contains(prevEl)) {
+        prevEl.focus({ preventScroll: true });
+      }
+    });
+  };
+
+  // Capture trigger focus on open, move focus into drawer, and support Escape key
+  useEffect(() => {
+    if (!seed) return;
+    triggerElRef.current = document.activeElement as HTMLElement | null;
+    const raf = window.requestAnimationFrame(() => {
+      dialogHeadingRef.current?.focus({ preventScroll: true });
+    });
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !submitLockRef.current) {
+        ev.preventDefault();
+        closeAndRestoreFocus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seed]);
 
   // Re-initialize cleanly whenever seed changes
   useEffect(() => {
@@ -112,6 +152,8 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     setPreview(null);
     setPreviewErr("");
     setLiveConfirmed(false);
+    setQuoteReverifyRequired(false);
+    setQuoteExpiredNotice("");
 
     const effChannel: "OKX" | "LOCAL" = seed.market === "A_SHARE" ? "LOCAL" : seed.channel;
     setChannel(effChannel);
@@ -131,11 +173,12 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     setLocalNotes(seed.strategyName ? `源自信号 ${seed.strategyName}` : "");
   }, [seed]);
 
-  // Immediately clear stale preview & quote whenever contract / market / channel switches!
   const handleInstChange = (nextInst: string) => {
     reqSeqRef.current += 1;
     setPreview(null);
     setPreviewErr("");
+    setQuoteReverifyRequired(false);
+    setQuoteExpiredNotice("");
     setInstId(nextInst.toUpperCase());
   };
 
@@ -143,6 +186,8 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     reqSeqRef.current += 1;
     setPreview(null);
     setPreviewErr("");
+    setQuoteReverifyRequired(false);
+    setQuoteExpiredNotice("");
     setMarket(nextMarket);
     if (nextMarket === "A_SHARE") {
       setChannel("LOCAL");
@@ -160,18 +205,27 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     }
   };
 
-  const signal = seed?.signal && seed.market === market && seed.symbol === symbol && seed.direction === direction
-    && (channel === "LOCAL" || (seed.instId || resolveDefaultInstId(market, symbol)) === instId) ? seed.signal : undefined;
+  const signal =
+    seed?.signal &&
+    seed.market === market &&
+    seed.symbol === symbol &&
+    seed.direction === direction &&
+    (channel === "LOCAL" || (seed.instId || resolveDefaultInstId(market, symbol)) === instId)
+      ? seed.signal
+      : undefined;
   const trailMa = snapshot.framework_config?.pullback_ma_period ?? 30;
+
   useEffect(() => {
     setReason(signal?.reason || "");
     setInvalidation(signal ? "触及保护止损或趋势方向失效" : "");
-    setExitRule(signal ? (signal.target_price ? "目标价 " + signal.target_price : `收盘跌破或上穿 MA${trailMa} 逆向离场`) : "");
+    setExitRule(
+      signal ? (signal.target_price ? `目标价 ${signal.target_price}` : `收盘跌破或上穿 MA${trailMa} 逆向离场`) : ""
+    );
     setOverride("");
   }, [signal, seed, market, symbol, direction, instId, channel, trailMa]);
 
   // Authoritative server-side preview for OKX orders (discards out-of-order late responses via seqRef)
-  const runPreview = async () => {
+  const runPreview = async (fromAutoExpiry = false) => {
     if (!seed || channel !== "OKX") return;
     const slNum = Number(stopPrice);
     if (!slNum || slNum <= 0) {
@@ -184,6 +238,10 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     setPreview(null);
     setPreviewLoading(true);
     setPreviewErr("");
+    if (!fromAutoExpiry) {
+      setQuoteReverifyRequired(false);
+      setQuoteExpiredNotice("");
+    }
     try {
       const desiredBase = sizeMode === "BASE" && baseQtyInput !== "" ? Number(baseQtyInput) : null;
       const desiredContracts = sizeMode === "CONTRACTS" && contractsInput !== "" ? Number(contractsInput) : null;
@@ -203,7 +261,6 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
         strategy_stop_price: signal?.stop_price ?? null,
         strategy_qty: signal?.suggested_qty ?? null,
       });
-      // Discard stale/late response if user already switched contract or changed parameters!
       if (seq !== reqSeqRef.current) return;
       setPreview(res);
     } catch (e: any) {
@@ -221,17 +278,49 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     setPreviewLoading(false);
     setPreviewErr("");
     setLiveConfirmed(false);
+    setQuoteReverifyRequired(false);
+    setQuoteExpiredNotice("");
     if (!seed || channel !== "OKX") return;
     const t = window.setTimeout(() => {
-      void runPreview();
+      void runPreview(false);
     }, 260);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seed, channel, market, symbol, instId, instType, direction, stopPrice, leverage, orderType, limitPrice, sizeMode, baseQtyInput, contractsInput]);
+  }, [
+    seed,
+    channel,
+    market,
+    symbol,
+    instId,
+    instType,
+    direction,
+    stopPrice,
+    leverage,
+    orderType,
+    limitPrice,
+    sizeMode,
+    baseQtyInput,
+    contractsInput,
+  ]);
+
+  // Proactive 90-second quote expiration timer: refreshes preview & requires manual re-verification (NEVER auto-resends!)
+  useEffect(() => {
+    if (!seed || channel !== "OKX" || !preview?.quoted_at) return;
+    const quotedMs = Date.parse(preview.quoted_at);
+    if (Number.isNaN(quotedMs)) return;
+    const remainingMs = Math.max(250, QUOTE_TTL_MS - (Date.now() - quotedMs));
+    const timer = window.setTimeout(() => {
+      setLiveConfirmed(false);
+      setQuoteReverifyRequired(true);
+      setQuoteExpiredNotice("报价已满 90 秒，系统已自动刷新预检报价（未自动发单），请勾选复核确认后再提交。");
+      void runPreview(true);
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seed, channel, preview?.quoted_at]);
 
   if (!seed) return null;
 
-  // Validate quote matches current contract + environment + freshness (< 90s) before enabling quick-fill SL!
   const quoteMatched =
     preview !== null &&
     preview.inst_id === instId.trim().toUpperCase() &&
@@ -239,7 +328,7 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     preview.quote_price !== null &&
     preview.quote_price > 0 &&
     preview.quoted_at !== null &&
-    Date.now() - Date.parse(preview.quoted_at) < 90_000;
+    Date.now() - Date.parse(preview.quoted_at) < QUOTE_TTL_MS;
 
   const applyQuickStop = (pct: number) => {
     if (!quoteMatched || !preview?.quote_price) return;
@@ -252,9 +341,9 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
   const perm = snapshot.execution_permission;
   const localBlockers = [...(perm?.local_blocking_reasons || [])];
   if (channel === "LOCAL") {
-    const account = snapshot.global.accounts.find(a => a.market === market);
-    if (account?.cooldown_until) localBlockers.push("市场冷静期未解除 · " + account.cooldown_until);
-    if (snapshot.pending_oms?.some(o => o.market === market && o.symbol === symbol)) {
+    const account = snapshot.global.accounts.find((a) => a.market === market);
+    if (account?.cooldown_until) localBlockers.push(`市场冷静期未解除 · ${account.cooldown_until}`);
+    if (snapshot.pending_oms?.some((o) => o.market === market && o.symbol === symbol)) {
       localBlockers.push("该标的有待确认委托，请先对账");
     }
     const ep = Number(localEntryPrice);
@@ -269,21 +358,66 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     }
   }
 
-  const okxBlockers = preview ? preview.blocking_reasons : [...(perm?.blocking_reasons || []), previewErr || "正在等待合约规格与报价核算"];
-  const plan = { reason:reason.trim(), invalidation:invalidation.trim(), exit_rule:exitRule.trim(),
-    override_reason:override.trim(), signal_date:signal?.signal_date || "" };
-  const needsOverride = channel === "OKX" && !!preview?.strategy_diff.length;
-  const planComplete = !!(plan.reason && plan.invalidation && plan.exit_rule && (!needsOverride || plan.override_reason));
-  const canSubmit = planComplete && (!signal || signal.approved) && (
-    channel === "LOCAL"
+  const okxServerBlockers = preview
+    ? [...preview.blocking_reasons]
+    : [...(perm?.blocking_reasons || []), previewErr || "正在等待合约规格与报价核算"];
+
+  if (channel === "OKX" && preview && preview.contracts <= 0 && !okxServerBlockers.some((b) => b.includes("步长"))) {
+    okxServerBlockers.push("换算后可提交张数为 0（低于最小下单步长），禁止提交");
+  }
+  if (channel === "OKX" && preview && !quoteMatched) {
+    okxServerBlockers.push("实时报价未匹配当前合约/环境或已超过 90 秒有效期，请刷新复核");
+  }
+  if (channel === "OKX" && quoteReverifyRequired) {
+    okxServerBlockers.push("原报价已满 90 秒并刷新，请点击「我已复核刷新后的最新报价」后再提交");
+  }
+
+  const plan = {
+    reason: reason.trim(),
+    invalidation: invalidation.trim(),
+    exit_rule: exitRule.trim(),
+    override_reason: override.trim(),
+    signal_date: signal?.signal_date || "",
+  };
+  const needsOverride = channel === "OKX" && Boolean(preview?.strategy_diff.length);
+
+  const planBlockers: string[] = [];
+  if (signal && !signal.approved) {
+    planBlockers.push(`该信号已被策略拦截（${signal.block_reason || "不满足规则"}），不可提交`);
+  }
+  if (!plan.reason) planBlockers.push("请填写交易计划：入场理由");
+  if (!plan.invalidation) planBlockers.push("请填写交易计划：失效条件");
+  if (!plan.exit_rule) planBlockers.push("请填写交易计划：退出规则或盈利目标");
+  if (needsOverride && !plan.override_reason) {
+    planBlockers.push("已手工偏离策略参数，请填写偏离策略的原因");
+  }
+  if (channel === "OKX" && !isDemo && !liveConfirmed) {
+    planBlockers.push("实盘模式下请勾选真实资金委托确认框");
+  }
+
+  const combinedBlockers = [
+    ...(channel === "LOCAL" ? localBlockers : okxServerBlockers),
+    ...planBlockers,
+  ];
+
+  const planComplete = Boolean(
+    plan.reason && plan.invalidation && plan.exit_rule && (!needsOverride || plan.override_reason)
+  );
+  const canSubmit =
+    !quoteReverifyRequired &&
+    planComplete &&
+    (!signal || signal.approved) &&
+    (channel === "LOCAL"
       ? localBlockers.length === 0
       : Boolean(preview && preview.can_submit && preview.contracts > 0 && quoteMatched && (isDemo || liveConfirmed)));
 
   const handleSubmit = async () => {
     if (!canSubmit || submitting || submitLockRef.current) return;
-    if (channel === "OKX" && (!preview?.quoted_at || Date.now() - Date.parse(preview.quoted_at) >= 90_000)) {
-      void runPreview();
-      onError("报价已过期，正在刷新，请复核后重新提交");
+    if (channel === "OKX" && (!preview?.quoted_at || Date.now() - Date.parse(preview.quoted_at) >= QUOTE_TTL_MS)) {
+      setQuoteReverifyRequired(true);
+      setQuoteExpiredNotice("报价已满 90 秒，正在刷新最新报价，请重新复核后再提交（禁止自动重发）。");
+      void runPreview(true);
+      onError("报价已过期，已自动刷新预检，请重新复核后再提交");
       return;
     }
     submitLockRef.current = true;
@@ -303,11 +437,8 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
           notes: localNotes || "本地手工录单（未发往交易所）",
         });
         onSubmitted(`已写入本地账本：${market} ${symbol} ${direction}（未向交易所发单）`);
-        onClose();
+        closeAndRestoreFocus();
       } else if (preview) {
-        // P0-4 / P1-1: Persist an explicit client request_id/intent_id per confirmation draft
-        // in sessionStorage with durable in-memory fallback when storage is unavailable.
-        // Only clear once a definitive terminal status returns; preserve on timeout/unknown/network error!
         const draftKey = `yc_okx_intent_v1:${isDemo ? "demo" : "live"}:${preview.inst_id}:${direction}:${preview.contracts}:${Number(stopPrice)}:${Number(leverage) || 1}:${orderType}:${limitPrice || ""}`;
         const activeIntentId = resolveDraftIntentId(draftKey);
         const res = await api.placeOKXOrder({
@@ -332,7 +463,7 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
         onSubmitted(
           `已提交 OKX ${isDemo ? "模拟盘" : "实盘"}委托：${preview.inst_id} ${preview.contracts} ${preview.inst_type === "SWAP" ? "张" : preview.ct_val_ccy} · 状态 ${res.status} · 意图 ${activeIntentId}`
         );
-        onClose();
+        closeAndRestoreFocus();
       }
     } catch (e: any) {
       onError(e?.message || "提交失败");
@@ -343,27 +474,31 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
   };
 
   const submitLabel =
-    channel === "LOCAL"
-      ? "仅写本地账本"
-      : isDemo
-      ? "提交 OKX 模拟委托"
-      : "确认实盘委托";
+    channel === "LOCAL" ? "仅写本地账本" : isDemo ? "提交 OKX 模拟委托" : "确认实盘委托";
 
   return (
-    <div className="drawer-overlay" onClick={onClose}>
-      <div className="drawer-panel" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="统一下单与预检抽屉">
+    <div className="drawer-overlay" onClick={closeAndRestoreFocus}>
+      <div
+        className="drawer-panel"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="order-drawer-title"
+      >
         <div className="drawer-header">
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 15 }}>统一下单与风控预检</div>
+          <div ref={dialogHeadingRef} tabIndex={-1} style={{ outline: "none" }}>
+            <div id="order-drawer-title" style={{ fontWeight: 700, fontSize: 16 }}>
+              统一下单与风控预检
+            </div>
             <div className="card-subtitle">
               {channel === "LOCAL"
-                ? "本地手工账本（仅记录本地，不发往任何交易所）"
+                ? "本地手工账本（仅写本地库，绝不发往任何交易所）"
                 : isDemo
                 ? "OKX 官方模拟盘通道 (Demo)"
                 : "OKX 实盘交易通道（真实资金）"}
             </div>
           </div>
-          <button className="btn btn-icon" onClick={onClose} aria-label="关闭抽屉">
+          <button type="button" className="btn btn-icon" onClick={closeAndRestoreFocus} aria-label="关闭下单抽屉">
             <X size={16} />
           </button>
         </div>
@@ -373,12 +508,13 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
           <div className="card" style={{ padding: 12 }}>
             <div className="kpi-label">
               <span>① 账户与执行通道</span>
-              <span className={`badge ${channel === "LOCAL" ? "badge-neutral" : isDemo ? "badge-accent" : "badge-danger"}`}>
+              <span className={`chip ${channel === "LOCAL" ? "" : isDemo ? "blue" : "red"}`}>
                 {channel === "LOCAL" ? "仅本地账本" : isDemo ? "OKX 模拟盘" : "OKX 实盘"}
               </span>
             </div>
             <div className="pill-group" style={{ marginTop: 6 }}>
               <button
+                type="button"
                 className={`pill-btn ${channel === "OKX" ? "active" : ""}`}
                 disabled={market === "A_SHARE"}
                 onClick={() => {
@@ -390,6 +526,7 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
                 OKX 交易所 ({isDemo ? "模拟盘" : "实盘"})
               </button>
               <button
+                type="button"
                 className={`pill-btn ${channel === "LOCAL" ? "active" : ""}`}
                 onClick={() => {
                   reqSeqRef.current += 1;
@@ -407,7 +544,9 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
 
           {/* Step 2: Instrument & Direction */}
           <div className="card" style={{ padding: 12 }}>
-            <div className="kpi-label"><span>② 标的与方向</span></div>
+            <div className="kpi-label">
+              <span>② 标的与方向</span>
+            </div>
             <div className="form-grid" style={{ marginTop: 6 }}>
               <div className="field">
                 <label>市场</label>
@@ -463,7 +602,12 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
             <div className="kpi-label">
               <span>③ 数量与合约面值换算</span>
               {channel === "OKX" && (
-                <button className="btn btn-sm" onClick={() => void runPreview()} disabled={previewLoading}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void runPreview(false)}
+                  disabled={previewLoading}
+                >
                   <RefreshCw size={12} /> {previewLoading ? "核算中..." : "刷新报价与规格"}
                 </button>
               )}
@@ -471,12 +615,14 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
             {channel === "OKX" && (
               <div className="pill-group" style={{ marginBottom: 8 }}>
                 <button
+                  type="button"
                   className={`pill-btn ${sizeMode === "BASE" ? "active" : ""}`}
                   onClick={() => setSizeMode("BASE")}
                 >
                   按目标资产量换算张数
                 </button>
                 <button
+                  type="button"
                   className={`pill-btn ${sizeMode === "CONTRACTS" ? "active" : ""}`}
                   onClick={() => setSizeMode("CONTRACTS")}
                 >
@@ -531,41 +677,66 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
                 </div>
                 <div className="metric-row">
                   <span>最小下单量 / 步长</span>
-                  <span className="mono">{preview.min_sz} / {preview.lot_sz}</span>
+                  <span className="mono">
+                    {preview.min_sz} / {preview.lot_sz}
+                  </span>
                 </div>
                 <div className="metric-row">
                   <span>后端确认可提交委托量</span>
                   <strong className="mono info">
-                    {preview.contracts > 0 ? `${preview.contracts} ${preview.inst_type === "SWAP" ? "张" : preview.ct_val_ccy}` : "0（低于最小步长，禁止提交）"}
+                    {preview.contracts > 0
+                      ? `${preview.contracts} ${preview.inst_type === "SWAP" ? "张" : preview.ct_val_ccy}`
+                      : "0（低于最小步长，禁止提交）"}
                   </strong>
                 </div>
                 <div className="metric-row">
                   <span>折合标的数量</span>
-                  <span className="mono">{preview.base_qty} {preview.ct_val_ccy}</span>
+                  <span className="mono">
+                    {preview.base_qty} {preview.ct_val_ccy}
+                  </span>
                 </div>
               </div>
             )}
           </div>
 
-          {/* Step 4: Price & Stop-Loss (with strict quote-match quick-fill) */}
+          {/* Step 4: Price & Stop-Loss (with strict quote-match quick-fill & 90s expiry re-verify) */}
           <div className="card" style={{ padding: 12 }}>
             <div className="kpi-label">
-              <span>④ 价格与保护止损</span>
+              <span>④ 价格与保护止损（有效期 90 秒）</span>
               {channel === "OKX" && (
-                <span className="mono" style={{ fontSize: 11 }}>
+                <span className={`mono ${quoteMatched ? "green" : "amber"}`} style={{ fontSize: 11.5 }}>
                   {quoteMatched && preview?.quote_price
-                    ? `最新 ${fmtPrice(preview.quote_price)} · ${fmtTimeShort(preview.quoted_at)}`
-                    : "报价未就绪或已切换标的"}
+                    ? `预检报价 ${fmtPrice(preview.quote_price)} USD · ${fmtTimeShort(preview.quoted_at, tz)}`
+                    : "报价未获取或已过期"}
                 </span>
               )}
             </div>
+
+            {quoteExpiredNotice && (
+              <div className="warn-box between" style={{ marginBottom: 8 }}>
+                <span>{quoteExpiredNotice}</span>
+                {quoteReverifyRequired && quoteMatched && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-warn"
+                    onClick={() => {
+                      setQuoteReverifyRequired(false);
+                      setQuoteExpiredNotice("");
+                    }}
+                  >
+                    我已复核刷新后的最新报价
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="form-grid" style={{ marginTop: 6 }}>
               {channel === "OKX" && (
                 <div className="field">
                   <label>委托类型</label>
                   <select value={orderType} onChange={(e) => setOrderType(e.target.value as "market" | "limit")}>
                     <option value="market">市价单 (market)</option>
-                    <option value="limit">限价单 (limit · 校验实时市价偏离)</option>
+                    <option value="limit">限价单 (limit · 校验市价偏离)</option>
                   </select>
                 </div>
               )}
@@ -594,21 +765,13 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
             </div>
 
             {channel === "OKX" && (
-              <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <span className="card-subtitle">快捷止损（仅当标的、环境与新鲜报价均匹配时可用）：</span>
-                <button
-                  className="btn btn-sm"
-                  disabled={!quoteMatched}
-                  onClick={() => applyQuickStop(0.02)}
-                >
-                  {direction === "LONG" ? "现价 -2%" : "现价 +2%"}
+              <div className="row" style={{ gap: 6, marginTop: 8 }}>
+                <span className="card-subtitle">快捷止损（仅当标的、环境与 90s 内报价匹配时可用）：</span>
+                <button type="button" className="btn btn-sm" disabled={!quoteMatched} onClick={() => applyQuickStop(0.02)}>
+                  {direction === "LONG" ? "现价 −2%" : "现价 +2%"}
                 </button>
-                <button
-                  className="btn btn-sm"
-                  disabled={!quoteMatched}
-                  onClick={() => applyQuickStop(0.05)}
-                >
-                  {direction === "LONG" ? "现价 -5%" : "现价 +5%"}
+                <button type="button" className="btn btn-sm" disabled={!quoteMatched} onClick={() => applyQuickStop(0.05)}>
+                  {direction === "LONG" ? "现价 −5%" : "现价 +5%"}
                 </button>
               </div>
             )}
@@ -621,22 +784,26 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
             )}
           </div>
 
-          {/* Step 5–7: Margin, Cost Assumption, Stop Scenario & Post-Order Budget */}
+          {/* Step 5: Margin, Cost Assumption, Stop Scenario & Strategy Diff */}
           {channel === "OKX" && preview && (
             <div className="card" style={{ padding: 12 }}>
-              <div className="kpi-label"><span>⑤ 保证金、费用滑点假设与止损情景估算</span></div>
+              <div className="kpi-label">
+                <span>⑤ 保证金、费用滑点假设与止损情景估算</span>
+              </div>
               <div className="metric-row">
                 <span>名义价值 / 预计保证金</span>
-                <span className="mono">${fmtNum(preview.notional_usd)} / ${fmtNum(preview.estimated_margin_usd)}</span>
+                <span className="mono">
+                  {fmtNum(preview.notional_usd)} USD / {fmtNum(preview.estimated_margin_usd)} USD
+                </span>
               </div>
               <div className="metric-row">
                 <span>双边费用 + 滑点假设 ({preview.cost_assumption_pct}%)</span>
-                <span className="mono">${fmtNum(preview.estimated_fee_slippage_usd)}</span>
+                <span className="mono">{fmtNum(preview.estimated_fee_slippage_usd)} USD</span>
               </div>
               <div className="metric-row">
                 <span>止损情景估算损失（非保证最大亏损）</span>
                 <strong className="mono warn">
-                  -${fmtNum(preview.scenario_stop_loss_usd)} (≈ ¥{fmtNum(preview.scenario_stop_loss_cny)})
+                  −{fmtNum(preview.scenario_stop_loss_usd)} USD (≈ {fmtNum(preview.scenario_stop_loss_cny)} CNY)
                 </strong>
               </div>
               <div className="metric-row">
@@ -644,8 +811,8 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
                 <span className="mono">{preview.okx_added_risk_pct.toFixed(3)}%</span>
               </div>
               <div className="metric-row">
-                <span>跳空压力情景 · 再滑出半个止损距离</span>
-                <span className="mono warn">-${fmtNum(preview.stress_loss_usd)}</span>
+                <span>跳空压力情景（再滑半个止损距离）</span>
+                <span className="mono warn">−{fmtNum(preview.stress_loss_usd)} USD</span>
               </div>
               <div className="metric-row">
                 <span>操作后预计组合风险占比</span>
@@ -653,13 +820,10 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
                   {preview.post_order_portfolio_risk_pct.toFixed(2)}%（新增 +{preview.added_risk_pct.toFixed(2)}%）
                 </span>
               </div>
-              <div className="kpi-sub">
-                提示：情景损失按当前参考价至止损价估算，极端跳空或流动性不足时实际滑点可能大于估算值。
-              </div>
               {preview.strategy_diff.length > 0 && (
                 <div className="warn-box" style={{ marginTop: 8 }}>
-                  <strong>已手工覆盖策略参数：</strong>
-                  <ul style={{ marginLeft: 16, marginTop: 4 }}>
+                  <strong>策略差异提示（已手工修改策略建议参数）：</strong>
+                  <ul style={{ marginLeft: 18, marginTop: 4 }}>
                     {preview.strategy_diff.map((d, i) => (
                       <li key={i}>{d}</li>
                     ))}
@@ -676,32 +840,56 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
             </div>
           )}
 
-          {/* Blockers */}
-          {(channel === "LOCAL" ? localBlockers : okxBlockers).length > 0 && (
-            <div className="blocker-box">
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, marginBottom: 4 }}>
-                <ShieldAlert size={15} /> 当前阻断原因（不可提交）
-              </div>
-              <ul style={{ marginLeft: 16 }}>
-                {(channel === "LOCAL" ? localBlockers : okxBlockers).map((b, i) => (
-                  <li key={i}>{b}</li>
-                ))}
-              </ul>
+          {/* Step 6: Mandatory Trading Plan */}
+          <div className="card" style={{ padding: 12, display: "grid", gap: 8 }}>
+            <strong>⑥ 交易计划 · 各项必填</strong>
+            {Boolean(signal?.counterpoints?.length) && (
+              <div className="warn-box">反面证据：{signal!.counterpoints!.join(" · ")}</div>
+            )}
+            <div className="field">
+              <label htmlFor="drawer-why">入场理由</label>
+              <input
+                id="drawer-why"
+                maxLength={500}
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder="等待的条件如何得到确认？"
+              />
             </div>
-          )}
-
-          <div className="card" style={{padding:12, display:"grid", gap:8}}>
-            <strong>交易计划 · 各项必填</strong>
-            {!!signal?.counterpoints?.length && <div className="warn-box">反面证据　{signal.counterpoints.join(" · ")}</div>}
-            <div className="field"><label htmlFor="why">入场理由</label>
-              <input id="why" maxLength={500} value={reason} onChange={e=>setReason(e.target.value)} placeholder="等待的条件如何得到确认？"/></div>
-            <div className="field"><label htmlFor="invalid">失效条件</label>
-              <input id="invalid" maxLength={500} value={invalidation} onChange={e=>setInvalidation(e.target.value)} placeholder="出现什么情况就认错？"/></div>
-            <div className="field"><label htmlFor="exitRule">退出规则或盈利目标</label>
-              <input id="exitRule" maxLength={500} value={exitRule} onChange={e=>setExitRule(e.target.value)} placeholder="按什么规则持有或离场？"/></div>
-            {needsOverride && <div className="field"><label htmlFor="override">偏离策略的原因</label>
-              <input id="override" maxLength={500} value={override} onChange={e=>setOverride(e.target.value)}/></div>}
+            <div className="field">
+              <label htmlFor="drawer-invalid">失效条件</label>
+              <input
+                id="drawer-invalid"
+                maxLength={500}
+                value={invalidation}
+                onChange={(e) => setInvalidation(e.target.value)}
+                placeholder="出现什么情况就认错离场？"
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="drawer-exit">退出规则或盈利目标</label>
+              <input
+                id="drawer-exit"
+                maxLength={500}
+                value={exitRule}
+                onChange={(e) => setExitRule(e.target.value)}
+                placeholder="按什么规则持有或离场？"
+              />
+            </div>
+            {needsOverride && (
+              <div className="field">
+                <label htmlFor="drawer-override">偏离策略的原因（必填）</label>
+                <input
+                  id="drawer-override"
+                  maxLength={500}
+                  value={override}
+                  onChange={(e) => setOverride(e.target.value)}
+                  placeholder="说明为何调整策略建议数量、价格或止损"
+                />
+              </div>
+            )}
           </div>
+
           {/* Live confirmation checkbox */}
           {channel === "OKX" && !isDemo && (
             <label className="warn-box" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
@@ -712,25 +900,45 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
                 style={{ width: "auto" }}
               />
               <span>
-                <AlertTriangle size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                <AlertTriangle size={13} style={{ display: "inline", verticalAlign: "middle", marginRight: 4 }} />
                 我已核对标的、合约张数与止损价，确认向 <strong>OKX 真实资金实盘</strong> 提交该委托。
               </span>
             </label>
           )}
         </div>
 
+        {/* Submit Footer: Blocking Reasons Placed Directly Above Submit Buttons! */}
         <div className="drawer-footer">
-          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-            <button className="btn" onClick={onClose}>
-              取消
-            </button>
-            <button
-              className={`btn ${channel === "LOCAL" ? "btn-primary" : isDemo ? "btn-success" : "btn-danger-solid"}`}
-              disabled={!canSubmit || submitting}
-              onClick={() => void handleSubmit()}
-            >
-              {submitting ? "提交中..." : submitLabel}
-            </button>
+          {combinedBlockers.length > 0 && (
+            <div className="blocker-box" role="status" style={{ maxHeight: 120, overflowY: "auto" }}>
+              <div className="row" style={{ gap: 6, fontWeight: 650, marginBottom: 4 }}>
+                <ShieldAlert size={14} /> 当前阻断原因（共 {combinedBlockers.length} 项，满足前禁止提交）
+              </div>
+              <ul style={{ marginLeft: 18, fontSize: 12.5 }}>
+                {combinedBlockers.map((b, i) => (
+                  <li key={i}>{b}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="between">
+            <small>意图编号自动复用防重发 · 超时绝不自动重发</small>
+            <div className="row" style={{ gap: 8 }}>
+              <button type="button" className="btn" onClick={closeAndRestoreFocus}>
+                取消
+              </button>
+              <button
+                type="button"
+                className={`btn ${
+                  channel === "LOCAL" ? "btn-primary" : isDemo ? "btn-success" : "btn-danger-solid"
+                }`}
+                disabled={!canSubmit || submitting}
+                onClick={() => void handleSubmit()}
+              >
+                {submitting ? "提交中..." : submitLabel}
+              </button>
+            </div>
           </div>
         </div>
       </div>

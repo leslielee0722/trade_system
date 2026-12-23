@@ -17,20 +17,20 @@ export function KlineChart({ data, showMA, showMarkers }: Props) {
 
     const chart = createChart(el, {
       width: el.clientWidth,
-      height: 470,
+      height: 430,
       layout: {
-        background: { type: ColorType.Solid, color: "#0b1120" },
-        textColor: "#94a3b8",
+        background: { type: ColorType.Solid, color: "#0c1118" },
+        textColor: "#a1afc1",
       },
       grid: {
-        vertLines: { color: "rgba(37, 50, 74, 0.35)" },
-        horzLines: { color: "rgba(37, 50, 74, 0.35)" },
+        vertLines: { color: "rgba(38, 49, 63, 0.55)" },
+        horzLines: { color: "rgba(38, 49, 63, 0.55)" },
       },
       rightPriceScale: {
-        borderColor: "#25324a",
+        borderColor: "#26313f",
       },
       timeScale: {
-        borderColor: "#25324a",
+        borderColor: "#26313f",
         timeVisible: true,
       },
       crosshair: {
@@ -39,12 +39,12 @@ export function KlineChart({ data, showMA, showMarkers }: Props) {
     });
 
     const candleSeries = chart.addCandlestickSeries({
-      upColor: "#10b981",
-      downColor: "#ef4444",
-      borderUpColor: "#10b981",
-      borderDownColor: "#ef4444",
-      wickUpColor: "#10b981",
-      wickDownColor: "#ef4444",
+      upColor: "#53e1c2",
+      downColor: "#ff9186",
+      borderUpColor: "#53e1c2",
+      borderDownColor: "#ff9186",
+      wickUpColor: "#53e1c2",
+      wickDownColor: "#ff9186",
     });
 
     candleSeries.setData(
@@ -92,18 +92,26 @@ export function KlineChart({ data, showMA, showMarkers }: Props) {
       data.candles.map((c) => ({
         time: c.time as Time,
         value: c.volume,
-        color: c.close >= c.open ? "rgba(16, 185, 129, 0.25)" : "rgba(239, 68, 68, 0.25)",
+        color: c.close >= c.open ? "rgba(83, 225, 194, 0.24)" : "rgba(255, 145, 134, 0.24)",
       }))
     );
 
     if (showMA) {
-      const ma20Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 2, title: `执行MA${data.trail_ma_period || 30}` });
+      const ma20Series = chart.addLineSeries({
+        color: "#86baff",
+        lineWidth: 2,
+        title: `执行MA${data.trail_ma_period || 30}`,
+      });
       ma20Series.setData(
-        data.indicators.filter((d) => d.ma20 !== null).map((d) => ({ time: d.time as Time, value: d.ma20 as number }))
+        data.indicators
+          .filter((d) => d.ma20 !== null)
+          .map((d) => ({ time: d.time as Time, value: d.ma20 as number }))
       );
-      const ma60Series = chart.addLineSeries({ color: "#f59e0b", lineWidth: 2, title: "日线MA60" });
+      const ma60Series = chart.addLineSeries({ color: "#ffc46e", lineWidth: 2, title: "日线MA60" });
       ma60Series.setData(
-        data.indicators.filter((d) => d.ma60 !== null).map((d) => ({ time: d.time as Time, value: d.ma60 as number }))
+        data.indicators
+          .filter((d) => d.ma60 !== null)
+          .map((d) => ({ time: d.time as Time, value: d.ma60 as number }))
       );
     }
 
@@ -121,5 +129,5 @@ export function KlineChart({ data, showMA, showMarkers }: Props) {
     };
   }, [data, showMA, showMarkers]);
 
-  return <div ref={containerRef} style={{ width: "100%", height: 470 }} />;
+  return <div ref={containerRef} style={{ width: "100%", height: 430, borderRadius: 8, overflow: "hidden" }} />;
 }

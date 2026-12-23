@@ -1,6 +1,7 @@
-/* Unified status dictionary, formatting helpers & alert deduplication */
+/* Unified status dictionary, Beijing-first time formatting, close-date preservation & alert deduplication */
 
 import type { AlertItem, EntrySignal, FrameworkConfig, Market } from "../api";
+import type { DisplayTimezone } from "../types/navigation";
 
 export const MARKET_LABELS: Record<Market, string> = {
   A_SHARE: "A 股",
@@ -9,9 +10,15 @@ export const MARKET_LABELS: Record<Market, string> = {
 };
 
 export const MARKET_TF_LABELS: Record<Market, string> = {
-  A_SHARE: "日线 1D (Asia/Shanghai)",
-  US_STOCK: "日线 1D (America/New_York)",
-  BTC: "日线 1D (UTC)",
+  A_SHARE: "日线 1D · 上海收盘日",
+  US_STOCK: "日线 1D · 纽约收盘日",
+  BTC: "日线 1D · UTC 收盘日",
+};
+
+export const MARKET_CALENDAR_META: Record<Market, { tzName: string; closeLabel: string }> = {
+  A_SHARE: { tzName: "上海时间", closeLabel: "上海市场日历" },
+  US_STOCK: { tzName: "纽约时间", closeLabel: "纽约市场日历" },
+  BTC: { tzName: "UTC", closeLabel: "UTC 日线日历" },
 };
 
 export interface StatusMeta {
@@ -23,28 +30,28 @@ export interface StatusMeta {
 
 export const RECONCILE_STATUS_META: Record<string, StatusMeta> = {
   MATCHED: {
-    label: "对账一致 (MATCHED)",
+    label: "核对一致 (MATCHED)",
     badgeClass: "badge-ok",
     description: "交易所仓位与保护止损单均与本地账本一致",
-    nextAction: "可结合其他交易条件正常操作",
+    nextAction: "可结合单笔预检结果正常操作",
   },
   MISMATCH: {
-    label: "存在差异 (MISMATCH)",
+    label: "核对有差异 (MISMATCH)",
     badgeClass: "badge-danger",
     description: "发现持仓数量差异或缺少交易所保护止损单",
-    nextAction: "已禁止向该账户增仓；请核查成交与止损单并重新对账",
+    nextAction: "已限制 OKX 增仓；请核查成交与止损单并重新对账",
   },
   UNKNOWN: {
-    label: "核验未知 (UNKNOWN)",
+    label: "核验待确认 (UNKNOWN)",
     badgeClass: "badge-warn",
     description: "查询交易所保护单或持仓超时/失败，无法确认保护覆盖",
     nextAction: "已暂停自动交易并限制增仓；请重查对账",
   },
   STALE: {
-    label: "对账过期 (STALE)",
+    label: "对账已过期 (STALE)",
     badgeClass: "badge-warn",
-    description: "距离上次成功对账超过 5 分钟",
-    nextAction: "请先执行一次对账刷新状态后再提交新委托",
+    description: "距离上次成功对账已超过 5 分钟",
+    nextAction: "请先执行重新对账刷新状态后再提交新委托",
   },
   NEVER_RUN: {
     label: "尚未对账 (NEVER_RUN)",
@@ -64,8 +71,8 @@ export const FLATTEN_STATUS_META: Record<string, StatusMeta> = {
   FLATTEN_CONFIRMED: {
     label: "全平已确认",
     badgeClass: "badge-warn",
-    description: "已复查交易所仓位为 0，系统已保持冻结 (BLOCK_NEW_ORDERS)",
-    nextAction: "请复核残余挂单与本地账本差异，人工确认后再解除冻结",
+    description: "已复查交易所仓位为 0，系统已保持禁止新开仓 (BLOCK_NEW_ORDERS)",
+    nextAction: "请复核残余挂单与本地账本差异，人工确认后再解除限制",
   },
   EMERGENCY_FLATTEN_SKIPPED: {
     label: "未执行全平",
@@ -81,11 +88,11 @@ export const FLATTEN_STATUS_META: Record<string, StatusMeta> = {
   },
 };
 
-export const DD_TIER_META: Record<string, { label: string; badgeClass: string }> = {
-  NORMAL: { label: "常态风控 (1.0x)", badgeClass: "badge-ok" },
-  TIER1_DEFENSE: { label: "一档降仓防守", badgeClass: "badge-warn" },
-  TIER2_DEFENSE: { label: "二档受限试仓", badgeClass: "badge-danger" },
-  HALT: { label: "触发回撤停机线", badgeClass: "badge-danger" },
+export const DD_TIER_META: Record<string, { label: string; shortLabel: string; badgeClass: string }> = {
+  NORMAL: { label: "常态风控 (1.0x)", shortLabel: "常规档", badgeClass: "badge-neutral" },
+  TIER1_DEFENSE: { label: "一档降仓防守", shortLabel: "一档防守", badgeClass: "badge-warn" },
+  TIER2_DEFENSE: { label: "二档受限试仓", shortLabel: "二档受限", badgeClass: "badge-danger" },
+  HALT: { label: "触发回撤停机线", shortLabel: "停机熔断", badgeClass: "badge-danger" },
 };
 
 export const OMS_STATE_META: Record<string, { label: string; badgeClass: string }> = {
@@ -93,7 +100,9 @@ export const OMS_STATE_META: Record<string, { label: string; badgeClass: string 
   PARTIALLY_FILLED: { label: "部分成交", badgeClass: "badge-accent" },
   PARTIALLY_FILLED_CANCELED: { label: "部成已撤余量", badgeClass: "badge-warn" },
   PENDING_RECONCILIATION: { label: "待确认对账", badgeClass: "badge-warn" },
-  SUBMITTED: { label: "已提交待回报", badgeClass: "badge-warn" },
+  UNKNOWN_NEED_CHECK: { label: "回报未知待核对", badgeClass: "badge-warn" },
+  CREATED: { label: "已创建待发送", badgeClass: "badge-warn" },
+  SUBMITTED: { label: "已受理待回报", badgeClass: "badge-warn" },
   REJECTED: { label: "已拒绝", badgeClass: "badge-danger" },
   CANCELED: { label: "已撤单", badgeClass: "badge-neutral" },
 };
@@ -106,6 +115,17 @@ export function fmtNum(val: number | null | undefined, digits = 2): string {
   });
 }
 
+export function fmtSignedNum(val: number | null | undefined, digits = 2): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return "—";
+  const absStr = Math.abs(val).toLocaleString("zh-CN", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+  if (val > 0) return `+${absStr}`;
+  if (val < 0) return `−${absStr}`;
+  return absStr;
+}
+
 export function fmtPrice(val: number | null | undefined): string {
   if (val === null || val === undefined || Number.isNaN(val)) return "—";
   const abs = Math.abs(val);
@@ -115,13 +135,216 @@ export function fmtPrice(val: number | null | undefined): string {
 
 export function fmtPct(val: number | null | undefined, signed = true): string {
   if (val === null || val === undefined || Number.isNaN(val)) return "—";
-  const prefix = signed && val > 0 ? "+" : "";
-  return `${prefix}${val.toFixed(2)}%`;
+  if (!signed) return `${val.toFixed(2)}%`;
+  if (val > 0) return `+${val.toFixed(2)}%`;
+  if (val < 0) return `−${Math.abs(val).toFixed(2)}%`;
+  return `0.00%`;
 }
 
-export function fmtTimeShort(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  return String(iso).replace("T", " ").replace("Z", " UTC").slice(0, 23);
+const PURE_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const EXPLICIT_TZ_RE = /(Z|[+-]\d{2}:?\d{2})$/i;
+
+export interface ParsedOperationalTime {
+  valid: boolean;
+  isPureDate: boolean;
+  unverified: boolean;
+  hasExplicitTz: boolean;
+  epochMs: number | null;
+  fullDisplay: string;
+  shortDisplay: string;
+  timeOnlyDisplay: string;
+  tzLabel: string;
+  raw: string;
+}
+
+function formatEpochInZone(epochMs: number, tz: DisplayTimezone): {
+  yyyy: string;
+  mm: string;
+  dd: string;
+  hh: string;
+  mi: string;
+  ss: string;
+  tzLabel: string;
+} {
+  const tzLabel = tz === "Asia/Shanghai" ? "北京时间" : "UTC";
+  const dtf = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  const parts = dtf.formatToParts(new Date(epochMs));
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || "00";
+  const hhRaw = get("hour");
+  return {
+    yyyy: get("year"),
+    mm: get("month"),
+    dd: get("day"),
+    hh: hhRaw === "24" ? "00" : hhRaw,
+    mi: get("minute"),
+    ss: get("second"),
+    tzLabel,
+  };
+}
+
+/**
+ * Strictly parses operational timestamps:
+ * - Pure YYYY-MM-DD market close dates NEVER undergo cross-timezone conversion.
+ * - Explicit offset timestamps (Z / +HH:MM) convert to active timezone (default Asia/Shanghai = 北京时间).
+ * - Offset-less timestamps without agreed UTC contract are explicitly labeled "待核验".
+ */
+export function parseOperationalTime(
+  rawInput: string | null | undefined,
+  options?: { tz?: DisplayTimezone; assumeUtc?: boolean; emptyLabel?: string }
+): ParsedOperationalTime {
+  const tz = options?.tz || "Asia/Shanghai";
+  const tzLabel = tz === "Asia/Shanghai" ? "北京时间" : "UTC";
+  const emptyLabel = options?.emptyLabel ?? "待核验";
+  if (!rawInput || !String(rawInput).trim()) {
+    return {
+      valid: false,
+      isPureDate: false,
+      unverified: true,
+      hasExplicitTz: false,
+      epochMs: null,
+      fullDisplay: emptyLabel,
+      shortDisplay: emptyLabel,
+      timeOnlyDisplay: emptyLabel,
+      tzLabel,
+      raw: "",
+    };
+  }
+  const s = String(rawInput).trim();
+  const dateMatch = PURE_DATE_RE.exec(s);
+  if (dateMatch) {
+    return {
+      valid: true,
+      isPureDate: true,
+      unverified: false,
+      hasExplicitTz: true,
+      epochMs: null,
+      fullDisplay: s,
+      shortDisplay: `${dateMatch[2]}-${dateMatch[3]}`,
+      timeOnlyDisplay: `${dateMatch[2]}-${dateMatch[3]}`,
+      tzLabel: "市场收盘日",
+      raw: s,
+    };
+  }
+
+  const hasExplicitTz = EXPLICIT_TZ_RE.test(s);
+  if (!hasExplicitTz && !options?.assumeUtc) {
+    return {
+      valid: false,
+      isPureDate: false,
+      unverified: true,
+      hasExplicitTz: false,
+      epochMs: null,
+      fullDisplay: `${s}（缺时区·待核验）`,
+      shortDisplay: `${s} 待核验`,
+      timeOnlyDisplay: "待核验",
+      tzLabel,
+      raw: s,
+    };
+  }
+
+  const normalized = hasExplicitTz ? s.replace(" ", "T") : `${s.replace(" ", "T")}Z`;
+  const ms = Date.parse(normalized);
+  if (Number.isNaN(ms)) {
+    return {
+      valid: false,
+      isPureDate: false,
+      unverified: true,
+      hasExplicitTz: false,
+      epochMs: null,
+      fullDisplay: "时间格式异常·待核验",
+      shortDisplay: "待核验",
+      timeOnlyDisplay: "待核验",
+      tzLabel,
+      raw: s,
+    };
+  }
+
+  const f = formatEpochInZone(ms, tz);
+  return {
+    valid: true,
+    isPureDate: false,
+    unverified: false,
+    hasExplicitTz: true,
+    epochMs: ms,
+    fullDisplay: `${f.yyyy}-${f.mm}-${f.dd} ${f.hh}:${f.mi}:${f.ss} ${f.tzLabel}`,
+    shortDisplay: `${f.mm}-${f.dd} ${f.hh}:${f.mi}:${f.ss} ${f.tzLabel}`,
+    timeOnlyDisplay: `${f.hh}:${f.mi}:${f.ss} ${f.tzLabel}`,
+    tzLabel: f.tzLabel,
+    raw: s,
+  };
+}
+
+/** Pure close date formatter: NEVER passes YYYY-MM-DD through Date timezone conversion! */
+export function fmtCloseDate(dateStr: string | null | undefined, compact = false, emptyLabel = "—"): string {
+  if (!dateStr || !String(dateStr).trim()) return emptyLabel;
+  const s = String(dateStr).trim();
+  const m = PURE_DATE_RE.exec(s);
+  if (m) {
+    return compact ? `${m[2]}-${m[3]}` : s;
+  }
+  return s;
+}
+
+export function fmtTimeShort(
+  iso: string | null | undefined,
+  tz: DisplayTimezone = "Asia/Shanghai",
+  options?: { assumeUtc?: boolean; emptyLabel?: string }
+): string {
+  const emptyLabel = options?.emptyLabel ?? "—";
+  if (!iso) return emptyLabel;
+  return parseOperationalTime(iso, { tz, assumeUtc: options?.assumeUtc, emptyLabel }).shortDisplay;
+}
+
+export function fmtTimeFull(
+  iso: string | null | undefined,
+  tz: DisplayTimezone = "Asia/Shanghai",
+  options?: { assumeUtc?: boolean; emptyLabel?: string }
+): string {
+  const emptyLabel = options?.emptyLabel ?? "—";
+  if (!iso) return emptyLabel;
+  return parseOperationalTime(iso, { tz, assumeUtc: options?.assumeUtc, emptyLabel }).fullDisplay;
+}
+
+export interface FreshnessResult {
+  status: "FRESH" | "STALE" | "UNVERIFIED";
+  stale: boolean;
+  unverified: boolean;
+  ageMinutes: number | null;
+  ageSeconds: number | null;
+}
+
+/**
+ * Evaluates verification timestamp freshness independently of when /api/snapshot was received.
+ * Default threshold: 5 minutes (300,000 ms).
+ */
+export function evaluateFreshness(
+  iso: string | null | undefined,
+  maxAgeMs = 300_000,
+  nowMs = Date.now()
+): FreshnessResult {
+  const parsed = parseOperationalTime(iso);
+  if (!parsed.valid || parsed.epochMs === null) {
+    return { status: "UNVERIFIED", stale: true, unverified: true, ageMinutes: null, ageSeconds: null };
+  }
+  const diffMs = nowMs - parsed.epochMs;
+  if (diffMs < -60_000) {
+    return { status: "UNVERIFIED", stale: true, unverified: true, ageMinutes: null, ageSeconds: null };
+  }
+  const ageSec = Math.max(0, Math.floor(diffMs / 1000));
+  const ageMin = Math.max(0, Math.floor(diffMs / 60_000));
+  if (diffMs > maxAgeMs) {
+    return { status: "STALE", stale: true, unverified: false, ageMinutes: ageMin, ageSeconds: ageSec };
+  }
+  return { status: "FRESH", stale: false, unverified: false, ageMinutes: ageMin, ageSeconds: ageSec };
 }
 
 export function fmtRRDisplay(sig: EntrySignal, exitMode?: string, trailMaPeriod = 30): string {
@@ -203,4 +426,16 @@ export function resolveDefaultInstId(market: Market, symbol: string): string {
   if (market === "BTC") return "BTC-USDT-SWAP";
   if (market === "US_STOCK") return `${symbol.replace(/\..*$/, "").toUpperCase()}-USDT-SWAP`;
   return symbol;
+}
+
+export function instIdToMarketSymbol(instId: string): { market: Market; symbol: string } {
+  const upper = String(instId || "").toUpperCase();
+  if (upper.startsWith("BTC-")) {
+    return { market: "BTC", symbol: "BTC/USDT" };
+  }
+  if (upper.endsWith("-SWAP") || upper.endsWith("-USDT")) {
+    const base = upper.split("-")[0].replace(/^X(?=[A-Z]{2,})/, "");
+    return { market: "US_STOCK", symbol: base };
+  }
+  return { market: "A_SHARE", symbol: upper };
 }

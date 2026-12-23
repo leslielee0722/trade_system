@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Newspaper, RefreshCw, ShieldAlert } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Newspaper, RefreshCw, ShieldAlert } from "lucide-react";
 import {
   api,
   type ChartPayload,
@@ -9,53 +9,170 @@ import {
   type PolicyIntelPayload,
 } from "../api";
 import { KlineChart } from "../components/KlineChart";
+import { OperationalBanner } from "../components/OperationalBanner";
 import type { OrderDrawerSeed } from "../components/OrderDrawer";
-import { fmtPrice, fmtRRDisplay, fmtTimeShort, MARKET_LABELS, MARKET_TF_LABELS } from "../utils/format";
+import { ScanCoveragePanel } from "../components/ScanCoveragePanel";
+import { TimeText } from "../components/TimeText";
+import type {
+  CrossPageContext,
+  DisplayTimezone,
+  PrimaryPage,
+  SignalsPageState,
+  SnapshotLoadState,
+} from "../types/navigation";
+import type { OperationalEventsSummary } from "../utils/events";
+import {
+  fmtCloseDate,
+  fmtPrice,
+  fmtRRDisplay,
+  MARKET_CALENDAR_META,
+  MARKET_LABELS,
+  MARKET_TF_LABELS,
+  resolveDefaultInstId,
+} from "../utils/format";
 
 interface Props {
   data: DashboardPayload;
-  focusSymbol: { market: Market; symbol: string } | null;
+  events: OperationalEventsSummary;
+  snapshotState: SnapshotLoadState;
+  tz: DisplayTimezone;
+  state: SignalsPageState;
+  setState: React.Dispatch<React.SetStateAction<SignalsPageState>>;
+  navContext: CrossPageContext | null;
+  onClearContext: () => void;
+  onReturnOrigin: () => void;
+  onNavigate: (page: PrimaryPage, ctx?: CrossPageContext) => void;
   onOpenOrder: (seed: OrderDrawerSeed) => void;
+  onRetrySnapshot: () => void;
   onRunScan: () => void;
   scanning: boolean;
 }
 
-export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, scanning }: Props) {
-  const [marketFilter, setMarketFilter] = useState<"ALL" | Market>("ALL");
-  const [showBlocked, setShowBlocked] = useState(true);
-  const [selected, setSelected] = useState<{ market: Market; symbol: string }>({
-    market: focusSymbol?.market || "BTC",
-    symbol: focusSymbol?.symbol || "BTC/USDT",
-  });
-  const [selectedSignal, setSelectedSignal] = useState<EntrySignal | null>(null);
+interface SingleQuoteState {
+  symbolKey: string;
+  instId: string;
+  last: number;
+  quotedAt: string | null;
+  environment: string;
+}
+
+export function SignalsChartsPage({
+  data,
+  events,
+  snapshotState,
+  tz,
+  state,
+  setState,
+  navContext,
+  onClearContext,
+  onReturnOrigin,
+  onNavigate,
+  onOpenOrder,
+  onRetrySnapshot,
+  onRunScan,
+  scanning,
+}: Props) {
+  const isLost = snapshotState === "STALE_LOST";
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
+
   const [chart, setChart] = useState<ChartPayload | null>(null);
   const [chartLoading, setChartLoading] = useState(false);
   const [chartErr, setChartErr] = useState("");
-  const [showMA, setShowMA] = useState(true);
-  const [showMarkers, setShowMarkers] = useState(true);
+  const chartSeqRef = useRef(0);
+
+  // Single-symbol read-only quote: strictly defaults to null ("未获取") and clears immediately on symbol switch!
+  const [singleQuote, setSingleQuote] = useState<SingleQuoteState | null>(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [quoteErr, setQuoteErr] = useState("");
+  const quoteSeqRef = useRef(0);
+
+  // Scan job detail state (for scan-gap inspection path)
+  const [jobDetail, setJobDetail] = useState<any | null>(null);
+  const [recentJobs, setRecentJobs] = useState<any[]>([]);
+  const [jobLoading, setJobLoading] = useState(false);
+
   const [universe, setUniverse] = useState<Record<string, { symbols: string[] }>>({});
   const [aShareQuery, setAShareQuery] = useState("");
   const [aShareMatches, setAShareMatches] = useState<{ symbol: string; name: string; float_mktcap_yi: number }[]>([]);
   const [aShareSyncing, setAShareSyncing] = useState(false);
   const [aShareSyncMsg, setAShareSyncMsg] = useState("");
   const [policyIntel, setPolicyIntel] = useState<PolicyIntelPayload | null>(null);
-  const [policyOpen, setPolicyOpen] = useState(false);
   const [policyLoading, setPolicyLoading] = useState(false);
 
+  // Restore signal list scroll position from persistent page memory
   useEffect(() => {
-    if (focusSymbol) {
-      setSelected(focusSymbol);
-      setSelectedSignal(null);
+    if (listContainerRef.current && state.listScrollTop > 0) {
+      listContainerRef.current.scrollTop = state.listScrollTop;
     }
-  }, [focusSymbol]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.viewMode]);
 
   useEffect(() => {
     api.getUniverse().then((u) => setUniverse(u)).catch(() => {});
   }, []);
 
+  // Immediately clear old quote whenever selected market or symbol changes!
+  const currentSymbolKey = `${state.selectedMarket}:${state.selectedSymbol}`;
+  useEffect(() => {
+    quoteSeqRef.current += 1;
+    setSingleQuote(null);
+    setQuoteLoading(false);
+    setQuoteErr("");
+  }, [currentSymbolKey]);
+
+  const fetchSingleQuote = async () => {
+    if (state.selectedMarket === "A_SHARE" || isLost) return;
+    const seq = ++quoteSeqRef.current;
+    const instId = resolveDefaultInstId(state.selectedMarket, state.selectedSymbol);
+    setQuoteLoading(true);
+    setQuoteErr("");
+    try {
+      const res = await api.getOKXTicker(instId);
+      if (seq !== quoteSeqRef.current) return;
+      setSingleQuote({
+        symbolKey: currentSymbolKey,
+        instId: res.inst_id,
+        last: res.last,
+        quotedAt: res.quoted_at || null,
+        environment: res.environment || (data.okx_config?.simulated ? "demo" : "live"),
+      });
+    } catch (e: any) {
+      if (seq !== quoteSeqRef.current) return;
+      setSingleQuote(null);
+      setQuoteErr(e?.message || "单笔实时报价获取失败");
+    } finally {
+      if (seq === quoteSeqRef.current) setQuoteLoading(false);
+    }
+  };
+
+  // Load scan job details when in scan_job mode (strictly read-only GET!)
+  useEffect(() => {
+    if (state.viewMode !== "scan_job" || isLost) return;
+    let active = true;
+    const cov = data.scan_coverage?.markets?.[state.inspectMarket];
+    const targetJobId = state.inspectJobId || cov?.latest_job?.job_id || null;
+    setJobLoading(true);
+    Promise.all([
+      api.getScanJobs(state.inspectMarket, 8).catch(() => null),
+      targetJobId ? api.getScanJobDetail(targetJobId, false).catch(() => null) : Promise.resolve(null),
+    ])
+      .then(([jobsRes, detailRes]) => {
+        if (!active) return;
+        setRecentJobs(jobsRes?.jobs || []);
+        setJobDetail(detailRes);
+      })
+      .finally(() => {
+        if (active) setJobLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [state.viewMode, state.inspectMarket, state.inspectJobId, data.scan_coverage, isLost]);
+
+  // A-Share dynamic symbol search
   useEffect(() => {
     const term = aShareQuery.trim();
-    if (selected.market !== "A_SHARE" || !term) {
+    if (state.selectedMarket !== "A_SHARE" || !term) {
       setAShareMatches([]);
       return;
     }
@@ -74,47 +191,29 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
       active = false;
       window.clearTimeout(t);
     };
-  }, [selected.market, aShareQuery]);
+  }, [state.selectedMarket, aShareQuery]);
 
-  const handleSyncAShare = async () => {
-    setAShareSyncing(true);
-    setAShareSyncMsg("");
-    try {
-      const res = await api.syncAShareUniverse(false);
-      setAShareSyncMsg(
-        res.status === "ALREADY_RUNNING"
-          ? `后台同步进行中：${res.synced_count}/${res.eligible_count}`
-          : "已启动全市场 A 股后台增量/拉取任务（不阻塞看盘）"
-      );
-    } catch (e: any) {
-      setAShareSyncMsg(e?.message || "启动同步失败");
-    } finally {
-      setAShareSyncing(false);
-    }
-  };
-
+  // Fetch K-line chart for selected symbol (discards out-of-order late responses)
   useEffect(() => {
-    let active = true;
+    if (isLost) return;
+    const seq = ++chartSeqRef.current;
     setChartLoading(true);
     setChartErr("");
     api
-      .getChart(selected.market, selected.symbol, 360)
+      .getChart(state.selectedMarket, state.selectedSymbol, 360)
       .then((res) => {
-        if (active) setChart(res);
+        if (seq === chartSeqRef.current) setChart(res);
       })
       .catch((e: any) => {
-        if (active) {
+        if (seq === chartSeqRef.current) {
           setChart(null);
-          setChartErr(e?.message || "暂无本地行情数据，请先拉取行情");
+          setChartErr(e?.message || "暂无本地行情数据，请先刷新行情");
         }
       })
       .finally(() => {
-        if (active) setChartLoading(false);
+        if (seq === chartSeqRef.current) setChartLoading(false);
       });
-    return () => {
-      active = false;
-    };
-  }, [selected.market, selected.symbol]);
+  }, [state.selectedMarket, state.selectedSymbol, isLost]);
 
   const loadPolicy = async (refresh = false) => {
     setPolicyLoading(true);
@@ -127,23 +226,118 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
   };
 
   useEffect(() => {
-    if (policyOpen && !policyIntel) {
+    if (state.policyOpen && !policyIntel) {
       void loadPolicy(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [policyOpen]);
+  }, [state.policyOpen]);
+
+  const handleSyncAShare = async () => {
+    setAShareSyncing(true);
+    setAShareSyncMsg("");
+    try {
+      const res = await api.syncAShareUniverse(false);
+      setAShareSyncMsg(
+        res.status === "ALREADY_RUNNING"
+          ? `后台同步进行中：${res.synced_count}/${res.eligible_count}`
+          : "已启动全市场 A 股后台增量任务"
+      );
+    } catch (e: any) {
+      setAShareSyncMsg(e?.message || "启动同步失败");
+    } finally {
+      setAShareSyncing(false);
+    }
+  };
 
   const perm = data.execution_permission;
   const fw = data.framework_config;
-  const filteredSignals = (data.entry_signals || []).filter((s) => {
-    if (marketFilter !== "ALL" && s.market !== marketFilter) return false;
-    if (!showBlocked && !s.approved) return false;
-    return true;
-  });
+  const allSignals = data.entry_signals || [];
+  const approvedSignals = useMemo(() => allSignals.filter((s) => s.approved), [allSignals]);
 
-  const handleSelectSignal = (sig: EntrySignal) => {
-    setSelectedSignal(sig);
-    setSelected({ market: sig.market, symbol: sig.symbol });
+  const filteredSignals = useMemo(
+    () =>
+      allSignals.filter((s) => {
+        if (state.marketFilter !== "ALL" && s.market !== state.marketFilter) return false;
+        if (!state.showBlocked && !s.approved) return false;
+        return true;
+      }),
+    [allSignals, state.marketFilter, state.showBlocked]
+  );
+
+  // Match active signal by (market, symbol, direction, signalDate) when available, else (market, symbol)
+  const activeSignal = useMemo(() => {
+    const exact = allSignals.find(
+      (s) =>
+        s.market === state.selectedMarket &&
+        s.symbol === state.selectedSymbol &&
+        (!state.selectedDirection || s.direction === state.selectedDirection) &&
+        (!state.selectedSignalDate || s.signal_date === state.selectedSignalDate)
+    );
+    if (exact) return exact;
+    return (
+      allSignals.find(
+        (s) => s.market === state.selectedMarket && s.symbol === state.selectedSymbol
+      ) || null
+    );
+  }, [allSignals, state.selectedMarket, state.selectedSymbol, state.selectedDirection, state.selectedSignalDate]);
+
+  const approvedRankIndex = activeSignal
+    ? approvedSignals.findIndex(
+        (s) =>
+          s.market === activeSignal.market &&
+          s.symbol === activeSignal.symbol &&
+          s.direction === activeSignal.direction &&
+          s.signal_date === activeSignal.signal_date
+      )
+    : -1;
+
+  // Detect if cross-page target record changed since click ("原记录已变化")
+  const recordChangedNotice = useMemo(() => {
+    const exp = navContext?.expectedRecordKey;
+    if (!exp || isLost) return null;
+    if (exp.startsWith("job:")) {
+      const expJobId = exp.slice(4);
+      const latestId = data.scan_coverage?.markets?.[state.inspectMarket]?.latest_job?.job_id;
+      if (latestId && latestId !== expJobId) {
+        return `原扫描批次 (${expJobId}) 已更新为新批次 (${latestId})，请核对最新结果或返回上一页。`;
+      }
+      if (!latestId && !jobLoading && !jobDetail) {
+        return `原扫描批次 (${expJobId}) 已不在当前快照中。`;
+      }
+    } else if (exp.startsWith("sig:")) {
+      const [, m, sym, dir, dt] = exp.split(":");
+      const found = allSignals.some(
+        (s) => s.market === m && s.symbol === sym && s.direction === dir && s.signal_date === dt
+      );
+      if (!found) {
+        return `原记录已变化：定位的信号 (${sym} ${dir} · ${dt}) 已不在最新扫描快照中，未自动切换至其他标的。`;
+      }
+    }
+    return null;
+  }, [navContext?.expectedRecordKey, isLost, data.scan_coverage, state.inspectMarket, jobLoading, jobDetail, allSignals]);
+
+  const selectSymbolAndSignal = (sig: EntrySignal) => {
+    onClearContext();
+    setState((prev) => ({
+      ...prev,
+      viewMode: "signals",
+      selectedMarket: sig.market,
+      selectedSymbol: sig.symbol,
+      selectedDirection: sig.direction,
+      selectedSignalDate: sig.signal_date,
+    }));
+  };
+
+  const switchSymbolOnly = (market: Market, symbol: string) => {
+    onClearContext();
+    const matchingSig = allSignals.find((s) => s.market === market && s.symbol === symbol);
+    setState((prev) => ({
+      ...prev,
+      selectedMarket: market,
+      selectedSymbol: symbol,
+      selectedDirection: matchingSig?.direction,
+      selectedSignalDate: matchingSig?.signal_date,
+    }));
   };
 
   const openOrderFor = (sig: EntrySignal) => {
@@ -161,388 +355,954 @@ export function SignalsChartsPage({ data, focusSymbol, onOpenOrder, onRunScan, s
     });
   };
 
+  // Candidate quick-switch tabs (allows 1-click NVDA / MSFT switching right in chart header!)
+  const quickSwitchSignals = useMemo(() => {
+    const sameMarketApproved = approvedSignals.filter((s) => s.market === state.selectedMarket);
+    if (sameMarketApproved.length >= 2) return sameMarketApproved.slice(0, 6);
+    if (approvedSignals.length >= 2) return approvedSignals.slice(0, 6);
+    return filteredSignals.slice(0, 5);
+  }, [approvedSignals, filteredSignals, state.selectedMarket]);
+
   const symbolsInMarket = Array.from(
-    new Set([...(universe[selected.market]?.symbols || []), selected.symbol])
+    new Set([
+      ...(universe[state.selectedMarket]?.symbols || []),
+      ...allSignals.filter((s) => s.market === state.selectedMarket).map((s) => s.symbol),
+      state.selectedSymbol,
+    ])
   );
+
+  // Snapshot lost state view
+  if (isLost) {
+    return (
+      <div className="stack">
+        <OperationalBanner
+          banner={events.banner}
+          currentPage="signals"
+          onNavigate={onNavigate}
+          onRetrySnapshot={onRetrySnapshot}
+        />
+        <ScanCoveragePanel
+          rows={events.scanRows}
+          scanCoverage={data.scan_coverage}
+          isLost
+          currentPage="signals"
+          showReturnToWorkbench
+          onNavigate={onNavigate}
+        />
+        <section className="panel">
+          <h2>候选信号与图表</h2>
+          <p className="muted" style={{ marginTop: 8 }}>
+            快照已失联，无法核实当前候选信号与有效批次。请先点击上方「重试只读快照」恢复连接。
+          </p>
+        </section>
+      </div>
+    );
+  }
+
+  // Active scan coverage & job detail for state.inspectMarket
+  const inspectCov = data.scan_coverage?.markets?.[state.inspectMarket];
+  const inspectRow = events.scanRows.find((r) => r.market === state.inspectMarket) || events.scanRows[0];
+  const effectiveJob = jobDetail || inspectCov?.latest_job || null;
+  const calMeta = MARKET_CALENDAR_META[state.inspectMarket];
+  const activeQuote = singleQuote && singleQuote.symbolKey === currentSymbolKey ? singleQuote : null;
+
   const aUni = data.a_share_universe;
   const aStats = data.a_share_scan_stats;
   const aBenchState = aStats?.benchmark_direction_state || data.regimes?.A_SHARE?.direction_state;
   const aGateEnabled = aStats?.benchmark_gate_enabled ?? fw?.enable_a_share_benchmark_gate ?? true;
-  const aGateOpen = aStats?.benchmark_gate_open ?? (aBenchState === "LONG_ONLY");
+  const aGateOpen = aStats?.benchmark_gate_open ?? aBenchState === "LONG_ONLY";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Full A-Share Screener Status Strip */}
-      {aUni?.enabled && (
-        <div className="card" style={{ padding: "10px 14px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12.5 }}>
-            <span className={`badge ${aUni.running ? "badge-warn" : aUni.synced_count > 0 ? "badge-ok" : "badge-neutral"}`}>
-              {aUni.running ? `A股同步中 (${aUni.phase})` : "A股全市场海选池"}
-            </span>
-            {aGateEnabled && aBenchState && (
-              <span className={`badge ${aGateOpen ? "badge-ok" : "badge-warn"}`}>
-                {aGateOpen ? "沪深300闸门: 多头放行" : `沪深300闸门: 空仓拦截 (${aBenchState})`}
-              </span>
+    <div className="stack">
+      {/* Conditional Alert Banner when abnormal/blocking issue exists */}
+      {events.hasActiveAlert && (
+        <OperationalBanner
+          banner={events.banner}
+          currentPage="signals"
+          onNavigate={onNavigate}
+          onRetrySnapshot={onRetrySnapshot}
+        />
+      )}
+
+      {/* Target Record Changed Guard ("原记录已变化") */}
+      {recordChangedNotice && (
+        <div className="warn-box between" role="status">
+          <span>{recordChangedNotice}</span>
+          <div className="row" style={{ gap: 8 }}>
+            {navContext?.originPage && (
+              <button type="button" className="btn btn-sm btn-warn" onClick={onReturnOrigin}>
+                <ArrowLeft size={13} /> 返回上一页
+              </button>
             )}
-            {(aStats?.strength_ranking_enabled ?? fw?.enable_a_share_strength_ranking) && (
-              <span className="badge badge-neutral">S7 强度主排 (RS60+大资金)</span>
-            )}
-            <span className="mono">
-              合格活跃股 <strong>{aUni.eligible_count.toLocaleString()}</strong> / {aUni.total_raw.toLocaleString()} 只 · 本地已就绪{" "}
-              <strong>{aUni.synced_count.toLocaleString()}</strong> 只
-            </span>
-            <span className="muted">
-              （已剔除 ST/退市/北交所/流通市值&lt;{aUni.rules?.min_float_mktcap_yi ?? 30}亿/成交&lt;{aUni.rules?.min_daily_amount_wan ?? 5000}万 · 盘后 15:18 自动增量）
-            </span>
-            {aShareSyncMsg && <span className="badge badge-accent">{aShareSyncMsg}</span>}
+            <button type="button" className="btn btn-sm" onClick={onClearContext}>
+              留在当前页查看最新记录
+            </button>
           </div>
-          <button className="btn btn-sm" onClick={handleSyncAShare} disabled={aShareSyncing || aUni.running}>
-            <RefreshCw size={12} /> {aUni.running ? `同步中 ${aUni.backfill_done}/${aUni.backfill_total || aUni.eligible_count}` : "同步全市场 A 股"}
-          </button>
         </div>
       )}
 
-      {/* Split Pane: Left Signal List + Right Interactive Chart (Preserves selection & filter!) */}
-      <div className="split-pane">
-        {/* Left: Candidate & Blocked Signals */}
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div className="card-header" style={{ marginBottom: 4 }}>
-            <div>
-              <div className="card-title">近 3 根执行周期 K 线信号 ({filteredSignals.length})</div>
-              <div className="card-subtitle">
-                A股 {fw?.execution_timeframes?.A_SHARE || "1D"} · 美股 {fw?.execution_timeframes?.US_STOCK || "1D"} · BTC {fw?.execution_timeframes?.BTC || "1D"} 收盘确认
-              </div>
+      {/* Mode Switch & Task Batch Strip (Always first!) */}
+      <section className="panel" style={{ padding: "14px 18px" }}>
+        <div className="between">
+          <div className="row" style={{ gap: 10 }}>
+            <div className="segment" role="group" aria-label="信号页视图切换">
+              <button
+                type="button"
+                aria-pressed={state.viewMode === "signals"}
+                onClick={() => setState((p) => ({ ...p, viewMode: "signals" }))}
+              >
+                候选与图表 ({filteredSignals.length})
+              </button>
+              <button
+                type="button"
+                aria-pressed={state.viewMode === "scan_job"}
+                onClick={() => setState((p) => ({ ...p, viewMode: "scan_job" }))}
+              >
+                扫描任务批次 {events.scanGapCount > 0 ? `(${events.scanGapCount} 缺口)` : ""}
+              </button>
             </div>
-            <button className="btn btn-sm" onClick={onRunScan} disabled={scanning}>
-              <RefreshCw size={12} /> {scanning ? "扫描中..." : "重新扫描"}
-            </button>
-          </div>
 
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <div className="pill-group">
-              {(["ALL", "BTC", "US_STOCK", "A_SHARE"] as const).map((m) => (
-                <button
-                  key={m}
-                  className={`pill-btn ${marketFilter === m ? "active" : ""}`}
-                  onClick={() => setMarketFilter(m)}
-                >
-                  {m === "ALL" ? "全部" : MARKET_LABELS[m]}
-                </button>
-              ))}
-            </div>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, color: "var(--text-2)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={showBlocked}
-                onChange={(e) => setShowBlocked(e.target.checked)}
-              />
-              包含被拦截/复盘信号
-            </label>
-          </div>
-
-          {!data.has_scan ? (
-            <div className="empty-state">
-              尚未运行扫描。点击右上角「重新扫描」后展示候选信号与拦截明细。
-            </div>
-          ) : filteredSignals.length === 0 ? (
-            <div className="empty-state">
-              正常扫描完成：当前筛选条件下近 3 根执行周期 K 线无触发信号。
-            </div>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 620, overflowY: "auto", paddingRight: 2 }}>
-              {filteredSignals.map((sig) => {
-                const isActive = selected.market === sig.market && selected.symbol === sig.symbol;
-                const accountBlocked = sig.market !== "A_SHARE" && !perm?.okx_execution_allowed;
+            <div className="segment" role="group" aria-label="市场筛选">
+              {(["ALL", "BTC", "US_STOCK", "A_SHARE"] as const).map((m) => {
+                const active =
+                  state.viewMode === "scan_job"
+                    ? m !== "ALL" && state.inspectMarket === m
+                    : state.marketFilter === m;
+                if (state.viewMode === "scan_job" && m === "ALL") return null;
                 return (
-                  <div
-                    key={`${sig.market}-${sig.symbol}-${sig.signal_date}-${sig.direction}`}
-                    className="mobile-card"
-                    style={{
-                      cursor: "pointer",
-                      borderColor: isActive ? "var(--accent)" : undefined,
-                      background: isActive ? "rgba(56, 189, 248, 0.08)" : undefined,
+                  <button
+                    key={m}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      if (state.viewMode === "scan_job" && m !== "ALL") {
+                        const nextJob = data.scan_coverage?.markets?.[m]?.latest_job?.job_id || null;
+                        setState((p) => ({ ...p, inspectMarket: m, inspectJobId: nextJob }));
+                      } else {
+                        setState((p) => ({ ...p, marketFilter: m }));
+                      }
                     }}
-                    onClick={() => handleSelectSignal(sig)}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <strong>{sig.symbol}</strong>
-                        {sig.symbol_name && <span className="muted" style={{ fontSize: 12 }}>{sig.symbol_name}</span>}
-                        <span className={`badge ${sig.direction === "LONG" ? "badge-long" : "badge-short"}`}>{sig.direction}</span>
-                        <span className="badge badge-neutral">{sig.timeframe}</span>
-                        <span className={`badge ${sig.conviction_tier === "HIGH" ? "badge-high" : sig.conviction_tier === "LOW" ? "badge-low" : "badge-medium"}`}>
-                          {sig.conviction_tier}
-                        </span>
-                        {sig.market === "A_SHARE" && sig.strength_score != null && (
-                          <span className="badge badge-accent mono" title="S7 主排序强度分 = 3.0*clip(RS60,-0.3,1.5) + 0.5*log10(成交额亿元)">
-                            强度 {sig.strength_score.toFixed(2)}
-                            {sig.rs60_pct != null ? ` · RS60 ${sig.rs60_pct >= 0 ? "+" : ""}${sig.rs60_pct.toFixed(1)}%` : ""}
-                            {sig.turnover_yi != null ? ` · ${sig.turnover_yi.toFixed(1)}亿` : ""}
-                          </span>
-                        )}
-                      </div>
-                      <button
-                        className="btn btn-primary btn-sm"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openOrderFor(sig);
-                        }}
-                        disabled={!sig.approved}
-                      >
-                        预览下单
-                      </button>
-                    </div>
-
-                    {/* Explicitly separated: Trigger Reason / Scan Result / Execution Limit */}
-                    <div style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 3 }}>
-                      <div>
-                        <span className="muted">触发原因：</span>
-                        <span>{sig.reason}</span>
-                      </div>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                        <span className="muted">扫描结论：</span>
-                        <span className={`badge ${sig.approved ? "badge-ok" : "badge-warn"}`}>
-                          {sig.approved ? "规则通过" : `扫描拦截: ${sig.block_reason || "风控限制"}`}
-                        </span>
-                        <span className="muted">执行许可：</span>
-                        <span className={`badge ${accountBlocked ? "badge-danger" : "badge-ok"}`}>
-                          {sig.market === "A_SHARE"
-                            ? perm?.local_ledger_allowed
-                              ? "可记本地账本"
-                              : "全局冻结中"
-                            : accountBlocked
-                            ? "账户限制增仓"
-                            : "允许委托"}
-                        </span>
-                      </div>
-                      <div className="mono" style={{ color: "var(--text-2)" }}>
-                        参考 {fmtPrice(sig.entry_price)} · 止损 {fmtPrice(sig.stop_price)} · {fmtRRDisplay(sig, fw?.exit_mode, fw?.pullback_ma_period)}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-2)" }}>
-                        收盘时刻　{sig.confirmed_at || sig.signal_date} · {MARKET_TF_LABELS[sig.market]} · 策略版本 {sig.strategy_version || fw?.rule_version}
-                      </div>
-                    </div>
-                  </div>
+                    {m === "ALL" ? "全部市场" : MARKET_LABELS[m]}
+                  </button>
                 );
               })}
             </div>
-          )}
-        </div>
+          </div>
 
-        {/* Right: Interactive K-Line & Overlay Chart */}
-        <div className="card">
-          <div className="card-header">
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <select
-                value={selected.market}
-                onChange={(e) => {
-                  const m = e.target.value as Market;
-                  const firstSym = universe[m]?.symbols?.[0] || (m === "BTC" ? "BTC/USDT" : m === "US_STOCK" ? "NVDA" : "510300.SH");
-                  setSelected({ market: m, symbol: firstSym });
-                  setSelectedSignal(null);
+          <div className="row" style={{ gap: 10 }}>
+            {state.viewMode === "signals" && (
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  fontSize: 12.5,
+                  color: "var(--muted)",
+                  cursor: "pointer",
                 }}
-                style={{ background: "var(--bg-0)", color: "var(--text-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "5px 8px", fontSize: 12.5 }}
               >
-                <option value="BTC">{MARKET_LABELS.BTC}</option>
-                <option value="US_STOCK">{MARKET_LABELS.US_STOCK}</option>
-                <option value="A_SHARE">{MARKET_LABELS.A_SHARE}</option>
-              </select>
-              <select
-                value={selected.symbol}
-                onChange={(e) => {
-                  setSelected({ market: selected.market, symbol: e.target.value });
-                  setSelectedSignal(null);
-                }}
-                style={{ background: "var(--bg-0)", color: "var(--text-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "5px 8px", fontSize: 12.5 }}
+                <input
+                  type="checkbox"
+                  checked={state.showBlocked}
+                  onChange={(e) => setState((p) => ({ ...p, showBlocked: e.target.checked }))}
+                />
+                包含被拒信号
+              </label>
+            )}
+            <button type="button" className="btn btn-sm" onClick={onRunScan} disabled={scanning}>
+              <RefreshCw size={12} /> {scanning ? "扫描中..." : "刷新行情并扫描"}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* VIEW A: Scan Gap / Task Batch Detail First (Entered from Scan Gap or Batch Tab) */}
+      {state.viewMode === "scan_job" ? (
+        <>
+          <section className="panel card-focus-ring" aria-label="扫描任务批次详情">
+            <div className="between" style={{ marginBottom: 12 }}>
+              <div>
+                <h2>
+                  {MARKET_LABELS[state.inspectMarket]}日线扫描 · 应跑收盘日{" "}
+                  {fmtCloseDate(inspectCov?.expected_close_date, false, "—")}
+                </h2>
+                <small>
+                  {calMeta.closeLabel}（{calMeta.tzName}） · 历史完整批次与最新任务严格分开展示
+                </small>
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                {navContext?.originPage ? (
+                  <button type="button" className="link-btn" onClick={onReturnOrigin}>
+                    <ArrowLeft size={14} /> 返回{navContext.originLabel || "工作台"}
+                  </button>
+                ) : (
+                  <button type="button" className="link-btn" onClick={() => onNavigate("workbench")}>
+                    <ArrowLeft size={14} /> 返回工作台
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="queue-list">
+              <div className="queue-item">
+                <div className="queue-item-main">
+                  <b>任务批次 {effectiveJob?.job_id || "尚无任务记录"}</b>
+                  <small>
+                    {calMeta.tzName} · 目标收盘日{" "}
+                    {fmtCloseDate(effectiveJob?.target_close_date || inspectCov?.expected_close_date, false, "—")}
+                    {effectiveJob?.trigger_type ? ` · 触发方式 ${effectiveJob.trigger_type}` : ""}
+                    {effectiveJob?.attempt_count != null ? ` · 已尝试 ${effectiveJob.attempt_count} 次` : ""}
+                  </small>
+                </div>
+                <span className={`chip ${inspectRow.tone === "neutral" ? "" : inspectRow.tone}`}>
+                  {inspectRow.statusLabel}
+                </span>
+              </div>
+
+              <div className="queue-item">
+                <div className="queue-item-main">
+                  <b>分类覆盖（已分类 / 标的池总分母）</b>
+                  <small>
+                    {!effectiveJob
+                      ? "当前尚无该市场扫描任务记录，不能视为完整。"
+                      : !effectiveJob.universe_known || effectiveJob.universe_count == null
+                      ? "标的池总分母未知，严禁当成完整覆盖。"
+                      : inspectRow.hasGap
+                      ? `尚有 ${Math.max(0, effectiveJob.universe_count - effectiveJob.classified_total)} 个标的未完成有效分类，当前批次结果不完整。`
+                      : "本批次已完成标的池全部标的分类。"}
+                  </small>
+                </div>
+                <strong className="mono">{inspectRow.ratioText}</strong>
+              </div>
+
+              <div className="queue-item">
+                <div className="queue-item-main">
+                  <b>最近完整收盘日</b>
+                  <small>
+                    最近完整成功时间：
+                    {inspectCov?.last_successful_at ? (
+                      <>
+                        {" "}
+                        <TimeText value={inspectCov.last_successful_at} tz={tz} />
+                      </>
+                    ) : (
+                      " 尚无记录"
+                    )}
+                  </small>
+                </div>
+                <strong className="mono">
+                  {fmtCloseDate(inspectCov?.last_successful_close_date, false, "尚未完成")}
+                </strong>
+              </div>
+
+              {effectiveJob?.status_counts && Object.keys(effectiveJob.status_counts).length > 0 && (
+                <div className="queue-item">
+                  <div className="queue-item-main">
+                    <b>标的分类统计明细</b>
+                    <small>
+                      {Object.entries(effectiveJob.status_counts)
+                        .map(([k, v]) => `${k}: ${v}`)
+                        .join(" · ")}
+                    </small>
+                  </div>
+                  <span className="chip">{effectiveJob.end_reason || effectiveJob.status}</span>
+                </div>
+              )}
+            </div>
+
+            {Array.isArray(effectiveJob?.gap_symbols) && effectiveJob.gap_symbols.length > 0 && (
+              <details style={{ marginTop: 12 }} open>
+                <summary>未完成或异常分类标的明细 ({effectiveJob.gap_symbols.length})</summary>
+                <div className="table-wrap" style={{ marginTop: 8 }}>
+                  <table className="resp-table">
+                    <thead>
+                      <tr>
+                        <th>标的代码</th>
+                        <th>分类状态</th>
+                        <th>K线根数 / 末根日期</th>
+                        <th style={{ textAlign: "right" }}>原因说明</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {effectiveJob.gap_symbols.slice(0, 30).map((g: any) => (
+                        <tr key={g.symbol}>
+                          <td className="mono">{g.symbol}</td>
+                          <td data-label="分类状态">
+                            <span className="chip amber">{g.status}</span>
+                          </td>
+                          <td data-label="K线 / 末根日期" className="mono">
+                            {g.bar_count ?? "—"} / {g.last_bar_date || "—"}
+                          </td>
+                          <td data-label="原因说明">{g.detail || "未记录"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            )}
+
+            {(recentJobs.length > 0 || (inspectCov?.unfinished_jobs?.length ?? 0) > 0) && (
+              <details style={{ marginTop: 10 }}>
+                <summary>
+                  历史与未完结批次记录 ({recentJobs.length || inspectCov?.unfinished_jobs?.length || 0})
+                </summary>
+                <div className="table-wrap" style={{ marginTop: 8 }}>
+                  <table className="resp-table">
+                    <thead>
+                      <tr>
+                        <th>任务编号</th>
+                        <th>目标收盘日</th>
+                        <th>分类 / 分母</th>
+                        <th style={{ textAlign: "right" }}>状态</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(recentJobs.length > 0 ? recentJobs : inspectCov?.unfinished_jobs || []).map((j: any) => (
+                        <tr
+                          key={j.job_id}
+                          style={{ cursor: "pointer" }}
+                          onClick={() => setState((p) => ({ ...p, inspectJobId: j.job_id }))}
+                        >
+                          <td className="mono">{j.job_id}</td>
+                          <td data-label="目标收盘日" className="mono">
+                            {fmtCloseDate(j.target_close_date)}
+                          </td>
+                          <td data-label="分类 / 分母" className="mono">
+                            {j.universe_known === false || j.universe_count == null
+                              ? j.classified_total != null
+                                ? `${j.classified_total} / 分母未知`
+                                : "未记录"
+                              : `${j.classified_total ?? 0} / ${j.universe_count}`}
+                          </td>
+                          <td>
+                            <span
+                              className={`chip ${
+                                j.status === "COMPLETED" && j.is_complete_coverage ? "green" : "amber"
+                              }`}
+                            >
+                              {j.status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            )}
+
+            <div className="row" style={{ marginTop: 14, gap: 10 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() =>
+                  setState((p) => ({
+                    ...p,
+                    viewMode: "signals",
+                    marketFilter: approvedSignals.some((s) => s.market === state.inspectMarket)
+                      ? state.inspectMarket
+                      : "ALL",
+                  }))
+                }
               >
-                {symbolsInMarket.map((sym) => (
-                  <option key={sym} value={sym}>{sym}</option>
-                ))}
-              </select>
-              {selected.market === "A_SHARE" && aUni?.enabled && (
-                <div style={{ position: "relative" }}>
-                  <input
-                    type="text"
-                    placeholder="搜全市场代码/简称..."
-                    value={aShareQuery}
-                    onChange={(e) => setAShareQuery(e.target.value)}
-                    style={{ background: "var(--bg-0)", color: "var(--text-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "5px 8px", fontSize: 12.5, width: 155 }}
-                  />
-                  {aShareMatches.length > 0 && (
-                    <div style={{ position: "absolute", top: "100%", left: 0, right: 0, zIndex: 30, background: "var(--bg-1)", border: "1px solid var(--border)", borderRadius: 6, marginTop: 4, maxHeight: 220, overflowY: "auto", minWidth: 210 }}>
-                      {aShareMatches.map((item) => (
+                查看候选信号 ({approvedSignals.length})
+              </button>
+              {jobLoading && <small>正在同步任务明细...</small>}
+            </div>
+          </section>
+
+          <ScanCoveragePanel
+            rows={events.scanRows}
+            scanCoverage={data.scan_coverage}
+            dataGaps={data.data_gaps}
+            currentPage="signals"
+            showReturnToWorkbench={false}
+            onNavigate={onNavigate}
+            onSelectMarketJob={(m, jid) =>
+              setState((p) => ({ ...p, viewMode: "scan_job", inspectMarket: m, inspectJobId: jid }))
+            }
+          />
+        </>
+      ) : (
+        /* VIEW B: Candidate & Blocked Signals + Chart + Signal Review */
+        <>
+          {/* A-Share Screener Strip (when enabled) */}
+          {aUni?.enabled && (
+            <section className="panel" style={{ padding: "12px 18px" }}>
+              <div className="between">
+                <div className="row" style={{ gap: 8, fontSize: 13 }}>
+                  <span className={`chip ${aUni.running ? "amber" : aUni.synced_count > 0 ? "green" : ""}`}>
+                    {aUni.running ? `A 股同步中 (${aUni.phase})` : "A 股全市场海选池"}
+                  </span>
+                  {aGateEnabled && aBenchState && (
+                    <span className={`chip ${aGateOpen ? "green" : "amber"}`}>
+                      {aGateOpen ? "沪深300闸门: 多头放行" : `沪深300闸门: 空仓拦截 (${aBenchState})`}
+                    </span>
+                  )}
+                  <span className="mono">
+                    活跃股 {aUni.eligible_count.toLocaleString()} / {aUni.total_raw.toLocaleString()} · 已同步{" "}
+                    {aUni.synced_count.toLocaleString()}
+                  </span>
+                  {aShareSyncMsg && <span className="chip blue">{aShareSyncMsg}</span>}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={handleSyncAShare}
+                  disabled={aShareSyncing || aUni.running}
+                >
+                  <RefreshCw size={12} />{" "}
+                  {aUni.running
+                    ? `同步中 ${aUni.backfill_done}/${aUni.backfill_total || aUni.eligible_count}`
+                    : "同步 A 股行情池"}
+                </button>
+              </div>
+            </section>
+          )}
+
+          {/* Top Chart + Signal Review Grid (Matches prototype's fast symbol review & K-line pairing) */}
+          <div className="split-pane-chart-first">
+            {/* Left: Selected Symbol Chart */}
+            <section className="panel" aria-label="选中标的图表">
+              <div className="between" style={{ marginBottom: 12 }}>
+                <div className="row" style={{ gap: 8 }}>
+                  <h2>
+                    {state.selectedSymbol} · {MARKET_LABELS[state.selectedMarket]}
+                  </h2>
+                  {chart && (
+                    <span
+                      className={`chip ${
+                        chart.direction_state === "LONG_ONLY"
+                          ? "green"
+                          : chart.direction_state === "SHORT_ONLY"
+                          ? "red"
+                          : "amber"
+                      }`}
+                    >
+                      方向 {chart.direction_state || "—"}
+                    </span>
+                  )}
+                </div>
+
+                {/* Quick Candidate Switcher Tabs (e.g. NVDA / MSFT 1-click toggle) */}
+                {quickSwitchSignals.length > 0 && (
+                  <div className="segment" role="group" aria-label="快速切换候选标的">
+                    {quickSwitchSignals.map((qs) => {
+                      const pressed =
+                        qs.market === state.selectedMarket && qs.symbol === state.selectedSymbol;
+                      return (
                         <button
-                          key={item.symbol}
-                          className="btn btn-sm"
-                          style={{ width: "100%", justifyContent: "space-between", border: "none", borderRadius: 0 }}
-                          onClick={() => {
-                            setSelected({ market: "A_SHARE", symbol: item.symbol });
-                            setSelectedSignal(null);
-                            setAShareQuery("");
-                            setAShareMatches([]);
+                          key={`${qs.market}-${qs.symbol}-${qs.direction}`}
+                          type="button"
+                          aria-pressed={pressed}
+                          onClick={() => selectSymbolAndSignal(qs)}
+                        >
+                          {qs.symbol}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Arbitrary Market / Symbol Selector & Chart Overlay Toggles */}
+              <div className="between" style={{ marginBottom: 10 }}>
+                <div className="row" style={{ gap: 8 }}>
+                  <select
+                    aria-label="选择图表市场"
+                    className="control-input"
+                    style={{ width: "auto" }}
+                    value={state.selectedMarket}
+                    onChange={(e) => {
+                      const m = e.target.value as Market;
+                      const firstSym =
+                        approvedSignals.find((s) => s.market === m)?.symbol ||
+                        universe[m]?.symbols?.[0] ||
+                        (m === "BTC" ? "BTC/USDT" : m === "US_STOCK" ? "NVDA" : "510300.SH");
+                      switchSymbolOnly(m, firstSym);
+                    }}
+                  >
+                    <option value="BTC">{MARKET_LABELS.BTC}</option>
+                    <option value="US_STOCK">{MARKET_LABELS.US_STOCK}</option>
+                    <option value="A_SHARE">{MARKET_LABELS.A_SHARE}</option>
+                  </select>
+
+                  <select
+                    aria-label="选择标的代码"
+                    className="control-input"
+                    style={{ width: "auto" }}
+                    value={state.selectedSymbol}
+                    onChange={(e) => switchSymbolOnly(state.selectedMarket, e.target.value)}
+                  >
+                    {symbolsInMarket.map((sym) => (
+                      <option key={sym} value={sym}>
+                        {sym}
+                      </option>
+                    ))}
+                  </select>
+
+                  {state.selectedMarket === "A_SHARE" && aUni?.enabled && (
+                    <div style={{ position: "relative" }}>
+                      <input
+                        type="text"
+                        className="control-input"
+                        placeholder="搜全市场代码/简称..."
+                        value={aShareQuery}
+                        onChange={(e) => setAShareQuery(e.target.value)}
+                        style={{ width: 160 }}
+                      />
+                      {aShareMatches.length > 0 && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            top: "100%",
+                            left: 0,
+                            zIndex: 35,
+                            background: "var(--panel)",
+                            border: "1px solid var(--line)",
+                            borderRadius: 8,
+                            marginTop: 4,
+                            maxHeight: 220,
+                            overflowY: "auto",
+                            minWidth: 220,
                           }}
                         >
-                          <span className="mono">{item.symbol}</span>
-                          <span className="muted">{item.name}</span>
-                        </button>
-                      ))}
+                          {aShareMatches.map((item) => (
+                            <button
+                              key={item.symbol}
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ width: "100%", justifyContent: "space-between", border: 0, borderRadius: 0 }}
+                              onClick={() => {
+                                switchSymbolOnly("A_SHARE", item.symbol);
+                                setAShareQuery("");
+                                setAShareMatches([]);
+                              }}
+                            >
+                              <span className="mono">{item.symbol}</span>
+                              <span className="muted">{item.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
-              )}
-              {chart && (
+
+                <div className="row" style={{ gap: 10 }}>
+                  <label style={{ fontSize: 12, color: "var(--muted)", display: "inline-flex", gap: 4, alignItems: "center" }}>
+                    <input
+                      type="checkbox"
+                      checked={state.showMA}
+                      onChange={(e) => setState((p) => ({ ...p, showMA: e.target.checked }))}
+                    />
+                    MA{fw?.pullback_ma_period ?? 30}/MA{fw?.direction_ma_period ?? 60}
+                  </label>
+                  <label style={{ fontSize: 12, color: "var(--muted)", display: "inline-flex", gap: 4, alignItems: "center" }}>
+                    <input
+                      type="checkbox"
+                      checked={state.showMarkers}
+                      onChange={(e) => setState((p) => ({ ...p, showMarkers: e.target.checked }))}
+                    />
+                    历史标记
+                  </label>
+                </div>
+              </div>
+
+              {chartLoading ? (
+                <div className="empty-state">正在加载 {state.selectedSymbol} K 线与均线数据...</div>
+              ) : chartErr ? (
+                <div className="warn-box">
+                  <ShieldAlert size={14} style={{ display: "inline", verticalAlign: "middle", marginRight: 6 }} />
+                  无本地行情或加载失败：{chartErr}
+                </div>
+              ) : chart ? (
                 <>
-                  <span className="badge badge-accent">{chart.timeframe} · {chart.timezone || "本地"}</span>
-                  <span className={`badge ${chart.direction_state === "LONG_ONLY" ? "badge-bull" : chart.direction_state === "SHORT_ONLY" ? "badge-bear" : "badge-chop"}`}>
-                    日线方向 {chart.direction_state}
-                  </span>
-                </>
-              )}
-            </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <label style={{ fontSize: 11.5, color: "var(--text-2)", display: "inline-flex", gap: 4, alignItems: "center" }}>
-                <input type="checkbox" checked={showMA} onChange={(e) => setShowMA(e.target.checked)} /> MA{fw?.pullback_ma_period ?? 30}/MA{fw?.direction_ma_period ?? 60}
-              </label>
-              <label style={{ fontSize: 11.5, color: "var(--text-2)", display: "inline-flex", gap: 4, alignItems: "center" }}>
-                <input type="checkbox" checked={showMarkers} onChange={(e) => setShowMarkers(e.target.checked)} /> 历史回测信号标
-              </label>
-              <button
-                className="btn btn-primary btn-sm"
-                disabled={!!selectedSignal && !selectedSignal.approved}
-                onClick={() =>
-                  onOpenOrder({
-                    channel: selected.market === "A_SHARE" ? "LOCAL" : "OKX",
-                    market: selected.market,
-                    symbol: selected.symbol,
-                    direction: selectedSignal?.direction || "LONG",
-                    entryPrice: selectedSignal?.entry_price || chart?.candles?.[chart.candles.length - 1]?.close,
-                    stopPrice: selectedSignal?.stop_price,
-                    suggestedBaseQty: selectedSignal?.suggested_qty,
-                    leverage: selectedSignal?.suggested_leverage || (selected.market === "A_SHARE" ? 1 : 2),
-                    strategyName: selectedSignal?.strategy || "chart_review",
-                    signal: selectedSignal || undefined,
-                  })
-                }
-              >
-                打开下单抽屉
-              </button>
-            </div>
-          </div>
-
-          <div className="info-box" style={{ marginBottom: 10, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <span>
-              <strong>图例区分：</strong>实线 = 已确认持仓均价 / 生效保护止损；虚线 = 计划参考价 / 计划止损 / 计划目标；箭头 = 历史策略回测标记（非真实成交）。
-            </span>
-            {chart && (
-              <span className="mono" style={{ fontSize: 11.5 }}>
-                最新 K 线：{chart.last_bar_time || "—"}（共 {chart.bar_count ?? chart.candles.length} 根）
-              </span>
-            )}
-          </div>
-
-          {chartLoading ? (
-            <div className="empty-state">正在加载 {selected.symbol} K 线与指标...</div>
-          ) : chartErr ? (
-            <div className="warn-box">
-              <ShieldAlert size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              无行情或加载失败：{chartErr}
-            </div>
-          ) : chart ? (
-            <KlineChart data={chart} showMA={showMA} showMarkers={showMarkers} />
-          ) : null}
-
-          {selectedSignal && (
-            <div className="card" style={{ marginTop: 12, padding: 12, background: "var(--bg-0)" }}>
-              <div className="kpi-label">
-                <span>当前选中信号复查：{selectedSignal.symbol} ({selectedSignal.direction})</span>
-                <span className="mono">{selectedSignal.signal_date}</span>
-              </div>
-              <div className="metric-row">
-                <span>策略触发依据</span>
-                <span>{selectedSignal.reason}</span>
-              </div>
-              <div className="metric-row">
-                <span>反面证据 · 仅供复核</span>
-                <span>{selectedSignal.breakout_atr != null && <>突破 {selectedSignal.breakout_atr} ATR · </>}
-                  {selectedSignal.counterpoints?.join(" · ") || "暂无已记录的警示"}</span>
-              </div>
-              <div className="metric-row">
-                <span>离场与失效条件</span>
-                <span>
-                  {fmtRRDisplay(selectedSignal, fw?.exit_mode, fw?.pullback_ma_period)} · 保护止损 {fmtPrice(selectedSignal.stop_price)} · 日线 MA{fw?.direction_ma_period ?? 60} 反向或收盘破 MA{fw?.pullback_ma_period ?? 30} 离场
-                </span>
-              </div>
-              <div className="metric-row">
-                <span>风险预算与建议仓位</span>
-                <span className="mono">
-                  单笔风险 {selectedSignal.risk_budget_pct ?? "—"}%（系数 {selectedSignal.risk_multiplier ?? 1}x）· 建议资产量 {selectedSignal.suggested_qty}
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Collapsible Policy Intelligence (Clearly Marked Reference-Only, Separated from Order Execution) */}
-      <div className="card">
-        <div className="card-header" style={{ marginBottom: policyOpen ? 12 : 0 }}>
-          <div className="card-title">
-            <Newspaper size={15} /> 宏观与政策情报
-            <span className="badge badge-neutral">参考情报 · 不直接触发自动下单</span>
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            {policyOpen && (
-              <button className="btn btn-sm" onClick={() => void loadPolicy(true)} disabled={policyLoading}>
-                <RefreshCw size={12} /> {policyLoading ? "检索中..." : "刷新情报"}
-              </button>
-            )}
-            <button className="btn btn-sm" onClick={() => setPolicyOpen((v) => !v)}>
-              {policyOpen ? "收起情报详情" : "展开查看政策情报"}
-            </button>
-          </div>
-        </div>
-
-        {policyOpen && (
-          policyLoading && !policyIntel ? (
-            <div className="empty-state">正在加载三市场政策情报...</div>
-          ) : policyIntel ? (
-            <div className="grid-3">
-              {(["A_SHARE", "US_STOCK", "BTC"] as Market[]).map((m) => {
-                const a = policyIntel.assessments?.[m];
-                if (!a) return null;
-                return (
-                  <div key={m} className="mobile-card">
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <strong>{MARKET_LABELS[m]}</strong>
-                      <span className={`badge ${a.polarity === "POSITIVE" ? "badge-ok" : a.polarity === "NEGATIVE" ? "badge-danger" : "badge-neutral"}`}>
-                        {a.polarity_zh} ({a.score.toFixed(2)})
-                      </span>
-                    </div>
-                    <div className="kpi-sub">{a.summary_reason}</div>
-                    <div style={{ fontSize: 11, color: "var(--text-2)" }}>
-                      抓取时间：{fmtTimeShort(a.fetched_at)} · 来源：{(a.sources_used || []).join(" / ") || "公开财经源"}
-                    </div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                      {(a.items || []).slice(0, 4).map((item) => (
-                        <div key={item.item_id} style={{ borderTop: "1px dashed var(--border)", paddingTop: 6, fontSize: 11.5 }}>
-                          <a href={item.url} target="_blank" rel="noreferrer" style={{ color: "var(--accent)", textDecoration: "none" }}>
-                            {item.title}
-                          </a>
-                          <div className="muted" style={{ fontSize: 10.5 }}>
-                            {item.source} · {item.published_at || "—"} · {item.polarity}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
+                  <KlineChart data={chart} showMA={state.showMA} showMarkers={state.showMarkers} />
+                  <div className="between" style={{ marginTop: 8 }}>
+                    <small>
+                      实线 = 已确认持仓均价/止损 · 虚线 = 信号计划价/计划止损 · 箭头 = 历史回测标记
+                    </small>
+                    <small className="mono">
+                      末根 {chart.last_bar_time || "—"} · {chart.timeframe || "1D"} ·{" "}
+                      {MARKET_CALENDAR_META[state.selectedMarket].tzName}
+                    </small>
                   </div>
-                );
-              })}
+                </>
+              ) : null}
+            </section>
+
+            {/* Right: Signal Review Panel (Strictly distinguishes Signal Ref Price vs Precheck Quote vs Block Reason vs Strategy Diff) */}
+            <section className="panel" aria-label="信号复核">
+              <div className="between" style={{ marginBottom: 10 }}>
+                <h2>信号复核 · {state.selectedSymbol}</h2>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={Boolean(activeSignal && !activeSignal.approved)}
+                  onClick={() =>
+                    onOpenOrder({
+                      channel: state.selectedMarket === "A_SHARE" ? "LOCAL" : "OKX",
+                      market: state.selectedMarket,
+                      symbol: state.selectedSymbol,
+                      direction: activeSignal?.direction || "LONG",
+                      entryPrice:
+                        activeSignal?.entry_price ||
+                        chart?.candles?.[chart.candles.length - 1]?.close,
+                      stopPrice: activeSignal?.stop_price,
+                      suggestedBaseQty: activeSignal?.suggested_qty,
+                      leverage:
+                        activeSignal?.suggested_leverage || (state.selectedMarket === "A_SHARE" ? 1 : 2),
+                      strategyName: activeSignal?.strategy || "chart_review",
+                      signal: activeSignal || undefined,
+                    })
+                  }
+                >
+                  打开预检与下单抽屉
+                </button>
+              </div>
+
+              <div className="queue-list">
+                <div className="queue-item">
+                  <div className="queue-item-main">
+                    <b>
+                      {activeSignal
+                        ? activeSignal.approved
+                          ? `策略候选 · 排名 ${approvedRankIndex + 1} / ${approvedSignals.length}`
+                          : "被拦截信号 · 仅供复盘"
+                        : "当前标的未触发近 3 根 K 线入场信号"}
+                    </b>
+                    <small>
+                      {activeSignal
+                        ? `${activeSignal.strategy} · ${activeSignal.direction === "LONG" ? "多头" : "空头"} · 收盘日 ${fmtCloseDate(activeSignal.signal_date)}`
+                        : "可在左侧查看历史 K 线或手工打开预检抽屉试算风险"}
+                    </small>
+                  </div>
+                  {activeSignal && (
+                    <span className={`chip ${activeSignal.approved ? "blue" : "amber"}`}>
+                      {Math.round(
+                        activeSignal.conviction_score <= 1
+                          ? activeSignal.conviction_score * 100
+                          : activeSignal.conviction_score
+                      )}{" "}
+                      分 · {activeSignal.conviction_tier}
+                    </span>
+                  )}
+                </div>
+
+                {/* 1. Signal Reference Price vs Stop Price */}
+                <div className="queue-item">
+                  <div className="queue-item-main">
+                    <b>信号参考价 / 计划止损价</b>
+                    <small>基于收盘 K 线计算的静态信号价格，非实时盘口成交报价</small>
+                  </div>
+                  <strong className="mono">
+                    {activeSignal
+                      ? `${fmtPrice(activeSignal.entry_price)} / ${fmtPrice(activeSignal.stop_price)}`
+                      : "无信号价"}
+                  </strong>
+                </div>
+
+                {/* 2. Single-Order Precheck Live Quote (Strictly Cleared on Symbol Switch!) */}
+                <div className="queue-item">
+                  <div className="queue-item-main">
+                    <b>单笔预检实时报价</b>
+                    <small>
+                      {state.selectedMarket === "A_SHARE"
+                        ? "A 股仅本地手工录单，不拉取 OKX 合约报价"
+                        : activeQuote
+                        ? `${activeQuote.instId} (${activeQuote.environment === "demo" ? "模拟盘" : "实盘"})`
+                        : quoteErr
+                        ? quoteErr
+                        : "切换标的已自动清除旧报价；下单前需重新获取单笔报价"}
+                    </small>
+                  </div>
+                  {state.selectedMarket === "A_SHARE" ? (
+                    <span className="chip">本地录单</span>
+                  ) : activeQuote ? (
+                    <div style={{ textAlign: "right" }}>
+                      <strong className="mono green">{fmtPrice(activeQuote.last)} USD</strong>
+                      <div style={{ fontSize: 11 }}>
+                        <TimeText value={activeQuote.quotedAt} tz={tz} />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="row" style={{ gap: 6 }}>
+                      <span className="chip">未获取</span>
+                      {data.okx_config?.configured && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={quoteLoading}
+                          onClick={() => void fetchSingleQuote()}
+                        >
+                          {quoteLoading ? "查询中..." : "查报价"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* 3. Rejection / Block Reason vs Account Execution Permission */}
+                <div className="queue-item">
+                  <div className="queue-item-main">
+                    <b>规则结论与账户增仓许可</b>
+                    <small>
+                      {activeSignal && !activeSignal.approved
+                        ? `策略/风控拒绝原因：${activeSignal.block_reason || "不满足过滤条件"}`
+                        : state.selectedMarket === "A_SHARE"
+                        ? perm?.local_ledger_allowed
+                          ? "本地账本允许记录"
+                          : perm?.local_blocking_reasons?.[0] || "全局锁定中"
+                        : events.effectiveOkxAllowed
+                        ? "账户级许可已通过，仍需单笔预检核实张数与保证金"
+                        : perm?.blocking_reasons?.[0] || "对账差异或过期，已限制 OKX 增仓"}
+                    </small>
+                  </div>
+                  <span
+                    className={`chip ${
+                      activeSignal && !activeSignal.approved
+                        ? "amber"
+                        : state.selectedMarket === "A_SHARE"
+                        ? perm?.local_ledger_allowed
+                          ? "green"
+                          : "red"
+                        : events.effectiveOkxAllowed
+                        ? "green"
+                        : "red"
+                    }`}
+                  >
+                    {activeSignal && !activeSignal.approved
+                      ? "策略已拒"
+                      : state.selectedMarket === "A_SHARE"
+                      ? perm?.local_ledger_allowed
+                        ? "允许录单"
+                        : "已限制"
+                      : events.effectiveOkxAllowed
+                      ? "允许"
+                      : "已限制"}
+                  </span>
+                </div>
+
+                {/* 4. Strategy Diff & Audit Boundary */}
+                <div className="queue-item">
+                  <div className="queue-item-main">
+                    <b>策略差异与字段边界</b>
+                    <small>
+                      在下单抽屉中手工修改止损、杠杆或数量将自动标记「策略差异」并要求填写偏离原因。
+                    </small>
+                  </div>
+                  <span className="chip">预检复核</span>
+                </div>
+              </div>
+
+              <details>
+                <summary>查看信号触发依据、反面证据与批次边界</summary>
+                {activeSignal ? (
+                  <div style={{ display: "grid", gap: 6, marginTop: 6 }}>
+                    <p>
+                      <strong style={{ color: "var(--text-0)" }}>触发原因：</strong>
+                      {activeSignal.reason}
+                    </p>
+                    <p>
+                      <strong style={{ color: "var(--text-0)" }}>离场规则：</strong>
+                      {fmtRRDisplay(activeSignal, fw?.exit_mode, fw?.pullback_ma_period)} · 单笔风险预算{" "}
+                      {activeSignal.risk_budget_pct ?? "—"}% · 建议数量 {activeSignal.suggested_qty}
+                    </p>
+                    <p>
+                      <strong style={{ color: "var(--text-0)" }}>反面证据：</strong>
+                      {activeSignal.breakout_atr != null ? `突破幅度 ${activeSignal.breakout_atr} ATR · ` : ""}
+                      {activeSignal.counterpoints?.join(" · ") || "未记录额外警示"}
+                    </p>
+                    <p>
+                      <strong style={{ color: "var(--text-0)" }}>确认时间与边界：</strong>
+                      收盘日 {fmtCloseDate(activeSignal.signal_date)}（{MARKET_TF_LABELS[activeSignal.market]}） · 确认时刻{" "}
+                      {activeSignal.confirmed_at ? (
+                        <TimeText value={activeSignal.confirmed_at} tz={tz} showRawToggle />
+                      ) : (
+                        "未记录"
+                      )}{" "}
+                      · 信号有效期：未记录 · 归属历史批次号：未单独记录（请对照扫描任务批次表）。
+                    </p>
+                  </div>
+                ) : (
+                  <p style={{ marginTop: 6 }}>当前选中标的无活跃信号记录。</p>
+                )}
+              </details>
+            </section>
+          </div>
+
+          {/* Full Candidate & Rejected Signals List (Preserves scroll position in App memory) */}
+          <section className="panel" aria-label="候选与被拒信号列表">
+            <div className="between" style={{ marginBottom: 12 }}>
+              <div>
+                <h2>候选与被拒信号列表 ({filteredSignals.length})</h2>
+                <small>点击任意行同步更新上方 K 线图、排名与信号复核面板，同时清除上个标的的单笔报价</small>
+              </div>
             </div>
-          ) : (
-            <div className="empty-state">暂无缓存情报，点击「刷新情报」检索。</div>
-          )
-        )}
-      </div>
+
+            {!data.has_scan ? (
+              <div className="empty-state">尚未执行行情扫描，当前仅展示只读状态快照。</div>
+            ) : filteredSignals.length === 0 ? (
+              <div className="empty-state">当前市场与筛选条件下无触发信号。</div>
+            ) : (
+              <div
+                ref={listContainerRef}
+                onScroll={(e) => {
+                  const top = e.currentTarget.scrollTop;
+                  setState((p) => (p.listScrollTop === top ? p : { ...p, listScrollTop: top }));
+                }}
+                style={{ maxHeight: 480, overflowY: "auto", display: "grid", gap: 8, paddingRight: 2 }}
+              >
+                {filteredSignals.map((sig) => {
+                  const isSelected =
+                    state.selectedMarket === sig.market &&
+                    state.selectedSymbol === sig.symbol &&
+                    (!state.selectedDirection || state.selectedDirection === sig.direction);
+                  const accountBlocked = sig.market !== "A_SHARE" && !events.effectiveOkxAllowed;
+                  return (
+                    <div
+                      key={`${sig.market}-${sig.symbol}-${sig.signal_date}-${sig.direction}`}
+                      className={`record-card ${isSelected ? "active" : ""}`}
+                      style={{ cursor: "pointer" }}
+                      onClick={() => selectSymbolAndSignal(sig)}
+                    >
+                      <div className="between">
+                        <div className="row" style={{ gap: 7 }}>
+                          <strong>{sig.symbol}</strong>
+                          {sig.symbol_name && <small>{sig.symbol_name}</small>}
+                          <span className="chip">{MARKET_LABELS[sig.market]}</span>
+                          <span className={`chip ${sig.direction === "LONG" ? "green" : "red"}`}>
+                            {sig.direction}
+                          </span>
+                          <span className={`chip ${sig.approved ? "blue" : "amber"}`}>
+                            {sig.approved ? `候选 · ${sig.conviction_tier}` : `被拒: ${sig.block_reason || "风控拦截"}`}
+                          </span>
+                          {sig.market === "A_SHARE" && sig.strength_score != null && (
+                            <span className="chip blue mono">强度 {sig.strength_score.toFixed(2)}</span>
+                          )}
+                          {sig.approved && accountBlocked && <span className="chip red">账户限制增仓</span>}
+                        </div>
+
+                        <div className="row" style={{ gap: 8 }}>
+                          <span className="mono" style={{ fontSize: 13 }}>
+                            参考 {fmtPrice(sig.entry_price)} / 止损 {fmtPrice(sig.stop_price)}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={!sig.approved}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openOrderFor(sig);
+                            }}
+                          >
+                            预览下单
+                          </button>
+                        </div>
+                      </div>
+                      <small>
+                        {sig.reason} · 收盘日 <span className="mono">{fmtCloseDate(sig.signal_date)}</span> ·{" "}
+                        {fmtRRDisplay(sig, fw?.exit_mode, fw?.pullback_ma_period)}
+                      </small>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Shared 3-Market Scan Coverage Table */}
+          <ScanCoveragePanel
+            rows={events.scanRows}
+            scanCoverage={data.scan_coverage}
+            dataGaps={data.data_gaps}
+            currentPage="signals"
+            showReturnToWorkbench={Boolean(navContext?.originPage === "workbench")}
+            onNavigate={onNavigate}
+            onSelectMarketJob={(m, jid) =>
+              setState((p) => ({ ...p, viewMode: "scan_job", inspectMarket: m, inspectJobId: jid }))
+            }
+          />
+
+          {/* Collapsible Reference-Only Macro & Policy Intelligence */}
+          <section className="panel">
+            <div className="between" style={{ marginBottom: state.policyOpen ? 12 : 0 }}>
+              <div className="row" style={{ gap: 8 }}>
+                <Newspaper size={16} />
+                <h2>宏观与政策情报</h2>
+                <span className="chip">仅供参考 · 不触发自动下单</span>
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                {state.policyOpen && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void loadPolicy(true)}
+                    disabled={policyLoading}
+                  >
+                    <RefreshCw size={12} /> {policyLoading ? "检索中..." : "刷新情报"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setState((p) => ({ ...p, policyOpen: !p.policyOpen }))}
+                >
+                  {state.policyOpen ? "收起情报" : "展开查看"}
+                </button>
+              </div>
+            </div>
+
+            {state.policyOpen &&
+              (policyLoading && !policyIntel ? (
+                <div className="empty-state">正在加载三市场参考情报...</div>
+              ) : policyIntel ? (
+                <div className="grid-3">
+                  {(["A_SHARE", "US_STOCK", "BTC"] as Market[]).map((m) => {
+                    const a = policyIntel.assessments?.[m];
+                    if (!a) return null;
+                    return (
+                      <div key={m} className="record-card">
+                        <div className="between">
+                          <strong>{MARKET_LABELS[m]}</strong>
+                          <span
+                            className={`chip ${
+                              a.polarity === "POSITIVE" ? "green" : a.polarity === "NEGATIVE" ? "red" : ""
+                            }`}
+                          >
+                            {a.polarity_zh} ({a.score.toFixed(2)})
+                          </span>
+                        </div>
+                        <small>{a.summary_reason}</small>
+                        <small>
+                          抓取时间：<TimeText value={a.fetched_at} tz={tz} />
+                        </small>
+                        {(a.items || []).slice(0, 3).map((item) => (
+                          <div
+                            key={item.item_id}
+                            style={{ borderTop: "1px dashed var(--line)", paddingTop: 6, fontSize: 12 }}
+                          >
+                            <a href={item.url} target="_blank" rel="noreferrer">
+                              {item.title}
+                            </a>
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              {item.source} · {item.published_at || "未记录"}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="empty-state">暂无缓存情报，点击「刷新情报」检索。</div>
+              ))}
+          </section>
+        </>
+      )}
     </div>
   );
 }

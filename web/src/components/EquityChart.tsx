@@ -11,7 +11,7 @@ interface Point {
 }
 
 export function EquityChart({ data, exposure = false }: { data: Point[]; exposure?: boolean }) {
-  const height = exposure ? 210 : 320;
+  const height = exposure ? 210 : 300;
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -22,21 +22,21 @@ export function EquityChart({ data, exposure = false }: { data: Point[]; exposur
       width: el.clientWidth,
       height,
       layout: {
-        background: { type: ColorType.Solid, color: "#0b1120" },
-        textColor: "#94a3b8",
+        background: { type: ColorType.Solid, color: "#0c1118" },
+        textColor: "#a1afc1",
       },
       grid: {
-        vertLines: { color: "rgba(37, 50, 74, 0.35)" },
-        horzLines: { color: "rgba(37, 50, 74, 0.35)" },
+        vertLines: { color: "rgba(38, 49, 63, 0.55)" },
+        horzLines: { color: "rgba(38, 49, 63, 0.55)" },
       },
-      rightPriceScale: { borderColor: "#25324a" },
-      timeScale: { borderColor: "#25324a" },
+      rightPriceScale: { borderColor: "#26313f" },
+      timeScale: { borderColor: "#26313f" },
     });
 
     const totalSeries = chart.addAreaSeries({
-      lineColor: "#10b981",
-      topColor: "rgba(16, 185, 129, 0.28)",
-      bottomColor: "rgba(16, 185, 129, 0.02)",
+      lineColor: "#53e1c2",
+      topColor: "rgba(83, 225, 194, 0.25)",
+      bottomColor: "rgba(83, 225, 194, 0.02)",
       lineWidth: 2,
       title: exposure ? "总杠杆 ×" : "全局总财富 (CNY)",
     });
@@ -44,7 +44,7 @@ export function EquityChart({ data, exposure = false }: { data: Point[]; exposur
 
     if (exposure || data[0].active_equity !== undefined) {
       const activeSeries = chart.addLineSeries({
-        color: "#38bdf8",
+        color: "#86baff",
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
         title: exposure ? "净杠杆 ×" : "活跃净值",
@@ -54,7 +54,7 @@ export function EquityChart({ data, exposure = false }: { data: Point[]; exposur
 
     if (!exposure && data.some((d) => (d.vault_balance ?? 0) > 0)) {
       const vaultSeries = chart.addLineSeries({
-        color: "#f59e0b",
+        color: "#ffc46e",
         lineWidth: 2,
         title: "安全金库锁利",
       });
@@ -73,5 +73,5 @@ export function EquityChart({ data, exposure = false }: { data: Point[]; exposur
     };
   }, [data, exposure, height]);
 
-  return <div ref={containerRef} style={{ width: "100%", height }} />;
+  return <div ref={containerRef} style={{ width: "100%", height, borderRadius: 8, overflow: "hidden" }} />;
 }

@@ -1,34 +1,116 @@
-import { useEffect, useState } from "react";
-import { Bell, BookOpen, KeyRound, Play, Save, ShieldCheck, Sliders } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Bell,
+  BookOpen,
+  CheckCircle2,
+  KeyRound,
+  Play,
+  RefreshCw,
+  Save,
+  Sliders,
+} from "lucide-react";
 import {
   api,
   type DashboardPayload,
+  type FrameworkConfig,
   type Market,
   type OKXAutoConfig,
+  type OKXConfigSummary,
   type SystemLogicPayload,
   type WebhookConfig,
 } from "../api";
-import { fmtTimeShort, MARKET_LABELS } from "../utils/format";
+import { OperationalBanner } from "../components/OperationalBanner";
+import { TimeText } from "../components/TimeText";
+import type {
+  CrossPageContext,
+  DisplayTimezone,
+  PrimaryPage,
+  SettingsPageState,
+  SnapshotLoadState,
+} from "../types/navigation";
+import type { OperationalEventsSummary } from "../utils/events";
+import { MARKET_LABELS } from "../utils/format";
 
 interface Props {
   data: DashboardPayload;
+  events: OperationalEventsSummary;
+  snapshotState: SnapshotLoadState;
+  tz: DisplayTimezone;
+  onChangeTz: (tz: DisplayTimezone) => void;
+  pushOnScan: boolean;
+  onChangePushOnScan: (v: boolean) => void;
+  authInfo: { auth_enabled: boolean; username: string | null };
+  state: SettingsPageState;
+  setState: React.Dispatch<React.SetStateAction<SettingsPageState>>;
+  onNavigate: (page: PrimaryPage, ctx?: CrossPageContext) => void;
   onRefresh: () => void;
+  onRetrySnapshot: () => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
 
-export function SettingsPage({ data, onRefresh, onToast }: Props) {
-  const [subTab, setSubTab] = useState<"connection" | "automation" | "notifications" | "rules">("connection");
+interface DiffEntry {
+  field: string;
+  before: string;
+  after: string;
+}
+
+interface FormSaveFeedback {
+  status: "IDLE" | "SAVING" | "VERIFIED" | "UNAPPLIED";
+  message: string;
+  at?: string;
+}
+
+function maskSecretInput(raw: string): string {
+  const s = raw.trim();
+  if (!s || s === "********") return "********（已脱敏）";
+  if (s.startsWith("http://") || s.startsWith("https://")) {
+    try {
+      const u = new URL(s);
+      return `${u.protocol}//${u.host}${u.pathname.slice(0, 18)}…（已脱敏）`;
+    } catch {
+      return "URL 已填写（已脱敏）";
+    }
+  }
+  if (s.length <= 6) return `***（已脱敏，长度 ${s.length}）`;
+  return `${s.slice(0, 2)}***${s.slice(-2)}（已脱敏，长度 ${s.length}）`;
+}
+
+export function SettingsPage({
+  data,
+  events,
+  snapshotState,
+  tz,
+  onChangeTz,
+  pushOnScan,
+  onChangePushOnScan,
+  authInfo,
+  state,
+  setState,
+  onNavigate,
+  onRefresh,
+  onRetrySnapshot,
+  onToast,
+}: Props) {
+  const isLost = snapshotState === "STALE_LOST";
   const [busy, setBusy] = useState(false);
 
-  // OKX API Config
+  // Confirmed server baselines (updated on initial load and after verified read-back)
+  const [okxBaseline, setOkxBaseline] = useState<OKXConfigSummary | undefined>(data.okx_config);
+  const [autoBaseline, setAutoBaseline] = useState<OKXAutoConfig | undefined>(data.okx_auto);
+  const [fwBaseline, setFwBaseline] = useState<FrameworkConfig | undefined>(data.framework_config);
+  const [whBaseline, setWhBaseline] = useState<WebhookConfig>(data.webhooks);
+
+  // 1. OKX Connection Draft
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [simulated, setSimulated] = useState(data.okx_config?.simulated ?? true);
   const [proxyUrl, setProxyUrl] = useState(data.okx_config?.proxy_url ?? "");
   const [tdMode, setTdMode] = useState<"cross" | "isolated">(data.okx_config?.td_mode ?? "cross");
+  const [okxFeedback, setOkxFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
 
-  // Auto-trading Config (requires explicit separate confirmation to re-enable!)
+  // 2. Auto-Trading Draft
   const [autoCfg, setAutoCfg] = useState<Omit<OKXAutoConfig, "last_run_at" | "last_summary">>({
     enabled: data.okx_auto?.enabled ?? false,
     min_tier: data.okx_auto?.min_tier ?? "MEDIUM",
@@ -40,30 +122,224 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
     allowed_markets: data.okx_auto?.allowed_markets ?? ["BTC", "US_STOCK"],
   });
   const [confirmAutoReenable, setConfirmAutoReenable] = useState(false);
+  const [autoFeedback, setAutoFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
 
-  // Webhooks
-  const [wh, setWh] = useState<WebhookConfig>(data.webhooks);
-
-  // Framework live toggles
-  const [exitMode, setExitMode] = useState<"MA20_TRAILING" | "FIXED_2R">(data.framework_config?.exit_mode ?? "MA20_TRAILING");
+  // 3. Framework Rules Draft
+  const [exitMode, setExitMode] = useState<"MA20_TRAILING" | "FIXED_2R">(
+    data.framework_config?.exit_mode ?? "MA20_TRAILING"
+  );
   const [enablePyr, setEnablePyr] = useState(data.framework_config?.enable_pyramiding ?? true);
-  const [enableCorrUs, setEnableCorrUs] = useState(data.framework_config?.enable_correlated_us_cap ?? true);
-  const [enableUsVol, setEnableUsVol] = useState(data.framework_config?.enable_us_volume_confirm ?? true);
+  const [enableCorrUs, setEnableCorrUs] = useState(
+    data.framework_config?.enable_correlated_us_cap ?? true
+  );
+  const [enableUsVol, setEnableUsVol] = useState(
+    data.framework_config?.enable_us_volume_confirm ?? true
+  );
   const [maxGapAtr, setMaxGapAtr] = useState(String(data.framework_config?.max_entry_gap_atr ?? 0.5));
+  const [fwFeedback, setFwFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
 
-  // System Logic Rulebook
+  // 4. Webhooks Draft
+  const [wh, setWh] = useState<WebhookConfig>(data.webhooks);
+  const [whFeedback, setWhFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
+
+  // Server-queryable Config Audit History & System Logic
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [auditHash, setAuditHash] = useState<string>("");
+  const [auditLoading, setAuditLoading] = useState(false);
   const [logic, setLogic] = useState<SystemLogicPayload | null>(null);
 
-  useEffect(() => {
-    if (subTab === "rules" && !logic) {
-      api.getSystemLogic().then(setLogic).catch(() => {});
+  const loadConfigAudit = async () => {
+    if (isLost) return;
+    setAuditLoading(true);
+    try {
+      const res = await api.getConfigAudit(30);
+      setAuditLogs(res?.changes || []);
+      setAuditHash(res?.config_hash || "");
+    } catch {
+      // Keep existing list if audit endpoint fails
+    } finally {
+      setAuditLoading(false);
     }
-  }, [subTab, logic]);
+  };
 
-  const perm = data.execution_permission;
+  useEffect(() => {
+    if (state.subTab === "audit_rules" && !isLost) {
+      void loadConfigAudit();
+      if (!logic) {
+        api.getSystemLogic().then(setLogic).catch(() => {});
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.subTab, isLost]);
 
+  // Compute Redacted Pre-Save Diffs (Never exposes raw secrets!)
+  const okxDiffs = useMemo<DiffEntry[]>(() => {
+    const diffs: DiffEntry[] = [];
+    const baseSim = okxBaseline?.simulated ?? true;
+    const baseTd = okxBaseline?.td_mode ?? "cross";
+    const baseProxy = okxBaseline?.proxy_url ?? "";
+    if (simulated !== baseSim) {
+      diffs.push({
+        field: "交易环境 (simulated)",
+        before: baseSim ? "OKX 模拟盘" : "OKX 实盘",
+        after: simulated ? "OKX 模拟盘" : "OKX 实盘（保存后自动关闭自动交易）",
+      });
+    }
+    if (tdMode !== baseTd) {
+      diffs.push({ field: "保证金模式", before: baseTd, after: tdMode });
+    }
+    if (apiKey.trim()) {
+      diffs.push({
+        field: "OKX API Key",
+        before: okxBaseline?.api_key_masked || "未配置",
+        after: maskSecretInput(apiKey),
+      });
+    }
+    if (apiSecret.trim()) {
+      diffs.push({
+        field: "OKX Secret Key",
+        before: okxBaseline?.has_secret ? "已保存（已脱敏）" : "未配置",
+        after: maskSecretInput(apiSecret),
+      });
+    }
+    if (passphrase.trim()) {
+      diffs.push({
+        field: "OKX Passphrase",
+        before: okxBaseline?.has_passphrase ? "已保存（已脱敏）" : "未配置",
+        after: maskSecretInput(passphrase),
+      });
+    }
+    if (proxyUrl.trim() !== baseProxy) {
+      diffs.push({
+        field: "代理地址",
+        before: baseProxy ? maskSecretInput(baseProxy) : "未设置",
+        after: proxyUrl.trim() ? maskSecretInput(proxyUrl) : "清空代理",
+      });
+    }
+    return diffs;
+  }, [okxBaseline, simulated, tdMode, apiKey, apiSecret, passphrase, proxyUrl]);
+
+  const autoDiffs = useMemo<DiffEntry[]>(() => {
+    const diffs: DiffEntry[] = [];
+    if (!autoBaseline) return diffs;
+    if (autoCfg.enabled !== autoBaseline.enabled) {
+      diffs.push({
+        field: "定时自动交易开关",
+        before: autoBaseline.enabled ? "开启" : "关闭",
+        after: autoCfg.enabled ? "开启" : "关闭",
+      });
+    }
+    if (autoCfg.max_positions !== autoBaseline.max_positions) {
+      diffs.push({
+        field: "最大同时持仓数",
+        before: String(autoBaseline.max_positions),
+        after: String(autoCfg.max_positions),
+      });
+    }
+    if (autoCfg.max_daily_orders !== autoBaseline.max_daily_orders) {
+      diffs.push({
+        field: "单日最大自动单数",
+        before: String(autoBaseline.max_daily_orders),
+        after: String(autoCfg.max_daily_orders),
+      });
+    }
+    if (autoCfg.max_leverage !== autoBaseline.max_leverage) {
+      diffs.push({
+        field: "自动最大杠杆",
+        before: `${autoBaseline.max_leverage}x`,
+        after: `${autoCfg.max_leverage}x`,
+      });
+    }
+    if (Number(autoCfg.risk_per_trade_pct) !== Number(autoBaseline.risk_per_trade_pct)) {
+      diffs.push({
+        field: "单笔首仓风险比例",
+        before: String(autoBaseline.risk_per_trade_pct),
+        after: String(autoCfg.risk_per_trade_pct),
+      });
+    }
+    if (autoCfg.auto_pyramiding !== autoBaseline.auto_pyramiding) {
+      diffs.push({
+        field: "自动正金字塔加仓",
+        before: autoBaseline.auto_pyramiding ? "开启" : "关闭",
+        after: autoCfg.auto_pyramiding ? "开启" : "关闭",
+      });
+    }
+    return diffs;
+  }, [autoBaseline, autoCfg]);
+
+  const fwDiffs = useMemo<DiffEntry[]>(() => {
+    const diffs: DiffEntry[] = [];
+    if (!fwBaseline) return diffs;
+    if (exitMode !== fwBaseline.exit_mode) {
+      diffs.push({ field: "趋势离场模式", before: fwBaseline.exit_mode, after: exitMode });
+    }
+    if (enablePyr !== fwBaseline.enable_pyramiding) {
+      diffs.push({
+        field: "正金字塔加仓",
+        before: fwBaseline.enable_pyramiding ? "开启" : "关闭",
+        after: enablePyr ? "开启" : "关闭",
+      });
+    }
+    if (enableCorrUs !== fwBaseline.enable_correlated_us_cap) {
+      diffs.push({
+        field: "美股相关性上限保护",
+        before: fwBaseline.enable_correlated_us_cap ? "开启" : "关闭",
+        after: enableCorrUs ? "开启" : "关闭",
+      });
+    }
+    if (enableUsVol !== fwBaseline.enable_us_volume_confirm) {
+      diffs.push({
+        field: "突破放量确认",
+        before: fwBaseline.enable_us_volume_confirm ? "开启" : "关闭",
+        after: enableUsVol ? "开启" : "关闭",
+      });
+    }
+    const nextGap = Number(maxGapAtr) || 0.5;
+    if (Math.abs(nextGap - fwBaseline.max_entry_gap_atr) > 1e-6) {
+      diffs.push({
+        field: "开盘跳空拒单上限 (ATR)",
+        before: String(fwBaseline.max_entry_gap_atr),
+        after: String(nextGap),
+      });
+    }
+    return diffs;
+  }, [fwBaseline, exitMode, enablePyr, enableCorrUs, enableUsVol, maxGapAtr]);
+
+  const whDiffs = useMemo<DiffEntry[]>(() => {
+    const diffs: DiffEntry[] = [];
+    if (wh.enabled !== whBaseline.enabled) {
+      diffs.push({
+        field: "外部微信推送开关",
+        before: whBaseline.enabled ? "已启用" : "关闭",
+        after: wh.enabled ? "已启用" : "关闭",
+      });
+    }
+    if (wh.scan_interval_minutes !== whBaseline.scan_interval_minutes) {
+      diffs.push({
+        field: "定时扫描间隔（分钟）",
+        before: `${whBaseline.scan_interval_minutes} 分钟`,
+        after: `${wh.scan_interval_minutes} 分钟`,
+      });
+    }
+    const checkSecretChannel = (label: string, beforeVal: string, afterVal: string) => {
+      if (afterVal !== beforeVal) {
+        diffs.push({
+          field: label,
+          before: beforeVal ? maskSecretInput(beforeVal) : "未配置",
+          after: afterVal.trim() ? maskSecretInput(afterVal) : "清空通道密钥",
+        });
+      }
+    };
+    checkSecretChannel("企业微信 Webhook", whBaseline.wecom_url, wh.wecom_url);
+    checkSecretChannel("Server酱 SendKey", whBaseline.serverchan_key, wh.serverchan_key);
+    checkSecretChannel("PushPlus Token", whBaseline.pushplus_token, wh.pushplus_token);
+    return diffs;
+  }, [wh, whBaseline]);
+
+  // Save + Read-Back Confirmation + Failure Input Retention Handlers
   const saveOkx = async () => {
     setBusy(true);
+    setOkxFeedback({ status: "SAVING", message: "正在保存并回读确认..." });
     try {
       await api.saveOKXConfig({
         api_key: apiKey.trim() || undefined,
@@ -73,13 +349,32 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
         proxy_url: proxyUrl.trim(),
         td_mode: tdMode,
       });
+      // Read-back verification!
+      const readback = await api.getOKXConfig();
+      if (readback.simulated !== simulated || readback.td_mode !== tdMode) {
+        throw new Error("回读校验不一致：服务端返回的环境或保证金模式与提交值不符");
+      }
+      setOkxBaseline(readback);
       setApiKey("");
       setApiSecret("");
       setPassphrase("");
-      onToast("OKX 连接配置已保存至服务端 .env（切换实盘会自动关闭自动交易）");
+      setProxyUrl(readback.proxy_url ?? "");
+      setOkxFeedback({
+        status: "VERIFIED",
+        message: `已保存至 .env 并回读确认生效（${readback.simulated ? "模拟盘" : "实盘"} · ${readback.td_mode}）`,
+        at: new Date().toISOString(),
+      });
+      onToast("OKX 配置已保存并完成回读确认");
       onRefresh();
     } catch (e: any) {
-      onToast(e?.message || "保存 OKX 配置失败", true);
+      // Retain all user inputs and explicitly flag as UNAPPLIED ("未生效")!
+      const msg = e?.message || "保存失败";
+      setOkxFeedback({
+        status: "UNAPPLIED",
+        message: `保存失败，修改未生效（已保留当前表单输入）：${msg}`,
+        at: new Date().toISOString(),
+      });
+      onToast(`未生效：${msg}`, true);
     } finally {
       setBusy(false);
     }
@@ -102,18 +397,42 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
   };
 
   const saveAuto = async () => {
-    if (autoCfg.enabled && !confirmAutoReenable && !data.okx_auto?.enabled) {
-      onToast("开启自动交易前请勾选「我已核对对账状态并确认开启模拟盘自动执行」", true);
+    if (autoCfg.enabled && !confirmAutoReenable && !autoBaseline?.enabled) {
+      setAutoFeedback({
+        status: "UNAPPLIED",
+        message: "未生效：开启自动交易前请先勾选下方对账核实确认框（已保留当前输入）",
+      });
+      onToast("请先勾选确认开启模拟盘自动执行", true);
       return;
     }
     setBusy(true);
+    setAutoFeedback({ status: "SAVING", message: "正在保存并回读确认..." });
     try {
       await api.saveOKXAuto(autoCfg);
+      const readback = await api.getOKXAuto();
+      if (
+        readback.config.enabled !== autoCfg.enabled ||
+        readback.config.max_positions !== autoCfg.max_positions
+      ) {
+        throw new Error("回读确认不一致：服务端自动交易配置未更新为提交值");
+      }
+      setAutoBaseline(readback.config);
       setConfirmAutoReenable(false);
-      onToast(`OKX 模拟盘自动交易配置已保存（当前：${autoCfg.enabled ? "开启" : "关闭"}）`);
+      setAutoFeedback({
+        status: "VERIFIED",
+        message: `已保存并回读确认生效（自动交易：${readback.config.enabled ? "开启" : "关闭"}）`,
+        at: new Date().toISOString(),
+      });
+      onToast("自动交易配置已保存并回读确认");
       onRefresh();
     } catch (e: any) {
-      onToast(e?.message || "保存自动交易配置失败", true);
+      const msg = e?.message || "保存自动交易配置失败";
+      setAutoFeedback({
+        status: "UNAPPLIED",
+        message: `未生效（输入已保留）：${msg}`,
+        at: new Date().toISOString(),
+      });
+      onToast(`未生效：${msg}`, true);
     } finally {
       setBusy(false);
     }
@@ -123,29 +442,57 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
     setBusy(true);
     try {
       const r = await api.runOKXAuto(false);
-      onToast(`模拟盘自动周期完成：${r.status} · ${r.message}`, r.status.includes("FAIL") || r.status.includes("BLOCK"));
+      onToast(
+        `模拟盘自动检查完成：${r.status} · ${r.message}`,
+        r.status.includes("FAIL") || r.status.includes("BLOCK")
+      );
       onRefresh();
     } catch (e: any) {
-      onToast(e?.message || "执行自动交易失败", true);
+      onToast(e?.message || "执行自动检查失败", true);
     } finally {
       setBusy(false);
     }
   };
 
   const saveFw = async () => {
+    const nextGap = Number(maxGapAtr) || 0.5;
     setBusy(true);
+    setFwFeedback({ status: "SAVING", message: "正在保存策略规则并回读确认..." });
     try {
       await api.updateFrameworkConfig({
         exit_mode: exitMode,
         enable_pyramiding: enablePyr,
         enable_correlated_us_cap: enableCorrUs,
         enable_us_volume_confirm: enableUsVol,
-        max_entry_gap_atr: Number(maxGapAtr) || 0.5,
+        max_entry_gap_atr: nextGap,
       });
-      onToast("策略运行参数已更新");
+      const [readback, auditRes] = await Promise.all([
+        api.getFrameworkConfig(),
+        api.getConfigAudit(30).catch(() => null),
+      ]);
+      if (readback.exit_mode !== exitMode || readback.enable_pyramiding !== enablePyr) {
+        throw new Error("回读确认不一致：服务端策略框架配置与提交值不符");
+      }
+      setFwBaseline(readback);
+      if (auditRes) {
+        setAuditLogs(auditRes.changes || []);
+        setAuditHash(auditRes.config_hash || "");
+      }
+      setFwFeedback({
+        status: "VERIFIED",
+        message: `已保存并回读确认生效${auditRes?.config_hash ? `（新配置哈希 ${auditRes.config_hash}）` : ""}`,
+        at: new Date().toISOString(),
+      });
+      onToast("策略框架参数已保存并完成回读确认");
       onRefresh();
     } catch (e: any) {
-      onToast(e?.message || "保存策略参数失败", true);
+      const msg = e?.message || "保存策略参数失败";
+      setFwFeedback({
+        status: "UNAPPLIED",
+        message: `未生效（输入已保留）：${msg}`,
+        at: new Date().toISOString(),
+      });
+      onToast(`未生效：${msg}`, true);
     } finally {
       setBusy(false);
     }
@@ -153,12 +500,34 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
 
   const saveWh = async () => {
     setBusy(true);
+    setWhFeedback({ status: "SAVING", message: "正在保存通知配置并回读确认..." });
     try {
-      setWh(await api.saveWebhooks(wh));
-      onToast("微信通知与定时扫描间隔已保存");
+      await api.saveWebhooks(wh);
+      // Read back from read-only snapshot to confirm persisted redacted webhook config
+      const snap = await api.getSnapshot(false);
+      if (
+        snap.webhooks.enabled !== wh.enabled ||
+        snap.webhooks.scan_interval_minutes !== wh.scan_interval_minutes
+      ) {
+        throw new Error("回读确认不一致：服务端通知开关或扫描间隔未生效");
+      }
+      setWh(snap.webhooks);
+      setWhBaseline(snap.webhooks);
+      setWhFeedback({
+        status: "VERIFIED",
+        message: `已保存并回读确认生效（外部通知：${snap.webhooks.enabled ? "启用" : "关闭"} · 间隔 ${snap.webhooks.scan_interval_minutes} 分钟）`,
+        at: new Date().toISOString(),
+      });
+      onToast("微信通知与扫描间隔已保存并回读确认");
       onRefresh();
     } catch (e: any) {
-      onToast(e?.message || "保存通知配置失败", true);
+      const msg = e?.message || "保存通知配置失败";
+      setWhFeedback({
+        status: "UNAPPLIED",
+        message: `未生效（输入已保留）：${msg}`,
+        at: new Date().toISOString(),
+      });
+      onToast(`未生效：${msg}`, true);
     } finally {
       setBusy(false);
     }
@@ -168,7 +537,12 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
     setBusy(true);
     try {
       const r = await api.testWebhooks();
-      onToast(r.success ? `测试消息已发送至：${r.delivered_channels.join(", ")}` : "未配置有效微信通道或推送失败", !r.success);
+      onToast(
+        r.success
+          ? `测试消息已送达：${r.delivered_channels.join(", ")}`
+          : "未配置有效推送通道或送达失败",
+        !r.success
+      );
     } catch (e: any) {
       onToast(e?.message || "测试推送失败", true);
     } finally {
@@ -176,57 +550,313 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
     }
   };
 
+  const renderDiffAndFeedback = (diffs: DiffEntry[], feedback: FormSaveFeedback) => (
+    <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
+      {diffs.length > 0 ? (
+        <div className="info-box">
+          <div className="between" style={{ marginBottom: 4 }}>
+            <strong>保存前脱敏差异预览 ({diffs.length} 项变更)</strong>
+            <span className="chip amber">待保存</span>
+          </div>
+          {diffs.map((d) => (
+            <div key={d.field} style={{ fontSize: 12.5 }}>
+              • <strong>{d.field}：</strong>
+              <span className="muted">{d.before}</span> → <span className="green">{d.after}</span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <small>当前输入与服务端已确认配置一致，无待提交差异。</small>
+      )}
+
+      {feedback.status === "VERIFIED" && (
+        <div className="ok-box between" role="status">
+          <span className="row" style={{ gap: 6 }}>
+            <CheckCircle2 size={15} /> {feedback.message}
+          </span>
+          {feedback.at && <TimeText value={feedback.at} tz={tz} />}
+        </div>
+      )}
+
+      {feedback.status === "UNAPPLIED" && (
+        <div className="blocker-box between" role="alert">
+          <span className="row" style={{ gap: 6 }}>
+            <AlertTriangle size={15} />
+            <span className="chip red">未生效</span>
+            <span>{feedback.message}</span>
+          </span>
+          {feedback.at && <TimeText value={feedback.at} tz={tz} />}
+        </div>
+      )}
+    </div>
+  );
+
+  const perm = data.execution_permission;
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Sub-navigation */}
-      <div className="pill-group">
-        <button className={`pill-btn ${subTab === "connection" ? "active" : ""}`} onClick={() => setSubTab("connection")}>
-          <KeyRound size={12} style={{ verticalAlign: "middle", marginRight: 4 }} /> 账户连接与密钥
+    <div className="stack">
+      {isLost && (
+        <OperationalBanner
+          banner={events.banner}
+          currentPage="settings"
+          onNavigate={onNavigate}
+          onRetrySnapshot={onRetrySnapshot}
+        />
+      )}
+
+      {/* 1. First-Screen Overview: Environment, Permissions, Switches & Configuration Scope */}
+      <div className="grid-2">
+        <section className="panel" aria-label="账户与权限概览">
+          <h2 style={{ marginBottom: 10 }}>账户环境、权限与开关状态</h2>
+          <div className="queue-list">
+            <div className="queue-item">
+              <div className="queue-item-main">
+                <b>OKX 交易通道环境</b>
+                <small>
+                  {isLost
+                    ? "快照失联期间不展示缓存连接结论"
+                    : data.okx_config?.configured
+                    ? `已配置脱敏 Key ${data.okx_config.api_key_masked} · 不展示任何明文密钥`
+                    : "尚未配置 OKX API 密钥（仅维护本地账本）"}
+                </small>
+              </div>
+              <span
+                className={`chip ${
+                  isLost
+                    ? "amber"
+                    : data.okx_config?.configured
+                    ? data.okx_config.simulated
+                      ? "blue"
+                      : "red"
+                    : ""
+                }`}
+              >
+                {isLost
+                  ? "待核验"
+                  : data.okx_config?.configured
+                  ? data.okx_config.simulated
+                    ? "OKX 模拟盘"
+                    : "OKX 实盘"
+                  : "未配置"}
+              </span>
+            </div>
+
+            <div className="queue-item">
+              <div className="queue-item-main">
+                <b>当前身份与账户增仓许可</b>
+                <small>
+                  登录身份：{authInfo.auth_enabled ? authInfo.username || "已认证会话" : "本地操作员"} ·
+                  通道已连接与账户受限可同时存在
+                </small>
+              </div>
+              <span className={`chip ${isLost ? "amber" : events.effectiveOkxAllowed ? "green" : "red"}`}>
+                {isLost ? "待核验" : events.effectiveOkxAllowed ? "允许增仓" : "增仓受限"}
+              </span>
+            </div>
+
+            <div className="queue-item">
+              <div className="queue-item-main">
+                <b>自动交易与外部通知开关</b>
+                <small>自动交易独立于连接状态；外部通知配置开关与实际送达分别核实</small>
+              </div>
+              <div className="row" style={{ gap: 6 }}>
+                <span className={`chip ${isLost ? "amber" : data.okx_auto?.enabled ? "green" : ""}`}>
+                  自动交易: {isLost ? "待核验" : data.okx_auto?.enabled ? "开启" : "关闭"}
+                </span>
+                <span className={`chip ${isLost ? "amber" : data.webhooks?.enabled ? "green" : ""}`}>
+                  通知: {isLost ? "待核验" : data.webhooks?.enabled ? "已启用" : "关闭"}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section className="panel" aria-label="配置生效范围">
+          <h2 style={{ marginBottom: 10 }}>配置生效范围（严格区分临时参数与持久配置）</h2>
+          <div className="queue-list">
+            <div className="queue-item">
+              <div className="queue-item-main">
+                <b>临时会话参数（仅当前浏览器页面内存生效）</b>
+                <small>包含显示时区、手动扫描推送勾选与各页筛选器；不写入服务端文件或数据库。</small>
+              </div>
+              <span className="chip amber">临时会话</span>
+            </div>
+            <div className="queue-item">
+              <div className="queue-item-main">
+                <b>持久服务端配置（.env / SQLite 配置库）</b>
+                <small>
+                  OKX 密钥写入服务端 <code>.env</code>；自动交易、通知与策略框架覆盖项写入 SQLite（仓库基础 YAML 保持受控）。持仓期间修改策略规则会自动触发禁止新开仓安全锁。
+                </small>
+              </div>
+              <span className="chip blue">持久生效</span>
+            </div>
+          </div>
+
+          <details>
+            <summary>查看配置变更前核对清单</summary>
+            <p style={{ marginTop: 6 }}>
+              1. 核对脱敏差异预览中的原值、新值与目标环境（模拟盘 / 实盘）；2. 检查是否存在未确认委托、待退出持仓或止损保护缺口；3. 保存后确认页面显示「已保存并回读确认生效」，若显示「未生效」切勿假定已应用。
+            </p>
+          </details>
+        </section>
+      </div>
+
+      {/* 2. Temporary Session Parameters Box (Explicitly separated from persistent server configs!) */}
+      <section className="panel" aria-label="临时会话参数">
+        <div className="between" style={{ marginBottom: 10 }}>
+          <div>
+            <h2>临时会话参数</h2>
+            <small>仅在当前网页会话内立即生效，绝不触发服务端配置写入</small>
+          </div>
+          <span className="chip amber">不写服务端</span>
+        </div>
+
+        <div className="grid-2">
+          <div className="record-card">
+            <div className="between">
+              <div>
+                <strong>界面操作时间显示时区</strong>
+                <div className="muted" style={{ fontSize: 12.5 }}>
+                  默认北京时间；市场纯收盘日（上海/纽约/UTC）始终保持原日历日期不跨时区换算
+                </div>
+              </div>
+              <div className="segment" role="group" aria-label="切换操作时区">
+                <button
+                  type="button"
+                  aria-pressed={tz === "Asia/Shanghai"}
+                  onClick={() => onChangeTz("Asia/Shanghai")}
+                >
+                  北京时间 (UTC+8)
+                </button>
+                <button type="button" aria-pressed={tz === "UTC"} onClick={() => onChangeTz("UTC")}>
+                  UTC
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="record-card">
+            <div className="between">
+              <div>
+                <strong>手动「刷新行情并扫描」同步推送选项</strong>
+                <div className="muted" style={{ fontSize: 12.5 }}>
+                  默认关闭；普通打开、轮询、切页和重试只读快照在任何情况下都不会触发扫描或推送
+                </div>
+              </div>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={pushOnScan}
+                  onChange={(e) => onChangePushOnScan(e.target.checked)}
+                />
+                {pushOnScan ? "已勾选推送" : "默认不推送"}
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 3. Persistent Server Configuration Sub-Navigation */}
+      <div className="segment" role="group" aria-label="持久配置分区">
+        <button
+          type="button"
+          aria-pressed={state.subTab === "connection"}
+          onClick={() => setState({ subTab: "connection" })}
+        >
+          <KeyRound size={14} /> 账户连接与密钥 (.env)
         </button>
-        <button className={`pill-btn ${subTab === "automation" ? "active" : ""}`} onClick={() => setSubTab("automation")}>
-          <Sliders size={12} style={{ verticalAlign: "middle", marginRight: 4 }} /> 执行权限、自动化与版本
+        <button
+          type="button"
+          aria-pressed={state.subTab === "automation"}
+          onClick={() => setState({ subTab: "automation" })}
+        >
+          <Sliders size={14} /> 自动交易与策略参数
         </button>
-        <button className={`pill-btn ${subTab === "notifications" ? "active" : ""}`} onClick={() => setSubTab("notifications")}>
-          <Bell size={12} style={{ verticalAlign: "middle", marginRight: 4 }} /> 微信告警与定时策略
+        <button
+          type="button"
+          aria-pressed={state.subTab === "notifications"}
+          onClick={() => setState({ subTab: "notifications" })}
+        >
+          <Bell size={14} /> 外部通知与扫描间隔
         </button>
-        <button className={`pill-btn ${subTab === "rules" ? "active" : ""}`} onClick={() => setSubTab("rules")}>
-          <BookOpen size={12} style={{ verticalAlign: "middle", marginRight: 4 }} /> 交易系统逻辑与演进
+        <button
+          type="button"
+          aria-pressed={state.subTab === "audit_rules"}
+          onClick={() => setState({ subTab: "audit_rules" })}
+        >
+          <BookOpen size={14} /> 服务端变更历史与规则
         </button>
       </div>
 
-      {/* 1. Connection & Keys */}
-      {subTab === "connection" && (
+      {/* Tab 1: Persistent OKX Connection (.env) & Runtime Version / Cooldown */}
+      {state.subTab === "connection" && (
         <div className="grid-2">
-          <div className="card">
-            <div className="card-header">
-              <div className="card-title">OKX v5 API 通道配置（BTC + 美股永续）</div>
-              <span className={`badge ${data.okx_config?.configured ? "badge-ok" : "badge-neutral"}`}>
-                {data.okx_config?.configured ? `已配置 ${data.okx_config.api_key_masked}` : "未配置密钥"}
-              </span>
+          <section className="panel">
+            <div className="between" style={{ marginBottom: 10 }}>
+              <h2>OKX v5 API 通道持久配置（服务端 .env）</h2>
+              <span className="chip blue">持久配置</span>
             </div>
             <div className="info-box" style={{ marginBottom: 12 }}>
-              密钥仅保存在服务端 <code>.env</code>（权限 600，绝不提交 Git）；申请 API Key 时切勿勾选「提现」权限。
+              密钥仅保存在服务端 <code>.env</code>（权限 600）；存在在途仓位或未确认委托时服务端禁止切换交易账户。
             </div>
-            <label style={{ display: "flex", alignItems: "flex-start", gap: 8, marginBottom: 12, fontSize: 12.5, cursor: "pointer" }}>
-              <input type="checkbox" checked={simulated} onChange={(e) => setSimulated(e.target.checked)} style={{ marginTop: 3 }} />
-              <span>使用 OKX 官方模拟盘（<code>x-simulated-trading: 1</code>；取消勾选切实盘将自动禁用自动交易）</span>
+
+            <label
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 8,
+                marginBottom: 12,
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={simulated}
+                onChange={(e) => setSimulated(e.target.checked)}
+                style={{ marginTop: 3 }}
+              />
+              <span>
+                使用 OKX 官方模拟盘（<code>x-simulated-trading: 1</code>；切换实盘将自动禁用自动交易并重置对账为待核对）
+              </span>
             </label>
+
             <div className="form-grid">
               <div className="field">
-                <label>OKX API Key（留空保持不变）</label>
-                <input value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={data.okx_config?.api_key_masked || "输入 API Key"} />
+                <label>OKX API Key（留空保持原密钥不变）</label>
+                <input
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={okxBaseline?.api_key_masked || "输入新 API Key"}
+                />
               </div>
               <div className="field">
                 <label>OKX Secret Key（留空保持不变）</label>
-                <input type="password" value={apiSecret} onChange={(e) => setApiSecret(e.target.value)} placeholder={data.okx_config?.has_secret ? "已保存" : "输入 Secret"} />
+                <input
+                  type="password"
+                  value={apiSecret}
+                  onChange={(e) => setApiSecret(e.target.value)}
+                  placeholder={okxBaseline?.has_secret ? "已保存" : "输入 Secret"}
+                />
               </div>
               <div className="field">
                 <label>OKX Passphrase（留空保持不变）</label>
-                <input type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} placeholder={data.okx_config?.has_passphrase ? "已保存" : "输入 Passphrase"} />
+                <input
+                  type="password"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  placeholder={okxBaseline?.has_passphrase ? "已保存" : "输入 Passphrase"}
+                />
               </div>
               <div className="field">
-                <label>代理地址（海外服务器可留空）</label>
-                <input type="password" autoComplete="new-password" value={proxyUrl} onChange={(e) => setProxyUrl(e.target.value)} placeholder="http://127.0.0.1:7890" />
+                <label>代理地址（海外主机可留空）</label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={proxyUrl}
+                  onChange={(e) => setProxyUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:7890"
+                />
               </div>
               <div className="field">
                 <label>保证金模式</label>
@@ -236,206 +866,385 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
                 </select>
               </div>
             </div>
-            <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
-              <button className="btn btn-primary" disabled={busy} onClick={() => void saveOkx()}><Save size={13} /> 保存至 .env</button>
-              <button className="btn" disabled={busy} onClick={() => void testOkx()}>测试连通与鉴权</button>
-            </div>
-          </div>
 
-          <div className="card">
-            <div className="card-header">
-              <div className="card-title"><ShieldCheck size={15} /> 运行版本与账户冷却工具</div>
-            </div>
-            <div className="metric-row"><span>系统版本</span><span className="mono">{data.runtime_meta?.version || "未知"}</span></div>
-            <div className="metric-row"><span>生效策略版本</span><span className="mono">{data.runtime_meta?.rule_version}</span></div>
-            <div className="metric-row"><span>配置哈希 (config_hash)</span><span className="mono">{data.runtime_meta?.config_hash}</span></div>
-            <div className="metric-row"><span>部署提交号 (Git SHA)</span><span className="mono">{data.runtime_meta?.deployment_commit}</span></div>
-            <div className="metric-row"><span>运行级别 (environment)</span><span className="badge badge-accent">{data.runtime_meta?.environment}</span></div>
-            <div className="metric-row">
-              <span>分市场加仓上限</span>
-              <span className="mono">
-                A股 {data.framework_config?.market_pyramiding?.A_SHARE?.max_adds ?? 1} · 美股{" "}
-                {data.framework_config?.market_pyramiding?.US_STOCK?.max_adds ?? 1} · BTC{" "}
-                {data.framework_config?.market_pyramiding?.BTC?.max_adds ?? 2}
-              </span>
-            </div>
+            {renderDiffAndFeedback(okxDiffs, okxFeedback)}
 
-            <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
-              <div className="kpi-label"><span>账户冷静期控制（已从工作台首屏移至此处）</span></div>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+            <div className="row" style={{ gap: 8, marginTop: 14 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || isLost}
+                onClick={() => void saveOkx()}
+              >
+                <Save size={13} /> 保存并回读确认 (.env)
+              </button>
+              <button type="button" className="btn" disabled={busy || isLost} onClick={() => void testOkx()}>
+                测试连通与鉴权
+              </button>
+            </div>
+          </section>
+
+          <section className="panel">
+            <h2 style={{ marginBottom: 10 }}>部署版本与市场冷静期工具</h2>
+            {isLost ? (
+              <div className="warn-box">快照失联，无法核验当前部署版本与配置哈希。</div>
+            ) : (
+              <>
+                <div className="metric-row">
+                  <span>系统版本</span>
+                  <span className="mono">{data.runtime_meta?.version || "未记录"}</span>
+                </div>
+                <div className="metric-row">
+                  <span>生效策略版本</span>
+                  <span className="mono">{data.runtime_meta?.rule_version || "—"}</span>
+                </div>
+                <div className="metric-row">
+                  <span>配置哈希 (config_hash)</span>
+                  <span className="mono">{data.runtime_meta?.config_hash || "—"}</span>
+                </div>
+                <div className="metric-row">
+                  <span>部署提交 (Git Commit)</span>
+                  <span className="mono">{data.runtime_meta?.deployment_commit || "—"}</span>
+                </div>
+                <div className="metric-row">
+                  <span>运行环境标识</span>
+                  <span className="chip blue">{data.runtime_meta?.environment || "paper"}</span>
+                </div>
+                <div className="metric-row">
+                  <span>分市场加仓上限</span>
+                  <span className="mono">
+                    A股 {data.framework_config?.market_pyramiding?.A_SHARE?.max_adds ?? 1} · 美股{" "}
+                    {data.framework_config?.market_pyramiding?.US_STOCK?.max_adds ?? 1} · BTC{" "}
+                    {data.framework_config?.market_pyramiding?.BTC?.max_adds ?? 2}
+                  </span>
+                </div>
+              </>
+            )}
+
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+              <small style={{ display: "block", marginBottom: 8 }}>市场连亏冷静期手动重置（持久写入账本）：</small>
+              <div className="row" style={{ gap: 6 }}>
                 {(["A_SHARE", "US_STOCK", "BTC"] as Market[]).map((m) => (
                   <button
                     key={m}
+                    type="button"
                     className="btn btn-sm"
-                    disabled={busy}
+                    disabled={busy || isLost}
                     onClick={async () => {
                       setBusy(true);
                       try {
                         await api.resetCooldown(m);
                         onToast(`已重置 ${MARKET_LABELS[m]} 冷静期与连亏计数`);
                         onRefresh();
+                      } catch (e: any) {
+                        onToast(e?.message || "重置冷静期失败", true);
                       } finally {
                         setBusy(false);
                       }
                     }}
                   >
-                    重置 {MARKET_LABELS[m]} 冷静期
+                    重置 {MARKET_LABELS[m]}
                   </button>
                 ))}
               </div>
             </div>
-          </div>
+          </section>
         </div>
       )}
 
-      {/* 2. Execution Permissions & Automation */}
-      {subTab === "automation" && (
+      {/* Tab 2: Persistent Auto-Trading & Strategy Framework Overrides */}
+      {state.subTab === "automation" && (
         <div className="grid-2">
-          <div className="card">
-            <div className="card-header">
-              <div className="card-title">OKX 模拟盘自动交易引擎（实盘物理隔离）</div>
-              <span className={`badge ${data.okx_auto?.enabled ? "badge-ok" : "badge-neutral"}`}>
-                {data.okx_auto?.enabled ? "运行中" : "已关闭"}
+          <section className="panel">
+            <div className="between" style={{ marginBottom: 10 }}>
+              <h2>OKX 模拟盘自动交易（持久配置）</h2>
+              <span className={`chip ${autoBaseline?.enabled ? "green" : ""}`}>
+                已生效：{autoBaseline?.enabled ? "开启" : "关闭"}
               </span>
             </div>
-            {perm && !perm.okx_execution_allowed && (
+
+            {perm && !events.effectiveOkxAllowed && !isLost && (
               <div className="blocker-box" style={{ marginBottom: 10 }}>
-                <strong>当前存在账户级阻断，自动交易即使开启也会被服务端拦截：</strong>
-                {perm.blocking_reasons.map((r, i) => <div key={i}>• {r}</div>)}
+                <strong>当前存在账户级阻断，服务端将拦截自动交易开启请求：</strong>
+                {(perm.blocking_reasons || []).map((r, i) => (
+                  <div key={i}>• {r}</div>
+                ))}
               </div>
             )}
+
             <div className="form-grid">
               <div className="field">
-                <label>定时全自动开关（仅限 OKX 模拟盘）</label>
+                <label>定时全自动开关（物理隔离实盘）</label>
                 <select
                   value={autoCfg.enabled ? "on" : "off"}
                   onChange={(e) => setAutoCfg({ ...autoCfg, enabled: e.target.value === "on" })}
                 >
-                  <option value="off">关闭（推荐：待对账一致后再手动开启）</option>
-                  <option value="on" disabled={!data.okx_config?.simulated}>开启（随定时扫描自动执行）</option>
+                  <option value="off">关闭（推荐对账通过后再开启）</option>
+                  <option value="on" disabled={!data.okx_config?.simulated}>
+                    开启（仅限 OKX 模拟盘）
+                  </option>
                 </select>
               </div>
               <div className="field">
                 <label>最大同时持仓数</label>
-                <input type="number" min={1} max={10} value={autoCfg.max_positions} onChange={(e) => setAutoCfg({ ...autoCfg, max_positions: Number(e.target.value) })} />
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={autoCfg.max_positions}
+                  onChange={(e) => setAutoCfg({ ...autoCfg, max_positions: Number(e.target.value) })}
+                />
               </div>
               <div className="field">
                 <label>单日最大自动单数</label>
-                <input type="number" min={1} max={20} value={autoCfg.max_daily_orders} onChange={(e) => setAutoCfg({ ...autoCfg, max_daily_orders: Number(e.target.value) })} />
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={autoCfg.max_daily_orders}
+                  onChange={(e) => setAutoCfg({ ...autoCfg, max_daily_orders: Number(e.target.value) })}
+                />
               </div>
               <div className="field">
-                <label>自动最大杠杆 (≤15x · 按合约实盘限幅)</label>
-                <input type="number" min={1} max={15} value={autoCfg.max_leverage} onChange={(e) => setAutoCfg({ ...autoCfg, max_leverage: Number(e.target.value) })} />
+                <label>自动最大杠杆 (≤15x)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={15}
+                  value={autoCfg.max_leverage}
+                  onChange={(e) => setAutoCfg({ ...autoCfg, max_leverage: Number(e.target.value) })}
+                />
               </div>
               <div className="field">
                 <label>单笔首仓风险比例 (0.008 = 0.80%)</label>
-                <input type="number" step="0.0005" min={0.001} max={0.025} value={autoCfg.risk_per_trade_pct} onChange={(e) => setAutoCfg({ ...autoCfg, risk_per_trade_pct: Number(e.target.value) })} />
+                <input
+                  type="number"
+                  step="0.0005"
+                  min={0.001}
+                  max={0.025}
+                  value={autoCfg.risk_per_trade_pct}
+                  onChange={(e) => setAutoCfg({ ...autoCfg, risk_per_trade_pct: Number(e.target.value) })}
+                />
               </div>
               <div className="field">
-                <label>自动浮盈正金字塔加仓</label>
-                <select value={autoCfg.auto_pyramiding ? "on" : "off"} onChange={(e) => setAutoCfg({ ...autoCfg, auto_pyramiding: e.target.value === "on" })}>
-                  <option value="on">开启（严格遵守 A1/US1/BTC2）</option>
+                <label>自动正金字塔加仓</label>
+                <select
+                  value={autoCfg.auto_pyramiding ? "on" : "off"}
+                  onChange={(e) => setAutoCfg({ ...autoCfg, auto_pyramiding: e.target.value === "on" })}
+                >
+                  <option value="on">开启（遵守 A1/US1/BTC2）</option>
                   <option value="off">关闭</option>
                 </select>
               </div>
             </div>
 
-            {autoCfg.enabled && !data.okx_auto?.enabled && (
-              <label className="warn-box" style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, cursor: "pointer" }}>
-                <input type="checkbox" checked={confirmAutoReenable} onChange={(e) => setConfirmAutoReenable(e.target.checked)} />
-                我已核对对账通过、确认无残留差异，并单独确认恢复模拟盘自动化执行。
+            {autoCfg.enabled && !autoBaseline?.enabled && (
+              <label
+                className="warn-box"
+                style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, cursor: "pointer" }}
+              >
+                <input
+                  type="checkbox"
+                  checked={confirmAutoReenable}
+                  onChange={(e) => setConfirmAutoReenable(e.target.checked)}
+                />
+                我已核对对账一致、无残留保护缺口，并单独确认开启模拟盘自动执行。
               </label>
             )}
 
-            <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-              <button className="btn btn-primary" disabled={busy} onClick={() => void saveAuto()}><Save size={13} /> 保存自动交易配置</button>
-              <button className="btn btn-success" disabled={busy || !data.okx_config?.simulated} onClick={() => void runAutoOnce()}><Play size={13} /> 立即执行一轮模拟盘自动检查</button>
-            </div>
-            {data.okx_auto?.last_run_at && (
-              <div className="kpi-sub" style={{ marginTop: 8 }}>
-                上次执行：{fmtTimeShort(data.okx_auto.last_run_at)} · {data.okx_auto.last_summary}
-              </div>
-            )}
-          </div>
+            {renderDiffAndFeedback(autoDiffs, autoFeedback)}
 
-          <div className="card">
-            <div className="card-header"><div className="card-title">策略框架运行参数</div></div>
+            <div className="row" style={{ gap: 8, marginTop: 14 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || isLost}
+                onClick={() => void saveAuto()}
+              >
+                <Save size={13} /> 保存并回读确认
+              </button>
+              <button
+                type="button"
+                className="btn btn-success"
+                disabled={busy || isLost || !data.okx_config?.simulated}
+                onClick={() => void runAutoOnce()}
+              >
+                <Play size={13} /> 立即执行一轮模拟盘自动检查
+              </button>
+            </div>
+
+            {data.okx_auto?.last_run_at && (
+              <small style={{ display: "block", marginTop: 8 }}>
+                上次自动运行：<TimeText value={data.okx_auto.last_run_at} tz={tz} /> ·{" "}
+                {data.okx_auto.last_summary}
+              </small>
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="between" style={{ marginBottom: 10 }}>
+              <h2>策略框架覆盖参数（SQLite 持久化 + 审计记录）</h2>
+              <span className="chip blue">写入审计表</span>
+            </div>
+            <small style={{ display: "block", marginBottom: 10 }}>
+              持久写入服务端覆盖项并计入 <code>config_audit_log</code>（版本库默认 YAML 文件保持不变）；若存在在途持仓将自动锁定禁止新开仓。
+            </small>
+
             <div className="form-grid">
               <div className="field">
                 <label>趋势离场模式</label>
-                <select value={exitMode} onChange={(e) => setExitMode(e.target.value as "MA20_TRAILING" | "FIXED_2R")}>
-                  <option value="MA20_TRAILING">MA{data.framework_config?.pullback_ma_period ?? 30} 收盘破位跟踪（主方案）</option>
+                <select
+                  value={exitMode}
+                  onChange={(e) => setExitMode(e.target.value as "MA20_TRAILING" | "FIXED_2R")}
+                >
+                  <option value="MA20_TRAILING">
+                    MA{data.framework_config?.pullback_ma_period ?? 30} 收盘破位跟踪（主方案）
+                  </option>
                   <option value="FIXED_2R">固定 2R 止盈（对照组）</option>
                 </select>
               </div>
               <div className="field">
                 <label>开盘跳空拒单上限 (ATR 倍数)</label>
-                <input type="number" step="0.1" min={0} max={3} value={maxGapAtr} onChange={(e) => setMaxGapAtr(e.target.value)} />
+                <input
+                  type="number"
+                  step="0.1"
+                  min={0}
+                  max={3}
+                  value={maxGapAtr}
+                  onChange={(e) => setMaxGapAtr(e.target.value)}
+                />
               </div>
             </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 12, fontSize: 12.5 }}>
+
+            <div style={{ display: "grid", gap: 8, marginTop: 12, fontSize: 13 }}>
               <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <input type="checkbox" checked={enablePyr} onChange={(e) => setEnablePyr(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={enablePyr}
+                  onChange={(e) => setEnablePyr(e.target.checked)}
+                />
                 开启分市场正金字塔加仓（A1 / US1 / BTC2）
               </label>
               <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <input type="checkbox" checked={enableCorrUs} onChange={(e) => setEnableCorrUs(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={enableCorrUs}
+                  onChange={(e) => setEnableCorrUs(e.target.checked)}
+                />
                 开启美股同向相关性风险上限保护
               </label>
               <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <input type="checkbox" checked={enableUsVol} onChange={(e) => setEnableUsVol(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={enableUsVol}
+                  onChange={(e) => setEnableUsVol(e.target.checked)}
+                />
                 开启股票突破放量确认（≥1.2× 20日均量）
               </label>
             </div>
-            <div style={{ marginTop: 14 }}>
-              <button className="btn btn-primary" disabled={busy} onClick={() => void saveFw()}><Save size={13} /> 应用框架参数</button>
+
+            {renderDiffAndFeedback(fwDiffs, fwFeedback)}
+
+            <div className="row" style={{ gap: 8, marginTop: 14 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || isLost}
+                onClick={() => void saveFw()}
+              >
+                <Save size={13} /> 保存并回读确认
+              </button>
             </div>
-          </div>
+          </section>
         </div>
       )}
 
-      {/* 3. Notifications & Scheduled Safety Alerts */}
-      {subTab === "notifications" && (
-        <div className="card">
-          <div className="card-header">
+      {/* Tab 3: Persistent External Notifications & Scheduled Scan Interval */}
+      {state.subTab === "notifications" && (
+        <section className="panel">
+          <div className="between" style={{ marginBottom: 10 }}>
             <div>
-              <div className="card-title">微信通知与定时扫描策略</div>
-              <div className="card-subtitle">普通「刷新行情并扫描」默认不触发推送；此处仅管理定时安全告警与显式推送通道</div>
+              <h2>外部微信通知与后台定时扫描（持久配置）</h2>
+              <small>已保存密钥以星号脱敏返回；留空提交会清除对应通道密钥</small>
             </div>
+            <span className="chip blue">持久配置</span>
           </div>
-          <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12, fontSize: 12.5 }}>
-            <input type="checkbox" checked={wh.enabled} onChange={(e) => setWh({ ...wh, enabled: e.target.checked })} />
-            启用微信推送，包括持仓核对预警。已保存的密钥以星号显示，留空保存会清除。
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12, fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={wh.enabled}
+              onChange={(e) => setWh({ ...wh, enabled: e.target.checked })}
+            />
+            启用外部微信告警推送（含对账差异与保护缺口预警；实际送达请用下方测试按钮核实）
           </label>
+
           <div className="form-grid">
             <div className="field">
               <label>企业微信机器人 Webhook URL</label>
-              <input type="password" autoComplete="new-password" value={wh.wecom_url} onChange={(e) => setWh({ ...wh, wecom_url: e.target.value })} placeholder="https://qyapi.weixin.qq.com/..." />
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={wh.wecom_url}
+                onChange={(e) => setWh({ ...wh, wecom_url: e.target.value })}
+                placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+              />
             </div>
             <div className="field">
               <label>Server酱 SendKey</label>
-              <input type="password" autoComplete="new-password" value={wh.serverchan_key} onChange={(e) => setWh({ ...wh, serverchan_key: e.target.value })} />
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={wh.serverchan_key}
+                onChange={(e) => setWh({ ...wh, serverchan_key: e.target.value })}
+              />
             </div>
             <div className="field">
               <label>PushPlus Token</label>
-              <input type="password" autoComplete="new-password" value={wh.pushplus_token} onChange={(e) => setWh({ ...wh, pushplus_token: e.target.value })} />
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={wh.pushplus_token}
+                onChange={(e) => setWh({ ...wh, pushplus_token: e.target.value })}
+              />
             </div>
             <div className="field">
               <label>后台定时扫描间隔（分钟）</label>
-              <input type="number" min={5} max={1440} value={wh.scan_interval_minutes} onChange={(e) => setWh({ ...wh, scan_interval_minutes: Number(e.target.value) })} />
+              <input
+                type="number"
+                min={5}
+                max={1440}
+                value={wh.scan_interval_minutes}
+                onChange={(e) => setWh({ ...wh, scan_interval_minutes: Number(e.target.value) })}
+              />
             </div>
           </div>
-          <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
-            <button className="btn btn-primary" disabled={busy} onClick={() => void saveWh()}><Save size={13} /> 保存微信通知配置</button>
-            <button className="btn" disabled={busy} onClick={() => void testWh()}>发送测试微信消息</button>
+
+          {renderDiffAndFeedback(whDiffs, whFeedback)}
+
+          <div className="row" style={{ gap: 8, marginTop: 14 }}>
             <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy || isLost}
+              onClick={() => void saveWh()}
+            >
+              <Save size={13} /> 保存并回读确认
+            </button>
+            <button type="button" className="btn" disabled={busy || isLost} onClick={() => void testWh()}>
+              发送测试微信消息
+            </button>
+            <button
+              type="button"
               className="btn"
-              disabled={busy}
+              disabled={busy || isLost}
               onClick={async () => {
                 setBusy(true);
                 try {
                   const r = await api.sendDailyDigest(true);
-                  onToast(`每日简报已生成（通道：${r.delivered_channels.join(", ") || "仅站内"}）`);
+                  onToast(`每日简报已生成（送达通道：${r.delivered_channels.join(", ") || "仅站内"}）`);
+                } catch (e: any) {
+                  onToast(e?.message || "发送每日简报失败", true);
                 } finally {
                   setBusy(false);
                 }
@@ -444,66 +1253,139 @@ export function SettingsPage({ data, onRefresh, onToast }: Props) {
               发送每日组合简报
             </button>
           </div>
-        </div>
+        </section>
       )}
 
-      {/* 4. Full System Logic & Evolution History */}
-      {subTab === "rules" && (
-        logic ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div className="card">
-              <div className="card-title" style={{ marginBottom: 8 }}>{logic.philosophy.core_motto}</div>
-              <div className="grid-2">
-                {logic.philosophy.constitution.map((c, i) => (
-                  <div key={i} className="info-box">
-                    <div style={{ fontWeight: 700, marginBottom: 4 }}>{c.title}</div>
-                    <div className="muted" style={{ fontSize: 12 }}>{c.detail}</div>
-                  </div>
-                ))}
+      {/* Tab 4: Server-Queryable Config Audit History + System Logic Rulebook */}
+      {state.subTab === "audit_rules" && (
+        <div className="stack">
+          <section className="panel" aria-label="服务端配置变更审计记录">
+            <div className="between" style={{ marginBottom: 10 }}>
+              <div>
+                <h2>服务端配置变更审计历史 ({auditLogs.length})</h2>
+                <small>
+                  仅展示服务端 <code>/api/config/audit</code> 实际可查的策略框架变更记录；密钥(.env)、通知与自动交易开关未在该表留存历史快照，前端不伪造本地历史。
+                </small>
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                {auditHash && <span className="chip mono">当前哈希 {auditHash}</span>}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={auditLoading || isLost}
+                  onClick={() => void loadConfigAudit()}
+                >
+                  <RefreshCw size={12} /> {auditLoading ? "查询中..." : "刷新审计表"}
+                </button>
               </div>
             </div>
 
-            <div className="card">
-              <div className="card-header"><div className="card-title">滚仓三大铁律（当前分市场配置：A1 / US1 / BTC2）</div></div>
-              <div className="grid-3">
-                {logic.addon_triggers.map((t, i) => (
-                  <div key={i} className="mobile-card">
-                    <strong>{t.name}</strong>
-                    <div className="muted" style={{ fontSize: 12 }}>{t.rule}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
+            {isLost ? (
+              <div className="warn-box">快照失联，无法读取服务端配置审计历史。</div>
+            ) : auditLogs.length === 0 ? (
+              <div className="empty-state">服务端 config_audit_log 表暂无策略参数变更记录。</div>
+            ) : (
+              <table className="resp-table">
+                <thead>
+                  <tr>
+                    <th>变更编号 / 时间</th>
+                    <th>操作员 / 作用范围</th>
+                    <th>哈希变更</th>
+                    <th style={{ textAlign: "right" }}>字段差异与锁状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditLogs.map((log: any) => (
+                    <tr key={log.change_id}>
+                      <td>
+                        <strong className="mono">{log.change_id}</strong>
+                        <div style={{ fontSize: 12 }}>
+                          <TimeText value={log.changed_at} tz={tz} />
+                        </div>
+                      </td>
+                      <td data-label="操作员">
+                        {log.operator} ({log.role}) · <span className="chip">{log.scope}</span>
+                      </td>
+                      <td data-label="哈希变更" className="mono">
+                        {log.old_hash} → {log.new_hash}
+                      </td>
+                      <td data-label="差异">
+                        <div style={{ fontSize: 12 }}>
+                          {Object.entries(log.diff || {})
+                            .map(([k, v]: [string, any]) => `${k}: ${String(v.before)} → ${String(v.after)}`)
+                            .join("；") || "无字段变化"}
+                        </div>
+                        {Boolean(log.open_positions_locked) && (
+                          <span className="chip amber">已触发持仓安全锁</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </section>
 
-            <div className="card">
-              <div className="card-header"><div className="card-title">版本演进记录</div></div>
-              <div className="table-wrap">
-                <table>
+          {logic && (
+            <details className="panel-disclosure" open>
+              <summary>展开交易系统核心逻辑与版本演进手册</summary>
+              <div className="stack" style={{ marginTop: 8 }}>
+                <div className="record-card">
+                  <strong>{logic.philosophy.core_motto}</strong>
+                  <div className="grid-2" style={{ marginTop: 8 }}>
+                    {logic.philosophy.constitution.map((c, i) => (
+                      <div key={i} className="info-box">
+                        <div style={{ fontWeight: 650, marginBottom: 3 }}>{c.title}</div>
+                        <small>{c.detail}</small>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="record-card">
+                  <strong>滚仓三大铁律（A1 / US1 / BTC2）</strong>
+                  <div className="grid-3" style={{ marginTop: 8 }}>
+                    {logic.addon_triggers.map((t, i) => (
+                      <div key={i} className="info-box">
+                        <strong>{t.name}</strong>
+                        <div>
+                          <small>{t.rule}</small>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <table className="resp-table">
                   <thead>
                     <tr>
-                      <th>版本</th>
+                      <th>版本轮次</th>
                       <th>核心迭代</th>
-                      <th>收益 / 回撤</th>
-                      <th>Sharpe / 验证</th>
+                      <th>收益 / 最大回撤</th>
+                      <th style={{ textAlign: "right" }}>Sharpe / PF</th>
                     </tr>
                   </thead>
                   <tbody>
                     {logic.evolution_history.map((e, i) => (
                       <tr key={i}>
-                        <td><strong>{e.round}</strong></td>
-                        <td style={{ whiteSpace: "normal", maxWidth: 420 }}>{e.change}</td>
-                        <td className="mono">{e.global_return}<div className="neg">{e.max_dd}</div></td>
-                        <td className="mono">{e.sharpe}<div className="muted">{e.pf}</div></td>
+                        <td>
+                          <strong>{e.round}</strong>
+                        </td>
+                        <td data-label="核心迭代">{e.change}</td>
+                        <td data-label="收益 / 回撤" className="mono">
+                          {e.global_return} / <span className="red">{e.max_dd}</span>
+                        </td>
+                        <td className="mono">
+                          {e.sharpe} · {e.pf}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            </div>
-          </div>
-        ) : (
-          <div className="card"><div className="empty-state">正在加载系统规则手册...</div></div>
-        )
+            </details>
+          )}
+        </div>
       )}
     </div>
   );

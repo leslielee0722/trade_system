@@ -32,18 +32,39 @@ def test_t15_shadow_observation_isolation_delay_preservation_and_window_progress
     assert rep0["markets"]["US_STOCK"]["on_time_rate_pct"] == 0.0
     assert rep0["markets"]["US_STOCK"]["final_coverage_rate_pct"] == 100.0
 
-    # Fill 30 calendar days (>=20 A-share & >=20 US) + both drills -> meets shadow acceptance!
-    for day in range(1, 31):
-        d_str = f"2026-12-{day:02d}"
-        shadow.record_window(observed_date=d_str, market="A_SHARE", target_close_date=d_str, on_time=True)
-        shadow.record_window(observed_date=d_str, market="US_STOCK", target_close_date=d_str, on_time=True)
-        shadow.record_window(observed_date=d_str, market="BTC", target_close_date=d_str, on_time=True)
-    shadow.record_drill("PLANNED_RESTART", passed=True, notes="verified zero duplicate intents")
-    shadow.record_drill("ISOLATED_DISCONNECT", passed=True, notes="verified recovery backfill")
+    # Fill 30 contiguous calendar days (>=20 A-share & >=20 US & >=30 BTC) + both evidence-backed drills -> meets shadow acceptance!
+    from quant_system.live.market_clock import expected_sessions
+    import pandas as pd
+    from quant_system.core.models import Market
 
-    rep1 = shadow.build_daily_report()
+    sh2 = ShadowObservationStore(tmp_path / "shadow_full.db")
+    now_ts = pd.Timestamp("2026-12-22T12:00:00Z")
+    for m in (Market.A_SHARE, Market.US_STOCK, Market.BTC):
+        for s in expected_sessions(m, "2026-11-22", "2026-12-21", now_ts)["sessions"]:
+            if s["due"]:
+                sh2.record_window(
+                    observed_date=s["target_close_date"],
+                    market=m.value,
+                    target_close_date=s["target_close_date"],
+                    on_time=True,
+                    decision_diff_verified=True,
+                )
+    sh2.record_drill(
+        "PLANNED_RESTART", passed=True, notes="verified zero duplicate intents",
+        fault_started_at="2026-12-05T00:00:00Z", detected_at="2026-12-05T00:00:10Z", recovered_at="2026-12-05T00:01:00Z",
+        backfill_job_id="scan_BTC_2026-12-05_r1", orders_emitted=0,
+    )
+    sh2.record_drill(
+        "ISOLATED_DISCONNECT", passed=True, notes="verified recovery backfill",
+        fault_started_at="2026-12-10T00:00:00Z", detected_at="2026-12-10T00:01:00Z", recovered_at="2026-12-10T00:05:00Z",
+        backfill_job_id="scan_A_SHARE_2026-12-10_d1", orders_emitted=0,
+    )
+
+    rep1 = sh2.build_daily_report(enabled_markets=["A_SHARE", "US_STOCK", "BTC"], as_of_utc="2026-12-22T12:00:00Z")
     assert rep1["shadow_acceptance_met"] is True
-    assert rep1["integrity"] == {"unexplained_missing": 0, "duplicate_intents": 0, "replay_diffs": 0}
+    assert rep1["integrity"]["unexplained_missing"] == 0
+    assert rep1["integrity"]["duplicate_intents"] == 0
+    assert rep1["integrity"]["replay_diffs"] == 0
 
 
 def test_t15_shadow_readonly_sync_from_ledger_scan_jobs(tmp_path: Path) -> None:

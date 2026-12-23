@@ -252,55 +252,71 @@ def dr_verify_cmd(
 @app.command("shadow-sync")
 def shadow_sync_cmd(
     record_drill: str | None = typer.Option(
-        None, help="Optional drill type to record (PLANNED_RESTART or ISOLATED_DISCONNECT)"
+        None, help="Optional drill type to register (PLANNED_RESTART or ISOLATED_DISCONNECT)"
     ),
-    drill_notes: str = typer.Option("", help="Audit notes when recording a drill"),
+    drill_notes: str = typer.Option("", help="Audit notes when registering a drill"),
+    fault_started_at: str | None = typer.Option(None, help="UTC ISO timestamp when injected fault started"),
+    detected_at: str | None = typer.Option(None, help="UTC ISO timestamp when fault was detected"),
+    recovered_at: str | None = typer.Option(None, help="UTC ISO timestamp when recovery completed"),
+    backfill_job_id: str | None = typer.Option(None, help="Linked scan/backfill job_id"),
+    orders_emitted: int | None = typer.Option(None, help="Order count emitted during drill (must be 0)"),
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
 ) -> None:
-    """Strictly read-only sync of completed scan_jobs into isolated shadow_ledger.db (T15)."""
-    from quant_system.live.shadow_runner import ShadowObservationStore
+    """Strictly read-only sync of completed scan_jobs into isolated shadow_ledger.db (T15 + T19)."""
+    from quant_system.live.shadow_runner import ShadowObservationStore, make_batch_id
 
     cfg = load_config(config_path)
     data_dir = Path(cfg.system.data_dir)
+    enabled_m = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
+    disabled_m = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
+    batch_id = make_batch_id(cfg.system.environment, cfg.framework.rule_version, cfg.config_hash())
     shadow = ShadowObservationStore(data_dir / "shadow_ledger.db")
-    sync_res = shadow.sync_from_ledger_readonly(data_dir / "ledger.db")
+    sync_res = shadow.sync_from_ledger_readonly(
+        data_dir / "ledger.db",
+        environment=cfg.system.environment,
+        active_rule_version=cfg.framework.rule_version,
+        active_config_hash=cfg.config_hash(),
+    )
     drill_res = None
     if record_drill:
-        drill_res = shadow.record_drill(record_drill, passed=True, notes=drill_notes)
-    report = shadow.build_daily_report()
+        drill_res = shadow.record_drill(
+            record_drill,
+            passed=True,
+            notes=drill_notes,
+            batch_id=batch_id,
+            fault_started_at=fault_started_at,
+            detected_at=detected_at,
+            recovered_at=recovered_at,
+            backfill_job_id=backfill_job_id,
+            orders_emitted=orders_emitted,
+        )
+    report = shadow.build_daily_report(
+        enabled_markets=enabled_m,
+        disabled_markets=disabled_m,
+        environment=cfg.system.environment,
+        rule_version=cfg.framework.rule_version,
+        config_hash=cfg.config_hash(),
+        batch_id=batch_id,
+    )
     console.print_json(data={"sync": sync_res, "drill": drill_res, "report": report})
 
 
 @app.command("readiness-report")
 def readiness_report_cmd(
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+    evidence_dir: Path | None = typer.Option(None, help="Optional evidence directory override"),
 ) -> None:
-    """Print read-only M5 (T16) staged pre-live market readiness report (never alters config or enables trading)."""
-    from quant_system.execution.event_ledger import ReplayableExecutionLedger
-    from quant_system.live.ledger import PortfolioLedger
-    from quant_system.live.shadow_runner import ShadowObservationStore
-    from quant_system.ops.readiness_report import evaluate_readiness_report
+    """Print strictly read-only M5/T18 staged readiness report (never creates DBs, alters config, or enables trading)."""
+    import os
+    from quant_system.ops.readiness_report import build_readiness_report_from_disk
 
     cfg = load_config(config_path)
-    data_dir = Path(cfg.system.data_dir)
-    ledger = PortfolioLedger(data_dir / "ledger.db", cfg)
-    evl = ReplayableExecutionLedger(ledger)
-    shadow = ShadowObservationStore(data_dir / "shadow_ledger.db").build_daily_report()
-    report = evaluate_readiness_report(
-        rule_version=cfg.framework.rule_version,
-        date_range="forward_observation",
-        decision_reproducible=True,
-        clock_inputs_traceable=True,
-        execution_write_isolated=True,
-        shadow_db_independent=True,
-        legacy_audit_blocks_release=(bool(ledger.pending_exits()) or bool(ledger.get_safe_mode().get("safe_mode"))),
-        open_discrepancies_count=len(evl.list_discrepancies("OPEN")),
-        duplicate_and_protection_tests_passed=True,
-        alert_delivery_verified=False,
-        dr_rehearsal_recorded=True,
-        shadow_acceptance_met=bool(shadow.get("shadow_acceptance_met", False)),
-        demo_execution_authorized=False,
-        real_funds_authorized=False,
+    report = build_readiness_report_from_disk(
+        cfg,
+        data_dir=Path(cfg.system.data_dir),
+        reports_dir=Path(cfg.system.reports_dir),
+        evidence_dir=evidence_dir,
+        deployment_commit=os.environ.get("DEPLOYMENT_COMMIT", "local"),
     )
     console.print_json(data=report)
 

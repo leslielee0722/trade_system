@@ -1,0 +1,409 @@
+"""Strictly Read-Only Readiness Evidence Loader (T18).
+
+Shared identically by FastAPI `GET /api/readiness/report` and CLI `qsys readiness-report`.
+Guarantees:
+- ZERO database creation, ZERO schema migration, ZERO config mutation, ZERO trading/alert side effects.
+- Every gate input is backed by verifiable files or read-only SQLite rows (never hardcoded True).
+- Explicit commit / rule_version / config_hash / observation batch binding and expiry checks.
+- Independent legacy open-issues checklist (never infers cleared purely from safe_mode/pending_exits).
+- Disabled markets yield `NOT_APPLICABLE`; empty enabled-market set rejects overall acceptance.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+from typing import Any
+
+import pandas as pd
+
+from quant_system.core.config import AppConfig
+from quant_system.core.models import Market
+from quant_system.live.market_clock import calendar_status
+from quant_system.live.shadow_runner import ShadowObservationStore
+
+
+def _utc_now(as_of_utc: str | None = None) -> datetime:
+    if as_of_utc:
+        return pd.Timestamp(as_of_utc).tz_convert("UTC").to_pydatetime() if pd.Timestamp(as_of_utc).tzinfo else pd.Timestamp(as_of_utc, tz="UTC").to_pydatetime()
+    return datetime.now(timezone.utc)
+
+
+def _open_sqlite_ro(path: Path) -> sqlite3.Connection | None:
+    if not path.exists() or not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except sqlite3.Error:
+        return None
+
+
+def _read_json_safe(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if not path.exists() or not path.is_file():
+        return None, f"missing:{path}"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None, f"corrupt_non_object:{path}"
+        return data, None
+    except Exception as exc:
+        return None, f"corrupt_json:{path} ({type(exc).__name__})"
+
+
+def _is_expired(ts_iso: str | None, *, now: datetime, max_age_days: int) -> bool:
+    if not ts_iso:
+        return True
+    try:
+        dt = pd.Timestamp(ts_iso)
+        dt_utc = dt.tz_convert("UTC") if dt.tzinfo else dt.tz_localize("UTC")
+        age_days = (pd.Timestamp(now) - dt_utc).total_seconds() / 86400.0
+        return age_days > max_age_days
+    except Exception:
+        return True
+
+
+def load_readiness_evidence(
+    cfg: AppConfig,
+    *,
+    data_dir: str | Path | None = None,
+    reports_dir: str | Path | None = None,
+    evidence_dir: str | Path | None = None,
+    deployment_commit: str | None = None,
+    as_of_utc: str | None = None,
+    max_evidence_age_days: int = 30,
+) -> dict[str, Any]:
+    """Load all readiness inputs strictly read-only from disk without creating or migrating any DB."""
+    now = _utc_now(as_of_utc)
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    d_dir = Path(data_dir) if data_dir is not None else Path(cfg.system.data_dir)
+    r_dir = Path(reports_dir) if reports_dir is not None else Path(cfg.system.reports_dir)
+    e_dir = Path(evidence_dir) if evidence_dir is not None else (r_dir / "evidence")
+
+    rule_version = cfg.framework.rule_version
+    config_hash = cfg.config_hash()
+    environment = cfg.system.environment
+    enabled_markets = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
+    disabled_markets = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
+
+    ledger_path = d_dir / "ledger.db"
+    shadow_path = d_dir / "shadow_ledger.db"
+    missing_evidence: list[str] = []
+    corrupt_evidence: list[str] = []
+    stale_evidence: list[str] = []
+
+    # 1. Strictly read-only inspection of ledger.db (NEVER creates or migrates!)
+    ledger_exists = ledger_path.exists() and ledger_path.is_file()
+    ledger_corrupt = False
+    auto_enabled: bool | None = None
+    open_discrepancies_count: int | None = None
+    pending_exits_count = 0
+    safe_mode_active = False
+    pending_adjustments: list[dict[str, Any]] = []
+    alert_delivery_verified_db = False
+
+    if not ledger_exists:
+        missing_evidence.append(str(ledger_path))
+    else:
+        conn = _open_sqlite_ro(ledger_path)
+        if conn is None:
+            ledger_corrupt = True
+            corrupt_evidence.append(str(ledger_path))
+        else:
+            try:
+                tables = {
+                    str(r[0])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "app_kv" in tables:
+                    kv = {
+                        str(r[0]): str(r[1])
+                        for r in conn.execute("SELECT key, value_json FROM app_kv").fetchall()
+                    }
+                    auto_cfg = json.loads(kv.get("okx_auto") or kv.get("okx_auto_config") or "{}")
+                    auto_enabled = bool(auto_cfg.get("enabled", False))
+                    safe_cfg = json.loads(kv.get("safe_mode") or "{}")
+                    safe_mode_active = bool(safe_cfg.get("safe_mode", False))
+                    wh_cfg = json.loads(kv.get("webhook_config") or "{}")
+                    if wh_cfg.get("enabled") and wh_cfg.get("delivery_verified"):
+                        alert_delivery_verified_db = True
+                if "positions" in tables:
+                    pending_exits_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM positions WHERE status='OPEN' AND pending_exit IS NOT NULL AND TRIM(pending_exit) != ''"
+                        ).fetchone()[0]
+                    )
+                if "reconciliation_discrepancies" in tables:
+                    open_discrepancies_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM reconciliation_discrepancies WHERE status='OPEN'"
+                        ).fetchone()[0]
+                    )
+                else:
+                    open_discrepancies_count = 0
+                if "ledger_adjustments" in tables:
+                    pending_adjustments = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT adjustment_id, position_id, symbol, status, reason FROM ledger_adjustments WHERE status = 'PENDING_VERIFICATION'"
+                        ).fetchall()
+                    ]
+                if "alerts" in tables:
+                    cols = {
+                        str(r[1])
+                        for r in conn.execute("PRAGMA table_info(alerts)").fetchall()
+                    }
+                    if "delivery_verified" in cols:
+                        dv_cnt = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM alerts WHERE delivery_verified = 1"
+                            ).fetchone()[0]
+                        )
+                        if dv_cnt > 0:
+                            alert_delivery_verified_db = True
+            except Exception as exc:
+                ledger_corrupt = True
+                corrupt_evidence.append(f"{ledger_path}:{type(exc).__name__}")
+            finally:
+                conn.close()
+
+    # 2. Strictly read-only inspection of shadow_ledger.db (NEVER creates or migrates!)
+    shadow_db_independent = shadow_path.resolve() != ledger_path.resolve()
+    shadow_report = ShadowObservationStore.inspect_readonly(
+        shadow_path,
+        enabled_markets=enabled_markets,
+        disabled_markets=disabled_markets,
+        environment=environment,
+        rule_version=rule_version,
+        config_hash=config_hash,
+        as_of_utc=now_iso,
+    )
+    if not shadow_report.get("db_exists"):
+        missing_evidence.append(str(shadow_path))
+    elif shadow_report.get("db_corrupt"):
+        corrupt_evidence.append(str(shadow_path))
+
+    # 3. Calendar coverage for enabled markets (live verified check, never hardcoded True)
+    clock_statuses: dict[str, dict[str, Any]] = {}
+    clock_ok = bool(enabled_markets)
+    now_ts = pd.Timestamp(now)
+    for m_str in enabled_markets:
+        cs = calendar_status(Market(m_str), now_ts)
+        clock_statuses[m_str] = cs
+        if not cs.get("covered", False):
+            clock_ok = False
+
+    # 4. Verifiable JSON evidence artifacts under `evidence_dir` (and fallback controlled locations)
+    def _load_bound_evidence(filename: str, *, require_config_match: bool = False, require_commit_match: bool = False) -> dict[str, Any]:
+        p = e_dir / filename
+        data, err = _read_json_safe(p)
+        if err:
+            if err.startswith("missing:"):
+                missing_evidence.append(str(p))
+                return {"status": "MISSING", "path": str(p), "reason": f"缺少证据文件 {p.name}", "data": None}
+            corrupt_evidence.append(str(p))
+            return {"status": "CORRUPT", "path": str(p), "reason": f"证据文件损坏 {p.name}", "data": None}
+        assert data is not None
+        ts = data.get("verified_at_utc") or data.get("generated_at_utc") or data.get("rehearsed_at_utc") or data.get("captured_at_utc")
+        if _is_expired(ts, now=now, max_age_days=max_evidence_age_days):
+            stale_evidence.append(str(p))
+            return {"status": "EXPIRED", "path": str(p), "reason": f"证据已过期 (> {max_evidence_age_days} 天): {p.name}", "data": data}
+        if require_config_match:
+            ev_rv = str(data.get("rule_version", ""))
+            ev_ch = str(data.get("config_hash", ""))
+            if ev_rv != rule_version or ev_ch != config_hash:
+                return {
+                    "status": "VERSION_MISMATCH",
+                    "path": str(p),
+                    "reason": f"证据版本不匹配 ({ev_rv}/{ev_ch} != {rule_version}/{config_hash}): {p.name}",
+                    "data": data,
+                }
+        if require_commit_match and deployment_commit and deployment_commit != "local":
+            ev_commit = str(data.get("commit", ""))
+            if not ev_commit or not (ev_commit.startswith(deployment_commit[:7]) or deployment_commit.startswith(ev_commit[:7])):
+                return {
+                    "status": "VERSION_MISMATCH",
+                    "path": str(p),
+                    "reason": f"测试证据提交号不匹配 ({ev_commit} != {deployment_commit}): {p.name}",
+                    "data": data,
+                }
+        return {"status": "OK", "path": str(p), "reason": "", "data": data}
+
+    ev_decision = _load_bound_evidence("decision_parity.json", require_config_match=True)
+    ev_exec_safety = _load_bound_evidence("execution_safety.json", require_commit_match=True)
+    ev_alert = _load_bound_evidence("alert_delivery.json")
+    ev_dr = _load_bound_evidence("dr_rehearsal.json")
+    ev_legacy = _load_bound_evidence("legacy_issues.json")
+    ev_markets = _load_bound_evidence("market_verdicts.json", require_config_match=True)
+    ev_auth = _load_bound_evidence("authorizations.json", require_config_match=True)
+
+    # Evaluate each condition strictly from evidence (ZERO hardcoded True!)
+    decision_reproducible = (
+        ev_decision["status"] == "OK"
+        and bool((ev_decision["data"] or {}).get("verified"))
+        and int((ev_decision["data"] or {}).get("compared_rows", 0)) > 0
+        and int((ev_decision["data"] or {}).get("unexplained_mismatches", 1)) == 0
+    )
+    decision_reason = (
+        ""
+        if decision_reproducible
+        else (ev_decision["reason"] or "决策一致性比对未通过或样本为空")
+    )
+
+    execution_write_isolated = (
+        shadow_db_independent
+        and ledger_exists
+        and not ledger_corrupt
+        and (auto_enabled is False)
+        and bool(shadow_report.get("execution_write_isolated", False))
+    )
+    if not ledger_exists:
+        iso_reason = f"缺少主账本 {ledger_path.name}，无法核实自动交易关闭与执行隔离"
+    elif ledger_corrupt:
+        iso_reason = f"主账本损坏: {ledger_path.name}"
+    elif auto_enabled is not False:
+        iso_reason = "自动交易开关未关闭，影子阶段不满足只读隔离要求"
+    elif not shadow_db_independent:
+        iso_reason = "影子库与主账本路径重合"
+    else:
+        iso_reason = ""
+
+    # Independent legacy open-issues checklist (T18: NEVER infer cleared from safe_mode/pending_exits alone!)
+    legacy_open_items: list[str] = []
+    if ev_legacy["status"] != "OK":
+        legacy_open_items.append(f"缺少独立旧单疑点核验清单 ({ev_legacy['reason']})")
+    else:
+        for item in (ev_legacy["data"] or {}).get("items") or []:
+            st = str(item.get("status", "PENDING_VERIFICATION")).upper()
+            if st not in {"RESOLVED", "CLOSED_VERIFIED"}:
+                legacy_open_items.append(f"{item.get('id', 'LEGACY')}:{item.get('title', '未命名疑点')} [{st}]")
+    if pending_exits_count > 0:
+        legacy_open_items.append(f"主账本存在 {pending_exits_count} 笔未完结待退出持仓")
+    if safe_mode_active:
+        legacy_open_items.append("版本安全锁仍处于激活状态")
+    for adj in pending_adjustments:
+        legacy_open_items.append(f"待核实调账 {adj.get('adjustment_id')} ({adj.get('symbol')})")
+
+    duplicate_and_protection_passed = (
+        ev_exec_safety["status"] == "OK"
+        and bool((ev_exec_safety["data"] or {}).get("duplicate_order_tests_passed"))
+        and bool((ev_exec_safety["data"] or {}).get("protection_recheck_tests_passed"))
+    )
+    exec_safety_reason = (
+        ""
+        if duplicate_and_protection_passed
+        else (ev_exec_safety["reason"] or "重复委托与成交后保护复核测试未通过")
+    )
+
+    alert_delivery_verified = (
+        ev_alert["status"] == "OK"
+        and bool((ev_alert["data"] or {}).get("external_delivery_confirmed"))
+    ) or (ev_alert["status"] == "OK" and alert_delivery_verified_db and bool((ev_alert["data"] or {}).get("delivery_verified")))
+    alert_reason = (
+        ""
+        if alert_delivery_verified
+        else (ev_alert["reason"] or "外部告警通道尚未经真实送达与人工确认核验")
+    )
+
+    dr_rehearsal_verified = (
+        ev_dr["status"] == "OK"
+        and bool((ev_dr["data"] or {}).get("verified"))
+        and bool((ev_dr["data"] or {}).get("off_host_verified", False))
+    )
+    dr_reason = (
+        ""
+        if dr_rehearsal_verified
+        else (
+            ev_dr["reason"]
+            or (
+                "仅完成同机隔离冷恢复，尚未完成独立异机恢复演练"
+                if (ev_dr["status"] == "OK" and bool((ev_dr["data"] or {}).get("verified")))
+                else "缺少可复核的恢复演练证据"
+            )
+        )
+    )
+
+    auth_data = (ev_auth["data"] or {}) if ev_auth["status"] == "OK" else {}
+    demo_authorized = bool(auth_data.get("demo_execution_authorized", False))
+    real_funds_authorized = bool(auth_data.get("real_funds_authorized", False))
+
+    # Per-market validation artifacts (version/config bound)
+    market_validations: dict[str, dict[str, Any]] = {}
+    mv_raw = (ev_markets["data"] or {}).get("markets") if ev_markets["status"] == "OK" else {}
+    if not isinstance(mv_raw, dict):
+        mv_raw = {}
+    for m_str in sorted(m.value for m in cfg.markets.keys()):
+        if m_str in disabled_markets:
+            market_validations[m_str] = {
+                "enabled": False,
+                "status_override": "NOT_APPLICABLE",
+                "reason": "该市场当前已停用，不纳入本次验收分母",
+                "evidence_ref": "config/default.yaml",
+            }
+            continue
+        m_ev = mv_raw.get(m_str)
+        if not isinstance(m_ev, dict):
+            market_validations[m_str] = {
+                "enabled": True,
+                "verdict": "INSUFFICIENT_EVIDENCE",
+                "reason": ev_markets["reason"] or f"缺少 {m_str} 对应当前版本 ({rule_version}/{config_hash}) 的分市场验证证据",
+                "evidence_ref": ev_markets["path"],
+                "demo_cycles_verified": False,
+            }
+        else:
+            market_validations[m_str] = {
+                "enabled": True,
+                **m_ev,
+                "evidence_ref": str(m_ev.get("evidence_ref") or ev_markets["path"]),
+            }
+
+    return {
+        "loaded_at_utc": now_iso,
+        "environment": environment,
+        "rule_version": rule_version,
+        "config_hash": config_hash,
+        "deployment_commit": deployment_commit or "unknown",
+        "enabled_markets": enabled_markets,
+        "disabled_markets": disabled_markets,
+        "ledger_exists": ledger_exists,
+        "ledger_corrupt": ledger_corrupt,
+        "shadow_db_exists": bool(shadow_report.get("db_exists", False)),
+        "shadow_db_independent": shadow_db_independent,
+        "decision_reproducible": decision_reproducible,
+        "decision_reason": decision_reason,
+        "clock_inputs_traceable": clock_ok,
+        "clock_statuses": clock_statuses,
+        "execution_write_isolated": execution_write_isolated,
+        "execution_isolation_reason": iso_reason,
+        "legacy_open_items": legacy_open_items,
+        "legacy_audit_blocks_release": bool(legacy_open_items),
+        "open_discrepancies_count": open_discrepancies_count if open_discrepancies_count is not None else -1,
+        "duplicate_and_protection_tests_passed": duplicate_and_protection_passed,
+        "exec_safety_reason": exec_safety_reason,
+        "alert_delivery_verified": alert_delivery_verified,
+        "alert_reason": alert_reason,
+        "dr_rehearsal_recorded": dr_rehearsal_verified,
+        "dr_reason": dr_reason,
+        "shadow_report": shadow_report,
+        "shadow_acceptance_met": bool(shadow_report.get("shadow_acceptance_met", False)),
+        "demo_execution_authorized": demo_authorized,
+        "real_funds_authorized": real_funds_authorized,
+        "market_validations": market_validations,
+        "evidence_inventory": {
+            "missing": sorted(set(missing_evidence)),
+            "corrupt": sorted(set(corrupt_evidence)),
+            "expired": sorted(set(stale_evidence)),
+            "files": {
+                "decision_parity": ev_decision["status"],
+                "execution_safety": ev_exec_safety["status"],
+                "alert_delivery": ev_alert["status"],
+                "dr_rehearsal": ev_dr["status"],
+                "legacy_issues": ev_legacy["status"],
+                "market_verdicts": ev_markets["status"],
+                "authorizations": ev_auth["status"],
+            },
+        },
+    }

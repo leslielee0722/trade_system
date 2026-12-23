@@ -97,3 +97,93 @@ def current_signal(signal, market, tf):
         return stamp == latest_bar(market, tf, pd.Timestamp.now(tz="UTC"))
     except (KeyError, ValueError, TypeError):
         return False
+
+
+def expected_sessions(
+    market: Market,
+    start_date: str,
+    end_date: str,
+    now_utc: pd.Timestamp | None = None,
+    *,
+    grace_minutes: int = 45,
+) -> dict[str, Any]:
+    """Independently enumerate expected trading sessions from the verified exchange calendar.
+
+    Never relies on scan_jobs existence. Flags `calendar_covered=False` and `CALENDAR_UNKNOWN`
+    whenever the requested range or `now_utc` exceeds verified calendar coverage.
+    """
+    utc_now = (
+        (now_utc.tz_convert("UTC") if now_utc.tzinfo else now_utc.tz_localize("UTC"))
+        if now_utc is not None
+        else pd.Timestamp.now(tz="UTC")
+    )
+    start_ts = pd.Timestamp(start_date).normalize()
+    end_ts = pd.Timestamp(end_date).normalize()
+    if end_ts < start_ts:
+        return {
+            "market": market.value,
+            "calendar_covered": True,
+            "last_trusted_date": last_trusted_session(market),
+            "sessions": [],
+        }
+
+    sessions: list[dict[str, Any]] = []
+    if market == Market.BTC:
+        for d in pd.date_range(start_ts, end_ts, freq="D"):
+            close_utc = pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)
+            deadline_utc = close_utc + pd.Timedelta(minutes=grace_minutes)
+            sessions.append(
+                {
+                    "target_close_date": d.strftime("%Y-%m-%d"),
+                    "expected_close_utc": close_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "deadline_utc": deadline_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "due": bool(utc_now >= close_utc),
+                    "past_deadline": bool(utc_now >= deadline_utc),
+                    "calendar_status": "DUE" if utc_now >= close_utc else "NOT_DUE",
+                }
+            )
+        return {
+            "market": market.value,
+            "calendar_covered": True,
+            "last_trusted_date": None,
+            "sessions": sessions,
+        }
+
+    cal = calendar(market)
+    last_sess = cal.last_session
+    covered = end_ts <= last_sess
+    clamped_end = min(end_ts, last_sess)
+    if start_ts <= clamped_end:
+        sched = cal.schedule.loc[(cal.schedule.index >= start_ts) & (cal.schedule.index <= clamped_end)]
+        for idx, row in sched.iterrows():
+            close_utc = pd.Timestamp(row["close"]).tz_convert("UTC")
+            deadline_utc = close_utc + pd.Timedelta(minutes=grace_minutes)
+            sessions.append(
+                {
+                    "target_close_date": idx.strftime("%Y-%m-%d"),
+                    "expected_close_utc": close_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "deadline_utc": deadline_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "due": bool(utc_now >= close_utc),
+                    "past_deadline": bool(utc_now >= deadline_utc),
+                    "calendar_status": "DUE" if utc_now >= close_utc else "NOT_DUE",
+                }
+            )
+    if not covered:
+        unknown_start = max(start_ts, last_sess + pd.Timedelta(days=1))
+        for d in pd.date_range(unknown_start, end_ts, freq="D"):
+            sessions.append(
+                {
+                    "target_close_date": d.strftime("%Y-%m-%d"),
+                    "expected_close_utc": None,
+                    "deadline_utc": None,
+                    "due": True,
+                    "past_deadline": True,
+                    "calendar_status": "CALENDAR_UNKNOWN",
+                }
+            )
+    return {
+        "market": market.value,
+        "calendar_covered": covered,
+        "last_trusted_date": str(last_sess.date()),
+        "sessions": sessions,
+    }

@@ -1448,9 +1448,8 @@ def create_app(
         refresh: bool = Query(default=False),
         scan: bool = Query(default=False),
     ) -> dict[str, Any]:
-        if scan or (state["last_scan"] is None and refresh):
-            state["last_scan"] = scan_once(refresh=refresh, push_webhooks=False)
-        return _build_state_payload(state["last_scan"], force_okx_refresh=refresh)
+        """Strictly read-only dashboard snapshot (T17/T26: GET never triggers scans or mutates storage)."""
+        return _build_state_payload(state["last_scan"], force_okx_refresh=False)
 
     @app.get("/api/framework/config")
     def get_framework_config() -> dict[str, Any]:
@@ -1508,31 +1507,26 @@ def create_app(
 
     @app.get("/api/shadow/report")
     def get_shadow_report() -> dict[str, Any]:
-        shadow_store = ShadowObservationStore(Path(cfg.system.data_dir) / "shadow_ledger.db")
-        return shadow_store.build_daily_report()
+        enabled_m = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
+        disabled_m = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
+        return ShadowObservationStore.inspect_readonly(
+            Path(cfg.system.data_dir) / "shadow_ledger.db",
+            enabled_markets=enabled_m,
+            disabled_markets=disabled_m,
+            environment=cfg.system.environment,
+            rule_version=cfg.framework.rule_version,
+            config_hash=cfg.config_hash(),
+        )
 
     @app.get("/api/readiness/report")
     def get_readiness_report() -> dict[str, Any]:
-        shadow_store = ShadowObservationStore(Path(cfg.system.data_dir) / "shadow_ledger.db")
-        shadow_rep = shadow_store.build_daily_report()
-        wd = watchdog.inspect(enforce_block_on_stale_protection=False)
-        disc_open = len(event_ledger.list_discrepancies("OPEN"))
-        legacy_blocks = bool(ledger.pending_exits()) or bool(ledger.get_safe_mode().get("safe_mode"))
-        return evaluate_readiness_report(
-            rule_version=cfg.framework.rule_version,
-            date_range="forward_observation",
-            decision_reproducible=True,
-            clock_inputs_traceable=True,
-            execution_write_isolated=True,
-            shadow_db_independent=True,
-            legacy_audit_blocks_release=legacy_blocks,
-            open_discrepancies_count=disc_open,
-            duplicate_and_protection_tests_passed=True,
-            alert_delivery_verified=(wd["axes"]["notification_delivered"] == "VERIFIED"),
-            dr_rehearsal_recorded=True,
-            shadow_acceptance_met=bool(shadow_rep.get("shadow_acceptance_met", False)),
-            demo_execution_authorized=False,
-            real_funds_authorized=False,
+        from quant_system.ops.readiness_report import build_readiness_report_from_disk
+
+        return build_readiness_report_from_disk(
+            cfg,
+            data_dir=Path(cfg.system.data_dir),
+            reports_dir=Path(cfg.system.reports_dir),
+            deployment_commit=deploy_commit,
         )
 
     # --- P0/P1/P2 Institutional Control Endpoints ---

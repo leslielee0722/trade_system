@@ -2,36 +2,48 @@
 
 **计划起点**　[提交 c7f39d5](https://github.com/leslielee0722/trade_system/commit/c7f39d58cd8e3dbf71296463c29d9cf6a0dd2c0a) · 应用 2.9.0 · 策略 `v3.0-shadow` · 配置摘要 `f65cd57c43cb`
 
-**最后核验**　2026 年 12 月 23 日 20:29（北京时间）。本地、GitHub 主分支与腾讯云运行代码已对齐 [c861381](https://github.com/leslielee0722/trade_system/commit/c86138121c2fbe9a9699afdb20cc4e8d03215ab8)（最新仅同步本计划文档）。规则 `v3.0-shadow`，配置 `baa84b13b7ef`。
+**最后核验**　2026 年 12 月 23 日 21:00（北京时间）。本地、GitHub 主分支与腾讯云已同步至代码提交 [8c61f47](https://github.com/leslielee0722/trade_system/commit/8c61f4709ce28ce480f43e537b2ee0c1e1261242)。规则 `v3.0-shadow`，配置 `baa84b13b7ef`。
 
 **当前结论**　G1 已通过，正式观察等待首个到期窗口。自然日 0/30、A 股 0/20、BTC 0/30，已到期漏扫 0，正式演练 0/2。G2 模拟下单证据不足，G4 实盘前评审未通过。自动交易关闭，真实资金锁定。A 股和 BTC 策略均为 `PAUSE`，美股停用。
 
-**本轮变化**　F20（单次恢复重复计数去重与同任务独立 `attempt_id` 核实）、F21（实际执行账本 `strategy_intents` 意图核查、缺表阻断与时间边界）与 F22（受控 `decision_parity.json` 缺失/损坏/过期/摘要错配跨入口统一校验）均已完成先失败复现、再修复回归（188 passed）并部署上线。
+**本轮变化**　**F23 已完成修复、回归并上线腾讯云（`8c61f47`）**：主测试套件扩充至 **191 项通过、零跳过**，历史异常回归 9 项通过，冻结基线 `replay.zip` 复算一致（92 笔，`633379.27`）。新增当日 A 股动态池刷新前置门禁（刷新滞后/进行中/失败一律标 `DEGRADED` 并禁发单，刷新验收通过后按目标日名单完成只读补扫且保留旧尝试）、快照清单按 `attempt_id` 强绑定，以及复算端对「当日合格动态池∪静态名单、账本逐标的记录、冻结快照」三方逐代码集合等式强校验（完整拦截新增、移出与等量替换）。下一步等待 12 月 24 日首批 G1 后自然定时窗口实测。
 
 本文件统一管理从当前缺口到模拟验证、实盘前评审、条件性小额试验及长期维护的工作。开发进度在这里更新。[T01–T16](development_roadmap.md) 和 [T17–T28](v3_integration_plan.md) 保留历史设计与交付记录。旧任务中仍未通过验收的部分已转入 T29–T48，不重复累计工期和完成率。
 
 ## 这次复核后先做什么
 
-下一步先提交 F20–F22 的失败用例，再修复并复跑全部测试。云端继续只读观察。以下时间均为北京时间，分别记录收盘、开始扫描、完成扫描和独立复算时间。
+优先解决 F23，同时跟踪 12 月 24 日首批正式窗口。以下时刻均为北京时间，收盘、实际扫描、刷新完成和影子同步应分别留痕。
 
 | 顺序 | 开发任务 | 验收条件 |
 | --- | --- | --- |
-| P0-1 · T38、T43、T44 | F20 将演练与独立故障事件、恢复尝试及时间线关联。复核历史记录时去重 | 同一恢复尝试不能同时满足两种演练。两次不同故障即使属于同一收盘任务，也要能按独立尝试分别核实。保留正反例与阻断原因 |
-| P0-2 · T31、T44 | F21 使用实际执行账本 `strategy_intents` 核对演练时间内的交易意图，同时检查 `oms_orders`。对缺表、查询失败和时间边界增加回归 | 新增待发送意图即使尚未生成订单也必须阻断。无法核实时不通过。对零意图零委托的正常演练保留通过用例 |
-| P0-3 · T38、T42、T44 | F22 让影子报告、风控页和评审使用相同的受控证据校验结果，区分材料缺失、不可读、过期及摘要不符 | 在观察数据充足的条件下逐一移除或替换测试证据。接口、页面、评审均不得显示正式验收通过，须说明具体原因。恢复有效证据后重新核验 |
-| 并行 · T30、T34、T35、T39、T43 | 12 月 24 日 08:00 核查 BTC 23 日日线到期后的首轮扫描，15:00 核查 A 股收盘，15:18 核查动态池刷新。每小时 45 分核查影子同步，每 15 分钟核查巡检 | 对比首轮扫描与刷新后的名单日期、摘要、筛选原因和实际使用的冻结名单。核对同步、独立复算、差异和迟到记录。两个市场同时完成也只计一个自然日。上述时点为核查节点，实际完成以账本为准 |
+| P0-1 · T30、T34 | **已完成（`8c61f47` 已上线）**：已将 F23 三组离线对照及重叠/失败门禁纳入主回归套件（191 通过、零跳过）。首次正式扫描前校验当日动态池原始截面、筛选规则、日期与 SHA-256 摘要 | 刷新滞后（`UNIVERSE_REFRESH_PENDING`）、进行中（`UNIVERSE_REFRESH_RUNNING`）或失败（`UNIVERSE_REFRESH_FAILED`）时保留诊断结果、阻断发单并标 `DEGRADED`；15:18 刷新验收通过后按当日名单完成只读补扫 |
+| P0-2 · T34、T35、T44 | **已完成（`8c61f47` 已上线）**：快照清单严格按 `attempt_id` 绑定实际扫描名单，`verify_pending_snapshots` 优先按记录 `attempt_id` 定位；`replay_frozen_window_snapshot` 独立核对当日合格动态池∪静态名单、账本与快照输入三方集合 | 逐代码比对新增、移出与等量替换（`equal_count_replacement`），出现任何集合差异均输出 `missing_from_scan`/`extra_in_scan` 并以 `UNIVERSE_SET_MISMATCH` 阻断该窗口验收，保留旧尝试且禁止静默覆盖 |
+| P0-3 · T39、T43、T44 | 12 月 24 日 08:00 核查 BTC 23 日日线到期后的首轮扫描。15:00 核查 A 股收盘，15:18 核查动态池刷新任务，记录与每 60 分钟常规扫描的实际先后顺序 | 对照原始截面、入选清单、冻结名单、逐标的记录、快照和复算结果。检查每小时 45 分的影子同步与每 15 分钟的巡检。补扫保留迟到事实，当日两个市场均完成只计一个自然日 |
 | P1 · T31–T33、T41 | 取得可核对的 OKX 独立事件记录，串联强平提示、保护单、成交和资金变动。对现有三入口隔离报告进行证据复核 | BTC 强平提示缺证据时维持未决，禁止重复调账。区分隔离测试和真实模拟成交。真实微信通道和异机灾备仍暂缓，G2 保留缺项 |
 | P1 · T30、T36、T37 | 复核 2027 交易日历。按当日可见候选重建回测样本，标记退市和缺样本，分市场验证样本外表现、双倍成本和极端盈利影响 | 公开候选来源、成本、回撤、完整周期、置信区间和集中度。保留偏差声明，未达标市场继续暂停 |
 | 到期前 · T38、T39 | G1 证据于 2027 年 1 月 22 日 18:46:21 到期，1 月 17 日起核对 5 天预警，用后续双市场新窗口提前复核 | 核实新窗口编号及摘要，保留旧证据和复核记录。禁止自动续期，过期后按新批次重新评审 |
 
 ### 本次核验依据
 
-- **发布与运行**　[首次 CI](https://github.com/leslielee0722/trade_system/actions/runs/51327459701) 失败，修正风控页面类型后[代码 CI](https://github.com/leslielee0722/trade_system/actions/runs/51327595731) 与[文档 CI](https://github.com/leslielee0722/trade_system/actions/runs/51328113286) 均通过。干净副本实跑 185 项测试通过，零跳过，前端构建成功。腾讯云容器 20:05 启动，20:14 健康，重启计数 0。20:13:08 模拟对账 `MATCHED`，双方空仓，交易意图 0，自动交易及外部通知关闭。
-- **正式批次**　`formal:paper:v3.0-shadow:baa84b13b7ef:20261223T105400Z_739b9a66` 于 12 月 23 日 18:54 获准，状态 `PENDING_FIRST_WINDOW`。准入前两次手动扫描仅用于诊断。受控目录只有 `decision_parity.json`。云端配置扫描间隔 60 分钟，A 股动态池启用，[收盘后刷新](../src/quant_system/api/server.py#L571)计划于交易周工作日 15:18 触发。当前没有正式窗口可评价按时率。
-- **已回归 F17–F19**　[正式批次、演练与天数测试](../tests/test_p0_formal_batch_and_universe_audit.py#L565)已覆盖诊断批次、非活跃批次、摘要错配、准入前演练、虚构或失败的任务、演练期非零委托和同日跨市场计数。以下三项使用该文件 F18 的临时库正例另行复核，尚未纳入 185 项套件。
-- **F20 重复计数**　保留已通过的重启记录，移除临时库中的断网记录，T44 正确返回未通过。保持任务编号与故障、检测、恢复时间完全相同，仅以断网类型登记同一次恢复，[两类演练判定](../src/quant_system/live/shadow_runner.py#L2093)均为真，T44 返回通过。
-- **F21 交易意图漏检**　在临时库的重启演练区间使用[执行账本](../src/quant_system/execution/event_ledger.py#L213)创建一条 `SENDING` 意图，没有联网或发送订单。[演练校验](../src/quant_system/live/shadow_runner.py#L254)只在存在 `execution_intents` 表时检查意图，实际表名是 `strategy_intents`，T44 仍返回通过。
-- **F22 报告不一致**　在相同合格样本中不提供受控 `decision_parity.json`，固定核验时刻并直接调用[影子报告接口](../src/quant_system/api/server.py#L1511)的处理函数，返回 `shadow_acceptance_met=true` 且阻断原因为空。[评审加载器](../src/quant_system/ops/evidence_loader.py#L553)返回 `false`。风控页使用影子报告字段，本轮未做浏览器复现。云端当前受控文件存在，正式验收为未通过。
+- **发布与运行**　本地运行 **191 项主测试通过、零跳过**，历史异常回归 9 项通过，冻结基线 `replay.zip` 复算一致（92 笔，`633379.27`）。代码提交 `8c61f47` 已通过 `scripts/deploy_revision.sh` 完成发布前备份（`pre-20261223T125631Z-c861381.db`）、离线迁移校验与切换，腾讯云容器 `Healthy at 8c61f4709ce2`；`scan_jobs.universe_refresh_ready` 迁移完成，`scan_drain.active=false`、`okx_auto.enabled=false`、`open_positions=0`，`qsys watchdog` 全绿，`ENTER_SHADOW=PASSED`。
+- **正式批次**　`formal:paper:v3.0-shadow:baa84b13b7ef:20261223T105400Z_739b9a66` 于 12 月 23 日 18:54 获准，状态 `PENDING_FIRST_WINDOW`。准入前两次手动扫描仅用于诊断。受控目录只有 `decision_parity.json`。当前没有正式窗口可评价按时率。
+- **已回归 F20–F23**　[演练去重](../tests/test_p0_formal_batch_and_universe_audit.py#L816)、[真实意图表及时间边界](../tests/test_p0_formal_batch_and_universe_audit.py#L871)、[受控证据五态校验](../tests/test_p0_formal_batch_and_universe_audit.py#L937)与 [F23 三组离线对照及刷新重叠/失败门禁](../tests/test_p0_formal_batch_and_universe_audit.py#L1135)均已纳入 191 项主回归套件并全部通过。
+- **策略与旧单**　云端未发现更新的策略研究或强平事件核验报告。下文保留前次审计和回测结论，本轮未重跑全市场回测。
+
+### F23　动态池刷新与首轮扫描的顺序（`8c61f47` 已修复并纳入回归）
+
+使用临时账本、合成日线及离线行情源，禁用外部网络。仅启用 A 股，静态池为 `600519.SH`，12 月 23 日动态池为 `600036.SH`。模拟 12 月 24 日，三只股票均有当日日线，扫描使用 `refresh=True`。以下三组离线对照及刷新重叠/失败门禁已正式纳入 191 项自动化测试并全部通过。
+
+| 运行顺序 | 当日动态池 | 修复前现象 | 修复后（`8c61f47`）验证结果 |
+| --- | --- | --- | --- |
+| 15:05 常规扫描，刷新后 15:19 只读补扫 | 保留 `600036.SH`，加入 `601318.SH` | 仅扫 2 只却标 `COMPLETED`，回放 2/2 误通过 | 15:05 标 `DEGRADED`（`UNIVERSE_REFRESH_PENDING`，禁发单）；回放旧 2 只快照触发 `UNIVERSE_SET_MISMATCH`（`missing_from_scan=['601318.SH']`）；15:19 只读补扫保留尝试 1 并覆盖 3/3，回放 3/3 `VERIFIED_ZERO_DIFF` |
+| 同样先扫后刷新，保持总数不变 | 用 `601318.SH` 替换 `600036.SH` | 扫到移出代码且漏新入选，回放 2/2 误通过 | 15:05 标 `DEGRADED`；回放旧 2 只快照触发 `UNIVERSE_SET_MISMATCH`（`missing=['601318.SH']`, `extra=['600036.SH']`, `equal_count_replacement=true`）；15:19 只读补扫覆盖 `{600519.SH, 601318.SH}` 并通过 2/2 复算 |
+| 对照组先刷新，再于 15:19 首次扫描 | 保留 `600036.SH`，加入 `601318.SH` | 3 只均进入账本，回放 3/3 通过 | 首次尝试即完成 3/3 `COMPLETED` 且通过 3/3 复算；另补充刷新进行中（`UNIVERSE_REFRESH_RUNNING`）与刷新失败（`UNIVERSE_REFRESH_FAILED`）双门禁回归全通过 |
+
+同时保留了「已锁定当日有效池后禁止同版本静默换池（`UNEXPECTED_UNIVERSE_SWAP`）」约束，并在 `server.py` 的 15:18 收盘刷新任务完成后自动识别当日是否已有未完成预刷新诊断尝试，如有则自动衔接只读补扫（零下单）。待 12 月 24 日首批自然窗口实测验证。
+
+### 历史证据与待办
+
 - **A 股换池**　已核对云端 `p0_2_universe_audit_20261223/inputs_manifest.json`。旧池 2,904 个，新池 2,864 个，共同 2,759 个。145 个移出中仅 `000858.SH` 可确认为误码，另 144 个移出及 105 个新增因缺原始截面无法逐只归因。新版增加原始截面、筛选记录与名单变更审计，待首次自然刷新验证。
 - **执行与旧单**　云端 `p1_audit_0f7786c` 的隔离适配器测试 5/5 通过，`real_demo_orders_verified=false`。BTC、NVDA 调账已核对。BTC 强平提示仍有 1 项 `PENDING_VERIFICATION`，继续阻断 G2。上述集成报告未自动转为放行材料。
 - **策略研究**　核对[固定区间研究](../reports/integration/p1_factor_study_5749ab0/dynamic_vs_static_summary.md)及云端结果，本次未独立重跑全池。2023-07-01 至 2026-12-22，组合累计回测收益由静态 10 只的 +34.17% 降至缓存 3,119 只的 +15.86%，相差 −18.31 个百分点。缓存池双倍成本下为 +11.17%，常规成本最大回撤 −9.83%。缓存池存在幸存者偏差，与每日可见候选不同。A 股剔除最盈利两笔后净亏 14,030.18 元，A 股与 BTC 的平均 R 置信下界均低于零。详见第 8.3 节 T36、T37。
@@ -370,6 +382,7 @@
 | F20 | 同一次恢复被登记为重启和断网两项演练 | 一次恢复不得抵两次，须有独立事件与恢复尝试 | T38、T43、T44 |
 | F21 | 演练期已有待发送交易意图但无订单 | 核对实际意图表与订单表，存在意图或无法核对时阻断 | T31、T44 |
 | F22 | 批次统计达标但受控证据文件缺失 | 影子报告、看板与评审均显示未通过和具体缺失项 | T38、T42、T44 |
+| F23 | A 股先扫描后刷新动态池，旧名单被同日重试沿用 | 逐代码核对当日应扫集合和实际扫描集合，缺行或等量替换均阻断，保留原始尝试 | T30、T34、T35、T44 |
 
 ### 7.2 现有本地验证命令
 
@@ -430,26 +443,26 @@ G1 的离线决策样例来自 T35。T43 可先发布只读版本，再随其余
 
 ### 8.3 后续只更新这一份计划
 
-本表更新至 2026 年 12 月 23 日 20:29（北京时间）。`c861381` 已上线腾讯云，F17–F22 全部修复并纳入 188 项自动化回归，等待 12 月 24 日首个 G1 后自然定时窗口。T39 真实微信通道与 T40 异机演练仍暂缓。
+本表更新至 2026 年 12 月 23 日 21:00（北京时间）。`8c61f47` 已部署，F17–F23 全部回归通过（191 项通过、零跳过）。待 12 月 24 日首批正式窗口实测核验。T39 真实微信通道与 T40 异机演练仍暂缓。
 
 | 任务 | 实现情况 | 入口测试 | 云端或观察状态 | 下次复核条件 | 目标证据 |
 | --- | --- | --- | --- | --- | --- |
-| T29 | 干净副本可跑 | **188 通过、零跳过**，另 9 项历史回归通过，冻结基线 `replay.zip` 校验通过（92 笔，`633379.27`） | 云端 Docker `tsc -b && vite build` 构建通过，容器 `Healthy at c86138121c2f` | 持续随新窗口补真实样例 | `entrypoint_matrix.csv` |
-| T30 | 尾部缺口修复，日历延长至 2027 年底；分离普通扫描、启动补扫与跨版本重试预算；同版本重试不再因错码触发整池重载，意外换池强制 `DEGRADED`（`UNEXPECTED_UNIVERSE_SWAP`）禁止计作补齐 | 跨年隔离、分层重试预算、误码原地修正与换池阻断回归全通过 | `0f7786c` 已上线；`scan_unfinished_count=0`；已输出 18:17→18:24 换池逐只审计 `p0_2_universe_audit_20261223` | 核对上交所 2027 年正式休市通知，观察首个 G1 后自然定时窗口 | `gap_regression.json` |
+| T29 | 干净副本可跑 | **191 通过、零跳过**，另 9 项历史回归通过，冻结基线 `replay.zip` 校验通过（92 笔，`633379.27`） | 云端 Docker `tsc -b && vite build` 构建通过，容器 `Healthy at 8c61f4709ce2` | 持续随新窗口补真实样例 | `entrypoint_matrix.csv` |
+| T30 | 尾部缺口修复，日历延长至 2027 年底；分离普通扫描、启动补扫与跨版本重试预算；同版本重试不再因错码触发整池重载，意外换池强制 `DEGRADED`（`UNEXPECTED_UNIVERSE_SWAP`）；**新增 F23 动态池目标日刷新门禁**（滞后/进行中/失败一律 `DEGRADED` 并禁发单，15:18 刷新完成后自动衔接只读补扫） | 跨年隔离、分层重试预算、误码原地修正、换池阻断与 F23 三组离线对照及刷新重叠/失败门禁回归全通过 | `8c61f47` 已上线；`scan_unfinished_count=0`；已输出 18:17→18:24 换池逐只审计 `p0_2_universe_audit_20261223` | 核对上交所 2027 年正式休市通知，观察 12 月 24 日首个 G1 后自然定时窗口 | `gap_regression.json` |
 | T31 | 三入口已传意图编号；前端 `OrderDrawer` 具备 `sessionStorage` + 内存 `Map` 回退与同步防连点；`web/src/api.ts` 修复纯文本 500 响应体重复读取；后端 OMS 与 `PreTradeRiskGate` 双重阻断 `UNKNOWN_FROZEN` 换号绕过 | 后端超时冻结/防换号绕过 + P1 隔离适配器三入口审计 5/5 通过（`p1_audit_0f7786c/execution_safety.json`）+ 真机 504 重试 `intent_id` 复用 | 自动交易关闭，模拟空仓；隔离审计产物留存受控集成目录（未自动提升至 `evidence/`） | 后续若开启模拟执行时补真实模拟单留痕 | `order_timeline.jsonl` |
 | T32 | 三入口显式启用新增风控，成交后保护缺口立即冻结自动交易 | P1 隔离适配器复测超时重试、部分成交撤单（3/5 张）、加仓保护缺口（3/5 张触发 `PROTECTION_MISSING`）与过期保护 5/5 通过（`p1_audit_0f7786c/risk_matrix.csv`） | 未以真实模拟订单验证 | 从三个入口输出真实模拟执行证据 | `execution_safety.json` |
 | T33 | 调账去重与只读旧单核查模块 `build_legacy_issues_audit_report` 已实现 | 两笔账务在舍入范围内；已输出云端只读核查清单 `p1_audit_0f7786c/legacy_issues.json` | BTC/NVDA 调账标记 `RESOLVED`，**强平提示 1 项如实保留 `PENDING_VERIFICATION` 继续阻断 G2** | 补齐强平提示独立交易所事件来源，禁止重复调账 | `legacy_issues.json` |
-| T34 | A 股刷新已按交易日落盘 `raw_snapshot.parquet`、`filter_decisions.parquet`（含停牌/ST/北交/市值/流动性互斥分类）及 `universe_manifest.json`（含 `diff_vs_previous`）；误码改为仅原地修正不重载整池；新增 `qsys audit-universe-diff` | 误码原地修正、换池阻断、原始截面/停牌筛选及只读跨尝试取证回归全通过 | 已完成云端 `att_6c34372184e94f7a`→`att_248802b28d4e4ca2` 逐只核查（`common=2759, removed=145, added=105`：1 只 `000858.SH` 错码移出、144 只旧池缺原始截面标 `UNVERIFIABLE_MISSING_RAW_SNAPSHOT`、105 只整池重载带入标 `UNVERIFIABLE_PRIOR_EXCLUSION_FULL_RELOAD`，`pool_swap_blocks_completion=true`），落盘 `p0_2_universe_audit_20261223` | 观察下一交易日新截面落盘与停牌分类 | `inputs_manifest.json` |
-| T35 | 彻底消除快照自比对，按 `attempt_id` 不可变冻结全量动态池与 `input_sha256`（附 `universe_manifest.json` 与 `universe_diff.json`），快照自动路由至活跃正式批次并接入 `shadow-sync` 独立核验 | Codex T35 反例、删行、哈希篡改与全动态池回归全通过 | 云端双市场 `VERIFIED_ZERO_DIFF` 证据（2,864 A 股 + 1 BTC，SHA-256 `739b9a66...`）已固化至正式批次 | 随 T44 每日正式窗口自动独立复算并监控零差异 | `decision_parity.json` |
+| T34 | A 股刷新已按交易日落盘 `raw_snapshot.parquet`、`filter_decisions.parquet`（含停牌/ST/北交/市值/流动性互斥分类）及 `universe_manifest.json`（含 `diff_vs_previous`）；误码改为仅原地修正不重载整池；新增 `qsys audit-universe-diff`；**落地 F23 `load_authoritative_a_share_universe_for_date` 强制校验当日动态池原始截面、规则与 SHA-256 摘要** | 误码原地修正、换池阻断、原始截面/停牌筛选、只读跨尝试取证与 F23 三组对照及刷新重叠/失败回归全通过 | 已完成云端 `att_6c34372184e94f7a`→`att_248802b28d4e4ca2` 逐只核查（`common=2759, removed=145, added=105`，落盘 `p0_2_universe_audit_20261223`）；F23 门禁已上线 `8c61f47` | 核查 12 月 24 日首次自然刷新后的当日名单、扫描尝试及停牌分类 | `inputs_manifest.json` |
+| T35 | 彻底消除快照自比对，按 `attempt_id` 不可变冻结全量动态池与 `input_sha256`（附按 `attempt_id` 绑定的 `universe_manifest.json` 与 `universe_diff.json`），快照自动路由至活跃正式批次并接入 `shadow-sync` 独立核验；**落地 F23 三方逐代码集合等式强校验**（权威当日并集 vs 账本 vs 快照，拦截新增/移出/等量替换） | Codex T35 反例、删行、哈希篡改、全动态池与 F23 集合等式/等量替换/按 `attempt_id` 精确回放回归全通过 | 云端双市场 `VERIFIED_ZERO_DIFF` 证据（2,864 A 股 + 1 BTC，SHA-256 `739b9a66...`）已固化至正式批次；F23 集合强校验已上线 `8c61f47` | 12 月 24 日首个正式窗口验证按尝试编号与三方集合复算 | `decision_parity.json` |
 | T36 | 新增固定区间三因子分离研究入口 `run_separated_factor_study`，分离版本、股票池与 1x/2x 成本影响并如实披露退市/幸存者偏差 | 固定区间三因子分离与五轴离线复算用例全通过 | 云端 `2023-07-01 ~ 2026-12-22` 已完成静态 10 池（1x `+34.17%` / 2x `+27.89%`，版本差 `0.00%`）与缓存全动态 3,119 池（1x `+15.86%` / 2x `+11.17%`，股票池差 −18.31 个百分点，最大回撤 `-9.83%`，已明示幸存者偏差）完整对照，落盘 `p1_factor_study_5749ab0` | 若未来获得退市成分 PIT 数据后补真实无偏对照 | `comparison.md` |
 | T37 | 已具备分市场完整周期、块重采样置信区间、集中度与多空归因 | 固定区间静态 10 池与 3,119 全动态池对照均已落盘 | `2023-07-01 ~ 2026-12-22`：全动态 3,119 池下 A 股 55 周期胜率 `21.82%`、均 R `+0.1938`、95% 置信下界 `-0.4007`、剔除前 2 笔盈利后净亏 `-14,030.18`（含幸存者偏差仍为 **`PAUSE`**）；BTC 33 周期置信下界 `-0.1548` 维持 **`PAUSE`**；美股停用 | 在无足够新证据前维持只读影子观察，不向模拟/实盘推进 | `market_verdicts.json` |
-| T38 | 强制 `decision_parity.json` 覆盖全启用市场、30 天有效期（禁自动续期）；落地 **F17**（仅活跃 `FORMAL_SHADOW` 批次可提交 G2 验收）与 **F22**（`validate_controlled_g1_evidence` 统一影子报告、风控页、评审与 CLI 校验，显式区分 `MISSING`/`CORRUPT`/`EXPIRED`/`VERSION_MISMATCH`） | F17 + F22（缺失、损坏、过期、摘要错配、恢复有效证据五场景跨 `GET /api/shadow/report`、`forward-review`、`load_readiness_evidence` 完全一致）全通过 | 云端 `ENTER_SHADOW = PASSED`（剩余 `29.93` 天，`auto_renewal_forbidden=true`），`ENTER_DEMO_EXECUTION = INSUFFICIENT_EVIDENCE`，`PRE_LIVE_REAL_FUNDS = FAILED` | 证据到期前用新窗口人工复核更新；待 T44 及 G2 证据齐备后评审 G2 | `readiness_matrix.json` |
+| T38 | 强制 `decision_parity.json` 覆盖全启用市场、30 天有效期（禁自动续期）；落地 **F17**（仅活跃 `FORMAL_SHADOW` 批次可提交 G2 验收）与 **F22**（`validate_controlled_g1_evidence` 统一影子报告、风控页、评审与 CLI 校验，显式区分 `MISSING`/`CORRUPT`/`EXPIRED`/`VERSION_MISMATCH`） | F17 + F22（缺失、损坏、过期、摘要错配、恢复有效证据五场景跨 `GET /api/shadow/report`、`forward-review`、`load_readiness_evidence` 完全一致）全通过 | 云端 `ENTER_SHADOW = PASSED`（有效期至 2027-01-22 18:46:21 北京时间，`auto_renewal_forbidden=true`），`ENTER_DEMO_EXECUTION = INSUFFICIENT_EVIDENCE`，`PRE_LIVE_REAL_FUNDS = FAILED` | 证据到期前用新窗口人工复核更新；待 T44 及 G2 证据齐备后评审 G2 | `readiness_matrix.json` |
 | T39 | 已配置 15 分钟巡检，看门狗已接入日历 14 天到期预警、正式批次快照/复算监控及 **G1 证据 5 天到期预警**（`WATCHDOG_EVIDENCE_EXPIRING`，禁止自动续期） | 本地接收器、14 天日历告警与 5 天证据过期告警全通过 | 云端看门狗全绿（`service_reachable=true, market_data_fresh=true, protection_valid=true, calendar_warning=false, parity_warning=false, evidence_expiry_warning=false`）；**按用户指示暂不执行真实微信接入** | 用户决定启用真实外部通道后再测 | `alert_delivery.json` |
 | T40 | 已有恢复工具 | 同机隔离已测 | **按用户指示暂不执行独立第二台主机异机演练** | 用户提供第二台独立主机后再执行 | `dr_rehearsal.json` |
 | T41 | 已增强权限与配置检查 | 匿名、只读、跨站和回滚用例通过 | 已有权限矩阵 | 发布凭据隔离与依赖可追溯性复核 | `permission_matrix.csv` |
 | T42 | 六页已存在，`OrderDrawer` 具备存储禁用回退与防连点，`web/src/api.ts` 修复纯文本错误响应体二次读取；风控页新增只读「正式影子观察与准入门禁（G1/G2）」卡片并展示 `controlled_g1_evidence` 状态标签、自然日/目标日跨度与全部阻断原因 | 隔离测试服 12/12 异常态双视口回归 + 云端 `tsc -b && vite build` 通过 | 云端前端 `c861381` 构建上线 | 后续前端大改时复跑 | `browser_results.json` |
-| T43 | 经受控发布脚本 `scripts/deploy_revision.sh` 完成排水、备份、离线迁移验证与切换 | 云端容器运行 `c86138121c2f`，健康检查通过、模拟空仓、`okx_auto=False` | 已部署，待观察首个 G1 后自然定时窗口（12 月 24 日 08:00 BTC / 15:00 A 股 / 15:18 动态池刷新） | 核对首个定时扫描、动态池刷新、影子同步、独立比对与看门狗链路 | `release.md` |
-| T44 | 正式批次验收仅采纳当前启用 `FORMAL_SHADOW`（**F17**）并绑定受控证据状态（**F22**）；演练实时核验主账本 `scan_jobs`/`scan_attempts`/`oms_orders`/`strategy_intents`（**F18、F21**）并按独立 `matched_attempt_id` 与非重叠时间窗去重（**F20**）；分列自然日与目标交易日跨度（**F19**） | F17–F22 全部纳入自动化回归并通过（含同次恢复禁双计、同任务两次独立尝试通过、`strategy_intents` `SENDING` 拦截、缺表阻断与时间边界） | 云端正式批次 `formal:paper:v3.0-shadow:baa84b13b7ef:20261223T105400Z_739b9a66`：准入前 2 个诊断窗口已隔离，自然日跨度 `0/30`（目标日跨度 `0`）、A 股 `0/20`、BTC `0/30`、`shadow_acceptance_met=False` | 跟踪 12 月 24 日首个正式窗口，完成两项独立故障演练并满足 30 自然日 / 20 A 股 / 30 BTC 窗口要求 | `shadow_review.md` |
+| T43 | 经受控发布脚本 `scripts/deploy_revision.sh` 完成排水、备份、离线迁移验证与切换 | 云端容器运行 `8c61f4709ce2`，健康检查通过、模拟空仓、`okx_auto=False` | 已部署，待观察首个 G1 后自然定时窗口（12 月 24 日 08:00 BTC / 15:00 A 股 / 15:18 动态池刷新） | 核对首个定时扫描、动态池刷新、影子同步、独立比对与看门狗链路 | `release.md` |
+| T44 | 正式批次验收仅采纳当前启用 `FORMAL_SHADOW`（**F17**）并绑定受控证据状态（**F22**）；演练实时核验主账本 `scan_jobs`/`scan_attempts`/`oms_orders`/`strategy_intents`（**F18、F21**）并按独立 `matched_attempt_id` 与非重叠时间窗去重（**F20**）；分列自然日与目标交易日跨度（**F19**）；窗口复算纳入 **F23** 三方名单集合强校验 | F17–F23 全部纳入自动化回归并通过（含同次恢复禁双计、`strategy_intents` `SENDING` 拦截、缺表阻断、受控证据五态与 F23 三组对照及等量替换拦截） | 云端正式批次 `formal:paper:v3.0-shadow:baa84b13b7ef:20261223T105400Z_739b9a66`：准入前 2 个诊断窗口已隔离，自然日跨度 `0/30`（目标日跨度 `0`）、A 股 `0/20`、BTC `0/30`、`shadow_acceptance_met=False` | 按 F23 核查 12 月 24 日首个正式窗口，完成两项独立演练及 30 自然日、20 个 A 股与 30 个 BTC 窗口 | `shadow_review.md` |
 | T45 | 有模拟适配器 | 新版本尚未获准执行 | G2 未通过 | 完整模拟周期和成本可核对 | `demo_cycles.csv` |
 | T46 | 评审可只读运行 | 能输出阻断原因 | 不具备资金评审条件 | 足够模拟样本和独立复核 | `review_decision.json` |
 | T47 | 条件性任务 | 不适用 | 真实资金锁定 | 独立授权与执行验收 | 授权与试验记录 |

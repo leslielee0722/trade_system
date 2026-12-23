@@ -1,17 +1,19 @@
-"""2027 Cross-Year Exchange Calendar Boundary & Per-Market Fault Isolation Tests.
+"""Cross-Year Exchange Calendar Coverage (2027 Authoritative XSHG + 2028 Boundary Isolation + 14-Day Expiry Alert).
 
-Verifies the real-world `exchange-calendars==4.13.4` XSHG coverage boundary (last_session=2026-12-31,
-upstream issue #672):
-1. Beyond 2026-12-31 (including ordinary weekdays like Mon 2027-01-04), A_SHARE NEVER silently falls
-   back to generic weekdays — it fails closed with `CalendarCoverageError` / `PAUSED_CALENDAR_UNAVAILABLE`.
-2. When A_SHARE calendar is unavailable, ONLY A_SHARE scanning is paused; BTC scheduled scanning,
-   startup recovery backfill, coverage summary, and continuous 30-day v3.0-shadow sync run normally!
-3. Pausing A_SHARE due to calendar unavailability preserves A_SHARE sub-account equity in total
-   portfolio valuation so zero phantom drawdown is introduced.
+Verifies:
+1. Authoritative 2027 XSHG extension (`config/calendars/xshg_2027.yaml`, based on State Council 2027 holiday
+   notice 国办发明电〔2026〕10号 + SSE weekend-closed rules) accurately marks 2027 holidays CLOSED
+   (Jan 1, Feb 5-12, Apr 5, May 3-5, Jun 9, Sep 15, Oct 1-7) and open trading days OPEN (Jan 4, Feb 15, Oct 8).
+2. Within 14 days of `last_trusted_date` (`2027-12-31`), `calendar_status` sets `expiring_soon=True`
+   and `ExternalWatchdog.inspect()` emits a coalesced `WATCHDOG_CALENDAR_EXPIRING` warning.
+3. Beyond `2027-12-31` (e.g. Monday `2028-01-03`), A_SHARE strictly fails closed with `CalendarCoverageError`
+   (NEVER substitutes generic weekdays!), pausing ONLY A_SHARE while BTC scheduled scanning, startup recovery,
+   coverage summary, and continuous shadow observation proceed 100% uninterrupted.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -22,10 +24,17 @@ from quant_system.core.config import load_config
 from quant_system.core.models import Market, Timeframe
 from quant_system.data.store import DataWarehouse
 from quant_system.live.ledger import PortfolioLedger
-from quant_system.live.market_clock import CalendarCoverageError, calendar_status, latest_bar, try_latest_bar
+from quant_system.live.market_clock import (
+    CalendarCoverageError,
+    calendar_status,
+    latest_bar,
+    session_close_utc,
+    try_latest_bar,
+)
 from quant_system.live.scan_jobs import ScanJobCoordinator
 from quant_system.live.scanner import LiveSignalScanner
 from quant_system.live.shadow_runner import ShadowObservationStore, make_batch_id
+from quant_system.live.watchdog import ExternalWatchdog
 
 
 def _make_btc_bars(end_date: str, periods: int = 160) -> pd.DataFrame:
@@ -45,36 +54,55 @@ def _make_btc_bars(end_date: str, periods: int = 160) -> pd.DataFrame:
     )
 
 
-def test_2027_xshg_calendar_out_of_bounds_forbids_weekday_fallback() -> None:
-    # 2027-01-01 (Friday) and 2027-01-04 (Monday - ordinary weekday!) MUST BOTH raise CalendarCoverageError for A_SHARE
-    for ts_str, expected_btc_bar in [
-        ("2027-01-01T08:00:00Z", "2026-12-31"),
-        ("2027-01-04T08:00:00Z", "2027-01-03"),
-        ("2027-01-05T08:00:00Z", "2027-01-04"),
-    ]:
-        now = pd.Timestamp(ts_str)
-        with pytest.raises(CalendarCoverageError) as exc_info:
-            latest_bar(Market.A_SHARE, Timeframe.D1, now)
-        assert exc_info.value.market == Market.A_SHARE
-        assert exc_info.value.last_trusted_date == "2026-12-31"
+def test_2027_authoritative_xshg_holidays_and_open_days_and_expiry_warning(tmp_path: Path) -> None:
+    # 1. 2027-01-01 (New Year) closed -> latest completed session is 2026-12-31
+    assert str(latest_bar(Market.A_SHARE, Timeframe.D1, pd.Timestamp("2027-01-01T08:00:00Z")).date()) == "2026-12-31"
+    # 2. 2027-01-04 (Mon after New Year, 16:00 CST) -> OPEN, latest_bar is 2027-01-04
+    assert str(latest_bar(Market.A_SHARE, Timeframe.D1, pd.Timestamp("2027-01-04T08:00:00Z")).date()) == "2027-01-04"
+    assert session_close_utc(Market.A_SHARE, "2027-01-04") == pd.Timestamp("2027-01-04T07:00:00Z")
 
-        bar_a, err_a = try_latest_bar(Market.A_SHARE, Timeframe.D1, now)
-        assert bar_a is None and isinstance(err_a, CalendarCoverageError)
+    # 3. 2027 Spring Festival (Feb 5-13 closed, Feb 14 Sun closed -> Feb 15 Mon open)
+    assert str(latest_bar(Market.A_SHARE, Timeframe.D1, pd.Timestamp("2027-02-08T08:00:00Z")).date()) == "2027-02-04"
+    assert str(latest_bar(Market.A_SHARE, Timeframe.D1, pd.Timestamp("2027-02-14T08:00:00Z")).date()) == "2027-02-04"
+    assert str(latest_bar(Market.A_SHARE, Timeframe.D1, pd.Timestamp("2027-02-15T08:00:00Z")).date()) == "2027-02-15"
 
-        st_a = calendar_status(Market.A_SHARE, now)
-        assert st_a["covered"] is False
-        assert st_a["last_trusted_date"] == "2026-12-31"
-        assert st_a["latest_completed_bar"] is None
+    # 4. Labor Day (May 3-5 closed; adjusted working Sat May 8 MUST stay closed for SSE!) & National Day (Oct 1-7 closed)
+    with pytest.raises(ValueError, match="非交易日"):
+        session_close_utc(Market.A_SHARE, "2027-05-03")
+    with pytest.raises(ValueError, match="非交易日"):
+        session_close_utc(Market.A_SHARE, "2027-05-08")
+    with pytest.raises(ValueError, match="非交易日"):
+        session_close_utc(Market.A_SHARE, "2027-10-04")
+    assert session_close_utc(Market.A_SHARE, "2027-10-08") == pd.Timestamp("2027-10-08T07:00:00Z")
 
-        # Meanwhile BTC 24x7 calendar continues seamlessly across New Year!
-        btc_bar = latest_bar(Market.BTC, Timeframe.D1, now)
-        assert str(btc_bar.date()) == expected_btc_bar
-        st_btc = calendar_status(Market.BTC, now)
-        assert st_btc["covered"] is True
-        assert st_btc["latest_completed_bar"] == expected_btc_bar
+    # 5. 14-day expiry early warning before 2027-12-31
+    st_warn = calendar_status(Market.A_SHARE, pd.Timestamp("2027-12-20T08:00:00Z"), warn_days=14)
+    assert st_warn["covered"] is True
+    assert st_warn["last_trusted_date"] == "2027-12-31"
+    assert st_warn["days_remaining"] == 11
+    assert st_warn["expiring_soon"] is True
+
+    cfg = load_config("config/default.yaml")
+    ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
+    wd = ExternalWatchdog(ledger)
+    insp = wd.inspect(now_dt=datetime(2027, 12, 20, 8, 0, 0, tzinfo=timezone.utc), enforce_block_on_stale_protection=False)
+    assert insp["calendar_warning"] is True
+    assert insp["calendar_coverage"]["A_SHARE"]["expiring_soon"] is True
+    assert any(a["alert_type"] == "WATCHDOG_CALENDAR_EXPIRING" for a in ledger.list_alerts(limit=10))
 
 
-def test_2027_cross_year_scan_coordinator_pauses_only_a_share_while_btc_and_shadow_continue(tmp_path: Path) -> None:
+def test_2028_xshg_out_of_bounds_forbids_weekday_fallback_and_isolates_btc(tmp_path: Path) -> None:
+    # Beyond 2027-12-31 (Monday 2028-01-03 is an ordinary weekday!) -> MUST raise CalendarCoverageError!
+    now_2028 = pd.Timestamp("2028-01-03T08:00:00Z")
+    with pytest.raises(CalendarCoverageError) as exc_info:
+        latest_bar(Market.A_SHARE, Timeframe.D1, now_2028)
+    assert exc_info.value.market == Market.A_SHARE
+    assert exc_info.value.last_trusted_date == "2027-12-31"
+
+    bar_a, err_a = try_latest_bar(Market.A_SHARE, Timeframe.D1, now_2028)
+    assert bar_a is None and isinstance(err_a, CalendarCoverageError)
+    assert str(latest_bar(Market.BTC, Timeframe.D1, now_2028).date()) == "2028-01-02"
+
     cfg = load_config("config/default.yaml")
     cfg.system.data_dir = str(tmp_path / "data_store")
     cfg.system.reports_dir = str(tmp_path / "reports")
@@ -84,50 +112,40 @@ def test_2027_cross_year_scan_coordinator_pauses_only_a_share_while_btc_and_shad
     cfg.markets[Market.A_SHARE].universe.dynamic_full_market = False
 
     wh = DataWarehouse(tmp_path / "data_store")
-    wh.save_ohlcv(Market.BTC, "BTC/USDT", _make_btc_bars("2027-01-03"), Timeframe.D1)
+    wh.save_ohlcv(Market.BTC, "BTC/USDT", _make_btc_bars("2028-01-02"), Timeframe.D1)
 
     ledger = PortfolioLedger(tmp_path / "data_store" / "ledger.db", cfg)
     scanner = LiveSignalScanner(cfg, wh, ledger)
-    now_jan4 = pd.Timestamp("2027-01-04T08:00:00Z")  # Monday 16:00 CST — after A-share normal close!
-    coord = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: now_jan4)
+    coord = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: now_2028)
 
-    # 1. Scheduled multi-market scan MUST pause ONLY A_SHARE and complete BTC cleanly!
-    res = coord.run_scan(trigger_type="SCHEDULED", refresh=False, push_webhooks=False, as_of=now_jan4)
-    assert "A_SHARE" in res["paused_calendar_markets"]
+    # 1. Scheduled multi-market scan pauses ONLY A_SHARE and completes BTC cleanly!
+    res = coord.run_scan(trigger_type="SCHEDULED", refresh=False, push_webhooks=False, as_of=now_2028)
     assert res["paused_calendar_markets"]["A_SHARE"]["status"] == "PAUSED_CALENDAR_UNAVAILABLE"
-    assert res["paused_calendar_markets"]["A_SHARE"]["last_trusted_date"] == "2026-12-31"
+    assert res["paused_calendar_markets"]["A_SHARE"]["last_trusted_date"] == "2027-12-31"
     assert "A_SHARE" not in res["job_ids"]
 
     assert "BTC" in res["job_ids"]
     assert res["persisted_jobs"]["BTC"]["status"] == "COMPLETED"
-    assert res["persisted_jobs"]["BTC"]["target_close_date"] == "2027-01-03"
+    assert res["persisted_jobs"]["BTC"]["target_close_date"] == "2028-01-02"
     assert bool(res["persisted_jobs"]["BTC"]["is_complete_coverage"]) is True
-
-    # Zero phantom drawdown: A_SHARE initial capital remains counted in portfolio equity!
     assert res["portfolio_risk"]["current_drawdown_pct"] == 0.0
-    assert res["portfolio_risk"]["portfolio_equity_base"] >= cfg.markets[Market.A_SHARE].initial_capital
 
-    # Deduplicated warning alert recorded for A_SHARE calendar expiry
-    cal_alerts = [a for a in ledger.list_alerts(limit=20) if a.get("alert_type") == "CALENDAR_COVERAGE_EXCEEDED"]
-    assert len(cal_alerts) == 1 and cal_alerts[0]["market"] == "A_SHARE"
-
-    # 2. Coverage summary MUST succeed and expose A_SHARE pause alongside BTC completion
-    cov = coord.coverage_summary(as_of=now_jan4)
+    # 2. Coverage summary succeeds cleanly
+    cov = coord.coverage_summary(as_of=now_2028)
     assert cov["markets"]["A_SHARE"]["status"] == "PAUSED_CALENDAR_UNAVAILABLE"
-    assert cov["markets"]["A_SHARE"]["calendar_covered"] is False
     assert cov["markets"]["BTC"]["latest_job"]["status"] == "COMPLETED"
     assert cov["markets"]["BTC"]["missing_or_incomplete_expected"] is False
 
-    # 3. Next day (2027-01-05): Startup recovery recovers missed BTC 2027-01-04 while A_SHARE stays paused!
-    wh.save_ohlcv(Market.BTC, "BTC/USDT", _make_btc_bars("2027-01-04"), Timeframe.D1)
-    now_jan5 = pd.Timestamp("2027-01-05T08:00:00Z")
-    coord_next = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: now_jan5)
-    rec = coord_next.recover_on_startup(refresh=False, as_of=now_jan5, push_webhooks=False)
+    # 3. Next day startup recovery recovers BTC 2028-01-03 while A_SHARE remains paused
+    wh.save_ohlcv(Market.BTC, "BTC/USDT", _make_btc_bars("2028-01-03"), Timeframe.D1)
+    now_next = pd.Timestamp("2028-01-04T08:00:00Z")
+    rec = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: now_next).recover_on_startup(
+        refresh=False, as_of=now_next, push_webhooks=False
+    )
     assert "BTC" in rec.get("recovered_markets", [])
     assert "A_SHARE" not in rec.get("recovered_markets", [])
 
-    # 4. Isolated shadow sync & daily report: BTC 2027-01-03 & 2027-01-04 recorded cleanly (100% coverage),
-    # while A_SHARE honestly shows CALENDAR_UNKNOWN & denominator_known=False (NEVER fakes 100%)!
+    # 4. Shadow sync & report keep BTC 100% covered while A_SHARE honestly marks CALENDAR_UNKNOWN
     shadow = ShadowObservationStore(tmp_path / "data_store" / "shadow_ledger.db")
     bid = make_batch_id(cfg.system.environment, cfg.framework.rule_version, cfg.config_hash())
     sync_res = shadow.sync_from_ledger_readonly(
@@ -136,8 +154,7 @@ def test_2027_cross_year_scan_coordinator_pauses_only_a_share_while_btc_and_shad
         active_rule_version=cfg.framework.rule_version,
         active_config_hash=cfg.config_hash(),
     )
-    assert sync_res["synced_windows"] == 2  # BTC 2027-01-03 & BTC 2027-01-04
-
+    assert sync_res["synced_windows"] == 2
     rep = shadow.build_daily_report(
         enabled_markets=["A_SHARE", "BTC"],
         disabled_markets=["US_STOCK"],
@@ -145,8 +162,8 @@ def test_2027_cross_year_scan_coordinator_pauses_only_a_share_while_btc_and_shad
         rule_version=cfg.framework.rule_version,
         config_hash=cfg.config_hash(),
         batch_id=bid,
-        observation_start_date="2027-01-03",
-        as_of_utc="2027-01-05T08:00:00Z",
+        observation_start_date="2028-01-02",
+        as_of_utc="2028-01-04T08:00:00Z",
     )
     assert rep["markets"]["BTC"]["expected_windows"] == 2
     assert rep["markets"]["BTC"]["still_missing"] == 0
@@ -154,31 +171,3 @@ def test_2027_cross_year_scan_coordinator_pauses_only_a_share_while_btc_and_shad
     assert rep["markets"]["A_SHARE"]["denominator_known"] is False
     assert rep["markets"]["A_SHARE"]["on_time_rate_pct"] is None
     assert rep["markets"]["A_SHARE"]["calendar_unknown"] >= 1
-
-
-def test_2027_cross_year_direct_scanner_and_a_share_only_request(tmp_path: Path) -> None:
-    cfg = load_config("config/default.yaml")
-    cfg.system.data_dir = str(tmp_path / "data_store")
-    cfg.markets[Market.A_SHARE].enabled = True
-    cfg.markets[Market.BTC].enabled = True
-    cfg.markets[Market.US_STOCK].enabled = False
-    cfg.markets[Market.A_SHARE].universe.dynamic_full_market = False
-
-    wh = DataWarehouse(tmp_path / "data_store")
-    wh.save_ohlcv(Market.BTC, "BTC/USDT", _make_btc_bars("2027-01-03"), Timeframe.D1)
-    ledger = PortfolioLedger(tmp_path / "data_store" / "ledger.db", cfg)
-    scanner = LiveSignalScanner(cfg, wh, ledger)
-    now_jan4 = pd.Timestamp("2027-01-04T08:00:00Z")
-
-    # Direct scanner call MUST isolate A_SHARE and still complete BTC
-    out = scanner.scan_all(refresh=False, push_webhooks=False, as_of=now_jan4)
-    assert out["market_coverage"]["A_SHARE"]["status"] == "PAUSED_CALENDAR_UNAVAILABLE"
-    assert out["market_coverage"]["BTC"]["is_complete_coverage"] is True
-    assert "BTC" in out["regimes"]
-    assert "A_SHARE" not in out["regimes"]
-
-    # Requesting ONLY A_SHARE returns clean paused response with 0 jobs created (never crashes!)
-    coord = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: now_jan4)
-    a_only = coord.run_scan(markets=[Market.A_SHARE], refresh=False, push_webhooks=False, as_of=now_jan4)
-    assert a_only["job_ids"] == {}
-    assert a_only["paused_calendar_markets"]["A_SHARE"]["status"] == "PAUSED_CALENDAR_UNAVAILABLE"

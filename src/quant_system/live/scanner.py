@@ -24,6 +24,7 @@ SCAN_STATUS_OPEN_POSITION = "OPEN_POSITION"
 SCAN_STATUS_WARMUP_INSUFFICIENT = "WARMUP_INSUFFICIENT"
 SCAN_STATUS_SUSPENDED = "SUSPENDED"
 SCAN_STATUS_STALE_DATA = "STALE_DATA"
+SCAN_STATUS_BENCHMARK_STALE = "BENCHMARK_STALE"
 SCAN_STATUS_DOWNLOAD_TIMEOUT = "DOWNLOAD_TIMEOUT"
 SCAN_STATUS_STORAGE_ERROR = "STORAGE_ERROR"
 SCAN_STATUS_NOT_EVALUATED = "NOT_EVALUATED"
@@ -31,6 +32,7 @@ SCAN_STATUS_NOT_EVALUATED = "NOT_EVALUATED"
 SCAN_FAULT_STATUSES = {
     SCAN_STATUS_DOWNLOAD_TIMEOUT,
     SCAN_STATUS_STALE_DATA,
+    SCAN_STATUS_BENCHMARK_STALE,
     SCAN_STATUS_STORAGE_ERROR,
     SCAN_STATUS_NOT_EVALUATED,
 }
@@ -912,7 +914,11 @@ class LiveSignalScanner:
                     if sig is not None:
                         recent_hits.append((i, sig))
 
-                stale = not benchmark_fresh or e_df.index[-1] != expected[m]
+                symbol_stale = e_df.index[-1] != expected[m]
+                benchmark_stale = not benchmark_fresh
+                stale = benchmark_stale or symbol_stale
+                bm_last_str = str(bm_df.index[-1].date()) if not bm_df.empty else "未知"
+                exp_dt_str = str(expected[m].date()) if tf == Timeframe.D1 else expected[m].isoformat()
                 if not stale and (not recent_hits or recent_hits[-1][1].timestamp != e_df.index[-1]):
                     obs_rows = observations(m, sym, tf, e_df, d_df_cur, ind_df, aligned, fw, m_cfg.allow_short)
                     if sym_names.get(sym):
@@ -920,16 +926,21 @@ class LiveSignalScanner:
                             ob["symbol_name"] = sym_names[sym]
                     watchlist.extend(obs_rows)
                 if not recent_hits:
+                    if symbol_stale:
+                        out_st = SCAN_STATUS_STALE_DATA
+                        out_dtl = f"标的行情滞后（应为 {exp_dt_str}，实际 {last_dt_str}）"
+                    elif benchmark_stale:
+                        out_st = SCAN_STATUS_BENCHMARK_STALE
+                        out_dtl = f"基准 {m_cfg.benchmark} 滞后（应为 {exp_dt_str}，基准实际 {bm_last_str}；本标的行情已更新至 {last_dt_str}）"
+                    else:
+                        out_st = SCAN_STATUS_NO_SIGNAL
+                        out_dtl = "数据完整，未触发入场信号"
                     outcomes[sym] = {
                         "symbol": sym,
-                        "status": SCAN_STATUS_STALE_DATA if stale else SCAN_STATUS_NO_SIGNAL,
+                        "status": out_st,
                         "bar_count": bar_cnt,
                         "last_bar_date": last_dt_str,
-                        "detail": (
-                            f"行情滞后，应为 {expected[m]}，实际 {e_df.index[-1]}"
-                            if stale
-                            else "数据完整，未触发入场信号"
-                        ),
+                        "detail": out_dtl,
                         "rank_index": None,
                         "signal": None,
                     }
@@ -1021,8 +1032,10 @@ class LiveSignalScanner:
                 if recovery_only:
                     is_expired_sig = True
                     block_reason = "补扫恢复任务仅记录决策，信号已过期禁止入单"
-                elif stale:
-                    block_reason = "行情滞后，请刷新后重新扫描"
+                elif symbol_stale:
+                    block_reason = f"标的行情滞后（应为 {exp_dt_str}，实际 {last_dt_str}），请刷新后重新扫描"
+                elif benchmark_stale:
+                    block_reason = f"基准 {m_cfg.benchmark} 行情滞后（应为 {exp_dt_str}，基准实际 {bm_last_str}），暂停新增风险"
                 elif sig.timestamp != e_df.index[-1]:
                     is_expired_sig = True
                     block_reason = "历史信号仅供复盘"
@@ -1090,11 +1103,11 @@ class LiveSignalScanner:
                     "block_reason": block_reason,
                     "reason": sig.reason,
                 }
-                candidates.append((sig, sig_item, actual_risk_base, est_cost_base, allow_heavy, margin_req, sig.timestamp == e_df.index[-1], bar_cnt, last_dt_str, stale))
+                candidates.append((sig, sig_item, actual_risk_base, est_cost_base, allow_heavy, margin_req, sig.timestamp == e_df.index[-1], bar_cnt, last_dt_str, symbol_stale, benchmark_stale))
 
         free_cash = {m: float(accounts.get(m.value, {}).get("active_cash", 0)) - pending_margin[m] for m in self.config.markets}
         market_rank_seq: dict[Market, int] = {}
-        for sig, sig_item, risk, costs, allow_heavy, margin, is_latest_bar, bar_cnt, last_dt_str, sig_stale in sorted(candidates, key=lambda c: allocation_priority(c[0])):
+        for sig, sig_item, risk, costs, allow_heavy, margin, is_latest_bar, bar_cnt, last_dt_str, sig_sym_stale, sig_bm_stale in sorted(candidates, key=lambda c: allocation_priority(c[0])):
             m, sym, tf = sig.market, sig.symbol, sig.timeframe
             market_rank_seq[m] = market_rank_seq.get(m, 0) + 1
             rank_idx = market_rank_seq[m]
@@ -1120,8 +1133,10 @@ class LiveSignalScanner:
             sig_item["reserved_portfolio_risk_pct"] = round(risk_book.total_committed_risk_pct, 3)
             sig_item["approved"] = (not sig_item["block_reason"]) and (not recovery_only)
             entry_signals.append(sig_item)
-            if sig_stale:
+            if sig_sym_stale:
                 out_status = SCAN_STATUS_STALE_DATA
+            elif sig_bm_stale:
+                out_status = SCAN_STATUS_BENCHMARK_STALE
             elif sig_item["approved"]:
                 out_status = SCAN_STATUS_SIGNAL_APPROVED
             elif sig_item.get("expired") or recovery_only:
@@ -1231,6 +1246,14 @@ class LiveSignalScanner:
             "data_gaps": gaps,
             "market_coverage": market_coverage,
             "paused_calendar_markets": {m.value: info for m, info in calendar_paused.items()},
+            "parity_context": {
+                "global_equity_base": round(global_eq_base, 4),
+                "open_risk_base": round(current_open_risk_base, 4),
+                "global_dd_ratio": round(current_dd_pct / 100.0, 6),
+                "market_dd_ratios": {mk.value: round(val / 100.0, 6) for mk, val in market_dd_pct_map.items()},
+                "free_cash_by_market": {mk.value: round(float(accounts.get(mk.value, {}).get("active_cash", self.config.markets[mk].initial_capital)), 4) for mk in self.config.markets},
+                "open_symbols_by_market": {mk.value: sorted({p["symbol"] for p in open_positions if p["market"] == mk.value}) for mk in self.config.markets},
+            },
             "position_monitors": position_monitors,
             "new_alerts_count": len(new_alerts),
             "accounts": self.ledger.get_market_accounts(),

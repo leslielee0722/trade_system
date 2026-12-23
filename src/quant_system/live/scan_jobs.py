@@ -13,6 +13,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 import logging
 import os
+from pathlib import Path
 import socket
 import time
 from typing import Any
@@ -341,6 +342,77 @@ class ScanJobCoordinator:
         result["paused_calendar_markets"] = affected_paused
         if affected_paused:
             result.setdefault("market_coverage", {}).update(affected_paused)
+
+        # P0-3: Automatically freeze parity snapshots for completed markets so an independent
+        # process (`qsys shadow-verify`) can replay `decide_bar_portfolio` on exact scan inputs!
+        parity_snapshots: dict[str, str] = {}
+        try:
+            from quant_system.live.shadow_runner import save_frozen_window_snapshot
+            from quant_system.strategies.decision_kernel import decide_bar_portfolio
+
+            p_ctx = result.get("parity_context") or {}
+            snap_root = Path(self.config.system.data_dir) / "shadow_snapshots"
+            for m, job_rec in persisted_jobs.items():
+                if job_rec.get("status") != "COMPLETED" or not job_rec.get("is_complete_coverage"):
+                    continue
+                m_enum = Market(m)
+                target_close = str(job_rec["target_close_date"])
+                m_cfg = self.config.markets[m_enum]
+                # Freeze core + signal symbols (compact & deterministic)
+                sig_syms = [str(s["symbol"]) for s in result.get("entry_signals", []) if s.get("market") == m]
+                snap_syms = list(dict.fromkeys(m_cfg.universe.all_symbols + sig_syms))
+                end_dt = pd.Timestamp(target_close) + pd.Timedelta(days=1)
+                start_dt = end_dt - pd.Timedelta(days=360)
+                vis_bars: dict[str, pd.DataFrame] = {}
+                for sym in snap_syms:
+                    df_s = self.warehouse.load_ohlcv(m_enum, sym, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=False)
+                    if not df_s.empty:
+                        df_s = df_s.loc[df_s.index <= pd.Timestamp(target_close)]
+                        if not df_s.empty:
+                            vis_bars[sym] = df_s
+                bm_df = None
+                if m_cfg.benchmark:
+                    b0 = self.warehouse.load_ohlcv(m_enum, m_cfg.benchmark, start=start_dt, end=end_dt, timeframe=Timeframe.D1, refresh=False)
+                    if not b0.empty:
+                        bm_df = b0.loc[b0.index <= pd.Timestamp(target_close)]
+                if vis_bars:
+                    g_eq = float(p_ctx.get("global_equity_base", 500000.0))
+                    f_cash = float((p_ctx.get("free_cash_by_market") or {}).get(m, m_cfg.initial_capital))
+                    o_syms = set((p_ctx.get("open_symbols_by_market") or {}).get(m, []))
+                    o_risk = float(p_ctx.get("open_risk_base", 0.0))
+                    g_dd = float(p_ctx.get("global_dd_ratio", 0.0))
+                    m_dd = float((p_ctx.get("market_dd_ratios") or {}).get(m, 0.0))
+                    obs_decs = decide_bar_portfolio(
+                        config=self.config,
+                        market=m_enum,
+                        visible_bars=vis_bars,
+                        benchmark_bars=bm_df,
+                        global_equity_base=g_eq,
+                        free_cash_ccy=f_cash,
+                        open_symbols=o_syms,
+                        open_risk_base=o_risk,
+                        global_dd_ratio=g_dd,
+                        market_dd_ratio=m_dd,
+                    )
+                    snap_path = save_frozen_window_snapshot(
+                        snapshot_root=snap_root,
+                        config=self.config,
+                        market=m_enum,
+                        target_close_date=target_close,
+                        visible_bars=vis_bars,
+                        benchmark_bars=bm_df,
+                        observed_decisions=obs_decs,
+                        global_equity_base=g_eq,
+                        free_cash_ccy=f_cash,
+                        open_symbols=o_syms,
+                        open_risk_base=o_risk,
+                        global_dd_ratio=g_dd,
+                        market_dd_ratio=m_dd,
+                    )
+                    parity_snapshots[m] = str(snap_path)
+        except Exception as snap_exc:
+            logger.warning("Frozen parity snapshot skipped: %s", snap_exc)
+        result["parity_snapshots"] = parity_snapshots
         return result
 
     def recover_on_startup(
@@ -370,17 +442,27 @@ class ScanJobCoordinator:
         )
 
         windows, paused_cal = self.expected_windows_with_status(now_utc)
+        cur_cfg_hash = self.config.config_hash()
+        cur_rule_ver = self.config.framework.rule_version
         needed: list[Market] = []
+        version_superseded: set[Market] = set()
         exhausted: list[str] = []
         for m, (_bar_ts, close_str) in sorted(windows.items(), key=lambda x: x[0].value):
             existing = self.ledger.list_scan_jobs(market=m.value, limit=5)
             match = next((j for j in existing if j["target_close_date"] == close_str), None)
             if match is None:
                 needed.append(m)
-            elif match["status"] == "COMPLETED" and match["is_complete_coverage"]:
-                continue
             elif match["status"] == "RUNNING":
                 # Active healthy lease held by another process
+                continue
+            elif (
+                match.get("config_hash") != cur_cfg_hash
+                or match.get("rule_version") != cur_rule_ver
+            ):
+                # P0-1: Existing window belongs to an OLD config/rule version -> recover under current version!
+                needed.append(m)
+                version_superseded.add(m)
+            elif match["status"] == "COMPLETED" and match["is_complete_coverage"]:
                 continue
             elif int(match.get("attempt_count") or 0) >= min(int(match.get("max_retries") or self.max_retries), self.max_retries):
                 exhausted.append(m.value)
@@ -414,13 +496,15 @@ class ScanJobCoordinator:
                 markets=needed,
                 recovery_only=True,
                 as_of=now_utc,
-                allow_rerun_completed=False,
+                allow_rerun_completed=bool(version_superseded),
             )
             return {
                 "status": "RECOVERED",
                 "interrupted_reclaimed": interrupted,
                 "recovered_markets": [m.value for m in needed],
+                "version_superseded_markets": [m.value for m in sorted(version_superseded, key=lambda x: x.value)],
                 "exhausted_markets": exhausted,
+                "paused_calendar_markets": paused_cal,
                 "job_ids": scan_res.get("job_ids", {}),
                 "approved_orders": sum(1 for s in scan_res.get("entry_signals", []) if s.get("approved")),
                 "scan_result": scan_res,
@@ -465,5 +549,9 @@ class ScanJobCoordinator:
                 }
             time.sleep(max(0.05, min(poll_interval, 1.0)))
 
-    def finish_release_drain(self) -> dict[str, Any]:
-        return self.ledger.set_scan_drain(False, "RELEASE_COMPLETE", now_iso=_ts_to_iso(self.clock()))
+    def finish_release_drain(self, *, trigger_recovery: bool = False, refresh: bool = True) -> dict[str, Any]:
+        drain_res = self.ledger.set_scan_drain(False, "RELEASE_COMPLETE", now_iso=_ts_to_iso(self.clock()))
+        if trigger_recovery:
+            rec = self.recover_on_startup(refresh=refresh, push_webhooks=False)
+            return {"drain": drain_res, "recovery": rec}
+        return drain_res

@@ -262,6 +262,23 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
         onSubmitted(`已写入本地账本：${market} ${symbol} ${direction}（未向交易所发单）`);
         onClose();
       } else if (preview) {
+        // P0-4: Persist an explicit client request_id/intent_id per confirmation draft in sessionStorage.
+        // Retrying after a network drop (even across minute boundaries) reuses the exact same intent_id;
+        // once settled, clearing the draft key ensures a new confirmation mints a brand-new intent_id!
+        const draftKey = `yc_okx_intent_v1:${isDemo ? "demo" : "live"}:${preview.inst_id}:${direction}:${preview.contracts}:${Number(stopPrice)}:${Number(leverage) || 1}:${orderType}:${limitPrice || ""}`;
+        let activeIntentId = "";
+        try {
+          activeIntentId = window.sessionStorage.getItem(draftKey) || "";
+          if (!activeIntentId) {
+            const rnd = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+              ? crypto.randomUUID()
+              : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+            activeIntentId = `ui_${rnd}`;
+            window.sessionStorage.setItem(draftKey, activeIntentId);
+          }
+        } catch {
+          activeIntentId = `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        }
         const res = await api.placeOKXOrder({
           simulated: isDemo,
           plan,
@@ -275,9 +292,16 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
           leverage: Number(leverage) || 1,
           order_type: orderType,
           limit_price: orderType === "limit" && limitPrice ? Number(limitPrice) : undefined,
+          intent_id: activeIntentId,
+          request_id: activeIntentId,
         });
+        try {
+          window.sessionStorage.removeItem(draftKey);
+        } catch {
+          // ignore storage cleanup errors
+        }
         onSubmitted(
-          `已提交 OKX ${isDemo ? "模拟盘" : "实盘"}委托：${preview.inst_id} ${preview.contracts} ${preview.inst_type === "SWAP" ? "张" : preview.ct_val_ccy} · 状态 ${res.status}`
+          `已提交 OKX ${isDemo ? "模拟盘" : "实盘"}委托：${preview.inst_id} ${preview.contracts} ${preview.inst_type === "SWAP" ? "张" : preview.ct_val_ccy} · 状态 ${res.status} · 意图 ${activeIntentId}`
         );
         onClose();
       }

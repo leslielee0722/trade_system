@@ -437,6 +437,7 @@ class OrderManagementSystem:
             is_addon=(source == "OKX_AUTO_PYRAMID"),
             check_exchange_env=True,
             simulated=self.adapter.creds.simulated,
+            check_duplicate=(not bool(eff_intent_id)),
         )
         if not gate_res.passed:
             if eff_intent_id:

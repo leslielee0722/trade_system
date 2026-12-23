@@ -238,6 +238,7 @@ class OKXOrderPreviewReq(BaseModel):
     strategy_entry_price: float | None = None
     strategy_stop_price: float | None = None
     strategy_qty: float | None = None
+    has_explicit_intent_id: bool = False
 
 
 class OKXUpdateStopReq(BaseModel):
@@ -2275,6 +2276,7 @@ def create_app(
                 ref_price=quote_price,
                 limit_price=req.limit_price,
                 ct_val=ct_val,
+                check_duplicate=(not req.has_explicit_intent_id),
             )
             if not gate.passed:
                 blocking.append(f"事前风控拦截: {gate.reason}")
@@ -2498,11 +2500,13 @@ def create_app(
         if verified["status"] != "MATCHED":
             raise HTTPException(status_code=400, detail="提交前对账未通过，禁止扩大风险")
         _fetch_okx_demo_funds(force=True)
+        has_explicit_iid = bool((req.intent_id or req.request_id or "").strip())
         preview = preview_okx_order(OKXOrderPreviewReq(
             market=req.market, symbol=req.symbol, inst_id=inst_id, inst_type=req.inst_type,
             direction=req.direction, desired_contracts=req.size, stop_loss_price=req.stop_loss_price,
             leverage=req.leverage, order_type=req.order_type, limit_price=req.limit_price,
             strategy_stop_price=strategy.get("stop_price"), strategy_qty=strategy.get("suggested_qty"),
+            has_explicit_intent_id=has_explicit_iid,
         ))
         if not preview["can_submit"]:
             raise HTTPException(status_code=400, detail=" / ".join(preview["blocking_reasons"]))

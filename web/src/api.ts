@@ -1010,7 +1010,9 @@ export const api = {
     leverage: number;
     order_type?: string;
     limit_price?: number;
-  }) => request<{ order_id: string; status: string; inst_id: string; simulated: boolean; message: string }>("/api/okx/order", { method: "POST", body: JSON.stringify(body) }),
+    intent_id?: string;
+    request_id?: string;
+  }) => request<{ order_id: string; status: string; inst_id: string; simulated: boolean; message: string; intent_id?: string; cl_ord_id?: string }>("/api/okx/order", { method: "POST", body: JSON.stringify(body) }),
   closeOKXPosition: (body: { simulated: boolean; inst_id: string; mgn_mode: string; pos_side?: string }) =>
     request<any>("/api/okx/close", { method: "POST", body: JSON.stringify(body) }),
   getOKXAuto: () => request<OKXAutoPayload>("/api/okx/auto"),

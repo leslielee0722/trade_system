@@ -19,9 +19,11 @@ import ssl
 from typing import Any
 import uuid
 
+import pandas as pd
 import requests
 
 from quant_system.live.ledger import PortfolioLedger
+from quant_system.live.market_clock import calendar_status
 
 
 def _utc_now() -> datetime:
@@ -293,6 +295,32 @@ class ExternalWatchdog:
 
         tls_days = check_tls_cert_days(self.tls_host) if self.tls_host else None
 
+        # 6. P0-2 Exchange calendar coverage & expiry early warning (<= 14 days remaining or out-of-bounds)
+        cal_statuses: dict[str, dict[str, Any]] = {}
+        cal_warning = False
+        now_ts = pd.Timestamp(now)
+        for m_enum, mc in self.ledger.config.markets.items():
+            if not mc.enabled:
+                continue
+            cs = calendar_status(m_enum, now_ts, warn_days=14)
+            cal_statuses[m_enum.value] = cs
+            if (not cs.get("covered", True)) or cs.get("expiring_soon", False):
+                cal_warning = True
+                self.alerts.report_fault(
+                    fault_key=f"WATCHDOG:CALENDAR_EXPIRING:{m_enum.value}",
+                    market=m_enum.value,
+                    symbol=mc.benchmark or m_enum.value,
+                    alert_type="WATCHDOG_CALENDAR_EXPIRING",
+                    severity="WARNING",
+                    title=f"{m_enum.value} 交易所日历即将到期或已越界",
+                    message=(
+                        f"市场 `{m_enum.value}` 最后可信交易日 `{cs.get('last_trusted_date')}`，"
+                        f"剩余 `{cs.get('days_remaining')}` 天，covered=`{cs.get('covered')}`；请及时核实并更新权威日历。"
+                    ),
+                    webhook_url=webhook_url,
+                    now_dt=now,
+                )
+
         return {
             "checked_at": now_s,
             "axes": {
@@ -308,6 +336,8 @@ class ExternalWatchdog:
                 "blocks_new_risk": blocks_new_risk,
             },
             "scan_unfinished_count": unfinished_cnt,
+            "calendar_coverage": cal_statuses,
+            "calendar_warning": cal_warning,
             "disk_used_pct": disk_pct,
             "disk_warning": disk_pct >= self.disk_warn_pct,
             "backup_age_hours": backup_age_hours,

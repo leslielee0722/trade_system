@@ -185,12 +185,13 @@ def replay(bundle: Path = typer.Argument(..., exists=True, dir_okay=False)):
 
 @app.command("release-drain")
 def release_drain(
-    action: str = typer.Option("status", help="start | clear | status"),
+    action: str = typer.Option("status", help="start | clear | recover | status"),
     wait_seconds: float = typer.Option(30.0, help="Seconds to wait for in-flight scans when starting drain"),
     reason: str = typer.Option("RELEASE_SWITCH", help="Drain audit reason"),
+    trigger_recovery: bool = typer.Option(False, help="Run zero-order recovery backfill immediately after clearing drain"),
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
 ) -> None:
-    """Pause/resume scan job claiming during release switches while leaving protection monitoring unaffected (T02)."""
+    """Pause/resume scan job claiming during release switches while leaving protection monitoring unaffected (T02 + P0-1)."""
     from quant_system.live.ledger import PortfolioLedger
     from quant_system.live.scan_jobs import ScanJobCoordinator
     from quant_system.live.scanner import LiveSignalScanner
@@ -203,12 +204,36 @@ def release_drain(
     if act == "start":
         res = coord.start_release_drain(reason=reason, wait_seconds=wait_seconds)
     elif act == "clear":
-        res = {"status": "CLEARED", "drain": coord.finish_release_drain(), "coverage": coord.coverage_summary()}
+        clear_out = coord.finish_release_drain(trigger_recovery=trigger_recovery, refresh=True)
+        res = {"status": "CLEARED", "result": clear_out, "coverage": coord.coverage_summary()}
+    elif act == "recover":
+        res = coord.recover_on_startup(refresh=True, push_webhooks=False)
     elif act == "status":
         res = coord.coverage_summary()
     else:
-        raise typer.BadParameter("action must be one of: start, clear, status")
+        raise typer.BadParameter("action must be one of: start, clear, recover, status")
     console.print_json(data=res)
+
+
+@app.command("shadow-verify")
+def shadow_verify_cmd(
+    snapshot_dir: Path = typer.Option(..., exists=True, file_okay=False, help="Frozen scan snapshot directory"),
+    output_dir: Path | None = typer.Option(None, help="Optional directory to write decision_diff.csv & decision_parity.json"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Independent-process replay of a frozen scan snapshot -> diff -> write back to shadow_ledger.db (P0-3 / T35)."""
+    from quant_system.live.shadow_runner import replay_frozen_window_snapshot
+
+    cfg = load_config(config_path)
+    shadow_db = Path(cfg.system.data_dir) / "shadow_ledger.db"
+    res = replay_frozen_window_snapshot(
+        snapshot_dir=snapshot_dir,
+        shadow_db_path=shadow_db,
+        output_dir=output_dir,
+    )
+    console.print_json(data=res)
+    if not res.get("verified"):
+        raise typer.Exit(code=1)
 
 
 @app.command("watchdog")

@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 from typing import Any
@@ -81,7 +82,8 @@ def run_controlled_v3_comparison(
             text=True,
         ).strip()
     except (subprocess.CalledProcessError, FileNotFoundError, OSError):
-        git_sha = "synthetic"
+        env_sha = str(os.environ.get("DEPLOYMENT_COMMIT") or "").strip()
+        git_sha = env_sha if (env_sha and env_sha.lower() != "local") else "synthetic"
 
     deployed_cfg = load_config(root_dir / "config" / "default.yaml")
     # Control variant: identical deployed v3.0 EXCEPT per_market_dd_throttle=False (isolates exact effect!)
@@ -239,7 +241,10 @@ def run_controlled_v3_comparison(
             "cycles_count": len(cyc1),
             "leave_one_market_out": lomo,
             "margin_stress_worst": (
-                min(r1.margin_stress, key=lambda x: float(x.get("minimum_buffer_pct", 9999.0)))
+                min(
+                    r1.margin_stress,
+                    key=lambda x: float(x["minimum_buffer_pct"]) if x.get("minimum_buffer_pct") is not None else 9999.0,
+                )
                 if r1.margin_stress
                 else None
             ),

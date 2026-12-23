@@ -1348,3 +1348,126 @@ def _assemble_report(
         "intents": intents_rows,
         "drills": drills,
     }
+
+
+def save_frozen_window_snapshot(
+    *,
+    snapshot_root: str | Path,
+    config: Any,
+    market: Market,
+    target_close_date: str,
+    visible_bars: dict[str, pd.DataFrame],
+    benchmark_bars: pd.DataFrame | None,
+    observed_decisions: list[Any],
+    global_equity_base: float,
+    free_cash_ccy: float,
+    open_symbols: set[str] | None = None,
+    open_risk_base: float = 0.0,
+    global_dd_ratio: float = 0.0,
+    market_dd_ratio: float = 0.0,
+) -> Path:
+    """P0-3: Freeze exact scan inputs + full BarDecision stream to disk for independent-process replay."""
+    from dataclasses import asdict
+
+    env = config.system.environment
+    rv = config.framework.rule_version
+    ch = config.config_hash()
+    batch_id = make_batch_id(env, rv, ch)
+    safe_batch = batch_id.replace(":", "_")
+    snap_dir = Path(snapshot_root) / safe_batch / market.value / target_close_date
+    bars_dir = snap_dir / "bars"
+    bars_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_syms: list[str] = []
+    for sym, df in sorted(visible_bars.items()):
+        fname = sym.replace("/", "__").replace(".", "_") + ".parquet"
+        df.to_parquet(bars_dir / fname)
+        saved_syms.append(sym)
+    has_bm = False
+    if benchmark_bars is not None and not benchmark_bars.empty:
+        benchmark_bars.to_parquet(snap_dir / "benchmark.parquet")
+        has_bm = True
+
+    obs_rows = [asdict(d) for d in observed_decisions]
+    (snap_dir / "observed_decisions.json").write_text(
+        json.dumps(obs_rows, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+    meta = {
+        "captured_at_utc": _utc_now(),
+        "environment": env,
+        "rule_version": rv,
+        "config_hash": ch,
+        "batch_id": batch_id,
+        "market": market.value,
+        "target_close_date": target_close_date,
+        "symbols": saved_syms,
+        "has_benchmark": has_bm,
+        "global_equity_base": float(global_equity_base),
+        "free_cash_ccy": float(free_cash_ccy),
+        "open_symbols": sorted(open_symbols or set()),
+        "open_risk_base": float(open_risk_base),
+        "global_dd_ratio": float(global_dd_ratio),
+        "market_dd_ratio": float(market_dd_ratio),
+        "config_payload": config.model_dump(mode="json"),
+    }
+    (snap_dir / "snapshot_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return snap_dir
+
+
+def replay_frozen_window_snapshot(
+    *,
+    snapshot_dir: str | Path,
+    shadow_db_path: str | Path,
+    output_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """P0-3: Independent-process replay of a frozen scan snapshot -> diff -> write back to shadow_ledger.db."""
+    from quant_system.core.config import AppConfig
+    from quant_system.strategies.decision_kernel import BarDecision
+
+    sdir = Path(snapshot_dir)
+    meta = json.loads((sdir / "snapshot_meta.json").read_text(encoding="utf-8"))
+    cfg = AppConfig.model_validate(meta["config_payload"])
+    if cfg.config_hash() != meta.get("config_hash"):
+        raise ValueError(f"快照配置摘要不匹配: {cfg.config_hash()} != {meta.get('config_hash')}")
+
+    market = Market(meta["market"])
+    target_close_date = str(meta["target_close_date"])
+    bars_dir = sdir / "bars"
+    vis_bars: dict[str, pd.DataFrame] = {}
+    for sym in meta.get("symbols", []):
+        fname = sym.replace("/", "__").replace(".", "_") + ".parquet"
+        p = bars_dir / fname
+        if p.exists():
+            df = pd.read_parquet(p)
+            df.index = pd.DatetimeIndex(df.index)
+            vis_bars[sym] = df
+    bm_path = sdir / "benchmark.parquet"
+    bm_df = None
+    if meta.get("has_benchmark") and bm_path.exists():
+        bm_df = pd.read_parquet(bm_path)
+        bm_df.index = pd.DatetimeIndex(bm_df.index)
+
+    raw_obs = json.loads((sdir / "observed_decisions.json").read_text(encoding="utf-8"))
+    observed_decisions = [BarDecision(**row) for row in raw_obs]
+
+    shadow = ShadowObservationStore(shadow_db_path)
+    return shadow.verify_window_decision_parity(
+        config=cfg,
+        market=market,
+        target_close_date=target_close_date,
+        observed_decisions=observed_decisions,
+        visible_bars=vis_bars,
+        benchmark_bars=bm_df,
+        global_equity_base=float(meta.get("global_equity_base", 500000.0)),
+        free_cash_ccy=float(meta.get("free_cash_ccy", 200000.0)),
+        open_symbols=set(meta.get("open_symbols") or []),
+        open_risk_base=float(meta.get("open_risk_base", 0.0)),
+        global_dd_ratio=float(meta.get("global_dd_ratio", 0.0)),
+        market_dd_ratio=float(meta.get("market_dd_ratio", 0.0)),
+        batch_id=str(meta["batch_id"]),
+        environment=str(meta["environment"]),
+        rule_version=str(meta["rule_version"]),
+        config_hash=str(meta["config_hash"]),
+        output_dir=output_dir,
+    )

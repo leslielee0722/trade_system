@@ -1,0 +1,42 @@
+# Authoritative Shanghai Stock Exchange (XSHG) 2027 Trading Calendar Extension
+# Source: 国务院办公厅关于2027年部分节假日安排的通知（国办发明电〔2026〕10号，www.gov.cn）
+#         结合上海证券交易所（SSE）法定节假日休市及周末一律休市（不开放调休周末）惯例编制。
+# Note: Only covers 2027-01-01 through 2027-12-31; dates after 2027-12-31 strictly fail closed
+#       with CalendarCoverageError (never falling back to generic weekdays).
+exchange: XSHG
+market: A_SHARE
+year: 2027
+timezone: Asia/Shanghai
+session_close_local: "15:00"
+first_trusted_date: "2027-01-01"
+last_trusted_date: "2027-12-31"
+source: "国务院办公厅关于2027年部分节假日安排的通知（国办发明电〔2026〕10号）+ 上交所周末休市规则"
+source_url: "https://www.gov.cn/"
+verified_at_utc: "2026-12-23T08:40:00Z"
+# Weekday (Mon-Fri) statutory holiday closures in 2027 (all Saturdays and Sundays are always closed for SSE):
+closed_weekdays:
+  # 元旦: 1月1日(周五)至1月3日(周日)放假，1月4日(周一)开市
+  - "2027-01-01"
+  # 春节: 2月5日(除夕·周五)至2月13日(正月初八·周六)放假，2月14日(周日)休市，2月15日(周一)开市
+  - "2027-02-05"
+  - "2027-02-08"
+  - "2027-02-09"
+  - "2027-02-10"
+  - "2027-02-11"
+  - "2027-02-12"
+  # 清明节: 4月3日(周六)至4月5日(周一)放假，4月6日(周二)开市
+  - "2027-04-05"
+  # 劳动节: 5月1日(周六)至5月5日(周三)放假，5月6日(周四)开市（5月8日周六休市）
+  - "2027-05-03"
+  - "2027-05-04"
+  - "2027-05-05"
+  # 端午节: 6月9日(周三)放假
+  - "2027-06-09"
+  # 中秋节: 9月15日(周三)放假
+  - "2027-09-15"
+  # 国庆节: 10月1日(周五)至10月7日(周四)放假，10月8日(周五)开市（9月26日周日、10月9日周六休市）
+  - "2027-10-01"
+  - "2027-10-04"
+  - "2027-10-05"
+  - "2027-10-06"
+  - "2027-10-07"

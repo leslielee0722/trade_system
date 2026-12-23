@@ -54,6 +54,9 @@ if docker compose up -d --no-deps --no-build --wait --wait-timeout 150 quant-sys
    [[ "$(docker exec quant-system printenv DEPLOYMENT_COMMIT)" == "$DEPLOYMENT_COMMIT" ]] &&
    curl -fsS http://127.0.0.1:8000/api/health; then
     docker exec quant-system /app/.venv/bin/qsys release-drain --action clear >/dev/null || true
+    # P0-1: Trigger non-blocking zero-order post-drain recovery so newly deployed version backfills
+    # any missing/degraded/old-config windows immediately after lifting drain!
+    docker exec -d quant-system /app/.venv/bin/qsys release-drain --action recover || true
     echo "Healthy at $DEPLOYMENT_COMMIT"
 else
     echo "Health check failed. Reverting application. Retaining all ledger writes." >&2

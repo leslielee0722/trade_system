@@ -14,11 +14,9 @@ from typing import Any
 
 import pandas as pd
 
-from quant_system.backtest.inputs import LISTED
 from quant_system.core.asset_master import COMMODITY_SPECS, AssetMasterRegistry
 from quant_system.core.config import AppConfig
 from quant_system.core.models import Market, Timeframe, is_okx_swap_market
-from quant_system.live.market_clock import latest_bar, session_close_utc
 
 _PROXY_PREFIXES = (
     "yfinance:",
@@ -58,6 +56,7 @@ def evaluate_close_boundaries(
     as_of_utc: pd.Timestamp,
 ) -> dict[str, Any]:
     """Compare the configured market schedule close vs the OKX `1Dutc` contract close for `target_bar_date`."""
+    from quant_system.live.market_clock import latest_bar, session_close_utc
     utc_now = as_of_utc.tz_convert("UTC") if as_of_utc.tzinfo else as_of_utc.tz_localize("UTC")
     swap_close = okx_1dutc_close_utc(target_bar_date)
     swap_confirmed = bool(utc_now >= swap_close)
@@ -137,6 +136,9 @@ def build_contract_verification_table(
 
     Strictly read-only: inspects local cached Parquet files without making network requests or writing to disk.
     """
+    from quant_system.backtest.inputs import LISTED
+    from quant_system.live.market_clock import latest_bar
+
     eff_dir = Path(data_dir) if data_dir is not None else Path(cfg.system.data_dir)
     if as_of_utc is None:
         utc_now = pd.Timestamp(datetime.now(timezone.utc))

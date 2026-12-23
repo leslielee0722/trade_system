@@ -794,3 +794,11 @@ def test_f28_contract_vs_proxy_stale_fallback_dual_clock_and_p0_3_preflight(
     )
     assert pre_new["formal_shadow_admission_ready"] is True
     assert pre_new["operating_mode"] == "READY_TO_START_NEW_FORMAL_BATCH"
+
+    # Cold-interpreter import order check (guards against circular imports when importing contract_catalog first)
+    import subprocess
+    import sys
+
+    for mod in ("quant_system.data.contract_catalog", "quant_system.ops.release_preflight"):
+        proc = subprocess.run([sys.executable, "-c", f"import {mod}"], capture_output=True, text=True, timeout=10)
+        assert proc.returncode == 0, proc.stderr

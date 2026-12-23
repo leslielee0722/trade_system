@@ -982,11 +982,9 @@ class ShadowObservationStore:
                 continue
             d_str = str(row["target_close_date"])
             win_dir = sroot / m_str / d_str
-            # Pick latest immutable attempt snapshot directory (or legacy direct dir if snapshot_meta.json exists)
+            # Prefer immutable per-attempt v2.0 snapshot subdirectories over legacy flat diagnostic snapshots
             snap_dir: Path | None = None
-            if (win_dir / "snapshot_meta.json").exists():
-                snap_dir = win_dir
-            elif win_dir.exists():
+            if win_dir.exists():
                 cand = sorted(
                     (p for p in win_dir.iterdir() if p.is_dir() and (p / "snapshot_meta.json").exists()),
                     key=lambda p: p.stat().st_mtime,
@@ -994,6 +992,8 @@ class ShadowObservationStore:
                 )
                 if cand:
                     snap_dir = cand[0]
+                elif (win_dir / "snapshot_meta.json").exists():
+                    snap_dir = win_dir
             if snap_dir is None:
                 missing_snapshots.append({"market": m_str, "target_close_date": d_str, "expected_dir": str(win_dir)})
                 continue

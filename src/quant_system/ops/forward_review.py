@@ -38,11 +38,16 @@ def render_forward_review_markdown(
         deployment_commit=deployment_commit,
         as_of_utc=now_iso,
     )
+    from quant_system.ops.evidence_loader import validate_controlled_g1_evidence
+
     en_m = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
     dis_m = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
-    e_dir = Path(evidence_dir) if evidence_dir is not None else (r_dir / "evidence")
-    dec_ev_p = e_dir / "decision_parity.json"
-    actual_g1_sha = hashlib.sha256(dec_ev_p.read_bytes()).hexdigest() if dec_ev_p.is_file() else None
+    g1_ev = validate_controlled_g1_evidence(
+        cfg,
+        reports_dir=r_dir,
+        evidence_dir=evidence_dir,
+        as_of_utc=now_iso,
+    )
     shadow = ShadowObservationStore.inspect_readonly(
         d_dir / "shadow_ledger.db",
         enabled_markets=en_m,
@@ -52,7 +57,8 @@ def render_forward_review_markdown(
         config_hash=cfg.config_hash(),
         as_of_utc=now_iso,
         ledger_db_path=d_dir / "ledger.db",
-        expected_g1_evidence_sha256=actual_g1_sha,
+        expected_g1_evidence_sha256=g1_ev.get("sha256"),
+        controlled_g1_evidence=g1_ev,
     )
 
     prog = shadow["observation_progress"]

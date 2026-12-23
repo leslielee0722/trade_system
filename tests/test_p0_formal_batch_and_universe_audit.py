@@ -791,3 +791,220 @@ def test_f19_natural_calendar_days_separated_from_cross_market_target_dates(tmp_
     assert rep["markets"]["A_SHARE"]["expected_windows"] == 1
     assert rep["markets"]["BTC"]["expected_windows"] == 1
 
+
+def _seed_30d_formal_windows(shadow: ShadowObservationStore, cfg, *, ev_sha: str, start: str = "2026-11-22", end: str = "2026-12-21") -> dict:
+    from quant_system.live.market_clock import expected_sessions
+
+    rv, ch = cfg.framework.rule_version, cfg.config_hash()
+    fb = shadow.start_formal_batch(
+        environment="paper", rule_version=rv, config_hash=ch, enabled_markets=["A_SHARE", "BTC"],
+        g1_approved_at_utc=f"{start}T00:01:00Z", g1_evidence_sha256=ev_sha,
+        g1_evidence_verified_at_utc="2026-12-12T06:00:00Z",
+    )
+    now_ts = pd.Timestamp("2026-12-22T12:00:00Z")
+    for m in (Market.A_SHARE, Market.BTC):
+        for s in expected_sessions(m, start, end, now_ts)["sessions"]:
+            if s["due"]:
+                shadow.record_window(
+                    observed_date=s["target_close_date"], market=m.value, target_close_date=s["target_close_date"],
+                    on_time=True, decision_diff_verified=True, batch_id=fb["batch_id"],
+                    environment="paper", rule_version=rv, config_hash=ch,
+                )
+    return fb
+
+
+def test_f20_single_recovery_cannot_count_twice_and_distinct_attempts_on_same_job_pass(tmp_path: Path) -> None:
+    """F20: Reusing the same recovery attempt for both PLANNED_RESTART and ISOLATED_DISCONNECT MUST fail;
+    two distinct faults with two distinct completed recovery attempts on the SAME job_id MUST pass."""
+    cfg = load_config("config/default.yaml")
+    rv, ch = cfg.framework.rule_version, cfg.config_hash()
+    ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
+    shadow = ShadowObservationStore(tmp_path / "shadow_ledger.db")
+    ev_dir = tmp_path / "reports" / "evidence"
+    _ev_p, ev_sha = _write_valid_g1_evidence(ev_dir, cfg=cfg, verified_at_utc="2026-12-12T06:00:00Z", batch_id="formal:f20")
+    fb = _seed_30d_formal_windows(shadow, cfg, ev_sha=ev_sha)
+
+    # Single recovery attempt on BTC 2026-12-09
+    j_same = _seed_recovery_job(
+        ledger, market="BTC", close_date="2026-12-09",
+        started="2026-12-10T00:02:00Z", finished="2026-12-10T00:03:00Z", rv=rv, ch=ch, complete=True,
+    )
+    shadow.record_drill(
+        "PLANNED_RESTART", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-12-10T00:01:00Z", detected_at="2026-12-10T00:02:00Z", recovered_at="2026-12-10T00:04:00Z",
+        backfill_job_id=j_same, orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    # Register the EXACT SAME recovery attempt again as ISOLATED_DISCONNECT -> MUST NOT PASS!
+    shadow.record_drill(
+        "ISOLATED_DISCONNECT", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-12-10T00:01:00Z", detected_at="2026-12-10T00:02:00Z", recovered_at="2026-12-10T00:04:00Z",
+        backfill_job_id=j_same, orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    rep_dup = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch, as_of_utc="2026-12-22T06:00:00Z",
+        ledger_db_path=ledger.db_path, expected_g1_evidence_sha256=ev_sha,
+    )
+    assert rep_dup["shadow_acceptance_met"] is False
+    assert any("重复" in r or "同一" in r for r in rep_dup["acceptance_blocking_reasons"])
+
+    # Now add a SECOND independent recovery attempt on the SAME job_id at a non-overlapping fault timeline -> MUST PASS!
+    j_same_2 = _seed_recovery_job(
+        ledger, market="BTC", close_date="2026-12-09",
+        started="2026-12-10T00:22:00Z", finished="2026-12-10T00:23:00Z", rv=rv, ch=ch, complete=True,
+    )
+    assert j_same_2 == j_same
+    d_distinct = shadow.record_drill(
+        "ISOLATED_DISCONNECT", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-12-10T00:20:00Z", detected_at="2026-12-10T00:22:00Z", recovered_at="2026-12-10T00:25:00Z",
+        backfill_job_id=j_same_2, orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    assert d_distinct["evidence_verified"] is True
+    rep_ok = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch, as_of_utc="2026-12-22T06:00:00Z",
+        ledger_db_path=ledger.db_path, expected_g1_evidence_sha256=ev_sha,
+    )
+    assert rep_ok["shadow_acceptance_met"] is True
+
+
+def test_f21_strategy_intents_during_drill_missing_table_and_boundaries(tmp_path: Path) -> None:
+    """F21: Any SENDING/pending row in actual `strategy_intents` during [fault_started_at, recovered_at]
+    (even with 0 oms_orders) MUST block; missing `strategy_intents` table MUST fail closed;
+    intents strictly outside [t0, t2] must NOT falsely block."""
+    from quant_system.execution.event_ledger import ReplayableExecutionLedger
+
+    cfg = load_config("config/default.yaml")
+    rv, ch = cfg.framework.rule_version, cfg.config_hash()
+    ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
+    shadow = ShadowObservationStore(tmp_path / "shadow_ledger.db")
+    ev_sha = "c" * 64
+    fb = _seed_30d_formal_windows(shadow, cfg, ev_sha=ev_sha)
+
+    j_r = _seed_recovery_job(ledger, market="BTC", close_date="2026-12-09", started="2026-12-10T00:02:00Z", finished="2026-12-10T00:03:00Z", rv=rv, ch=ch)
+    j_d = _seed_recovery_job(ledger, market="A_SHARE", close_date="2026-12-11", started="2026-12-11T07:05:00Z", finished="2026-12-11T07:06:00Z", rv=rv, ch=ch)
+
+    # 1. Insert a SENDING intent via ReplayableExecutionLedger with timestamp right at boundary 2026-12-10T00:01:00Z (0 oms_orders!)
+    ev_led = ReplayableExecutionLedger(ledger)
+    ev_led.claim_intent_for_send(
+        intent_id="f21_leak_intent_001",
+        environment="demo", account_id="acct1",
+        market="BTC", symbol="BTC/USDT", inst_id="BTC-USDT-SWAP",
+        direction="LONG", action_type="OPEN", size=1.0, stop_loss_price=90000.0,
+    )
+    with sqlite3.connect(ledger.db_path) as conn:
+        conn.execute(
+            "UPDATE strategy_intents SET created_at = '2026-12-10T00:01:00Z', updated_at = '2026-12-10T00:01:00Z' WHERE intent_id = 'f21_leak_intent_001'"
+        )
+    d_bad = shadow.record_drill(
+        "PLANNED_RESTART", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-12-10T00:01:00Z", detected_at="2026-12-10T00:02:00Z", recovered_at="2026-12-10T00:04:00Z",
+        backfill_job_id=j_r, orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    assert d_bad["evidence_verified"] is False
+    assert "strategy_intents" in d_bad["verification_reason"]
+
+    # 2. Move that intent 1 second BEFORE fault_started_at -> boundary outside [t0, t2] MUST PASS!
+    with sqlite3.connect(ledger.db_path) as conn:
+        conn.execute(
+            "UPDATE strategy_intents SET created_at = '2026-12-10T00:00:59Z', updated_at = '2026-12-10T00:00:59Z' WHERE intent_id = 'f21_leak_intent_001'"
+        )
+    d_d_ok = shadow.record_drill(
+        "ISOLATED_DISCONNECT", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-12-11T07:04:00Z", detected_at="2026-12-11T07:05:00Z", recovered_at="2026-12-11T07:07:00Z",
+        backfill_job_id=j_d, orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    assert d_d_ok["evidence_verified"] is True
+    rep_ok = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch, as_of_utc="2026-12-22T06:00:00Z",
+        ledger_db_path=ledger.db_path, expected_g1_evidence_sha256=ev_sha,
+    )
+    assert rep_ok["shadow_acceptance_met"] is True
+
+    # 3. Drop `strategy_intents` table -> MUST fail closed (cannot verify intents)!
+    with sqlite3.connect(ledger.db_path) as conn:
+        conn.execute("DROP TABLE strategy_intents")
+    rep_missing_tbl = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch, as_of_utc="2026-12-22T06:00:00Z",
+        ledger_db_path=ledger.db_path, expected_g1_evidence_sha256=ev_sha,
+    )
+    assert rep_missing_tbl["shadow_acceptance_met"] is False
+    assert any("strategy_intents" in r for r in rep_missing_tbl["acceptance_blocking_reasons"])
+
+
+def test_f22_shadow_api_forward_review_and_readiness_agree_on_controlled_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F22: Missing, corrupt, expired, or digest-mismatched controlled decision_parity.json MUST block
+    shadow_acceptance_met identically across GET /api/shadow/report, forward-review, and readiness-report."""
+    from fastapi.testclient import TestClient
+    import yaml
+    from quant_system.api.server import create_app
+    from quant_system.ops.forward_review import render_forward_review_markdown
+
+    for k in ("DASHBOARD_USER", "DASHBOARD_PASSWORD", "REQUIRE_DASHBOARD_AUTH"):
+        monkeypatch.delenv(k, raising=False)
+
+    cfg = load_config("config/default.yaml")
+    data_dir = tmp_path / "data_store"
+    rep_dir = tmp_path / "reports"
+    ev_dir = rep_dir / "evidence"
+    cfg_raw = yaml.safe_load(Path("config/default.yaml").read_text(encoding="utf-8"))
+    cfg_raw["system"]["data_dir"] = str(data_dir)
+    cfg_raw["system"]["reports_dir"] = str(rep_dir)
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg_raw, sort_keys=False), encoding="utf-8")
+    cfg = load_config(str(cfg_path))
+    rv, ch = cfg.framework.rule_version, cfg.config_hash()
+
+    ledger = PortfolioLedger(data_dir / "ledger.db", cfg)
+    ledger.save_okx_auto_config({"enabled": False})
+    shadow = ShadowObservationStore(data_dir / "shadow_ledger.db")
+
+    # Seed valid evidence first to anchor the formal batch with its SHA-256
+    ev_path, ev_sha = _write_valid_g1_evidence(ev_dir, cfg=cfg, verified_at_utc="2026-12-12T06:00:00Z", batch_id="formal:f22")
+    valid_bytes = ev_path.read_bytes()
+    fb = _seed_30d_formal_windows(shadow, cfg, ev_sha=ev_sha)
+    j1 = _seed_recovery_job(ledger, market="BTC", close_date="2026-12-09", started="2026-12-10T00:02:00Z", finished="2026-12-10T00:03:00Z", rv=rv, ch=ch)
+    j2 = _seed_recovery_job(ledger, market="A_SHARE", close_date="2026-12-11", started="2026-12-11T07:05:00Z", finished="2026-12-11T07:06:00Z", rv=rv, ch=ch)
+    shadow.record_drill("PLANNED_RESTART", passed=True, batch_id=fb["batch_id"], fault_started_at="2026-12-10T00:01:00Z", detected_at="2026-12-10T00:02:00Z", recovered_at="2026-12-10T00:04:00Z", backfill_job_id=j1, orders_emitted=0, ledger_db_path=ledger.db_path)
+    shadow.record_drill("ISOLATED_DISCONNECT", passed=True, batch_id=fb["batch_id"], fault_started_at="2026-12-11T07:04:00Z", detected_at="2026-12-11T07:05:00Z", recovered_at="2026-12-11T07:07:00Z", backfill_job_id=j2, orders_emitted=0, ledger_db_path=ledger.db_path)
+
+    client = TestClient(create_app(config_path=cfg_path, enable_scheduler=False, env_path=tmp_path / ".env"))
+    fixed_as_of = "2026-12-22T06:00:00Z"
+
+    def _check_all(expect_met: bool, expect_status: str) -> None:
+        api_sh = client.get("/api/shadow/report", params={"as_of_utc": fixed_as_of}).json()
+        _md, fw = render_forward_review_markdown(cfg, data_dir=data_dir, reports_dir=rep_dir, as_of_utc=fixed_as_of)
+        ev_ld = load_readiness_evidence(cfg, data_dir=data_dir, reports_dir=rep_dir, as_of_utc=fixed_as_of)
+        assert api_sh["shadow_acceptance_met"] is expect_met
+        assert fw["shadow"]["shadow_acceptance_met"] is expect_met
+        assert ev_ld["shadow_acceptance_met"] is expect_met
+        assert api_sh["controlled_g1_evidence"]["status"] == expect_status
+        assert fw["shadow"]["controlled_g1_evidence"]["status"] == expect_status
+        if not expect_met:
+            assert len(api_sh["acceptance_blocking_reasons"]) > 0
+
+    # A. MISSING decision_parity.json -> ALL must block!
+    ev_path.unlink()
+    _check_all(False, "MISSING")
+
+    # B. CORRUPT/UNREADABLE JSON -> ALL must block!
+    ev_path.write_text("{corrupt_json", encoding="utf-8")
+    _check_all(False, "CORRUPT")
+
+    # C. EXPIRED (>30d) -> ALL must block!
+    _write_valid_g1_evidence(ev_dir, cfg=cfg, verified_at_utc="2026-11-01T00:00:00Z", batch_id="formal:f22")
+    _check_all(False, "EXPIRED")
+
+    # D. Valid JSON but DIFFERENT digest (mismatch with formal batch anchor) -> ALL must block!
+    _write_valid_g1_evidence(ev_dir, cfg=cfg, verified_at_utc="2026-12-13T06:00:00Z", batch_id="formal:f22")
+    _check_all(False, "OK")
+
+    # E. Restore exact matching valid evidence -> ALL agree on PASSED!
+    ev_path.write_bytes(valid_bytes)
+    _check_all(True, "OK")
+
+

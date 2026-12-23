@@ -1509,13 +1509,16 @@ def create_app(
         return check_reports_capacity(Path(cfg.system.reports_dir), warn_mb=warn_mb)
 
     @app.get("/api/shadow/report")
-    def get_shadow_report() -> dict[str, Any]:
-        import hashlib
+    def get_shadow_report(as_of_utc: str | None = Query(default=None)) -> dict[str, Any]:
+        from quant_system.ops.evidence_loader import validate_controlled_g1_evidence
 
         enabled_m = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
         disabled_m = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
-        ev_p = Path(cfg.system.reports_dir) / "evidence" / "decision_parity.json"
-        ev_sha = hashlib.sha256(ev_p.read_bytes()).hexdigest() if ev_p.is_file() else None
+        g1_ev = validate_controlled_g1_evidence(
+            cfg,
+            reports_dir=Path(cfg.system.reports_dir),
+            as_of_utc=as_of_utc,
+        )
         return ShadowObservationStore.inspect_readonly(
             Path(cfg.system.data_dir) / "shadow_ledger.db",
             enabled_markets=enabled_m,
@@ -1523,8 +1526,10 @@ def create_app(
             environment=cfg.system.environment,
             rule_version=cfg.framework.rule_version,
             config_hash=cfg.config_hash(),
+            as_of_utc=as_of_utc,
             ledger_db_path=Path(cfg.system.data_dir) / "ledger.db",
-            expected_g1_evidence_sha256=ev_sha,
+            expected_g1_evidence_sha256=g1_ev.get("sha256"),
+            controlled_g1_evidence=g1_ev,
         )
 
     @app.get("/api/readiness/report")

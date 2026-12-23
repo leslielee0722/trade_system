@@ -93,6 +93,203 @@ def _is_expired(ts_iso: str | None, *, now: datetime, max_age_days: int) -> bool
     return not ok
 
 
+def validate_controlled_g1_evidence(
+    cfg: AppConfig,
+    *,
+    reports_dir: str | Path | None = None,
+    evidence_dir: str | Path | None = None,
+    as_of_utc: str | None = None,
+    max_evidence_age_days: int = 30,
+) -> dict[str, Any]:
+    """F22: Single shared strictly read-only validator for controlled `reports/evidence/decision_parity.json`.
+
+    Used identically by `load_readiness_evidence`, `GET /api/shadow/report`, `forward-review`, and CLI.
+    Explicitly distinguishes `MISSING`, `CORRUPT`, `EXPIRED`, `FUTURE_TIMESTAMP`, `VERSION_MISMATCH`,
+    `INVALID_CONTENT`, and `OK`. Never creates files or auto-renews expired evidence.
+    """
+    now = _utc_now(as_of_utc)
+    r_dir = Path(reports_dir) if reports_dir is not None else Path(cfg.system.reports_dir)
+    e_dir = Path(evidence_dir) if evidence_dir is not None else (r_dir / "evidence")
+    p = e_dir / "decision_parity.json"
+    rule_version = cfg.framework.rule_version
+    config_hash = cfg.config_hash()
+    enabled_markets = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
+
+    base_out: dict[str, Any] = {
+        "status": "MISSING",
+        "valid": False,
+        "sha256": None,
+        "verified_at_utc": None,
+        "expires_at_utc": None,
+        "days_remaining": None,
+        "expiring_soon": False,
+        "expired": False,
+        "ttl_days": int(max_evidence_age_days),
+        "auto_renewal_forbidden": True,
+        "reason": f"受控目录缺少 G1 证据文件 {p.name}",
+        "path": str(p),
+        "data": None,
+    }
+    if not p.exists() or not p.is_file():
+        return base_out
+
+    try:
+        raw_bytes = p.read_bytes()
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict):
+            return {
+                **base_out,
+                "status": "CORRUPT",
+                "sha256": sha256_hex,
+                "reason": f"受控 G1 证据文件非 JSON 对象（损坏或不可读）: {p.name}",
+            }
+    except Exception as exc:
+        return {
+            **base_out,
+            "status": "CORRUPT",
+            "reason": f"受控 G1 证据文件损坏或不可读 ({type(exc).__name__}): {p.name}",
+        }
+
+    base_out["sha256"] = sha256_hex
+    base_out["data"] = data
+
+    ts = data.get("verified_at_utc") or data.get("generated_at_utc") or data.get("captured_at_utc")
+    ts_ok, ts_err = _validate_timestamp(ts, now=now, max_age_days=max_evidence_age_days)
+    if ts:
+        try:
+            _v_dt = pd.Timestamp(str(ts))
+            _v_utc = _v_dt.tz_convert("UTC") if _v_dt.tzinfo else _v_dt.tz_localize("UTC")
+            _exp_utc = _v_utc + pd.Timedelta(days=int(max_evidence_age_days))
+            if data.get("expires_at_utc"):
+                _ex_dt = pd.Timestamp(str(data["expires_at_utc"]))
+                _ex_utc = _ex_dt.tz_convert("UTC") if _ex_dt.tzinfo else _ex_dt.tz_localize("UTC")
+                _exp_utc = min(_exp_utc, _ex_utc)
+            _rem_days = round((_exp_utc - pd.Timestamp(now)).total_seconds() / 86400.0, 2)
+            base_out.update(
+                {
+                    "verified_at_utc": _v_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "expires_at_utc": _exp_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "days_remaining": _rem_days,
+                    "expiring_soon": _rem_days <= 5.0,
+                    "expired": _rem_days < 0.0,
+                }
+            )
+        except Exception:
+            pass
+
+    if not ts_ok:
+        if ts_err == "FUTURE_TIMESTAMP":
+            return {
+                **base_out,
+                "status": "FUTURE_TIMESTAMP",
+                "reason": f"受控 G1 证据时间戳晚于当前时间 (>5分钟): {p.name}",
+            }
+        return {
+            **base_out,
+            "status": "EXPIRED",
+            "expired": True,
+            "reason": f"受控 G1 证据时间戳缺失或已过期 (> {max_evidence_age_days} 天，禁止自动续期): {p.name}",
+        }
+
+    exp_explicit = data.get("expires_at_utc")
+    if exp_explicit:
+        try:
+            exp_dt = pd.Timestamp(str(exp_explicit))
+            exp_utc = exp_dt.tz_convert("UTC") if exp_dt.tzinfo else exp_dt.tz_localize("UTC")
+            if pd.Timestamp(now) > exp_utc:
+                return {
+                    **base_out,
+                    "status": "EXPIRED",
+                    "expired": True,
+                    "reason": f"受控 G1 证据已超过显式有效期 {exp_explicit}（禁止自动续期）: {p.name}",
+                }
+        except Exception:
+            return {
+                **base_out,
+                "status": "EXPIRED",
+                "expired": True,
+                "reason": f"受控 G1 证据 expires_at_utc 格式非法: {p.name}",
+            }
+
+    ev_rv = str(data.get("rule_version", ""))
+    ev_ch = str(data.get("config_hash", ""))
+    if ev_rv != rule_version or ev_ch != config_hash:
+        return {
+            **base_out,
+            "status": "VERSION_MISMATCH",
+            "reason": f"受控 G1 证据版本不匹配 ({ev_rv}/{ev_ch} != {rule_version}/{config_hash}): {p.name}",
+        }
+
+    dec_verified_raw = data.get("verified")
+    dec_err_parts: list[str] = []
+    if not enabled_markets:
+        dec_err_parts.append("启用市场列表为空")
+    elif _is_pseudo_bool(dec_verified_raw):
+        dec_err_parts.append(f"决策比对字段类型非法 (verified={dec_verified_raw!r})")
+    elif not _strict_bool(dec_verified_raw):
+        dec_err_parts.append("决策一致性比对未通过 (verified!=true)")
+    else:
+        raw_mkts = data.get("markets")
+        per_market_entries: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_mkts, dict) and raw_mkts:
+            for mk, mv in raw_mkts.items():
+                if isinstance(mv, dict):
+                    per_market_entries[str(mk)] = mv
+        elif isinstance(data.get("market"), str) and data.get("market"):
+            per_market_entries[str(data["market"])] = data
+
+        missing_mkts = [m for m in enabled_markets if m not in per_market_entries]
+        if missing_mkts:
+            dec_err_parts.append(f"决策一致性证据缺少启用市场: {', '.join(missing_mkts)}")
+        else:
+            for m in enabled_markets:
+                me = per_market_entries[m]
+                if not _strict_bool(me.get("verified")):
+                    dec_err_parts.append(f"{m} 决策一致性未通过")
+                    continue
+                if str(me.get("observed_source", data.get("observed_source", ""))) != "LIVE_SCANNER_COMMITTED":
+                    dec_err_parts.append(f"{m} 观测来源非真实扫描器提交 (observed_source 非 LIVE_SCANNER_COMMITTED)")
+                if not str(me.get("attempt_id", data.get("attempt_id", ""))).strip():
+                    dec_err_parts.append(f"{m} 缺少任务尝试号 attempt_id")
+                if len(str(me.get("input_sha256", data.get("input_sha256", ""))).strip()) < 16:
+                    dec_err_parts.append(f"{m} 缺少冻结输入摘要 input_sha256")
+                exp_r = me.get("expected_rows")
+                obs_r = me.get("observed_rows")
+                cmp_r = me.get("compared_rows")
+                mis_r = me.get("missing_rows", 0)
+                unexp = me.get("unexplained_mismatches")
+                for fname, val in (
+                    ("expected_rows", exp_r),
+                    ("observed_rows", obs_r),
+                    ("compared_rows", cmp_r),
+                    ("missing_rows", mis_r),
+                    ("unexplained_mismatches", unexp),
+                ):
+                    if not isinstance(val, int) or isinstance(val, bool):
+                        dec_err_parts.append(f"{m} 字段 {fname} 类型非法")
+                        break
+                else:
+                    if exp_r <= 0 or obs_r != exp_r or cmp_r != exp_r or mis_r != 0 or unexp != 0:
+                        dec_err_parts.append(
+                            f"{m} 样本或比对未对齐 (expected={exp_r}, observed={obs_r}, compared={cmp_r}, missing={mis_r}, diffs={unexp})"
+                        )
+
+    if dec_err_parts:
+        return {
+            **base_out,
+            "status": "INVALID_CONTENT",
+            "reason": "; ".join(dec_err_parts),
+        }
+
+    return {
+        **base_out,
+        "status": "OK",
+        "valid": True,
+        "reason": "",
+    }
+
+
 def load_readiness_evidence(
     cfg: AppConfig,
     *,
@@ -197,16 +394,15 @@ def load_readiness_evidence(
             finally:
                 conn.close()
 
-    # 2. Strictly read-only inspection of shadow_ledger.db (NEVER creates or migrates!)
-    # F17 + F18: Pass actual controlled decision_parity.json SHA-256 and ledger.db path so
-    # formal-batch evidence binding and drill ledger cross-checks are enforced strictly!
-    dec_ev_file = e_dir / "decision_parity.json"
-    actual_g1_sha256: str | None = None
-    if dec_ev_file.exists() and dec_ev_file.is_file():
-        try:
-            actual_g1_sha256 = hashlib.sha256(dec_ev_file.read_bytes()).hexdigest()
-        except Exception:
-            actual_g1_sha256 = None
+    # 2. Strictly read-only inspection of controlled G1 evidence + shadow_ledger.db (F22 unified path!)
+    g1_ev = validate_controlled_g1_evidence(
+        cfg,
+        reports_dir=r_dir,
+        evidence_dir=e_dir,
+        as_of_utc=now_iso,
+        max_evidence_age_days=max_evidence_age_days,
+    )
+    actual_g1_sha256: str | None = g1_ev.get("sha256")
 
     shadow_db_independent = shadow_path.resolve() != ledger_path.resolve()
     shadow_report = ShadowObservationStore.inspect_readonly(
@@ -219,6 +415,7 @@ def load_readiness_evidence(
         as_of_utc=now_iso,
         ledger_db_path=ledger_path,
         expected_g1_evidence_sha256=actual_g1_sha256,
+        controlled_g1_evidence=g1_ev,
     )
     if not shadow_report.get("db_exists"):
         missing_evidence.append(str(shadow_path))

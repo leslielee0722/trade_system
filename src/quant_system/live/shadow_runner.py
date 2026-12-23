@@ -130,16 +130,11 @@ def _reverify_drill_against_ledger_and_batch(
     ledger_db_path: str | Path | None,
     rule_version: str = "",
     config_hash: str = "",
-) -> tuple[bool, str]:
-    """F18 (P0-2): Re-verify a stored or incoming drill against formal batch anchor, real scan_jobs, and order ledger.
+) -> tuple[bool, str, str]:
+    """F18 + F20 + F21: Re-verify a drill against formal batch anchor, real scan_jobs/scan_attempts,
+    oms_orders AND strategy_intents.
 
-    Rejects:
-    - Pre-G1 events (`fault_started_at < g1_approved_at_utc`)
-    - Missing/unreadable `ledger.db` or missing `scan_jobs`/`oms_orders` tables
-    - Fabricated or non-existent `backfill_job_id`
-    - Failed/DEGRADED/INTERRUPTED/incomplete recovery job or version mismatch
-    - Non-recovery job or job outside the drill timeline
-    - Non-zero orders/intents recorded during `[fault_started_at, recovered_at]`
+    Returns `(verified, reason, matched_attempt_id)`.
     """
     ok_basic, reason_basic = _verify_drill_evidence(
         passed=bool(int(drill.get("passed") or 0)),
@@ -150,13 +145,14 @@ def _reverify_drill_against_ledger_and_batch(
         orders_emitted=drill.get("orders_emitted"),
     )
     if not ok_basic:
-        return False, reason_basic
+        return False, reason_basic, ""
 
     t0 = pd.Timestamp(str(drill["fault_started_at"]))
     t0_utc = t0.tz_convert("UTC") if t0.tzinfo else t0.tz_localize("UTC")
     t2 = pd.Timestamp(str(drill["recovered_at"]))
     t2_utc = t2.tz_convert("UTC") if t2.tzinfo else t2.tz_localize("UTC")
     job_id = str(drill["backfill_job_id"]).strip()
+    req_attempt_id = str(drill.get("backfill_attempt_id") or "").strip()
 
     bmeta = batch_meta or {}
     g1_anchor_str = str(bmeta.get("g1_approved_at_utc") or "")
@@ -166,106 +162,121 @@ def _reverify_drill_against_ledger_and_batch(
             _a = pd.Timestamp(g1_anchor_str)
             g1_anchor_utc = _a.tz_convert("UTC") if _a.tzinfo else _a.tz_localize("UTC")
             if t0_utc < g1_anchor_utc:
-                return False, f"演练时间早于 G1 正式批次准入时间 ({t0_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} < {g1_anchor_str})"
+                return False, f"演练时间早于 G1 正式批次准入时间 ({t0_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} < {g1_anchor_str})", ""
         except Exception:
-            return False, "正式批次 G1 准入时间无法解析，无法核验演练"
+            return False, "正式批次 G1 准入时间无法解析，无法核验演练", ""
 
     if ledger_db_path is None:
-        return False, "缺少主账本 ledger.db 路径，无法核对演练恢复任务与订单数"
+        return False, "缺少主账本 ledger.db 路径，无法核对演练恢复任务、委托与交易意图", ""
     lp = Path(ledger_db_path)
     if not lp.exists() or not lp.is_file():
-        return False, f"主账本 {lp.name} 不存在，无法核对演练恢复任务与订单数"
+        return False, f"主账本 {lp.name} 不存在，无法核对演练恢复任务、委托与交易意图", ""
 
     try:
         conn = sqlite3.connect(f"file:{lp.resolve()}?mode=ro", uri=True, timeout=3.0)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error as exc:
-        return False, f"主账本无法只读打开 ({type(exc).__name__})"
+        return False, f"主账本无法只读打开 ({type(exc).__name__})", ""
 
+    matched_attempt_id = ""
     try:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "scan_jobs" not in tables:
-            return False, "主账本缺少 scan_jobs 表，无法核对演练恢复任务"
+        if "scan_jobs" not in tables or "scan_attempts" not in tables:
+            return False, "主账本缺少 scan_jobs 或 scan_attempts 表，无法核对演练恢复任务", ""
         if "oms_orders" not in tables:
-            return False, "主账本缺少 oms_orders 表，无法核对演练期间委托数"
+            return False, "主账本缺少 oms_orders 表，无法核对演练期间委托数", ""
+        if "strategy_intents" not in tables:
+            return False, "主账本缺少 strategy_intents 表，无法核对演练期间交易意图", ""
 
         jrow = conn.execute("SELECT * FROM scan_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if jrow is None:
-            return False, f"演练关联任务 {job_id} 在主账本 scan_jobs 中不存在（禁止虚构任务号）"
+            return False, f"演练关联任务 {job_id} 在主账本 scan_jobs 中不存在（禁止虚构任务号）", ""
         if str(jrow["status"]) != "COMPLETED" or int(jrow["is_complete_coverage"] or 0) != 1:
-            return False, f"演练关联任务 {job_id} 未完整成功 (status={jrow['status']}, complete={jrow['is_complete_coverage']})"
+            return False, f"演练关联任务 {job_id} 未完整成功 (status={jrow['status']}, complete={jrow['is_complete_coverage']})", ""
         eff_rv = rule_version or str(bmeta.get("rule_version") or "")
         eff_ch = config_hash or str(bmeta.get("config_hash") or "")
         if eff_rv and str(jrow["rule_version"] or "") != eff_rv:
-            return False, f"演练关联任务规则版本不匹配 ({jrow['rule_version']} != {eff_rv})"
+            return False, f"演练关联任务规则版本不匹配 ({jrow['rule_version']} != {eff_rv})", ""
         if eff_ch and str(jrow["config_hash"] or "") != eff_ch:
-            return False, f"演练关联任务配置摘要不匹配 ({jrow['config_hash']} != {eff_ch})"
+            return False, f"演练关联任务配置摘要不匹配 ({jrow['config_hash']} != {eff_ch})", ""
 
-        # Verify at least one completed recovery attempt coherent with [t0, t2] and >= g1_anchor
-        att_ok = False
-        if "scan_attempts" in tables:
-            arows = conn.execute(
-                "SELECT * FROM scan_attempts WHERE job_id = ? ORDER BY attempt_no DESC",
-                (job_id,),
-            ).fetchall()
-            for ar in arows:
-                if str(ar["status"]) != "COMPLETED":
-                    continue
-                is_rec = int(ar["recovery_only"] or 0) == 1 or str(ar["trigger_type"] or "").upper() == "RECOVERY"
-                if not is_rec:
-                    continue
-                fin_s = str(ar["finished_at"] or "")
-                st_s = str(ar["started_at"] or "")
-                if not fin_s:
-                    continue
-                try:
-                    fin_dt = pd.Timestamp(fin_s)
-                    fin_utc = fin_dt.tz_convert("UTC") if fin_dt.tzinfo else fin_dt.tz_localize("UTC")
-                    st_dt = pd.Timestamp(st_s) if st_s else fin_utc
-                    st_utc = st_dt.tz_convert("UTC") if st_dt.tzinfo else st_dt.tz_localize("UTC")
-                except Exception:
-                    continue
-                if g1_anchor_utc is not None and st_utc < g1_anchor_utc:
-                    continue
-                if not (t0_utc - pd.Timedelta(seconds=60) <= fin_utc <= t2_utc + pd.Timedelta(seconds=60)):
-                    continue
-                try:
-                    summ = json.loads(str(ar["summary_json"] or "{}"))
-                    if int(summ.get("signals_approved") or 0) != 0:
-                        return False, f"演练恢复任务 {job_id} 存在非零获批信号 ({summ.get('signals_approved')})"
-                except Exception:
-                    pass
-                att_ok = True
-                break
-        if not att_ok:
-            return False, f"演练任务 {job_id} 缺少与故障时间线匹配且 recovery_only=1 的已完成恢复记录"
+        # F20: Match the exact completed recovery attempt coherent with [t0, t2] and >= g1_anchor
+        arows = conn.execute(
+            "SELECT * FROM scan_attempts WHERE job_id = ? ORDER BY attempt_no DESC",
+            (job_id,),
+        ).fetchall()
+        for ar in arows:
+            att_id = str(ar["attempt_id"] or "")
+            if req_attempt_id and att_id != req_attempt_id:
+                continue
+            if str(ar["status"]) != "COMPLETED":
+                continue
+            is_rec = int(ar["recovery_only"] or 0) == 1 or str(ar["trigger_type"] or "").upper() == "RECOVERY"
+            if not is_rec:
+                continue
+            fin_s = str(ar["finished_at"] or "")
+            st_s = str(ar["started_at"] or "")
+            if not fin_s:
+                continue
+            try:
+                fin_dt = pd.Timestamp(fin_s)
+                fin_utc = fin_dt.tz_convert("UTC") if fin_dt.tzinfo else fin_dt.tz_localize("UTC")
+                st_dt = pd.Timestamp(st_s) if st_s else fin_utc
+                st_utc = st_dt.tz_convert("UTC") if st_dt.tzinfo else st_dt.tz_localize("UTC")
+            except Exception:
+                continue
+            if g1_anchor_utc is not None and st_utc < g1_anchor_utc:
+                continue
+            # Attempt must fall within this drill's fault window [t0 - 60s, t2 + 60s]
+            if not (t0_utc - pd.Timedelta(seconds=60) <= st_utc <= t2_utc + pd.Timedelta(seconds=60)):
+                continue
+            if not (t0_utc - pd.Timedelta(seconds=60) <= fin_utc <= t2_utc + pd.Timedelta(seconds=60)):
+                continue
+            try:
+                summ = json.loads(str(ar["summary_json"] or "{}"))
+                if int(summ.get("signals_approved") or 0) != 0:
+                    return False, f"演练恢复任务 {job_id}({att_id}) 存在非零获批信号 ({summ.get('signals_approved')})", ""
+            except Exception:
+                pass
+            matched_attempt_id = att_id
+            break
+        if not matched_attempt_id:
+            return False, f"演练任务 {job_id} 缺少与故障时间线匹配且 recovery_only=1 的已完成恢复尝试", ""
 
-        # Verify zero orders/intents emitted in ledger.db during [t0, t2]
+        # F21: Check BOTH oms_orders AND actual strategy_intents on inclusive window [t0, t2]
         t0_iso = t0_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         t2_iso = t2_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         oms_cnt = int(
             conn.execute(
-                "SELECT COUNT(*) FROM oms_orders WHERE created_at >= ? AND created_at <= ?",
-                (t0_iso, t2_iso),
+                """
+                SELECT COUNT(*) FROM oms_orders
+                WHERE (created_at >= ? AND created_at <= ?)
+                   OR (updated_at >= ? AND updated_at <= ?)
+                """,
+                (t0_iso, t2_iso, t0_iso, t2_iso),
             ).fetchone()[0]
         )
         if oms_cnt > 0:
-            return False, f"演练窗口 [{t0_iso}, {t2_iso}] 内主账本 oms_orders 存在 {oms_cnt} 笔委托"
-        if "execution_intents" in tables:
-            ei_cnt = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM execution_intents WHERE created_at >= ? AND created_at <= ?",
-                    (t0_iso, t2_iso),
-                ).fetchone()[0]
-            )
-            if ei_cnt > 0:
-                return False, f"演练窗口 [{t0_iso}, {t2_iso}] 内 execution_intents 存在 {ei_cnt} 条意图"
+            return False, f"演练窗口 [{t0_iso}, {t2_iso}] 内主账本 oms_orders 存在 {oms_cnt} 笔委托", ""
+
+        si_cnt = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) FROM strategy_intents
+                WHERE (created_at >= ? AND created_at <= ?)
+                   OR (updated_at >= ? AND updated_at <= ?)
+                """,
+                (t0_iso, t2_iso, t0_iso, t2_iso),
+            ).fetchone()[0]
+        )
+        if si_cnt > 0:
+            return False, f"演练窗口 [{t0_iso}, {t2_iso}] 内主账本 strategy_intents 存在 {si_cnt} 条交易意图（禁止演练期产生待发送意图）", ""
     except sqlite3.Error as exc:
-        return False, f"复核演练主账本查询失败 ({type(exc).__name__})"
+        return False, f"复核演练主账本查询失败 ({type(exc).__name__})", ""
     finally:
         conn.close()
 
-    return True, "OK"
+    return True, "OK", matched_attempt_id
 
 
 class ShadowObservationStore:
@@ -383,6 +394,7 @@ class ShadowObservationStore:
                     detected_at TEXT,
                     recovered_at TEXT,
                     backfill_job_id TEXT,
+                    backfill_attempt_id TEXT NOT NULL DEFAULT '',
                     orders_emitted INTEGER,
                     evidence_verified INTEGER NOT NULL DEFAULT 0,
                     verification_reason TEXT NOT NULL DEFAULT '',
@@ -443,6 +455,7 @@ class ShadowObservationStore:
                     "detected_at": "TEXT",
                     "recovered_at": "TEXT",
                     "backfill_job_id": "TEXT",
+                    "backfill_attempt_id": "TEXT NOT NULL DEFAULT ''",
                     "orders_emitted": "INTEGER",
                     "evidence_verified": "INTEGER NOT NULL DEFAULT 0",
                     "verification_reason": "TEXT NOT NULL DEFAULT ''",
@@ -892,23 +905,25 @@ class ShadowObservationStore:
         detected_at: str | None = None,
         recovered_at: str | None = None,
         backfill_job_id: str | None = None,
+        backfill_attempt_id: str | None = None,
         orders_emitted: int | None = None,
         ledger_db_path: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Record a drill; F18 verifies timeline, formal batch anchor, real ledger recovery job & 0 orders."""
+        """Record a drill; F18/F20/F21 verifies timeline, formal batch anchor, attempt_id, oms_orders & strategy_intents."""
         did = f"drl_{uuid.uuid4().hex[:10]}"
         now = _utc_now()
         with self._connect() as conn:
             b_row = conn.execute("SELECT * FROM shadow_batches WHERE batch_id = ?", (batch_id,)).fetchone()
             b_meta = dict(b_row) if b_row is not None else None
         eff_ledger = ledger_db_path if ledger_db_path is not None else (self.db_path.parent / "ledger.db")
-        ev_ok, ev_reason = _reverify_drill_against_ledger_and_batch(
+        ev_ok, ev_reason, matched_att = _reverify_drill_against_ledger_and_batch(
             {
                 "passed": int(passed),
                 "fault_started_at": fault_started_at,
                 "detected_at": detected_at,
                 "recovered_at": recovered_at,
                 "backfill_job_id": backfill_job_id,
+                "backfill_attempt_id": backfill_attempt_id or "",
                 "orders_emitted": orders_emitted,
             },
             batch_meta=b_meta,
@@ -916,18 +931,19 @@ class ShadowObservationStore:
             rule_version=str((b_meta or {}).get("rule_version") or ""),
             config_hash=str((b_meta or {}).get("config_hash") or ""),
         )
+        eff_att = str(backfill_attempt_id or matched_att or "")
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO shadow_drills (
                     drill_id, batch_id, drill_type, executed_at, passed,
-                    fault_started_at, detected_at, recovered_at, backfill_job_id,
+                    fault_started_at, detected_at, recovered_at, backfill_job_id, backfill_attempt_id,
                     orders_emitted, evidence_verified, verification_reason, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     did, batch_id, drill_type.upper(), now, int(passed),
-                    fault_started_at, detected_at, recovered_at, backfill_job_id,
+                    fault_started_at, detected_at, recovered_at, backfill_job_id, eff_att,
                     orders_emitted, int(ev_ok), ev_reason, notes,
                 ),
             )
@@ -937,6 +953,7 @@ class ShadowObservationStore:
             "drill_type": drill_type.upper(),
             "executed_at": now,
             "passed": passed,
+            "backfill_attempt_id": eff_att,
             "evidence_verified": ev_ok,
             "verification_reason": ev_reason,
         }
@@ -1132,6 +1149,7 @@ class ShadowObservationStore:
         min_btc_days: int = 30,
         ledger_db_path: str | Path | None = None,
         expected_g1_evidence_sha256: str | None = None,
+        controlled_g1_evidence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Strictly read-only shadow report inspection (NEVER creates or migrates missing DB)."""
         p = Path(db_path)
@@ -1162,6 +1180,7 @@ class ShadowObservationStore:
                 min_a_share_days=min_a_share_days,
                 min_us_days=min_us_days,
                 min_btc_days=min_btc_days,
+                controlled_g1_evidence=controlled_g1_evidence,
             )
 
         try:
@@ -1269,11 +1288,11 @@ class ShadowObservationStore:
             active_drills = [d for d in all_drills if str(d.get("batch_id") or "") == eff_batch]
             active_intents = [i for i in all_intents if str(i.get("batch_id") or "LEGACY_UNATTRIBUTED") == eff_batch]
 
-        # F18: ALWAYS re-verify stored drills dynamically against real ledger.db and batch anchor!
+        # F18 + F20 + F21: ALWAYS re-verify stored drills dynamically against real ledger.db & batch anchor!
         reverified_drills: list[dict[str, Any]] = []
         for d in active_drills:
             d_copy = dict(d)
-            rt_ok, rt_reason = _reverify_drill_against_ledger_and_batch(
+            rt_ok, rt_reason, matched_att = _reverify_drill_against_ledger_and_batch(
                 d_copy,
                 batch_meta=batch_meta,
                 ledger_db_path=eff_ledger,
@@ -1282,6 +1301,7 @@ class ShadowObservationStore:
             )
             d_copy["runtime_verified"] = rt_ok
             d_copy["runtime_verification_reason"] = rt_reason
+            d_copy["matched_attempt_id"] = matched_att
             reverified_drills.append(d_copy)
 
         return _assemble_report(
@@ -1302,6 +1322,7 @@ class ShadowObservationStore:
             observation_start_date=observation_start_date,
             persisted_start_date=persisted_start_date,
             expected_g1_evidence_sha256=expected_g1_evidence_sha256,
+            controlled_g1_evidence=controlled_g1_evidence,
             as_of_utc=now_iso,
             min_calendar_days=min_calendar_days,
             min_a_share_days=min_a_share_days,
@@ -1326,6 +1347,7 @@ class ShadowObservationStore:
         min_btc_days: int = 30,
         ledger_db_path: str | Path | None = None,
         expected_g1_evidence_sha256: str | None = None,
+        controlled_g1_evidence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build per-market shadow report with independent calendar denominator & batch isolation."""
         return self.inspect_readonly(
@@ -1344,6 +1366,7 @@ class ShadowObservationStore:
             min_btc_days=min_btc_days,
             ledger_db_path=ledger_db_path,
             expected_g1_evidence_sha256=expected_g1_evidence_sha256,
+            controlled_g1_evidence=controlled_g1_evidence,
         )
 
     def verify_window_decision_parity(
@@ -1728,6 +1751,7 @@ def _assemble_report(
     pre_g1_rows: list[dict[str, Any]] | None = None,
     batch_meta: dict[str, Any] | None = None,
     expected_g1_evidence_sha256: str | None = None,
+    controlled_g1_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now_ts = pd.Timestamp(as_of_utc)
     now_ts = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
@@ -2090,19 +2114,49 @@ def _assemble_report(
         calendar_days = natural_calendar_days_covered if covered_natural_dates else len(covered_calendar_dates)
     contiguous_ok = (span_days >= min_calendar_days) and (unexplained_missing == 0) and (calendar_unknown_windows == 0)
 
-    # F18: Drills MUST pass runtime re-verification against real ledger.db scan_jobs, orders & formal G1 anchor!
-    has_restart_drill = any(
-        str(d.get("drill_type")).upper() == "PLANNED_RESTART"
+    # F18 + F20: Drills MUST pass runtime ledger re-verification AND PLANNED_RESTART + ISOLATED_DISCONNECT
+    # MUST be backed by two DISTINCT recovery attempts & non-overlapping fault events (no double-counting!).
+    verified_restart_drills = [
+        d for d in drills
+        if str(d.get("drill_type")).upper() == "PLANNED_RESTART"
         and int(d.get("passed", 0)) == 1
         and bool(d.get("runtime_verified", False))
-        for d in drills
-    )
-    has_disconnect_drill = any(
-        str(d.get("drill_type")).upper() == "ISOLATED_DISCONNECT"
+        and str(d.get("matched_attempt_id") or "").strip() != ""
+    ]
+    verified_disconnect_drills = [
+        d for d in drills
+        if str(d.get("drill_type")).upper() == "ISOLATED_DISCONNECT"
         and int(d.get("passed", 0)) == 1
         and bool(d.get("runtime_verified", False))
-        for d in drills
+        and str(d.get("matched_attempt_id") or "").strip() != ""
+    ]
+    has_restart_drill = len(verified_restart_drills) > 0
+    has_disconnect_drill = len(verified_disconnect_drills) > 0
+
+    def _drills_are_distinct_events(r_d: dict[str, Any], dc_d: dict[str, Any]) -> bool:
+        if str(r_d.get("matched_attempt_id") or "") == str(dc_d.get("matched_attempt_id") or ""):
+            return False
+        try:
+            rt0 = pd.Timestamp(str(r_d["fault_started_at"]))
+            rt2 = pd.Timestamp(str(r_d["recovered_at"]))
+            dt0 = pd.Timestamp(str(dc_d["fault_started_at"]))
+            dt2 = pd.Timestamp(str(dc_d["recovered_at"]))
+            rt0 = rt0.tz_convert("UTC") if rt0.tzinfo else rt0.tz_localize("UTC")
+            rt2 = rt2.tz_convert("UTC") if rt2.tzinfo else rt2.tz_localize("UTC")
+            dt0 = dt0.tz_convert("UTC") if dt0.tzinfo else dt0.tz_localize("UTC")
+            dt2 = dt2.tz_convert("UTC") if dt2.tzinfo else dt2.tz_localize("UTC")
+            if rt0 <= dt2 and dt0 <= rt2:
+                return False
+        except Exception:
+            return False
+        return True
+
+    distinct_drill_pair_met = any(
+        _drills_are_distinct_events(r_d, dc_d)
+        for r_d in verified_restart_drills
+        for dc_d in verified_disconnect_drills
     )
+    drill_duplicate_reuse_detected = has_restart_drill and has_disconnect_drill and (not distinct_drill_pair_met)
 
     enabled_requirements_met = bool(enabled_markets)
     shortfall_markets: list[str] = []
@@ -2165,9 +2219,27 @@ def _assemble_report(
             acceptance_blocking_reasons.append(
                 f"正式批次 G1 证据已于 {g1_evidence_expires_at_utc} 过期（禁止自动续期）"
             )
-        if expected_g1_evidence_sha256 is not None and g1_evidence_sha256 != expected_g1_evidence_sha256:
+        # F22: Enforce unified controlled G1 evidence state (distinguish MISSING / CORRUPT / EXPIRED / MISMATCH!)
+        if controlled_g1_evidence is not None:
+            cg_status = str(controlled_g1_evidence.get("status") or "MISSING")
+            cg_valid = bool(controlled_g1_evidence.get("valid", False))
+            cg_sha = controlled_g1_evidence.get("sha256")
+            if not cg_valid or cg_status != "OK":
+                acceptance_blocking_reasons.append(
+                    str(controlled_g1_evidence.get("reason") or f"受控 G1 证据校验未通过 ({cg_status})")
+                )
+            elif not cg_sha or str(cg_sha) != g1_evidence_sha256:
+                acceptance_blocking_reasons.append(
+                    "正式批次绑定的 G1 证据摘要与当前受控 decision_parity.json 不一致"
+                )
+        elif expected_g1_evidence_sha256 is not None:
+            if g1_evidence_sha256 != expected_g1_evidence_sha256:
+                acceptance_blocking_reasons.append(
+                    "正式批次绑定的 G1 证据摘要与当前受控 decision_parity.json 不一致"
+                )
+        else:
             acceptance_blocking_reasons.append(
-                "正式批次绑定的 G1 证据摘要与当前受控 decision_parity.json 不一致"
+                "未提供受控目录 decision_parity.json 校验结果，无法确认当前受控 G1 证据有效"
             )
         if batch_enabled_markets and batch_enabled_markets != sorted(enabled_markets):
             acceptance_blocking_reasons.append(
@@ -2206,8 +2278,16 @@ def _assemble_report(
         ]
         suffix = f"（最近记录未通过复核: {dc_reasons[0]}）" if dc_reasons else ""
         acceptance_blocking_reasons.append(f"缺少经主账本与正式批次复核通过的隔离断网演练(ISOLATED_DISCONNECT){suffix}")
+    if drill_duplicate_reuse_detected:
+        acceptance_blocking_reasons.append(
+            "计划重启与隔离断网演练复用了同一次恢复尝试或重叠故障事件（禁止单次恢复重复计数）"
+        )
 
     window_met = len(acceptance_blocking_reasons) == 0
+
+    controlled_g1_summary: dict[str, Any] | None = None
+    if controlled_g1_evidence is not None:
+        controlled_g1_summary = {k: v for k, v in controlled_g1_evidence.items() if k != "data"}
 
     a_completed = int(markets_summary.get("A_SHARE", {}).get("on_time_completed", 0)) + int(markets_summary.get("A_SHARE", {}).get("delayed_recovered", 0))
     us_completed = int(markets_summary.get("US_STOCK", {}).get("on_time_completed", 0)) + int(markets_summary.get("US_STOCK", {}).get("delayed_recovered", 0))
@@ -2267,6 +2347,7 @@ def _assemble_report(
             "required_btc_days": min_btc_days if "BTC" in enabled_markets else 0,
             "planned_restart_drill_passed": has_restart_drill,
             "isolated_disconnect_drill_passed": has_disconnect_drill,
+            "distinct_drill_pair_met": distinct_drill_pair_met,
         },
         "integrity": {
             "unexplained_missing": unexplained_missing,
@@ -2276,6 +2357,7 @@ def _assemble_report(
             "unverified_decision_diff_windows": unverified_diff_windows,
             "decision_diff_status": decision_diff_status,
         },
+        "controlled_g1_evidence": controlled_g1_summary,
         "diagnostic_window_criteria_met": diagnostic_window_criteria_met,
         "acceptance_blocking_reasons": acceptance_blocking_reasons,
         "shadow_acceptance_met": window_met,

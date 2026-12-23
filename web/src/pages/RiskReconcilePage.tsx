@@ -425,6 +425,11 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
                   {shadowRep.batch_kind === "FORMAL_SHADOW" ? "正式批次 FORMAL_SHADOW" : "仅诊断批次 DIAGNOSTIC"}
                 </span>
               )}
+              {shadowRep?.controlled_g1_evidence && (
+                <span className={`badge ${shadowRep.controlled_g1_evidence.status === "OK" ? "badge-ok" : "badge-danger"}`}>
+                  受控 G1 证据：{shadowRep.controlled_g1_evidence.status}
+                </span>
+              )}
               {readinessRep?.overall_recommendation && (
                 <span className="badge badge-neutral">{readinessRep.overall_recommendation}</span>
               )}

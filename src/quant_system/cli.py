@@ -478,10 +478,9 @@ def shadow_sync_cmd(
             orders_emitted=orders_emitted,
             ledger_db_path=data_dir / "ledger.db",
         )
-    import hashlib as _hl
+    from quant_system.ops.evidence_loader import validate_controlled_g1_evidence
 
-    ev_p = Path(cfg.system.reports_dir) / "evidence" / "decision_parity.json"
-    ev_sha = _hl.sha256(ev_p.read_bytes()).hexdigest() if ev_p.is_file() else None
+    g1_ev = validate_controlled_g1_evidence(cfg, reports_dir=Path(cfg.system.reports_dir))
     report = shadow.build_daily_report(
         enabled_markets=enabled_m,
         disabled_markets=disabled_m,
@@ -490,7 +489,8 @@ def shadow_sync_cmd(
         config_hash=cfg.config_hash(),
         batch_id=active_batch,
         ledger_db_path=data_dir / "ledger.db",
-        expected_g1_evidence_sha256=ev_sha,
+        expected_g1_evidence_sha256=g1_ev.get("sha256"),
+        controlled_g1_evidence=g1_ev,
     )
     console.print_json(data={"sync": sync_res, "parity_verification": parity_verify, "drill": drill_res, "report": report})
 

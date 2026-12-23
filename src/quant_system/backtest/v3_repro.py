@@ -7,6 +7,7 @@ and a fully offline-recomputable `replay.zip` verified on BOTH file integrity AN
 
 from __future__ import annotations
 
+import csv
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ from quant_system.backtest.extended_archive import (
 )
 from quant_system.backtest.framework_engine import FrameworkPortfolioBacktester
 from quant_system.backtest.market_validation import evaluate_market_verdict, merge_trades_into_cycles
+from quant_system.core.asset_master import validate_a_share_symbol_exchange
 from quant_system.core.config import AppConfig, load_config
 from quant_system.core.models import Market
 
@@ -58,6 +60,7 @@ def run_controlled_v3_comparison(
     eval_start: str = "2023-07-01",
     eval_end: str = "2026-12-18",
     use_static_a_share_pool: bool = True,
+    strict_universe: bool = True,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run paired comparison on identical inputs:
@@ -66,7 +69,15 @@ def run_controlled_v3_comparison(
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    git_sha = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=root_dir, text=True).strip()
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=root_dir,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        git_sha = "synthetic"
 
     deployed_cfg = load_config(root_dir / "config" / "default.yaml")
     # Control variant: identical deployed v3.0 EXCEPT per_market_dd_throttle=False (isolates exact effect!)
@@ -74,21 +85,49 @@ def run_controlled_v3_comparison(
     control_global_dd_cfg.framework.per_market_dd_throttle = False
     control_global_dd_cfg.framework.rule_version = "v3.0-control-global-dd"
 
-    # Load identical fixed inputs
+    # Load identical fixed inputs with explicit requested/loaded/missing universe tracking (T34)
     a_dir = root_dir / "data_store" / "a_share" / "1d"
     bm_a = pd.read_parquet(a_dir / "000300_SH.parquet")
     bm_a.index = pd.DatetimeIndex(bm_a.index)
     btc_1d = pd.read_parquet(root_dir / "data_store" / "btc" / "1d" / "BTC_USDT.parquet")
     btc_1d.index = pd.DatetimeIndex(btc_1d.index)
 
+    etf_set = set(deployed_cfg.markets[Market.A_SHARE].universe.etfs)
+    requested_symbols: list[str] = []
+    loaded_symbols: list[str] = []
+    missing_symbols: list[str] = []
+    invalid_symbols: dict[str, str] = {}
+    symbol_stats: list[dict[str, Any]] = []
     a_bars: dict[str, pd.DataFrame] = {}
+
     if use_static_a_share_pool:
-        for sym in deployed_cfg.markets[Market.A_SHARE].universe.all_symbols:
+        requested_symbols = list(deployed_cfg.markets[Market.A_SHARE].universe.all_symbols)
+        for sym in requested_symbols:
+            atype = "ETF" if sym in etf_set else "EQUITY"
+            ok_ex, err_ex = validate_a_share_symbol_exchange(sym, asset_type=atype)
+            if not ok_ex:
+                invalid_symbols[sym] = err_ex
+                symbol_stats.append({"symbol": sym, "asset_type": atype, "status": "INVALID_IDENTITY", "rows": 0, "reason": err_ex})
+                continue
             p = a_dir / f"{sym.replace('.', '_')}.parquet"
             if p.exists():
                 df = pd.read_parquet(p)
                 df.index = pd.DatetimeIndex(df.index)
                 a_bars[sym] = df
+                loaded_symbols.append(sym)
+                symbol_stats.append({
+                    "symbol": sym,
+                    "asset_type": atype,
+                    "status": "LOADED",
+                    "rows": len(df),
+                    "first_date": str(df.index.min().date()) if len(df) else "",
+                    "last_date": str(df.index.max().date()) if len(df) else "",
+                    "last_close": round(float(df["close"].iloc[-1]), 4) if len(df) else 0.0,
+                    "reason": "",
+                })
+            else:
+                missing_symbols.append(sym)
+                symbol_stats.append({"symbol": sym, "asset_type": atype, "status": "MISSING_FILE", "rows": 0, "reason": f"missing:{p.name}"})
     else:
         for p in sorted(a_dir.glob("*.parquet")):
             if p.stem == "000300_SH":
@@ -96,10 +135,54 @@ def run_controlled_v3_comparison(
             sym = p.stem.replace("_", ".")
             if sym.endswith(".BJ") or sym.startswith("51") or sym.startswith("159"):
                 continue
+            requested_symbols.append(sym)
+            ok_ex, err_ex = validate_a_share_symbol_exchange(sym, asset_type="EQUITY")
+            if not ok_ex:
+                invalid_symbols[sym] = err_ex
+                symbol_stats.append({"symbol": sym, "asset_type": "EQUITY", "status": "INVALID_IDENTITY", "rows": 0, "reason": err_ex})
+                continue
             df = pd.read_parquet(p)
             if len(df) >= 200:
                 df.index = pd.DatetimeIndex(df.index)
                 a_bars[sym] = df
+                loaded_symbols.append(sym)
+                symbol_stats.append({
+                    "symbol": sym,
+                    "asset_type": "EQUITY",
+                    "status": "LOADED",
+                    "rows": len(df),
+                    "first_date": str(df.index.min().date()),
+                    "last_date": str(df.index.max().date()),
+                    "last_close": round(float(df["close"].iloc[-1]), 4),
+                    "reason": "",
+                })
+
+    pool_complete = (len(missing_symbols) == 0) and (len(invalid_symbols) == 0)
+    inputs_manifest = {
+        "generated_at_utc": now_iso,
+        "git_commit": git_sha,
+        "rule_version": deployed_cfg.framework.rule_version,
+        "config_hash": deployed_cfg.config_hash(),
+        "pool_mode": "static_10_repro" if use_static_a_share_pool else "cached_all_a_share_min200",
+        "pool_complete": pool_complete,
+        "requested_symbols": requested_symbols,
+        "loaded_symbols": loaded_symbols,
+        "missing_symbols": missing_symbols,
+        "invalid_symbols": invalid_symbols,
+        "btc_bars_1d": len(btc_1d),
+        "benchmark_a_bars_1d": len(bm_a),
+    }
+    (output_dir / "inputs_manifest.json").write_text(json.dumps(inputs_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    with (output_dir / "universe_diff.csv").open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["symbol", "asset_type", "status", "rows", "first_date", "last_date", "last_close", "reason"])
+        w.writeheader()
+        for row in symbol_stats:
+            w.writerow({k: row.get(k, "") for k in w.fieldnames})
+
+    if strict_universe and use_static_a_share_pool and not pool_complete:
+        raise ValueError(
+            f"A股静态标的池不完整或存在非法代码归属：missing={missing_symbols}, invalid={invalid_symbols}；拒绝静默缺股继续复现"
+        )
 
     daily = {Market.A_SHARE: a_bars, Market.BTC: {"BTC/USDT": btc_1d}}
     bms = {Market.A_SHARE: bm_a, Market.BTC: btc_1d}
@@ -176,6 +259,10 @@ def run_controlled_v3_comparison(
         universe_manifest={
             "git_commit": git_sha,
             "pool_mode": "static_10_repro" if use_static_a_share_pool else "cached_all_a_share_min200",
+            "pool_complete": pool_complete,
+            "requested_symbols": requested_symbols,
+            "loaded_symbols": loaded_symbols,
+            "missing_symbols": missing_symbols,
             "a_share_symbols_count": len(a_bars),
             "btc_bars_1d": len(btc_1d),
             "us_stock_enabled": False,
@@ -245,4 +332,9 @@ def run_controlled_v3_comparison(
         f"- **US_STOCK**: `{deployed_verdicts['US_STOCK']['verdict']}` — {deployed_verdicts['US_STOCK']['reason']}",
     ])
     (output_dir / "comparison.md").write_text(md, encoding="utf-8")
-    return {"runs": runs, "bundle_verification": verify_res, "output_dir": str(output_dir)}
+    return {
+        "runs": runs,
+        "bundle_verification": verify_res,
+        "inputs_manifest": inputs_manifest,
+        "output_dir": str(output_dir),
+    }

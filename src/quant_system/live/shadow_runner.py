@@ -110,6 +110,17 @@ class ShadowObservationStore:
         with self._connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS shadow_batches (
+                    batch_id TEXT PRIMARY KEY,
+                    environment TEXT NOT NULL DEFAULT '',
+                    rule_version TEXT NOT NULL DEFAULT '',
+                    config_hash TEXT NOT NULL DEFAULT '',
+                    start_date TEXT NOT NULL,
+                    enabled_markets_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS shadow_windows (
                     window_id TEXT PRIMARY KEY,
                     batch_id TEXT NOT NULL DEFAULT 'LEGACY_UNATTRIBUTED',
@@ -228,6 +239,47 @@ class ShadowObservationStore:
             if col not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
+    def register_batch(
+        self,
+        *,
+        batch_id: str | None = None,
+        environment: str = "paper",
+        rule_version: str = "",
+        config_hash: str = "",
+        start_date: str,
+        enabled_markets: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Persist observation batch metadata & earliest start_date so 0-record batches still flag missed sessions (T30)."""
+        now = _utc_now()
+        eff_batch = batch_id or make_batch_id(environment, rule_version, config_hash)
+        en_json = json.dumps(sorted(enabled_markets or []), ensure_ascii=False)
+        with self._connect() as conn:
+            prev = conn.execute(
+                "SELECT start_date, enabled_markets_json, created_at FROM shadow_batches WHERE batch_id = ?",
+                (eff_batch,),
+            ).fetchone()
+            eff_start = min(str(prev["start_date"]), start_date) if prev is not None and prev["start_date"] else start_date
+            created_at = str(prev["created_at"]) if prev is not None else now
+            if prev is not None and not enabled_markets:
+                en_json = str(prev["enabled_markets_json"] or "[]")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO shadow_batches (
+                    batch_id, environment, rule_version, config_hash,
+                    start_date, enabled_markets_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (eff_batch, environment, rule_version, config_hash, eff_start, en_json, created_at, now),
+            )
+        return {
+            "batch_id": eff_batch,
+            "environment": environment,
+            "rule_version": rule_version,
+            "config_hash": config_hash,
+            "start_date": eff_start,
+            "enabled_markets": json.loads(en_json),
+        }
+
     def record_window(
         self,
         *,
@@ -288,6 +340,23 @@ class ShadowObservationStore:
                     now, json.dumps(detail or {}, ensure_ascii=False),
                 ),
             )
+            # Ensure batch start_date is persisted monotonically (earliest target_close_date)
+            prev_b = conn.execute("SELECT start_date FROM shadow_batches WHERE batch_id = ?", (eff_batch,)).fetchone()
+            if prev_b is None:
+                conn.execute(
+                    """
+                    INSERT INTO shadow_batches (
+                        batch_id, environment, rule_version, config_hash,
+                        start_date, enabled_markets_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?)
+                    """,
+                    (eff_batch, environment, rule_version, config_hash, target_close_date, now, now),
+                )
+            elif str(target_close_date) < str(prev_b["start_date"]):
+                conn.execute(
+                    "UPDATE shadow_batches SET start_date = ?, updated_at = ? WHERE batch_id = ?",
+                    (target_close_date, now, eff_batch),
+                )
         return {
             "window_id": wid,
             "batch_id": eff_batch,
@@ -630,6 +699,11 @@ class ShadowObservationStore:
             all_rows = [dict(r) for r in conn.execute("SELECT * FROM shadow_windows ORDER BY target_close_date ASC").fetchall()] if "shadow_windows" in tables else []
             all_drills = [dict(r) for r in conn.execute("SELECT * FROM shadow_drills ORDER BY executed_at DESC").fetchall()] if "shadow_drills" in tables else []
             all_intents = [dict(r) for r in conn.execute("SELECT * FROM shadow_intents ORDER BY observed_date ASC").fetchall()] if "shadow_intents" in tables else []
+            persisted_start_date: str | None = None
+            if "shadow_batches" in tables:
+                b_row = conn.execute("SELECT start_date FROM shadow_batches WHERE batch_id = ?", (eff_batch,)).fetchone()
+                if b_row is not None and b_row["start_date"]:
+                    persisted_start_date = str(b_row["start_date"])
         except sqlite3.Error:
             return _assemble_report(
                 rows=[],
@@ -680,6 +754,7 @@ class ShadowObservationStore:
             rule_version=rule_version,
             config_hash=config_hash,
             observation_start_date=observation_start_date,
+            persisted_start_date=persisted_start_date,
             as_of_utc=now_iso,
             min_calendar_days=min_calendar_days,
             min_a_share_days=min_a_share_days,
@@ -719,6 +794,135 @@ class ShadowObservationStore:
             min_us_days=min_us_days,
             min_btc_days=min_btc_days,
         )
+
+    def verify_window_decision_parity(
+        self,
+        *,
+        config: Any,
+        market: Market,
+        target_close_date: str,
+        observed_decisions: list[Any],
+        visible_bars: dict[str, pd.DataFrame],
+        benchmark_bars: pd.DataFrame | None = None,
+        global_equity_base: float = 500000.0,
+        free_cash_ccy: float = 200000.0,
+        open_symbols: set[str] | None = None,
+        open_risk_base: float = 0.0,
+        next_bar_opens: dict[str, float] | None = None,
+        global_dd_ratio: float = 0.0,
+        market_dd_ratio: float = 0.0,
+        batch_id: str | None = None,
+        environment: str | None = None,
+        rule_version: str | None = None,
+        config_hash: str | None = None,
+        output_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """T35: Independently replay `decide_bar_portfolio` on frozen window inputs, diff against observed
+        decisions (refusing empty sets), write back `decision_diff_verified` & `replay_diffs_count`
+        into `shadow_ledger.db`, and optionally export `decision_diff.csv` + `decision_parity.json`."""
+        from quant_system.strategies.decision_kernel import (
+            compare_decision_sets,
+            decide_bar_portfolio,
+            export_decision_diff_report,
+        )
+
+        eff_env = environment or config.system.environment
+        eff_rv = rule_version or config.framework.rule_version
+        eff_ch = config_hash or config.config_hash()
+        eff_batch = batch_id or make_batch_id(eff_env, eff_rv, eff_ch)
+        now_iso = _utc_now()
+
+        expected_decisions = decide_bar_portfolio(
+            config=config,
+            market=market,
+            visible_bars=visible_bars,
+            benchmark_bars=benchmark_bars,
+            global_equity_base=global_equity_base,
+            free_cash_ccy=free_cash_ccy,
+            open_symbols=open_symbols,
+            open_risk_base=open_risk_base,
+            next_bar_opens=next_bar_opens,
+            global_dd_ratio=global_dd_ratio,
+            market_dd_ratio=market_dd_ratio,
+        )
+
+        if output_dir is not None:
+            out_p = Path(output_dir)
+            out_p.mkdir(parents=True, exist_ok=True)
+            diff_res = export_decision_diff_report(
+                expected_decisions,
+                observed_decisions,
+                output_csv=out_p / "decision_diff.csv",
+            )
+            diffs_cnt = int(diff_res["unexplained_mismatches"])
+            compared_rows = int(diff_res["compared_rows"])
+            missing_rows = int(diff_res["missing_rows"])
+            mismatched_rows = int(diff_res["mismatched_rows"])
+            csv_path: str | None = str(diff_res["csv_path"])
+        else:
+            diffs = compare_decision_sets(expected_decisions, observed_decisions)
+            all_keys = sorted(
+                {(d.market, d.bar_date, d.symbol) for d in expected_decisions}
+                | {(d.market, d.bar_date, d.symbol) for d in observed_decisions}
+            )
+            compared_rows = len(all_keys)
+            diffs_cnt = len(diffs)
+            missing_rows = sum(1 for d in diffs if d["category"] == "MISSING_ROW")
+            mismatched_rows = diffs_cnt - missing_rows
+            csv_path = None
+
+        # Refuse empty observed or expected sets as verified!
+        verified = (
+            len(expected_decisions) > 0
+            and len(observed_decisions) > 0
+            and compared_rows > 0
+            and diffs_cnt == 0
+        )
+        status_label = "VERIFIED_ZERO_DIFF" if verified else ("EMPTY_COMPARISON_SET" if compared_rows == 0 or not observed_decisions else "MISMATCH")
+
+        # Write back into shadow_windows & shadow_intents for this exact (batch_id, market, target_close_date)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE shadow_windows
+                SET decision_diff_verified = ?, replay_diffs_count = ?
+                WHERE batch_id = ? AND market = ? AND target_close_date = ?
+                """,
+                (1 if verified else 0, diffs_cnt, eff_batch, market.value, target_close_date),
+            )
+            conn.execute(
+                """
+                UPDATE shadow_intents
+                SET decision_diff_status = ?
+                WHERE batch_id = ? AND market = ? AND observed_date = ?
+                """,
+                (status_label, eff_batch, market.value, target_close_date),
+            )
+
+        parity_payload = {
+            "verified": verified,
+            "status": status_label,
+            "verified_at_utc": now_iso,
+            "environment": eff_env,
+            "rule_version": eff_rv,
+            "config_hash": eff_ch,
+            "batch_id": eff_batch,
+            "market": market.value,
+            "target_close_date": target_close_date,
+            "expected_rows": len(expected_decisions),
+            "observed_rows": len(observed_decisions),
+            "compared_rows": compared_rows,
+            "missing_rows": missing_rows,
+            "mismatched_rows": mismatched_rows,
+            "unexplained_mismatches": diffs_cnt,
+            "decision_diff_csv": csv_path,
+        }
+        if output_dir is not None:
+            (Path(output_dir) / "decision_parity.json").write_text(
+                json.dumps(parity_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        return parity_payload
 
     def export_artifacts(
         self,
@@ -811,6 +1015,7 @@ def _assemble_report(
     min_a_share_days: int,
     min_us_days: int,
     min_btc_days: int,
+    persisted_start_date: str | None = None,
 ) -> dict[str, Any]:
     now_ts = pd.Timestamp(as_of_utc)
     now_ts = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
@@ -824,10 +1029,21 @@ def _assemble_report(
         if m in enabled_markets:
             all_target_dates.append(d)
 
-    start_d = observation_start_date or (min(all_target_dates) if all_target_dates else None)
-    # Use the later of max recorded date or UTC today for calendar gap enumeration
-    end_d_candidates = list(all_target_dates)
     if observation_start_date:
+        start_d: str | None = observation_start_date
+    elif persisted_start_date and all_target_dates:
+        start_d = min(persisted_start_date, min(all_target_dates))
+    elif persisted_start_date:
+        start_d = persisted_start_date
+    elif all_target_dates:
+        start_d = min(all_target_dates)
+    else:
+        start_d = None
+
+    # T30: ALWAYS extend calendar enumeration through `now_ts` UTC date whenever `start_d` is known,
+    # so consecutive tail missed scans after the last recorded window are NEVER hidden!
+    end_d_candidates = list(all_target_dates)
+    if start_d:
         end_d_candidates.append(now_ts.strftime("%Y-%m-%d"))
     end_d = max(end_d_candidates) if end_d_candidates else None
 

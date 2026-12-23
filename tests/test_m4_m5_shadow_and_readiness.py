@@ -25,8 +25,8 @@ def test_t15_shadow_observation_isolation_delay_preservation_and_window_progress
     assert shadow.record_shadow_intent(observed_date="2026-12-01", market="US_STOCK", symbol="NVDA", direction="LONG", signal_price=140.0, first_executable_price=140.2) is True
     assert shadow.record_shadow_intent(observed_date="2026-12-01", market="US_STOCK", symbol="NVDA", direction="LONG", signal_price=140.0) is False
 
-    # Not enough days yet -> shadow_acceptance_met MUST be False
-    rep0 = shadow.build_daily_report()
+    # Not enough days yet -> shadow_acceptance_met MUST be False (evaluated as of Day 1!)
+    rep0 = shadow.build_daily_report(as_of_utc="2026-12-01T12:00:00Z")
     assert rep0["execution_write_isolated"] is True
     assert rep0["shadow_acceptance_met"] is False
     assert rep0["markets"]["US_STOCK"]["on_time_rate_pct"] == 0.0
@@ -60,7 +60,7 @@ def test_t15_shadow_observation_isolation_delay_preservation_and_window_progress
         backfill_job_id="scan_A_SHARE_2026-12-10_d1", orders_emitted=0,
     )
 
-    rep1 = sh2.build_daily_report(enabled_markets=["A_SHARE", "US_STOCK", "BTC"], as_of_utc="2026-12-22T12:00:00Z")
+    rep1 = sh2.build_daily_report(enabled_markets=["A_SHARE", "US_STOCK", "BTC"], as_of_utc="2026-12-22T06:00:00Z")
     assert rep1["shadow_acceptance_met"] is True
     assert rep1["integrity"]["unexplained_missing"] == 0
     assert rep1["integrity"]["duplicate_intents"] == 0

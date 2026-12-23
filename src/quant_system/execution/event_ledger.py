@@ -296,6 +296,120 @@ class ReplayableExecutionLedger:
         finally:
             conn.close()
 
+    def _ensure_fill_cursor_table(self, conn) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS order_fill_cursors (
+                environment TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                cl_ord_id TEXT NOT NULL,
+                last_cum_qty_dec TEXT NOT NULL DEFAULT '0',
+                last_cum_fee_dec TEXT NOT NULL DEFAULT '0',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (environment, account_id, cl_ord_id)
+            )
+            """
+        )
+
+    def record_cumulative_fill_snapshot(
+        self,
+        *,
+        environment: str,
+        account_id: str,
+        market: str,
+        symbol: str,
+        inst_id: str,
+        cycle_id: str,
+        direction: str,
+        side: str,
+        cum_qty: Any,
+        avg_price: Any,
+        cum_fee: Any = "0",
+        currency: str = "USDT",
+        event_time_utc: str,
+        intent_id: str | None = None,
+        cl_ord_id: str,
+        exchange_ord_id: str | None = None,
+        ct_val: Any = "1",
+    ) -> dict[str, Any]:
+        """Convert cumulative exchange `accFillSz` snapshots (e.g. 2 -> 5 -> 5 -> late 2) into
+        strictly monotonic positive fill deltas (+2, +3, +0, +0) so out-of-order or repeated
+        cumulative snapshots NEVER double-count or shrink confirmed position size (T31)."""
+        now = _utc_now()
+        new_cum = _dec(cum_qty)
+        new_fee = _dec(cum_fee)
+        px = _dec(avg_price)
+        if new_cum <= Decimal("0") or px <= Decimal("0"):
+            return {"inserted": False, "delta_qty": "0", "cum_qty": str(new_cum)}
+
+        conn = self.ledger._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._ensure_fill_cursor_table(conn)
+            cur_row = conn.execute(
+                """
+                SELECT last_cum_qty_dec, last_cum_fee_dec
+                FROM order_fill_cursors
+                WHERE environment = ? AND account_id = ? AND cl_ord_id = ?
+                """,
+                (environment, account_id, cl_ord_id),
+            ).fetchone()
+            prev_cum = _dec(cur_row["last_cum_qty_dec"]) if cur_row is not None else Decimal("0")
+            prev_fee = _dec(cur_row["last_cum_fee_dec"]) if cur_row is not None else Decimal("0")
+            delta_qty = new_cum - prev_cum
+            if delta_qty <= Decimal("0"):
+                # Duplicate or out-of-order stale cumulative snapshot -> ignore safely!
+                conn.commit()
+                return {"inserted": False, "delta_qty": "0", "cum_qty": str(prev_cum)}
+
+            delta_fee = new_fee - prev_fee
+            ev_id = f"{exchange_ord_id or cl_ord_id}:cum:{prev_cum}->{new_cum}"
+            fill_id = f"fill_{uuid.uuid4().hex[:14]}"
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO order_fills (
+                    fill_id, environment, account_id, exchange_event_id, intent_id, cycle_id,
+                    cl_ord_id, exchange_ord_id, inst_id, side, qty_dec, price_dec, fee_dec,
+                    currency, event_time_utc, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fill_id, environment, account_id, ev_id, intent_id, cycle_id,
+                    cl_ord_id, exchange_ord_id, inst_id, side.lower(), str(delta_qty), str(px),
+                    str(delta_fee), currency, event_time_utc, now,
+                ),
+            )
+            inserted = cur.rowcount == 1
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO order_fill_cursors (
+                    environment, account_id, cl_ord_id, last_cum_qty_dec, last_cum_fee_dec, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (environment, account_id, cl_ord_id, str(new_cum), str(new_fee), now),
+            )
+            self._recompute_cycle_with_conn(
+                conn,
+                cycle_id=cycle_id,
+                environment=environment,
+                account_id=account_id,
+                market=market,
+                symbol=symbol,
+                inst_id=inst_id,
+                direction=direction.upper(),
+                currency=currency,
+                ct_val=_dec(ct_val),
+                now_iso=now,
+            )
+            conn.commit()
+            return {"inserted": inserted, "delta_qty": str(delta_qty), "cum_qty": str(new_cum)}
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def record_fill_event(
         self,
         *,

@@ -99,13 +99,57 @@ def test_t22_warmup_boundaries_disabled_market_per_market_dd_and_future_invarian
 
 
 def test_t23_controlled_comparison_and_offline_recomputable_archive_with_tamper_detection(tmp_path: Path) -> None:
-    root = Path(__file__).resolve().parents[1]
-    if not (root / "data_store" / "btc" / "1d" / "BTC_USDT.parquet").exists():
-        pytest.skip("local cached BTC parquet unavailable")
+    """Runs 100% deterministically in clean CI checkouts using synthetic parquet fixtures (ZERO skips!)."""
+    # Build isolated mini workspace with config + synthetic 1D parquets for CSI300, 10 A-share symbols, and BTC
+    syn_root = tmp_path / "repo"
+    (syn_root / "config").mkdir(parents=True)
+    cfg_orig = load_config("config/default.yaml")
+    import yaml as _yaml
+    (syn_root / "config" / "default.yaml").write_text(_yaml.safe_dump(cfg_orig.model_dump(mode="json")), encoding="utf-8")
+
+    a_dir = syn_root / "data_store" / "a_share" / "1d"
+    btc_dir = syn_root / "data_store" / "btc" / "1d"
+    a_dir.mkdir(parents=True)
+    btc_dir.mkdir(parents=True)
+
+    # Synthetic trending + pullback 400-day series (2025-01-01 ~ 2026-06-30) so backtest executes trades cleanly
+    dates = pd.bdate_range("2024-06-01", "2026-06-30")
+    n = len(dates)
+    t_idx = np.arange(n, dtype=float)
+    bm_close = 3200.0 + t_idx * 2.5 + np.sin(t_idx / 9.0) * 60.0
+    bm_df = pd.DataFrame(
+        {"open": bm_close * 0.998, "high": bm_close * 1.01, "low": bm_close * 0.99, "close": bm_close, "volume": 1e8, "turnover": bm_close * 1e8},
+        index=dates,
+    )
+    bm_df.to_parquet(a_dir / "000300_SH.parquet")
+
+    for k, sym in enumerate(cfg_orig.markets[Market.A_SHARE].universe.all_symbols):
+        wave = 100.0 + t_idx * (0.25 + 0.03 * k) + np.sin(t_idx / (11.0 + k)) * 8.0
+        # Inject calm squeeze then breakout steps
+        wave[160:190] = wave[159] + np.sin(np.linspace(0, 2, 30)) * 0.3
+        wave[190:230] = wave[189] + np.linspace(4.0, 28.0, 40)
+        wave[230:270] = wave[229] - np.linspace(1.0, 18.0, 40)
+        df_s = pd.DataFrame(
+            {"open": wave * 0.998, "high": wave * 1.012, "low": wave * 0.988, "close": wave, "volume": 5e6, "turnover": wave * 5e6},
+            index=dates,
+        )
+        df_s.to_parquet(a_dir / f"{sym.replace('.', '_')}.parquet")
+
+    btc_dates = pd.date_range("2024-06-01", "2026-06-30", freq="D")
+    bn = len(btc_dates)
+    bt = np.arange(bn, dtype=float)
+    b_close = 60000.0 + bt * 60.0 + np.sin(bt / 14.0) * 4000.0
+    b_close[200:260] = b_close[199] + np.linspace(1000.0, 32000.0, 60)
+    b_close[260:320] = b_close[259] - np.linspace(1000.0, 25000.0, 60)
+    btc_df = pd.DataFrame(
+        {"open": b_close * 0.997, "high": b_close * 1.015, "low": b_close * 0.985, "close": b_close, "volume": 1e5, "turnover": b_close * 1e5},
+        index=btc_dates,
+    )
+    btc_df.to_parquet(btc_dir / "BTC_USDT.parquet")
 
     out = tmp_path / "t23_run"
     res = run_controlled_v3_comparison(
-        root_dir=root, output_dir=out, eval_start="2023-07-01", eval_end="2026-12-18",
+        root_dir=syn_root, output_dir=out, eval_start="2025-01-01", eval_end="2026-06-30",
         use_static_a_share_pool=True, seed=42,
     )
     bv = res["bundle_verification"]
@@ -123,8 +167,8 @@ def test_t23_controlled_comparison_and_offline_recomputable_archive_with_tamper_
     with zipfile.ZipFile(bundle, "r") as zin:
         manifest = json.loads(zin.read("extended_manifest.json").decode("utf-8"))
         trades = json.loads(zin.read("trades.json").decode("utf-8"))
-        if trades:
-            trades[0]["realized_pnl_base"] = float(trades[0]["realized_pnl_base"]) + 9999.0
+        assert len(trades) >= 1
+        trades[0]["realized_pnl_base"] = float(trades[0]["realized_pnl_base"]) + 9999.0
         new_trades_bytes = json.dumps(trades, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
         manifest["checksums"]["trades.json"] = hashlib.sha256(new_trades_bytes).hexdigest()
         new_manifest_bytes = json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")

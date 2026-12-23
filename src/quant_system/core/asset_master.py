@@ -10,6 +10,50 @@ from quant_system.core.config import AppConfig
 from quant_system.core.models import Market
 
 
+def validate_a_share_symbol_exchange(symbol: str, *, asset_type: str = "EQUITY") -> tuple[bool, str]:
+    """Validate A-share symbol prefix vs exchange suffix (T34).
+
+    Prevents silent cross-exchange misidentification such as `000858.SH` (SSE CSI index)
+    being mistaken for `000858.SZ` (Wuliangye SZSE equity).
+    """
+    sym_u = symbol.strip().upper()
+    if "." not in sym_u:
+        return False, f"A股代码缺少交易所后缀: {symbol}"
+    code, suffix = sym_u.rsplit(".", 1)
+    if len(code) != 6 or not code.isdigit():
+        return False, f"A股代码格式非法 (需6位数字): {symbol}"
+    if suffix not in {"SH", "SZ", "BJ"}:
+        return False, f"不支持的A股交易所后缀: {symbol}"
+
+    atype = asset_type.upper()
+    if atype == "INDEX":
+        if suffix == "SH" and code.startswith(("000", "930", "931", "932", "950")):
+            return True, "OK"
+        if suffix == "SZ" and code.startswith(("399", "980")):
+            return True, "OK"
+        return False, f"指数代码与交易所不匹配: {symbol}"
+    if atype == "ETF":
+        if suffix == "SH" and code.startswith(("51", "52", "56", "58", "60", "68")):
+            return True, "OK"
+        if suffix == "SZ" and code.startswith(("15", "16", "00", "30")):
+            return True, "OK"
+        return False, f"ETF 代码与交易所不匹配: {symbol}"
+    # Default: EQUITY
+    if suffix == "SH":
+        if code.startswith(("60", "68")):
+            return True, "OK"
+        return False, f"沪市个股代码应为 60/68 开头，疑似深市个股误写为 .SH 或与沪市指数重号: {symbol}"
+    if suffix == "SZ":
+        if code.startswith(("00", "30")):
+            return True, "OK"
+        return False, f"深市个股代码应为 00/30 开头，疑似沪市个股误写为 .SZ: {symbol}"
+    if suffix == "BJ":
+        if code.startswith(("4", "8", "92")):
+            return True, "OK"
+        return False, f"北交所个股代码前缀不合法: {symbol}"
+    return False, f"无法校验代码归属: {symbol}"
+
+
 @dataclass(frozen=True)
 class AssetSpec:
     asset_id: str                # Canonical ID, e.g. "US:EQ:NVDA", "CN:ETF:510300", "CRYPTO:PERP:BTC"
@@ -67,6 +111,9 @@ class AssetMasterRegistry:
     ) -> AssetSpec:
         sym_u = symbol.strip().upper()
         if market == Market.A_SHARE:
+            ok_ex, err_ex = validate_a_share_symbol_exchange(sym_u, asset_type=asset_type)
+            if not ok_ex:
+                raise ValueError(f"A股标的身份校验失败: {err_ex}")
             code = sym_u.split(".")[0]
             aid = f"CN:{asset_type}:{code}"
             is_star_or_gem = code.startswith(("300", "301", "688"))

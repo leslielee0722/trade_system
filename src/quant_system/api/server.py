@@ -212,6 +212,8 @@ class OKXOrderReq(BaseModel):
     leverage: float = Field(default=1.0, ge=1.0, le=15.0)
     order_type: str = "market"
     limit_price: float | None = None
+    intent_id: str | None = None
+    request_id: str | None = None
 
 
 class OKXCloseReq(BaseModel):
@@ -2432,7 +2434,7 @@ def create_app(
 
     @app.post("/api/okx/order")
     @exclusive(ops.execution)
-    def place_okx_order(req: OKXOrderReq) -> dict[str, Any]:
+    def place_okx_order(req: OKXOrderReq, request: Request) -> dict[str, Any]:
         adapter = _okx_adapter()
         if req.simulated!=adapter.creds.simulated:
             raise HTTPException(409,"账户环境已变化，请重新预览")
@@ -2444,6 +2446,42 @@ def create_app(
                 detail=f"对账状态异常 ({last_rec.get('status')})，已禁止向 OKX 账户增加新风险，请先完成对账修复！",
             )
         inst_id = validate_instrument(req)
+        # T31: Early idempotency, payload-conflict & frozen-instrument check BEFORE preview/reconcile
+        oms = OrderManagementSystem(cfg, ledger, adapter)
+        env_id, acct_id = oms._account_env_id()
+        role = getattr(request.state, "authenticated_role", ROLE_OPERATOR)
+        eff_intent_id = (
+            (req.intent_id or req.request_id or "").strip()
+            or f"manual:{env_id}:{acct_id}:{inst_id}:{req.direction.value}:{req.size:.6f}:{req.stop_loss_price:.4f}:{(req.plan.signal_date if req.plan else None) or datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M')}"
+        )
+        frozen_inst = oms.event_ledger.list_frozen_intents(environment=env_id, account_id=acct_id, inst_id=inst_id)
+        if frozen_inst:
+            f0 = frozen_inst[0]
+            raise HTTPException(
+                status_code=409,
+                detail=f"标的 {inst_id} 存在未决冻结意图 {f0['intent_id']} ({f0['cl_ord_id']} · {f0['state']})，必须先按原编号查询核对，严禁重复或换号发单",
+            )
+        with ledger._connect() as _c:
+            oms.event_ledger._ensure_payload_hash_column(_c)
+            prev_intent = _c.execute("SELECT * FROM strategy_intents WHERE intent_id = ?", (eff_intent_id,)).fetchone()
+        if prev_intent is not None:
+            new_fp = oms.event_ledger.payload_fingerprint(
+                market=req.market.value, symbol=req.symbol, inst_id=inst_id,
+                direction=req.direction.value, action_type="OPEN",
+                size=req.size, stop_loss_price=req.stop_loss_price,
+            )
+            old_fp = str(prev_intent["payload_hash"] or "")
+            if old_fp and old_fp != new_fp:
+                raise HTTPException(status_code=409, detail=f"意图 {eff_intent_id} 关键字段冲突（数量/方向/标的/止损不一致），已拒绝发送")
+            if str(prev_intent["state"]) != "CREATED":
+                existing_oms = ledger.get_oms_order(str(prev_intent["cl_ord_id"]))
+                return {
+                    "status": "IDEMPOTENT_REPLAY",
+                    "intent_id": eff_intent_id,
+                    "cl_ord_id": str(prev_intent["cl_ord_id"]),
+                    "order": existing_oms or dict(prev_intent),
+                    "message": f"幂等拦截：意图 {eff_intent_id} ({prev_intent['cl_ord_id']}) 已在途或已处理",
+                }
         # Always fetch independent live market price for fat-finger limit deviation check (NEVER substitute limit_price!)
         try:
             ref_px = adapter.get_ticker_price(inst_id)
@@ -2474,7 +2512,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="请说明偏离策略的原因")
         ref_px, ct_val = preview["quote_price"], preview["ct_val"]
 
-        oms = OrderManagementSystem(cfg, ledger, adapter)
+        from quant_system.execution.event_ledger import IntentFrozenError, IntentPayloadConflictError
         try:
             res = oms.submit_okx_order(
                 market=req.market,
@@ -2493,6 +2531,9 @@ def create_app(
                 strategy_name="okx_confirmed",
                 plan=req.plan.model_dump(),
                 mirror_to_ledger=True,
+                intent_id=eff_intent_id,
+                verify_live_risk_and_protection=True,
+                operator_authorized=(role == ROLE_OPERATOR),
             )
             ledger.record_alert(
                 market=req.market.value,
@@ -2508,6 +2549,8 @@ def create_app(
             )
             state["okx_funds_cache"] = None
             return res
+        except (IntentFrozenError, IntentPayloadConflictError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:

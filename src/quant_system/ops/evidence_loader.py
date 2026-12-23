@@ -54,16 +54,42 @@ def _read_json_safe(path: Path) -> tuple[dict[str, Any] | None, str | None]:
         return None, f"corrupt_json:{path} ({type(exc).__name__})"
 
 
-def _is_expired(ts_iso: str | None, *, now: datetime, max_age_days: int) -> bool:
-    if not ts_iso:
-        return True
+def _strict_bool(val: Any) -> bool:
+    """T38: Accept ONLY genuine JSON boolean True. Rejects 'false', 'true', '1', 1, None, etc."""
+    return isinstance(val, bool) and val is True
+
+
+def _is_pseudo_bool(val: Any) -> bool:
+    """Detect non-boolean truthy/string values masquerading as booleans (e.g. 'false', '0', 'true', 1)."""
+    return val is not None and not isinstance(val, bool)
+
+
+def _validate_timestamp(
+    ts_iso: str | None,
+    *,
+    now: datetime,
+    max_age_days: int,
+    max_future_minutes: float = 5.0,
+) -> tuple[bool, str]:
+    """T38: Reject missing, unparseable, expired, OR future timestamps (> now + 5 min)."""
+    if not ts_iso or not isinstance(ts_iso, str):
+        return False, "MISSING_TIMESTAMP"
     try:
         dt = pd.Timestamp(ts_iso)
         dt_utc = dt.tz_convert("UTC") if dt.tzinfo else dt.tz_localize("UTC")
-        age_days = (pd.Timestamp(now) - dt_utc).total_seconds() / 86400.0
-        return age_days > max_age_days
+        delta_sec = (pd.Timestamp(now) - dt_utc).total_seconds()
+        if delta_sec < -(max_future_minutes * 60.0):
+            return False, "FUTURE_TIMESTAMP"
+        if (delta_sec / 86400.0) > max_age_days:
+            return False, "EXPIRED"
+        return True, "OK"
     except Exception:
-        return True
+        return False, "INVALID_TIMESTAMP"
+
+
+def _is_expired(ts_iso: str | None, *, now: datetime, max_age_days: int) -> bool:
+    ok, _ = _validate_timestamp(ts_iso, now=now, max_age_days=max_age_days)
+    return not ok
 
 
 def load_readiness_evidence(
@@ -208,9 +234,13 @@ def load_readiness_evidence(
             return {"status": "CORRUPT", "path": str(p), "reason": f"证据文件损坏 {p.name}", "data": None}
         assert data is not None
         ts = data.get("verified_at_utc") or data.get("generated_at_utc") or data.get("rehearsed_at_utc") or data.get("captured_at_utc")
-        if _is_expired(ts, now=now, max_age_days=max_evidence_age_days):
+        ts_ok, ts_err = _validate_timestamp(ts, now=now, max_age_days=max_evidence_age_days)
+        if not ts_ok:
+            if ts_err == "FUTURE_TIMESTAMP":
+                corrupt_evidence.append(f"future_ts:{p}")
+                return {"status": "FUTURE_TIMESTAMP", "path": str(p), "reason": f"证据时间戳晚于当前时间 (>5分钟): {p.name}", "data": data}
             stale_evidence.append(str(p))
-            return {"status": "EXPIRED", "path": str(p), "reason": f"证据已过期 (> {max_evidence_age_days} 天): {p.name}", "data": data}
+            return {"status": "EXPIRED", "path": str(p), "reason": f"证据时间戳缺失或已过期 (> {max_evidence_age_days} 天): {p.name}", "data": data}
         if require_config_match:
             ev_rv = str(data.get("rule_version", ""))
             ev_ch = str(data.get("config_hash", ""))
@@ -240,17 +270,27 @@ def load_readiness_evidence(
     ev_markets = _load_bound_evidence("market_verdicts.json", require_config_match=True)
     ev_auth = _load_bound_evidence("authorizations.json", require_config_match=True)
 
-    # Evaluate each condition strictly from evidence (ZERO hardcoded True!)
+    # Evaluate each condition strictly from evidence (ZERO hardcoded True, ZERO pseudo-boolean truthiness!)
+    dec_data = ev_decision["data"] or {}
+    dec_verified_raw = dec_data.get("verified")
     decision_reproducible = (
         ev_decision["status"] == "OK"
-        and bool((ev_decision["data"] or {}).get("verified"))
-        and int((ev_decision["data"] or {}).get("compared_rows", 0)) > 0
-        and int((ev_decision["data"] or {}).get("unexplained_mismatches", 1)) == 0
+        and _strict_bool(dec_verified_raw)
+        and isinstance(dec_data.get("compared_rows"), int)
+        and not isinstance(dec_data.get("compared_rows"), bool)
+        and int(dec_data.get("compared_rows", 0)) > 0
+        and isinstance(dec_data.get("unexplained_mismatches"), int)
+        and not isinstance(dec_data.get("unexplained_mismatches"), bool)
+        and int(dec_data.get("unexplained_mismatches", 1)) == 0
     )
     decision_reason = (
         ""
         if decision_reproducible
-        else (ev_decision["reason"] or "决策一致性比对未通过或样本为空")
+        else (
+            f"决策比对字段类型非法 (verified={dec_verified_raw!r})"
+            if ev_decision["status"] == "OK" and _is_pseudo_bool(dec_verified_raw)
+            else (ev_decision["reason"] or "决策一致性比对未通过或样本为空")
+        )
     )
 
     execution_write_isolated = (
@@ -271,15 +311,22 @@ def load_readiness_evidence(
     else:
         iso_reason = ""
 
-    # Independent legacy open-issues checklist (T18: NEVER infer cleared from safe_mode/pending_exits alone!)
+    # Independent legacy open-issues checklist (T18 + T38: empty `items` MUST NOT pass as cleared!)
     legacy_open_items: list[str] = []
     if ev_legacy["status"] != "OK":
         legacy_open_items.append(f"缺少独立旧单疑点核验清单 ({ev_legacy['reason']})")
     else:
-        for item in (ev_legacy["data"] or {}).get("items") or []:
-            st = str(item.get("status", "PENDING_VERIFICATION")).upper()
-            if st not in {"RESOLVED", "CLOSED_VERIFIED"}:
-                legacy_open_items.append(f"{item.get('id', 'LEGACY')}:{item.get('title', '未命名疑点')} [{st}]")
+        raw_items = (ev_legacy["data"] or {}).get("items")
+        if not isinstance(raw_items, list) or len(raw_items) == 0:
+            legacy_open_items.append("独立旧单疑点核验清单 items 为空或格式非法，不得视为已清零 (INSUFFICIENT_EVIDENCE)")
+        else:
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    legacy_open_items.append("旧单疑点核验清单存在非法条目")
+                    continue
+                st = str(item.get("status", "PENDING_VERIFICATION")).upper()
+                if st not in {"RESOLVED", "CLOSED_VERIFIED"}:
+                    legacy_open_items.append(f"{item.get('id', 'LEGACY')}:{item.get('title', '未命名疑点')} [{st}]")
     if pending_exits_count > 0:
         legacy_open_items.append(f"主账本存在 {pending_exits_count} 笔未完结待退出持仓")
     if safe_mode_active:
@@ -287,31 +334,38 @@ def load_readiness_evidence(
     for adj in pending_adjustments:
         legacy_open_items.append(f"待核实调账 {adj.get('adjustment_id')} ({adj.get('symbol')})")
 
+    exec_data = ev_exec_safety["data"] or {}
     duplicate_and_protection_passed = (
         ev_exec_safety["status"] == "OK"
-        and bool((ev_exec_safety["data"] or {}).get("duplicate_order_tests_passed"))
-        and bool((ev_exec_safety["data"] or {}).get("protection_recheck_tests_passed"))
+        and _strict_bool(exec_data.get("duplicate_order_tests_passed"))
+        and _strict_bool(exec_data.get("protection_recheck_tests_passed"))
     )
     exec_safety_reason = (
         ""
         if duplicate_and_protection_passed
-        else (ev_exec_safety["reason"] or "重复委托与成交后保护复核测试未通过")
+        else (ev_exec_safety["reason"] or "重复委托与成交后保护复核测试未通过或字段非布尔值")
     )
 
+    alert_data = ev_alert["data"] or {}
     alert_delivery_verified = (
         ev_alert["status"] == "OK"
-        and bool((ev_alert["data"] or {}).get("external_delivery_confirmed"))
-    ) or (ev_alert["status"] == "OK" and alert_delivery_verified_db and bool((ev_alert["data"] or {}).get("delivery_verified")))
+        and _strict_bool(alert_data.get("external_delivery_confirmed"))
+    ) or (
+        ev_alert["status"] == "OK"
+        and alert_delivery_verified_db
+        and _strict_bool(alert_data.get("delivery_verified"))
+    )
     alert_reason = (
         ""
         if alert_delivery_verified
         else (ev_alert["reason"] or "外部告警通道尚未经真实送达与人工确认核验")
     )
 
+    dr_data = ev_dr["data"] or {}
     dr_rehearsal_verified = (
         ev_dr["status"] == "OK"
-        and bool((ev_dr["data"] or {}).get("verified"))
-        and bool((ev_dr["data"] or {}).get("off_host_verified", False))
+        and _strict_bool(dr_data.get("verified"))
+        and _strict_bool(dr_data.get("off_host_verified"))
     )
     dr_reason = (
         ""
@@ -320,15 +374,31 @@ def load_readiness_evidence(
             ev_dr["reason"]
             or (
                 "仅完成同机隔离冷恢复，尚未完成独立异机恢复演练"
-                if (ev_dr["status"] == "OK" and bool((ev_dr["data"] or {}).get("verified")))
+                if (ev_dr["status"] == "OK" and _strict_bool(dr_data.get("verified")))
                 else "缺少可复核的恢复演练证据"
             )
         )
     )
 
+    # T38: Strict authorization checks — reject pseudo-booleans, revoked authorizations, and expired authorizations!
     auth_data = (ev_auth["data"] or {}) if ev_auth["status"] == "OK" else {}
-    demo_authorized = bool(auth_data.get("demo_execution_authorized", False))
-    real_funds_authorized = bool(auth_data.get("real_funds_authorized", False))
+    auth_revoked = (
+        auth_data.get("revoked") is True
+        or str(auth_data.get("revoked", "")).strip().lower() in {"true", "1", "yes"}
+    )
+    auth_expired = False
+    exp_at = auth_data.get("expires_at_utc")
+    if exp_at is not None:
+        try:
+            exp_ts = pd.Timestamp(str(exp_at))
+            exp_utc = exp_ts.tz_convert("UTC") if exp_ts.tzinfo else exp_ts.tz_localize("UTC")
+            if pd.Timestamp(now) >= exp_utc:
+                auth_expired = True
+        except Exception:
+            auth_expired = True
+    auth_valid_envelope = (ev_auth["status"] == "OK") and (not auth_revoked) and (not auth_expired)
+    demo_authorized = auth_valid_envelope and _strict_bool(auth_data.get("demo_execution_authorized"))
+    real_funds_authorized = auth_valid_envelope and _strict_bool(auth_data.get("real_funds_authorized"))
 
     # Per-market validation artifacts (version/config bound)
     market_validations: dict[str, dict[str, Any]] = {}
@@ -354,9 +424,11 @@ def load_readiness_evidence(
                 "demo_cycles_verified": False,
             }
         else:
+            m_clean = dict(m_ev)
+            m_clean["demo_cycles_verified"] = _strict_bool(m_ev.get("demo_cycles_verified"))
             market_validations[m_str] = {
                 "enabled": True,
-                **m_ev,
+                **m_clean,
                 "evidence_ref": str(m_ev.get("evidence_ref") or ev_markets["path"]),
             }
 

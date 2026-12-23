@@ -131,6 +131,24 @@ class _FakeOKXAdapter(OKXExecutionAdapter):
     def get_ticker_price(self, inst_id: str) -> float | None:
         return 50000.0
 
+    def get_pending_algo_orders(self, inst_id: str | None = None, ord_type: str = "conditional") -> list[dict]:
+        return [
+            {
+                "instId": o["inst_id"],
+                "algoId": f"SL-{idx + 1}",
+                "sz": str(o["size"]),
+                "side": "sell" if o["direction"].value == "LONG" else "buy",
+                "posSide": "long" if o["direction"].value == "LONG" else "short",
+                "tdMode": self.creds.td_mode,
+                "state": "live",
+                "ordType": "conditional",
+                "reduceOnly": True,
+                "slTriggerPx": str(o["stop_loss_price"]),
+            }
+            for idx, o in enumerate(self.placed_orders)
+            if inst_id is None or o["inst_id"] == inst_id
+        ]
+
 
 def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) -> None:
     cfg = load_config()

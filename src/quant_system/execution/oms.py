@@ -61,6 +61,17 @@ class OrderManagementSystem:
         acct = hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
         return env, acct
 
+    def _query_pending_algos(self, inst_id: str) -> list[dict[str, Any]]:
+        if hasattr(self.adapter, "get_pending_algo_orders"):
+            res = self.adapter.get_pending_algo_orders(inst_id)
+            if isinstance(res, list):
+                return res
+        if hasattr(self.adapter, "all_pending_algos"):
+            res = self.adapter.all_pending_algos(inst_id)
+            if isinstance(res, list):
+                return res
+        raise AttributeError("adapter missing pending algo query method")
+
     def _run_live_pre_trade_matrix(
         self,
         *,
@@ -106,18 +117,28 @@ class OrderManagementSystem:
         if not positions_ok:
             protection_state = ProtectionState.PROTECTION_UNAVAILABLE
         else:
-            try:
-                algos = self.adapter.all_pending_algos(inst_id)
-                algo_failed = False
-            except Exception:
-                algos = None
-                algo_failed = True
             matched_pos = [p for p in open_positions if p.get("inst_id") == inst_id]
             if matched_pos:
+                try:
+                    algos = self._query_pending_algos(inst_id)
+                    algo_failed = False
+                except Exception:
+                    algos = None
+                    algo_failed = True
+                # For ADD_ON, existing open position is still at its current stop in local ledger;
+                # verify 100% qty coverage against current stop first, then post-fill check enforces the new lifted_sl!
+                pre_planned_stop = stop_loss_price
+                if action.upper() == "ADD_ON":
+                    for lp in self.ledger.list_positions(status="OPEN"):
+                        lp_sym = str(lp.get("symbol", "")).upper()
+                        if lp_sym.replace("/", "-") in inst_id.upper() or inst_id.upper().startswith(lp_sym.split("/")[0] + "-"):
+                            if float(lp.get("current_stop_price") or 0.0) > 0:
+                                pre_planned_stop = float(lp["current_stop_price"])
+                                break
                 aud = verify_post_fill_protection(
                     position=matched_pos[0],
                     orders=algos,
-                    planned_stop=stop_loss_price,
+                    planned_stop=pre_planned_stop,
                     checked_at_utc=rec_ts,
                     now_utc=now_dt,
                     max_age_seconds=300.0,
@@ -125,15 +146,15 @@ class OrderManagementSystem:
                 )
                 protection_state = aud.state
             elif rec_ts:
-                # Check staleness even when flat if reconcile report is older than 5 minutes
+                # Flat account: verify reconcile freshness (<= 300s) without falsely failing on empty algos
                 aud_flat = verify_post_fill_protection(
                     position={"inst_id": inst_id, "direction": direction.value, "contracts": 0},
-                    orders=algos,
+                    orders=[],
                     planned_stop=stop_loss_price,
                     checked_at_utc=rec_ts,
                     now_utc=now_dt,
                     max_age_seconds=300.0,
-                    query_failed=algo_failed,
+                    query_failed=False,
                 )
                 protection_state = aud_flat.state
 
@@ -183,16 +204,24 @@ class OrderManagementSystem:
         planned_stop: float,
         pos_side: str | None = None,
         mgn_mode: str = "cross",
+        mark_price: float | None = None,
     ) -> dict[str, Any]:
         """T21: Re-verify active exchange stop-loss immediately after fill/partial-fill; freeze new risk on any gap."""
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
-            algos = self.adapter.all_pending_algos(inst_id)
+            algos = self._query_pending_algos(inst_id)
             query_failed = False
         except Exception:
             algos = None
             query_failed = True
+
+        eff_mark = mark_price
+        if not eff_mark or eff_mark <= 0:
+            try:
+                eff_mark = self.adapter.get_ticker_price(inst_id)
+            except Exception:
+                eff_mark = None
 
         aud = verify_post_fill_protection(
             position={
@@ -201,6 +230,7 @@ class OrderManagementSystem:
                 "contracts": remaining_contracts,
                 "pos_side": pos_side or ("long" if direction == Direction.LONG else "short"),
                 "mgn_mode": mgn_mode,
+                "mark_price": eff_mark,
             },
             orders=algos,
             planned_stop=planned_stop,
@@ -261,13 +291,12 @@ class OrderManagementSystem:
                 if new_st != "UNKNOWN_FROZEN":
                     self.event_ledger.mark_intent_state(iid, new_st, reason=f"recovered:{ex_state}")
                     if filled > 0 and avg_px > 0:
-                        self.event_ledger.record_fill_event(
+                        self.event_ledger.record_cumulative_fill_snapshot(
                             environment=env, account_id=acct,
-                            exchange_event_id=f"{detail.get('order_id') or cl_id}:recover:{filled}",
                             market=str(row["market"]), symbol=str(row["symbol"]), inst_id=inst_id,
                             cycle_id=f"CYC-{inst_id}-{cl_id[:8]}", direction=str(row["direction"]),
                             side="buy" if str(row["direction"]) == "LONG" else "sell",
-                            qty=filled, price=avg_px, fee=fee,
+                            cum_qty=filled, avg_price=avg_px, cum_fee=fee,
                             event_time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                             intent_id=iid, cl_ord_id=cl_id, exchange_ord_id=str(detail.get("order_id") or ""),
                         )
@@ -326,6 +355,8 @@ class OrderManagementSystem:
         intent_id: str | None = None,
         verify_live_risk_and_protection: bool = False,
         operator_authorized: bool = True,
+        expected_total_contracts: float | None = None,
+        defer_post_fill_protection_check: bool = False,
     ) -> dict[str, Any]:
         env_id, acct_id = self._account_env_id()
         action_type = "ADD_ON" if source == "OKX_AUTO_PYRAMID" else "OPEN"
@@ -519,21 +550,20 @@ class OrderManagementSystem:
             else 0.0
         )
 
-        # T20: Parallel deduped fill mirroring into ReplayableExecutionLedger (does NOT double-charge PortfolioLedger!)
+        # T20 + T31: Monotonic cumulative fill mirroring into ReplayableExecutionLedger (does NOT double-charge!)
         if has_confirmed_fill:
-            self.event_ledger.record_fill_event(
+            self.event_ledger.record_cumulative_fill_snapshot(
                 environment=env_id,
                 account_id=acct_id,
-                exchange_event_id=f"{ack.order_id or cl_ord_id}:fill:{filled_sz}",
                 market=market.value,
                 symbol=symbol,
                 inst_id=inst_id,
                 cycle_id=f"CYC-{inst_id}-{cl_ord_id[:8]}",
                 direction=direction.value,
                 side="buy" if direction == Direction.LONG else "sell",
-                qty=filled_sz,
-                price=fill_px,
-                fee=fee_paid,
+                cum_qty=filled_sz,
+                avg_price=fill_px,
+                cum_fee=fee_paid,
                 event_time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 intent_id=eff_intent_id,
                 cl_ord_id=cl_ord_id,
@@ -546,15 +576,36 @@ class OrderManagementSystem:
             else:
                 self.event_ledger.mark_intent_state(eff_intent_id, final_state, reason="settled")
 
-        # T21: Post-fill protection recheck on remaining contracts (freezes new risk & alerts on any gap!)
+        # T21 + T32 (F06): Post-fill protection recheck against FULL total remaining contracts
+        # (never only the incremental add-on fill size!)
         protection_check = None
-        if verify_live_risk_and_protection and has_confirmed_fill:
+        if verify_live_risk_and_protection and has_confirmed_fill and not defer_post_fill_protection_check:
+            live_pos_qty = 0.0
+            live_pos_side: str | None = None
+            live_mark: float | None = None
+            try:
+                for p in self.adapter.get_open_positions() or []:
+                    if str(p.get("inst_id", "")) == inst_id and str(p.get("direction", "")).upper() == direction.value:
+                        live_pos_qty += abs(float(p.get("quantity", 0.0) or 0.0))
+                        if p.get("pos_side"):
+                            live_pos_side = str(p["pos_side"])
+                        if float(p.get("mark_price") or 0.0) > 0:
+                            live_mark = float(p["mark_price"])
+            except Exception:
+                live_pos_qty = 0.0
+            total_contracts_to_protect = max(
+                float(filled_sz),
+                float(expected_total_contracts or 0.0),
+                live_pos_qty,
+            )
             protection_check = self.verify_and_guard_post_fill_protection(
                 inst_id=inst_id,
                 direction=direction,
-                remaining_contracts=filled_sz,
+                remaining_contracts=total_contracts_to_protect,
                 planned_stop=stop_loss_price,
+                pos_side=live_pos_side,
                 mgn_mode=self.adapter.creds.td_mode,
+                mark_price=live_mark or fill_px or ref_price,
             )
 
         return {
@@ -592,6 +643,10 @@ class PositionReconciler:
 
     def recover_pending_entries(self) -> None:
         """Re-query cumulative quantities. Never resubmit, guess an exit or replay a pyramid fill."""
+        try:
+            OrderManagementSystem(self.config, self.ledger, self.adapter).recover_frozen_intents()
+        except Exception as exc:
+            logger.warning("冻结意图恢复检查异常（保留冻结态）: %s", exc)
         for order in self.ledger.list_pending_oms_orders():
             if not order["mirror_entry"] or bool(order["simulated"]) != self.adapter.creds.simulated:
                 continue

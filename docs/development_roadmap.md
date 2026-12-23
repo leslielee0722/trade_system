@@ -2,9 +2,9 @@
 
 基线为 [应用 2.9.0 · eb85e49](https://github.com/leslielee0722/trade_system/commit/eb85e49ae1bbafb2825a53e3600689805f2131dc)，策略为 `v2.8-execution`。本文依据 2026 年 12 月 23 日发布验收记录制定。下文的云端状态均指当时快照，每次实施前重新核对。
 
-**第一项开发工作是让一次被部署打断的扫描可查、可恢复，且不会重复发单。** 同期优先保全两笔旧模拟单的证据。策略参数保持冻结，等到数据、执行和成本口径可比后，再决定哪些市场和策略值得保留。
+> **历史计划 T01–T16**　后续任务、执行顺序与进度统一见 [开发总计划](development_master_plan.md)。本页和 [T17–T28 集成计划](v3_integration_plan.md) 保留当时的交付范围和验收依据。
 
-本文是开发待办。所有复选框初始均为未完成，排期和新增门槛是工程建议。研究、影子运行、模拟执行、真实资金分别授权。当前保持模拟环境、自动交易关闭、旧仓安全锁生效。本文不授权操作旧仓、启用自动交易、发送外部通知或接入真实资金。
+2026 年 12 月 23 日 12:48（北京时间）复查时，策略已切换至 `v3.0-shadow`，两笔旧模拟仓位均已关闭，版本安全锁已解除，自动交易和外部通知关闭。第 1 节保留 v2.9 发布时的历史快照。本文不授权操作账户、启用自动交易、发送外部通知或接入真实资金。
 
 ## 1. 交接基线与待解决的问题
 
@@ -53,7 +53,7 @@
 
 ### T01 · 持久化扫描任务与覆盖明细
 
-- [x] **实施**　从 [服务入口](../src/quant_system/api/server.py) 提取调度逻辑至 [scan_jobs.py](../src/quant_system/live/scan_jobs.py)，在 [账本](../src/quant_system/live/ledger.py) 新增 Schema v6 增量表 `scan_jobs`、`scan_attempts`、`scan_symbol_results`。定时、手动、启动恢复共用 `ScanJobCoordinator` 入口（代码完成 · 本地 `127 passed`；待推送与云端部署验收）。
+- [x] **实施**　从 [服务入口](../src/quant_system/api/server.py) 提取调度逻辑至 [scan_jobs.py](../src/quant_system/live/scan_jobs.py)，在 [账本](../src/quant_system/live/ledger.py) 新增 Schema v6 增量表 `scan_jobs`、`scan_attempts`、`scan_symbol_results`。定时、手动、启动恢复共用 `ScanJobCoordinator` 入口（该阶段本地 `127 passed`，发布情况见本节交付记录）。
 - [x] **验收**　[test_m1_scan_jobs_and_legacy_audit.py](../tests/test_m1_scan_jobs_and_legacy_audit.py) 使用可控时钟重放 09:37 中断，注入下载超时、14 只上市不足、停牌、过期、存储损坏和真实无信号 6 类结果，验证每只候选严格唯一分类且总和等于冻结候选数；候选池加载失败时 `universe_known=False`、`universe_count=None` 禁止全覆盖；重启后未完成任务仍可查（本地测试通过；证据：`reports/m1_t01_t03/pytest.txt`）。
 - [x] **交付**　迁移与回退兼容性测试、脱敏中断样例及只读接口（`/api/scan/jobs`、`/api/scan/jobs/{id}`、`/api/scan/coverage`）已完成，已于提交 `fdc2c97` 发布至云端并通过断网迁移演练与启动补扫核验。
 
@@ -72,8 +72,8 @@
 
 - [x] **实施**　实现只读关联与 7 类退出原因枚举，按交易所事件编号分别记录交易所时间、本地发现时间与证据位置；新增仅追加表 `ledger_adjustments` 与只读接口 `/api/audit/legacy-positions`；2026-12-23 02:04 UTC 完成云端只读快照保全（零写入、未触碰旧仓，证据：`reports/m1_t01_t03/cloud_readonly_snapshot.json`）。
 - [x] **BTC**　复算交易所净损益 `-14.516619934 USDT`（价差 `-14.320808`、手续费 `-0.245009984`、资金费 `+0.04919805`、强平罚金 `0.0`）vs 账本 `-17.029880 USDT`（差额 `-2.51326007 USDT`），确认 `PROTECTION_STOP_LOSS`（`posId=4197654040257785859`），还原平仓后 `873.27` 分钟延迟与 9 次误报/差异告警窗口；未匹配的用户强平提示保留为“待核实”并维持阻断（证据：`reports/m1_t01_t03/t03_legacy_audit_report.md`）。
-- [x] **NVDA**　只读复核当前仍持空仓 `0.78` 张，保护覆盖验收通过（`0.78/0.78` 张），退出完结验收为未完成；复算 2026-12-18 提示日（收盘 `141.22`）旧 `MA20=139.31` 触发退出而新 `MA30=147.63` 未触发，最新 2026-12-22（收盘 `134.93`）均未触发；原始 `pending_exit` 在 Schema v5→v6 迁移中完整保留（证据：`reports/m1_t01_t03/t03_legacy_audit_report.md`）。
-- [ ] **验收与交付**　脱敏事件表与只读审计单测已完成并归档至 `reports/m1_t01_t03/`；因用户强平提示与 NVDA 待退出意图仍处“待核实”状态，按要求维持安全锁阻断，待人工核清处置后勾选。
+- [x] **NVDA**　T03 初次只读复核时仍持有空仓 `0.78` 张，保护覆盖验收通过（`0.78/0.78` 张），当时尚未完成退出。复算 2026-12-18 提示日（收盘 `141.22`）旧 `MA20=139.31` 触发退出而新 `MA30=147.63` 未触发，复核日线 2026-12-22（收盘 `134.93`）均未触发；原始 `pending_exit` 在 Schema v5→v6 迁移中完整保留（证据：`reports/m1_t01_t03/t03_legacy_audit_report.md`）。
+- [ ] **验收与交付**　早期审计归档于 `reports/m1_t01_t03/`。复查时 NVDA 已平仓，BTC 和 NVDA 均有账本调整。按 T20 补齐退出与调账证据，单独核实用户看到的强平提示。空仓对账通过不能关闭这项疑点。
 
 ## 4. M2 · 重构执行、风控和运维
 
@@ -167,13 +167,13 @@
 ### T15 · 先影子运行，再核对模拟成交
 
 - [x] **影子框架**　实现独立隔离数据库 [shadow_runner.py](../src/quant_system/live/shadow_runner.py)（`shadow_ledger.db`，零交易写权限）、按时完成率 vs 最终覆盖率分列（补扫成功保留原延迟记录）、钻取演练记录与 `/api/shadow/report` 只读接口（[test_m4_m5_shadow_and_readiness.py](../tests/test_m4_m5_shadow_and_readiness.py)）。
-- [ ] **自然日观察期**　需在云端连续积累至少 30 个自然日（覆盖 ≥20 个 A 股与美股交易日）及演练记录后按真实证据勾选。
+- [ ] **自然日观察期**　当前实现固定要求美股 20 个窗口，与暂停美股的配置冲突。按 T19 对启用市场分别统计连续观察、有效窗口及故障演练，完成迁移和前向验证后再勾选。
 
 ## 7. M5 · 实盘前评审
 
 ### T16 · 生成逐市场准入报告
 
-- [x] 实现四阶段逐市场准入评审引擎 [readiness_report.py](../src/quant_system/ops/readiness_report.py)、只读接口 `/api/readiness/report` 与 CLI `qsys readiness-report`；严格四态输出且永不自动改动配置或开启交易。当前结论：Gate 1 (`ENTER_SHADOW`) 通过，Gate 2/3/4 维持阻断与实盘硬锁（证据：`reports/m3_m5_evidence/e1_baseline_verdicts.json`）。
+- [x] 已提供四阶段评审引擎 [readiness_report.py](../src/quant_system/ops/readiness_report.py)、接口 `/api/readiness/report` 与命令 `qsys readiness-report`。复查发现部分输入固定为通过，原第一阶段结论需按 T18 重新取证。报告不得改变交易开关。
 - [ ] 待完成 T15 影子观察期、核清旧仓与外部告警验证并取得人工明确授权后再进行实盘阶段评审。
 
 ## 8. 每次开发与发布的完成标准
@@ -195,7 +195,7 @@
 5. **归档与清理。** 在受控目录 `reports/<批次或运行编号>/` 保存测试、差异和恢复证据。仓库只保留脱敏用例、文档和代码。列出可重建缓存、过期构建产物和本次临时文件，逐项核对后清理。密钥、账本、WAL、备份、冻结行情、复现包和事故原始证据不得混入清理范围。
 6. **更新待办。** 每个勾选项附提交编号、测试结果和证据位置。代码完成、已部署、观察通过分别记录。未覆盖条件保留未勾选状态。
 
-### 第一批提交建议
+### v2.9 阶段的第一批提交建议（历史记录）
 
 | 顺序 | 具体改动 | 合并前检查 |
 | --- | --- | --- |

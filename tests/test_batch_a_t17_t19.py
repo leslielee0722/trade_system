@@ -42,7 +42,7 @@ def _seed_full_valid_evidence(
     tmp_path: Path,
     cfg,
     *,
-    now_iso: str = "2026-12-23T06:00:00Z",
+    now_iso: str = "2026-12-22T12:00:00Z",
     commit: str = "54982df395ce",
     demo_authorized: bool = True,
     real_funds_authorized: bool = False,
@@ -148,16 +148,18 @@ def _seed_full_valid_evidence(
     return ev_dir
 
 
-def _seed_valid_30d_shadow(tmp_path: Path, cfg, *, start_date: str = "2026-11-22", end_date: str = "2026-12-21") -> ShadowObservationStore:
+def _seed_valid_30d_shadow(tmp_path: Path, cfg, *, start_date: str | None = None, end_date: str | None = None) -> ShadowObservationStore:
     from quant_system.live.market_clock import expected_sessions
 
+    now_ts = pd.Timestamp.now(tz="UTC")
+    eff_end = end_date or now_ts.normalize().strftime("%Y-%m-%d")
+    eff_start = start_date or (pd.Timestamp(eff_end) - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
     shadow = ShadowObservationStore(tmp_path / "data_store" / "shadow_ledger.db")
     batch_id = make_batch_id(cfg.system.environment, cfg.framework.rule_version, cfg.config_hash())
-    now_ts = pd.Timestamp("2026-12-22T12:00:00Z")
     for m in (Market.A_SHARE, Market.BTC):
         if not cfg.markets[m].enabled:
             continue
-        exp = expected_sessions(m, start_date, end_date, now_ts)
+        exp = expected_sessions(m, eff_start, eff_end, now_ts)
         for s in exp["sessions"]:
             if s["due"]:
                 shadow.record_window(
@@ -392,6 +394,9 @@ def test_t19_shadow_calendar_gaps_batch_isolation_drills_and_exports(tmp_path: P
         sh_noncontig.record_window(observed_date=d_s, market="BTC", target_close_date=d_s, on_time=True, decision_diff_verified=True)
     sh_noncontig.record_drill("PLANNED_RESTART", passed=True, fault_started_at="2026-10-10T00:00:00Z", detected_at="2026-10-10T00:01:00Z", recovered_at="2026-10-10T00:02:00Z", backfill_job_id="j1", orders_emitted=0)
     sh_noncontig.record_drill("ISOLATED_DISCONNECT", passed=True, fault_started_at="2026-10-20T00:00:00Z", detected_at="2026-10-20T00:01:00Z", recovered_at="2026-10-20T00:02:00Z", backfill_job_id="j2", orders_emitted=0)
-    rep_nc = sh_noncontig.build_daily_report(enabled_markets=["BTC"], disabled_markets=["A_SHARE", "US_STOCK"], as_of_utc="2026-11-05T00:00:00Z")
+    rep_nc = sh_noncontig.build_daily_report(enabled_markets=["BTC"], disabled_markets=["A_SHARE", "US_STOCK"], as_of_utc="2026-11-01T00:30:00Z")
     assert rep_nc["markets"]["BTC"]["still_missing"] == 1
     assert rep_nc["shadow_acceptance_met"] is False
+    # Advancing clock to 2026-11-05 MUST also expose the 4 continuous tail missed windows (1 middle + 4 tail = 5)!
+    rep_nc_tail = sh_noncontig.build_daily_report(enabled_markets=["BTC"], disabled_markets=["A_SHARE", "US_STOCK"], as_of_utc="2026-11-05T00:00:00Z")
+    assert rep_nc_tail["markets"]["BTC"]["still_missing"] == 5

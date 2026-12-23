@@ -291,6 +291,10 @@ class OKXDemoAutoTrader:
                 "orders_sent": 0,
             }
 
+        # T31: Recover any UNKNOWN_FROZEN / TIMEOUT_QUERY_FIRST intents by original clOrdId BEFORE any new order
+        self.oms.recover_frozen_intents()
+        env_id, acct_id = self.oms._account_env_id()
+
         scan = scan_result or self.scanner.scan_all(refresh=False, push_webhooks=False)
         dispatcher = NotificationDispatcher(self.ledger.get_webhook_config())
         p_risk = scan.get("portfolio_risk", {})
@@ -514,6 +518,7 @@ class OKXDemoAutoTrader:
                                 except ValueError as exc:
                                     actions.append({"action":"SKIP_ADD","reason":str(exc)})
                                     continue
+                                add_intent_id = f"strat:{env_id}:{acct_id}:{self.fw.rule_version}:{today_str}:{inst_id}:{direction.value}:ADD_{adds_done + 1}"
                                 res_oms = self.oms.submit_okx_order(
                                     market=m_guess,
                                     symbol=sym_guess,
@@ -530,6 +535,11 @@ class OKXDemoAutoTrader:
                                     idempotency_nonce=dedup,
                                     strategy_name=re_sig.module,
                                     mirror_to_ledger=False,
+                                    intent_id=add_intent_id,
+                                    verify_live_risk_and_protection=True,
+                                    operator_authorized=True,
+                                    expected_total_contracts=new_total_sz,
+                                    defer_post_fill_protection_check=True,
                                 )
                                 # P0 STRICT FILL CHECK: ONLY update protective SL & local ledger when add-on has CONFIRMED filled_sz > 0!
                                 oms_status = str(res_oms.get("status", ""))
@@ -594,6 +604,35 @@ class OKXDemoAutoTrader:
                                             "message": freeze_reason,
                                             "actions": actions,
                                         }
+                                # T32 (F06): Mandatory full-position protection recheck against combined contracts (orig + added)!
+                                add_prot = self.oms.verify_and_guard_post_fill_protection(
+                                    inst_id=inst_id,
+                                    direction=direction,
+                                    remaining_contracts=actual_new_total_sz,
+                                    planned_stop=lifted_sl,
+                                    pos_side=pos.get("pos_side"),
+                                    mgn_mode=pos.get("mgn_mode", "cross"),
+                                    mark_price=mark,
+                                )
+                                if add_prot.get("state") != "PROTECTED_OK":
+                                    freeze_reason = (
+                                        f"加仓后全仓保护核验失败 ({add_prot.get('state')}): "
+                                        f"{inst_id} 应保 {actual_new_total_sz} 张，实保 {add_prot.get('covered_contracts')} 张 — 已冻结新增风险"
+                                    )
+                                    actions.append({
+                                        "action": "POST_FILL_PROTECTION_GAP_HALT",
+                                        "inst_id": inst_id,
+                                        "protection_check": add_prot,
+                                        "status": "HALTED",
+                                    })
+                                    return {
+                                        "executed_at": now_str,
+                                        "status": "EXECUTION_ERROR_HALTED",
+                                        "okx_demo_equity_usd": round(okx_equity, 2),
+                                        "orders_sent": orders_sent + 1,
+                                        "message": freeze_reason,
+                                        "actions": actions,
+                                    }
                                 if local_pos is not None:
                                     try:
                                         self.ledger.pyramid_add_position(
@@ -727,6 +766,7 @@ class OKXDemoAutoTrader:
             try:
                 check_account(self.config,self.ledger,self.adapter.creds,okx_equity,m_enum,sig["symbol"],Direction(sig["direction"]),
                               okx_sz*ct_val*(stop_dist+est_unit_friction))
+                entry_intent_id = f"strat:{env_id}:{acct_id}:{self.fw.rule_version}:{sig['signal_date']}:{inst_id}:{sig['direction']}:OPEN"
                 oms_res = self.oms.submit_okx_order(
                     market=m_enum,
                     symbol=sig["symbol"],
@@ -748,6 +788,9 @@ class OKXDemoAutoTrader:
                           "invalidation": f"触及保护止损 {stop_px:g} 或方向失效",
                           "exit_rule": self.fw.exit_mode},
                     mirror_to_ledger=True,
+                    intent_id=entry_intent_id,
+                    verify_live_risk_and_protection=True,
+                    operator_authorized=True,
                 )
                 act["status"] = oms_res.get("status", "EXECUTED")
                 act["order_id"] = oms_res.get("order_id")

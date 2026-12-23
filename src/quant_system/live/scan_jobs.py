@@ -192,7 +192,7 @@ class ScanJobCoordinator:
                 max_retries=self.max_retries,
                 universe_known=False,
                 universe_symbols=None,
-                allow_rerun_completed=(allow_rerun_completed and not recovery_only),
+                allow_rerun_completed=allow_rerun_completed,
             )
             if claim is None:
                 skipped_markets.append(m.value)

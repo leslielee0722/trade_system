@@ -1709,6 +1709,10 @@ class PortfolioLedger:
                 job_id = str(row["job_id"])
                 status = str(row["status"])
                 existing_exp = str(row["lease_expires_at"] or "")
+                version_changed = (
+                    str(row["config_hash"] or "") != str(config_hash)
+                    or str(row["rule_version"] or "") != str(rule_version)
+                )
                 if status == "RUNNING" and existing_exp > now_iso:
                     conn.rollback()
                     raise ScanLeaseBusyError(
@@ -1725,13 +1729,18 @@ class PortfolioLedger:
                             """,
                             (now_iso, row["latest_attempt_id"]),
                         )
-                elif status == "COMPLETED" and int(row["is_complete_coverage"] or 0) == 1 and not allow_rerun_completed:
+                elif (
+                    status == "COMPLETED"
+                    and int(row["is_complete_coverage"] or 0) == 1
+                    and not allow_rerun_completed
+                    and not version_changed
+                ):
                     conn.commit()
                     return None
 
                 attempt_cnt = int(row["attempt_count"] or 0)
                 eff_max = int(row["max_retries"] or max_retries)
-                if recovery_only and attempt_cnt >= eff_max:
+                if recovery_only and not version_changed and attempt_cnt >= eff_max:
                     conn.execute(
                         """
                         UPDATE scan_jobs
@@ -1744,8 +1753,9 @@ class PortfolioLedger:
                     return None
 
                 attempt_no = attempt_cnt + 1
-                # Preserve original frozen candidate snapshot if previously known; else capture new one
-                keep_known = bool(int(row["universe_known"] or 0))
+                # Preserve original frozen candidate snapshot for same-version retries;
+                # refresh snapshot when config_hash or rule_version changes.
+                keep_known = bool(int(row["universe_known"] or 0)) and not version_changed
                 if keep_known:
                     frozen = json.loads(row["universe_snapshot_json"] or "[]")
                     upd_known = 1

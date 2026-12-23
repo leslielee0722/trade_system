@@ -107,6 +107,22 @@ def test_p0_1_benchmark_stale_separated_from_symbol_stale_and_post_drain_version
     assert clear_out["recovery"]["approved_orders"] == 0  # Strictly zero orders on recovery!
     assert clear_out["recovery"]["scan_result"]["persisted_jobs"]["A_SHARE"]["status"] == "COMPLETED"
 
+    # Also prove that a previously COMPLETED window from an OLD config_hash with attempt_count=6
+    # (>= max_retries) is re-run under the current config_hash on post-drain recovery!
+    with ledger._connect() as conn:
+        conn.execute(
+            "UPDATE scan_jobs SET config_hash='old_cfg_deadbeef', attempt_count=6 WHERE market='A_SHARE'"
+        )
+        conn.commit()
+    rec_ver = coord.recover_on_startup(refresh=False, as_of=as_of_dec23)
+    assert rec_ver["status"] == "RECOVERED"
+    assert "A_SHARE" in rec_ver["version_superseded_markets"]
+    assert rec_ver["approved_orders"] == 0
+    jobs_after = ledger.list_scan_jobs(market="A_SHARE", limit=5)
+    assert jobs_after[0]["config_hash"] == cfg.config_hash()
+    assert jobs_after[0]["status"] == "COMPLETED"
+    assert jobs_after[0]["is_complete_coverage"] is True
+
 
 # ---------------------------------------------------------------------------
 # P0-3: Real Scan Frozen Snapshot -> Independent CLI `qsys shadow-verify`

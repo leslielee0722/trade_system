@@ -94,6 +94,7 @@ def test_t09_pit_no_future_leakage_revisions_delisting_and_us_proxy_separation()
 
 def test_t10_shared_decision_kernel_zero_diff_gap_cap_and_intrabar_paths() -> None:
     cfg = load_config("config/default.yaml")
+    cfg.markets[Market.US_STOCK].enabled = True
     cfg.markets[Market.US_STOCK].max_open_positions = 1
     bars = {
         "NVDA": _bars(200, end="2026-12-22", base=140.0, breakout=True),

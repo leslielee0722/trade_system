@@ -39,6 +39,7 @@ class BarDecision:
     rank_index: int | None = None
     entry_ref: float | None = None
     stop_price: float | None = None
+    target_price: float | None = None
     quantity: float = 0.0
     leverage: float = 1.0
     conviction_tier: str | None = None
@@ -47,6 +48,7 @@ class BarDecision:
     block_reason: str = ""
     rule_version: str = ""
     trailing_ma_period: int = 30
+    exit_mode: str = "MA20_TRAILING"
 
 
 @dataclass(frozen=True)
@@ -102,15 +104,50 @@ def decide_bar_portfolio(
     us_long_risk_base: float = 0.0,
     us_short_risk_base: float = 0.0,
     next_bar_opens: dict[str, float] | None = None,
+    global_dd_ratio: float = 0.0,
+    market_dd_ratio: float = 0.0,
 ) -> list[BarDecision]:
     """Pure, deterministic portfolio-level bar decision shared by backtest and live scanner."""
     fw = config.framework
     mc = config.markets[market]
+    if not mc.enabled:
+        return []
     assets = AssetMasterRegistry(config)
     tf = Timeframe.D1
     occupied = set(open_symbols or set())
     fx = config.fx_to_base(mc.currency)
     slip_rate = mc.slippage_bps / 10000.0
+    eff_exit_mode = fw.exit_mode_for(market)
+    eff_tp_r = fw.fixed_tp_r_mult_for(market)
+
+    # Portfolio hard halt & per-market vs global drawdown tiering (T22 parity with engine & scanner)
+    if global_dd_ratio >= fw.drawdown_halt_pct:
+        return [
+            BarDecision(
+                market=market.value,
+                symbol=sym,
+                bar_date=str(df.index[-1].date()) if (df is not None and not df.empty) else "",
+                direction_state="NO_TRADE",
+                action="BLOCKED",
+                block_reason="PORTFOLIO_RISK_HALT",
+                rule_version=fw.rule_version,
+                trailing_ma_period=fw.pullback_ma_period,
+                exit_mode=eff_exit_mode,
+            )
+            for sym, df in sorted(visible_bars.items())
+        ]
+    eff_dd_ratio = market_dd_ratio if fw.per_market_dd_throttle else global_dd_ratio
+    dd_mult = 1.0
+    allow_heavy = True
+    require_high_only = False
+    if fw.enable_tiered_dd_throttle:
+        if eff_dd_ratio >= fw.dd_tier2_pct:
+            dd_mult = fw.dd_tier2_mult
+            allow_heavy = False
+            require_high_only = fw.enable_conviction_sizing
+        elif eff_dd_ratio >= fw.dd_tier1_pct:
+            dd_mult = fw.dd_tier1_mult
+            allow_heavy = False
 
     # Benchmark direction & 60d return for A-share S7 parity
     bm_state_map: dict[pd.Timestamp, str] = {}
@@ -133,7 +170,8 @@ def decide_bar_portfolio(
 
     for sym in sorted(visible_bars.keys()):
         df = visible_bars[sym]
-        if df is None or df.empty or len(df) < 60:
+        min_warmup = max(fw.direction_ma_period, 60)
+        if df is None or df.empty or len(df) < min_warmup:
             no_signal_decisions.append(
                 BarDecision(
                     market=market.value,
@@ -141,9 +179,10 @@ def decide_bar_portfolio(
                     bar_date=str(df.index[-1].date()) if (df is not None and not df.empty) else "",
                     direction_state="NO_TRADE",
                     action="NO_SIGNAL",
-                    block_reason="INSUFFICIENT_BARS",
+                    block_reason="WARMUP_INSUFFICIENT",
                     rule_version=fw.rule_version,
                     trailing_ma_period=fw.pullback_ma_period,
+                    exit_mode=eff_exit_mode,
                 )
             )
             continue
@@ -227,8 +266,11 @@ def decide_bar_portfolio(
         else:
             stop_px, stop_dist = stop_res
 
-        conv_mult = sig.risk_multiplier if fw.enable_conviction_sizing else 1.0
-        eff_risk_pct = fw.initial_risk_pct * conv_mult
+        if not block and require_high_only and sig.conviction_tier != "HIGH":
+            block = "DD_TIER2_DEFENSE"
+
+        conv_mult = sig.risk_multiplier if (fw.enable_conviction_sizing and allow_heavy) else (0.5 if sig.conviction_tier == "LOW" else 1.0)
+        eff_risk_pct = fw.initial_risk_pct * conv_mult * dd_mult
         est_unit_cost = open_ref * (2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * slip_rate)
         risk_budget_base = min(
             global_equity_base * eff_risk_pct,
@@ -236,7 +278,7 @@ def decide_bar_portfolio(
             global_equity_base * fw.idea_max_risk_pct,
         )
         raw_qty = (risk_budget_base / max(fx, 1e-9)) / max(stop_dist + est_unit_cost, 1e-9) if stop_dist > 0 else 0.0
-        lev_cap = strategy_leverage_cap(market, mc, fw, sig.conviction_tier == "HIGH")
+        lev_cap = strategy_leverage_cap(market, mc, fw, sig.conviction_tier == "HIGH" and allow_heavy)
         raw_qty = min(raw_qty, (cash_rem * lev_cap * 0.90) / max(open_ref, 1e-9)) if open_ref > 0 else 0.0
         qty = assets.round_lot_quantity(market, sym, raw_qty)
         notional = open_ref * qty
@@ -244,6 +286,11 @@ def decide_bar_portfolio(
         margin_req = notional / max(lev, 1.0)
         risk_base = stop_dist * qty * fx
         cost_base = est_unit_cost * qty * fx
+        target_px = (
+            round(open_ref + eff_tp_r * stop_dist if sig.direction == Direction.LONG else open_ref - eff_tp_r * stop_dist, 4)
+            if (eff_exit_mode == "FIXED_2R" and stop_dist > 0)
+            else None
+        )
 
         if not block:
             if sym in occupied:
@@ -280,6 +327,7 @@ def decide_bar_portfolio(
                 rank_index=rank_idx,
                 entry_ref=round(open_ref, 4),
                 stop_price=round(stop_px, 4),
+                target_price=target_px,
                 quantity=qty,
                 leverage=lev,
                 conviction_tier=sig.conviction_tier,
@@ -288,6 +336,7 @@ def decide_bar_portfolio(
                 block_reason=block,
                 rule_version=fw.rule_version,
                 trailing_ma_period=fw.pullback_ma_period,
+                exit_mode=eff_exit_mode,
             )
         )
 
@@ -299,22 +348,64 @@ def compare_decision_sets(
     right: list[BarDecision],
 ) -> list[dict[str, Any]]:
     """Return symbol-by-symbol decision differences (empty list = 100% parity)."""
-    l_map = {d.symbol: d for d in left}
-    r_map = {d.symbol: d for d in right}
+    l_map = {(d.market, d.bar_date, d.symbol): d for d in left}
+    r_map = {(d.market, d.bar_date, d.symbol): d for d in right}
     diffs: list[dict[str, Any]] = []
-    for sym in sorted(set(l_map.keys()) | set(r_map.keys())):
-        a = l_map.get(sym)
-        b = r_map.get(sym)
+    for key in sorted(set(l_map.keys()) | set(r_map.keys())):
+        a = l_map.get(key)
+        b = r_map.get(key)
         if a != b:
-            category = "DATA"
+            category = "MISSING_ROW" if (a is None or b is None) else "DATA"
             if a and b:
                 if a.bar_date != b.bar_date:
                     category = "TIME"
-                elif a.rule_version != b.rule_version:
+                elif a.rule_version != b.rule_version or a.exit_mode != b.exit_mode:
                     category = "RULE"
-                elif a.block_reason != b.block_reason and ("MARGIN" in a.block_reason or "MARGIN" in b.block_reason or "CAP" in a.block_reason or "CAP" in b.block_reason):
+                elif a.block_reason != b.block_reason and (
+                    "MARGIN" in a.block_reason or "MARGIN" in b.block_reason or "CAP" in a.block_reason or "CAP" in b.block_reason or "DD_" in a.block_reason or "DD_" in b.block_reason
+                ):
                     category = "ACCOUNT"
                 elif a.block_reason != b.block_reason:
                     category = "EXECUTION_LIMIT"
-            diffs.append({"symbol": sym, "category": category, "left": a, "right": b})
+            diffs.append({"market": key[0], "bar_date": key[1], "symbol": key[2], "category": category, "left": a, "right": b})
     return diffs
+
+
+def export_decision_diff_report(
+    left: list[BarDecision],
+    right: list[BarDecision],
+    *,
+    output_csv: str | Path,
+) -> dict[str, Any]:
+    """T22: Compare two decision streams, write `decision_diff.csv`, and refuse empty sample as PASSED."""
+    import csv
+    from pathlib import Path
+
+    diffs = compare_decision_sets(left, right)
+    all_keys = sorted(set((d.market, d.bar_date, d.symbol) for d in left) | set((d.market, d.bar_date, d.symbol) for d in right))
+    missing_rows = sum(1 for d in diffs if d["category"] == "MISSING_ROW")
+    mismatched_rows = len(diffs) - missing_rows
+    compared_rows = len(all_keys)
+    verified = (compared_rows > 0) and (len(diffs) == 0)
+
+    out_p = Path(output_csv)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with out_p.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["market", "bar_date", "symbol", "category", "left_action", "right_action", "left_qty", "right_qty", "left_block", "right_block"])
+        for d in diffs:
+            la, ra = d["left"], d["right"]
+            w.writerow([
+                d["market"], d["bar_date"], d["symbol"], d["category"],
+                la.action if la else "MISSING", ra.action if ra else "MISSING",
+                la.quantity if la else "", ra.quantity if ra else "",
+                la.block_reason if la else "", ra.block_reason if ra else "",
+            ])
+    return {
+        "verified": verified,
+        "compared_rows": compared_rows,
+        "missing_rows": missing_rows,
+        "mismatched_rows": mismatched_rows,
+        "unexplained_mismatches": len(diffs),
+        "csv_path": str(out_p),
+    }

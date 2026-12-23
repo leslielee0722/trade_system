@@ -802,3 +802,114 @@ def test_f28_contract_vs_proxy_stale_fallback_dual_clock_and_p0_3_preflight(
     for mod in ("quant_system.data.contract_catalog", "quant_system.ops.release_preflight"):
         proc = subprocess.run([sys.executable, "-c", f"import {mod}"], capture_output=True, text=True, timeout=10)
         assert proc.returncode == 0, proc.stderr
+
+
+def test_recovery_rerun_never_clobbers_completed_job_to_exhausted(tmp_path: Path) -> None:
+    """Explicit recovery rerun after prior exhausted retries must proceed and never clobber COMPLETED to EXHAUSTED."""
+    cfg = load_config()
+    cfg.system.data_dir = str(tmp_path / "data_store")
+    cfg.system.reports_dir = str(tmp_path / "reports")
+    ledger = PortfolioLedger(db_path=tmp_path / "data_store" / "ledger.db", config=cfg)
+
+    # Simulate 3 failed recovery attempts followed by 1 successful completion on attempt 4
+    for idx in range(1, 4):
+        claim = ledger.claim_scan_job(
+            market="US_STOCK",
+            target_close_date="2026-12-22",
+            scheduled_at=f"2026-12-23T16:1{idx}:00Z",
+            rule_version="v3.0-shadow",
+            config_hash="44795980d817",
+            trigger_type="RECOVERY",
+            lease_owner="w1",
+            now_iso=f"2026-12-23T16:1{idx}:00Z",
+            recovery_only=True,
+            max_retries=3,
+            universe_known=True,
+            universe_symbols=["AAPL", "NVDA"],
+        )
+        assert claim is not None
+        ledger.commit_scan_attempt(
+            job_id=claim["job_id"],
+            attempt_id=claim["attempt_id"],
+            lease_token=claim["lease_token"],
+            now_iso=f"2026-12-23T16:1{idx}:30Z",
+            status="DEGRADED",
+            end_reason="DATA_GAPS:2",
+            universe_known=True,
+            universe_symbols=["AAPL", "NVDA"],
+            symbol_results=[
+                {"symbol": "AAPL", "status": "STALE_DATA", "bar_count": 200, "last_bar_date": "2026-12-21", "detail": "stale", "rank_index": None, "signal": None},
+                {"symbol": "NVDA", "status": "STALE_DATA", "bar_count": 200, "last_bar_date": "2026-12-21", "detail": "stale", "rank_index": None, "signal": None},
+            ],
+            is_complete_coverage=False,
+            summary={"fault_count": 2},
+        )
+
+    # Normal scheduled scan (recovery_only=False) succeeds on attempt 4
+    claim4 = ledger.claim_scan_job(
+        market="US_STOCK",
+        target_close_date="2026-12-22",
+        scheduled_at="2026-12-23T17:00:00Z",
+        rule_version="v3.0-shadow",
+        config_hash="44795980d817",
+        trigger_type="SCHEDULED",
+        lease_owner="w1",
+        now_iso="2026-12-23T17:00:00Z",
+        recovery_only=False,
+        max_retries=3,
+        universe_known=True,
+        universe_symbols=["AAPL", "NVDA"],
+    )
+    assert claim4 is not None
+    ledger.commit_scan_attempt(
+        job_id=claim4["job_id"],
+        attempt_id=claim4["attempt_id"],
+        lease_token=claim4["lease_token"],
+        now_iso="2026-12-23T17:01:00Z",
+        status="COMPLETED",
+        end_reason="OK",
+        universe_known=True,
+        universe_symbols=["AAPL", "NVDA"],
+        symbol_results=[
+            {"symbol": "AAPL", "status": "NO_SIGNAL", "bar_count": 200, "last_bar_date": "2026-12-22", "detail": "ok", "rank_index": None, "signal": None},
+            {"symbol": "NVDA", "status": "NO_SIGNAL", "bar_count": 200, "last_bar_date": "2026-12-22", "detail": "ok", "rank_index": None, "signal": None},
+        ],
+        is_complete_coverage=True,
+        summary={"fault_count": 0},
+    )
+
+    # Automatic recovery (allow_rerun_completed=False) returns None WITHOUT clobbering COMPLETED -> EXHAUSTED
+    auto_rec = ledger.claim_scan_job(
+        market="US_STOCK",
+        target_close_date="2026-12-22",
+        scheduled_at="2026-12-23T17:05:00Z",
+        rule_version="v3.0-shadow",
+        config_hash="44795980d817",
+        trigger_type="RECOVERY",
+        lease_owner="w1",
+        now_iso="2026-12-23T17:05:00Z",
+        recovery_only=True,
+        max_retries=3,
+        allow_rerun_completed=False,
+    )
+    assert auto_rec is None
+    job_after_auto = ledger.list_scan_jobs(market="US_STOCK", limit=1)[0]
+    assert job_after_auto["status"] == "COMPLETED"
+    assert job_after_auto["is_complete_coverage"] == 1
+
+    # Explicit operator recovery rerun (allow_rerun_completed=True) succeeds instead of clobbering to EXHAUSTED
+    rerun_claim = ledger.claim_scan_job(
+        market="US_STOCK",
+        target_close_date="2026-12-22",
+        scheduled_at="2026-12-23T17:10:00Z",
+        rule_version="v3.0-shadow",
+        config_hash="44795980d817",
+        trigger_type="RECOVERY",
+        lease_owner="w1",
+        now_iso="2026-12-23T17:10:00Z",
+        recovery_only=True,
+        max_retries=3,
+        allow_rerun_completed=True,
+    )
+    assert rerun_claim is not None
+    assert rerun_claim["attempt_no"] == 5

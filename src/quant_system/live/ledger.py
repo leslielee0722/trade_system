@@ -1772,12 +1772,19 @@ class PortfolioLedger:
                     (job_id, config_hash, rule_version),
                 ).fetchone()
                 same_ver_rec_cnt = int(same_ver_rec_row["cnt"]) if same_ver_rec_row else 0
-                if recovery_only and not version_changed and same_ver_rec_cnt >= eff_max:
+                already_complete = status == "COMPLETED" and int(row["is_complete_coverage"] or 0) == 1
+                if (
+                    recovery_only
+                    and not allow_rerun_completed
+                    and not version_changed
+                    and not already_complete
+                    and same_ver_rec_cnt >= eff_max
+                ):
                     conn.execute(
                         """
                         UPDATE scan_jobs
                         SET status = 'EXHAUSTED', end_reason = 'MAX_RETRIES_EXCEEDED', updated_at = ?
-                        WHERE job_id = ?
+                        WHERE job_id = ? AND NOT (status = 'COMPLETED' AND is_complete_coverage = 1)
                         """,
                         (now_iso, job_id),
                     )

@@ -1777,10 +1777,25 @@ class PortfolioLedger:
 
                 attempt_no = attempt_cnt + 1
                 # Preserve original frozen candidate snapshot for same-version retries;
-                # refresh snapshot when config_hash or rule_version changes.
-                keep_known = bool(int(row["universe_known"] or 0)) and not version_changed
+                # refresh snapshot when config_hash/rule_version changes or if legacy invalid A-share symbol (e.g. 000858.SH) is present.
+                def _has_invalid_cn_exchange(syms: list[str]) -> bool:
+                    for s in syms:
+                        if "." not in s:
+                            continue
+                        c_part, e_part = s.split(".", 1)
+                        e_up = e_part.upper()
+                        if e_up == "SH" and c_part.startswith(("000", "001", "002", "003", "300", "301")) and c_part not in ("000300", "000001", "000905"):
+                            return True
+                        if e_up == "SZ" and c_part.startswith(("600", "601", "603", "605", "688", "689")):
+                            return True
+                    return False
+
+                prev_frozen = json.loads(row["universe_snapshot_json"] or "[]") if int(row["universe_known"] or 0) else []
+                keep_known = bool(int(row["universe_known"] or 0)) and not version_changed and not (
+                    market == "A_SHARE" and _has_invalid_cn_exchange(prev_frozen)
+                )
                 if keep_known:
-                    frozen = json.loads(row["universe_snapshot_json"] or "[]")
+                    frozen = prev_frozen
                     upd_known = 1
                     upd_count = row["universe_count"]
                     upd_hash = row["universe_snapshot_hash"]

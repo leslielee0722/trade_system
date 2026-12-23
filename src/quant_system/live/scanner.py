@@ -808,6 +808,28 @@ class LiveSignalScanner:
                         }
                         continue
                     if d_df_cur.index[-1] != expected[m]:
+                        if refresh and d_df_cur.index[-1] < expected[m]:
+                            try:
+                                refreshed_df = self.warehouse.load_ohlcv(
+                                    Market.A_SHARE,
+                                    sym,
+                                    start=expected[m] - pd.Timedelta(days=15),
+                                    end=end_dt,
+                                    timeframe=Timeframe.D1,
+                                    refresh=True,
+                                )
+                                if not refreshed_df.empty:
+                                    raw_d2 = pd.read_parquet(p_path)
+                                    if not isinstance(raw_d2.index, pd.DatetimeIndex):
+                                        raw_d2 = normalize_ohlcv(raw_d2)
+                                    d_df_cur = raw_d2.loc[(raw_d2.index >= start_dt) & (raw_d2.index <= upper_dt)]
+                                    bar_cnt = int(len(d_df_cur))
+                                    last_dt_str = str(d_df_cur.index[-1].date()) if bar_cnt > 0 else None
+                                    if heartbeat_cb is not None:
+                                        heartbeat_cb()
+                            except Exception as ref_exc:
+                                logger.debug("Dynamic stale top-up failed for %s: %s", sym, ref_exc)
+                    if d_df_cur.index[-1] != expected[m]:
                         skipped_dynamic += 1
                         outcomes[sym] = {
                             "symbol": sym,

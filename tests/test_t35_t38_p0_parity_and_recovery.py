@@ -384,3 +384,61 @@ def test_p0_2_separate_scheduled_and_recovery_retry_budgets(tmp_path: Path) -> N
     assert pv["missing_snapshot_count"] == 0
     assert pv["failed_verify_count"] == 0
     assert pv["aggregate_parity_path"] and Path(pv["aggregate_parity_path"]).exists()
+
+
+def test_p0_2_stale_dynamic_stock_refreshes_on_recovery_and_heals_invalid_cn_snapshot(tmp_path: Path) -> None:
+    """Verify refresh=True tops up stale dynamic A-share stocks and self-heals legacy invalid 000858.SH snapshot."""
+    cfg = load_config("config/default.yaml")
+    cfg.system.data_dir = str(tmp_path / "data_store")
+    cfg.system.reports_dir = str(tmp_path / "reports")
+    cfg.markets[Market.A_SHARE].enabled = True
+    cfg.markets[Market.BTC].enabled = False
+    cfg.markets[Market.US_STOCK].enabled = False
+    cfg.markets[Market.A_SHARE].universe.dynamic_full_market = True
+    cfg.markets[Market.A_SHARE].universe.etfs = []
+    cfg.markets[Market.A_SHARE].universe.watchlist = ["600519.SH"]
+
+    fresh_bars = _make_cn_bars("2026-12-23", periods=180, base=35.0)
+    stale_bars = _make_cn_bars("2026-12-22", periods=180, base=35.0)
+
+    class _TopUpProvider:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def fetch_ohlcv(self, symbol: str, start, end, timeframe: Timeframe) -> pd.DataFrame:
+            self.calls.append(symbol)
+            return fresh_bars.loc[(fresh_bars.index >= start) & (fresh_bars.index <= end)]
+
+    prov = _TopUpProvider()
+    wh = DataWarehouse(tmp_path / "data_store", providers={Market.A_SHARE: prov})
+    uni_path = tmp_path / "data_store" / "a_share" / "universe.parquet"
+    uni_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"symbol": "000049.SZ", "name": "德赛电池"}]).to_parquet(uni_path)
+
+    wh.save_ohlcv(Market.A_SHARE, "000300.SH", _make_cn_bars("2026-12-23", periods=180, base=3800.0), Timeframe.D1)
+    wh.save_ohlcv(Market.A_SHARE, "600519.SH", _make_cn_bars("2026-12-23", periods=180, base=1500.0), Timeframe.D1)
+    # Seed dynamic extra stock 000049.SZ as STALE (12/22)
+    wh.save_ohlcv(Market.A_SHARE, "000049.SZ", stale_bars, Timeframe.D1)
+
+    ledger = PortfolioLedger(tmp_path / "data_store" / "ledger.db", cfg)
+    scanner = LiveSignalScanner(cfg, wh, ledger)
+    as_of = pd.Timestamp("2026-12-23T08:00:00Z")
+    coord = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: as_of)
+
+    # First scan without refresh -> DEGRADED because 000049.SZ is stale; also inject poisoned 000858.SH into snapshot
+    res1 = coord.run_scan(trigger_type="SCHEDULED", refresh=False, push_webhooks=False, as_of=as_of)
+    assert res1["persisted_jobs"]["A_SHARE"]["status"] == "DEGRADED"
+    with ledger._connect() as conn:
+        conn.execute(
+            "UPDATE scan_jobs SET universe_snapshot_json = ? WHERE market = 'A_SHARE'",
+            (json.dumps(["600519.SH", "000858.SH", "000049.SZ"]),),
+        )
+        conn.commit()
+
+    # Recovery with refresh=True -> MUST drop poisoned 000858.SH, top up 000049.SZ to 12/23, and reach COMPLETED!
+    rec = coord.recover_on_startup(refresh=True, as_of=as_of)
+    assert rec["status"] == "RECOVERED"
+    assert "000049.SZ" in prov.calls
+    assert rec["scan_result"]["persisted_jobs"]["A_SHARE"]["status"] == "COMPLETED"
+    assert rec["scan_result"]["persisted_jobs"]["A_SHARE"]["is_complete_coverage"] is True
+    assert "A_SHARE" in rec["scan_result"]["parity_snapshots"]

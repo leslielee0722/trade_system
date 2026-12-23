@@ -177,6 +177,81 @@ def test_t35_counterexample_mutated_scanner_output_must_fail_independent_replay(
 # P0-1: Deleting a row, tampering inputs, or overwriting a batch MUST fail;
 # Full dynamic A-share pool must be frozen and verified 100%!
 # ---------------------------------------------------------------------------
+def _seed_verified_a_share_universe(
+    data_dir: Path,
+    trade_date: str,
+    rows: list[dict[str, Any]],
+) -> None:
+    """Seed a verified target-date dynamic A-share universe snapshot (matching refresh_and_sync format)."""
+    import hashlib
+
+    base = data_dir / "a_share"
+    snap_dir = base / "universe_snapshots" / trade_date
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    full_rows = []
+    for r in rows:
+        sym = str(r["symbol"])
+        code, exch = sym.split(".", 1)
+        full_rows.append(
+            {
+                "symbol": sym,
+                "code": code,
+                "name": str(r.get("name") or sym),
+                "exchange": exch,
+                "open": 50.0,
+                "high": 51.0,
+                "low": 49.0,
+                "close": 50.5,
+                "prev_close": 50.0,
+                "volume": 1_000_000.0,
+                "amount": 5e8,
+                "mktcap_yi": 500.0,
+                "float_mktcap_yi": 500.0,
+                "trade_date": trade_date,
+                "filter_status": "ELIGIBLE",
+                "filter_reason": "通过全部筛选规则",
+            }
+        )
+    df = pd.DataFrame(full_rows)
+    raw_p = snap_dir / "raw_snapshot.parquet"
+    dec_p = snap_dir / "filter_decisions.parquet"
+    elig_p = snap_dir / "eligible_universe.parquet"
+    df.to_parquet(raw_p, index=False)
+    df.to_parquet(dec_p, index=False)
+    df.to_parquet(elig_p, index=False)
+    df.to_parquet(base / "universe.parquet", index=False)
+    raw_sha = hashlib.sha256(raw_p.read_bytes()).hexdigest()
+    elig_sha = hashlib.sha256(elig_p.read_bytes()).hexdigest()
+    manifest = {
+        "captured_at_utc": f"{trade_date}T07:18:00Z",
+        "trade_date": trade_date,
+        "source": "test:fixture",
+        "rules": {
+            "exclude_st": True,
+            "exclude_bse": True,
+            "min_float_mktcap_yi": 30.0,
+            "min_daily_amount_wan": 5000.0,
+            "history_bars": 200,
+        },
+        "filter_stats": {"total_raw": len(df), "eligible": len(df)},
+        "raw_sha256": raw_sha,
+        "eligible_sha256": elig_sha,
+    }
+    (snap_dir / "universe_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    meta = {
+        "updated_at": f"{trade_date}T07:18:30Z",
+        "phase": "READY",
+        "trade_date": trade_date,
+        "total_raw": len(df),
+        "eligible_count": len(df),
+        "error": "",
+        "latest_snapshot_dir": str(snap_dir),
+        "raw_sha256": raw_sha,
+        "eligible_sha256": elig_sha,
+    }
+    (base / "universe_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def test_t35_full_dynamic_universe_snapshot_row_delete_and_batch_overwrite_guard(tmp_path: Path) -> None:
     cfg = load_config("config/default.yaml")
     cfg.system.data_dir = str(tmp_path / "data_store")
@@ -190,15 +265,15 @@ def test_t35_full_dynamic_universe_snapshot_row_delete_and_batch_overwrite_guard
 
     wh = DataWarehouse(tmp_path / "data_store", providers={Market.A_SHARE: _OfflineNoopProvider()})
     # Dynamic universe has 3 extra symbols beyond static watchlist (total 4 symbols)
-    uni_path = tmp_path / "data_store" / "a_share" / "universe.parquet"
-    uni_path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(
+    _seed_verified_a_share_universe(
+        tmp_path / "data_store",
+        "2026-12-23",
         [
             {"symbol": "600036.SH", "name": "招商银行"},
             {"symbol": "300750.SZ", "name": "宁德时代"},
             {"symbol": "601318.SH", "name": "中国平安"},
-        ]
-    ).to_parquet(uni_path)
+        ],
+    )
 
     wh.save_ohlcv(Market.A_SHARE, "000300.SH", _make_cn_bars("2026-12-23", periods=180, base=3800.0), Timeframe.D1)
     wh.save_ohlcv(Market.A_SHARE, "600519.SH", _make_cn_bars("2026-12-23", periods=180, base=1500.0), Timeframe.D1)
@@ -411,9 +486,11 @@ def test_p0_2_stale_dynamic_stock_refreshes_on_recovery_and_heals_invalid_cn_sna
 
     prov = _TopUpProvider()
     wh = DataWarehouse(tmp_path / "data_store", providers={Market.A_SHARE: prov})
-    uni_path = tmp_path / "data_store" / "a_share" / "universe.parquet"
-    uni_path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame([{"symbol": "000049.SZ", "name": "德赛电池"}]).to_parquet(uni_path)
+    _seed_verified_a_share_universe(
+        tmp_path / "data_store",
+        "2026-12-23",
+        [{"symbol": "000049.SZ", "name": "德赛电池"}],
+    )
 
     wh.save_ohlcv(Market.A_SHARE, "000300.SH", _make_cn_bars("2026-12-23", periods=180, base=3800.0), Timeframe.D1)
     wh.save_ohlcv(Market.A_SHARE, "600519.SH", _make_cn_bars("2026-12-23", periods=180, base=1500.0), Timeframe.D1)

@@ -573,8 +573,30 @@ def create_app(
             if cfg.markets[Market.A_SHARE].enabled and cfg.markets[Market.A_SHARE].universe.dynamic_full_market:
                 def _run_a_share_post_close() -> None:
                     try:
-                        a_share_universe.refresh_and_sync(force_full_history=False)
-                        _run_scheduled_scan(trigger_type="POST_CLOSE")
+                        sync_res = a_share_universe.refresh_and_sync(force_full_history=False)
+                        if sync_res.get("status") != "COMPLETED":
+                            logger.warning(
+                                "Scheduled A-share post-close refresh did not complete (%s); skipping post-close completion scan",
+                                sync_res.get("status"),
+                            )
+                            return
+                        # F23 / P0-1: If an earlier interval scan already ran pre-refresh (DEGRADED /
+                        # UNIVERSE_REFRESH_PENDING), complete coverage via read-only recovery backfill
+                        # (zero order emission); otherwise run the normal first POST_CLOSE scan.
+                        now_utc = pd.Timestamp.now(tz="UTC")
+                        expected_wins, _ = scan_coord.expected_windows_with_status(now_utc)
+                        a_win = expected_wins.get(Market.A_SHARE)
+                        has_pre_refresh_attempt = False
+                        if a_win is not None:
+                            _, a_close = a_win
+                            recent_a = ledger.list_scan_jobs(market=Market.A_SHARE.value, limit=3)
+                            match_a = next((j for j in recent_a if j["target_close_date"] == a_close), None)
+                            if match_a is not None and not match_a.get("is_complete_coverage"):
+                                has_pre_refresh_attempt = True
+                        if has_pre_refresh_attempt:
+                            scan_coord.recover_on_startup(refresh=True, push_webhooks=False)
+                        else:
+                            _run_scheduled_scan(trigger_type="POST_CLOSE")
                     except Exception as exc:
                         logger.warning("Scheduled A-share post-close sync failed: %s", exc)
 

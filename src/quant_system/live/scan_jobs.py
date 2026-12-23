@@ -178,6 +178,14 @@ class ScanJobCoordinator:
 
         for m in selected_markets:
             _bar_ts, target_close = windows[m]
+            allow_uni_transition = False
+            if m == Market.A_SHARE and self.config.markets[m].universe.dynamic_full_market:
+                try:
+                    allow_uni_transition = bool(
+                        self.scanner.a_share_universe.check_target_date_readiness(target_close).get("ready", False)
+                    )
+                except Exception:
+                    allow_uni_transition = False
             claim = self.ledger.claim_scan_job(
                 market=m.value,
                 target_close_date=target_close,
@@ -193,6 +201,7 @@ class ScanJobCoordinator:
                 universe_known=False,
                 universe_symbols=None,
                 allow_rerun_completed=allow_rerun_completed,
+                allow_universe_refresh_transition=allow_uni_transition,
             )
             if claim is None:
                 skipped_markets.append(m.value)
@@ -291,13 +300,20 @@ class ScanJobCoordinator:
             cov = result.get("market_coverage", {}).get(m.value, {})
             uni_known = bool(cov.get("universe_known", False))
             uni_syms = cov.get("universe_symbols")
+            uni_refresh_ready = bool(cov.get("universe_refresh_ready", True))
+            uni_refresh_reason = str(cov.get("universe_refresh_reason") or "OK")
             sym_results = list(cov.get("symbol_results", []))
-            is_complete = bool(cov.get("is_complete_coverage", False))
+            is_complete = bool(cov.get("is_complete_coverage", False)) and uni_refresh_ready
             status_counts = dict(cov.get("status_counts", {}))
             fault_cnt = int(cov.get("fault_count", 0))
             if not uni_known:
                 final_status = "DEGRADED"
                 end_reason = "UNIVERSE_LOAD_FAILED"
+                is_complete = False
+            elif not uni_refresh_ready:
+                final_status = "DEGRADED"
+                end_reason = uni_refresh_reason
+                is_complete = False
             elif is_complete:
                 final_status = "COMPLETED"
                 end_reason = "OK_RECOVERY" if recovery_only else "OK"
@@ -309,6 +325,9 @@ class ScanJobCoordinator:
                 "trigger_type": trigger_type,
                 "recovery_only": recovery_only,
                 "benchmark_fresh": bool(cov.get("benchmark_fresh", False)),
+                "universe_refresh_ready": uni_refresh_ready,
+                "universe_refresh_reason": uni_refresh_reason,
+                "universe_trade_date": cov.get("universe_trade_date"),
                 "status_counts": status_counts,
                 "fault_count": fault_cnt,
                 "signals_total": sum(1 for s in result.get("entry_signals", []) if s.get("market") == m.value),
@@ -330,6 +349,7 @@ class ScanJobCoordinator:
                 symbol_results=sym_results,
                 is_complete_coverage=is_complete,
                 summary=summary,
+                universe_refresh_ready=uni_refresh_ready,
             )
             job_ids[m.value] = cl["job_id"]
             attempt_ids[m.value] = cl["attempt_id"]
@@ -415,23 +435,31 @@ class ScanJobCoordinator:
                         market=m_enum,
                         target_close_date=target_close,
                     )
-                    uni_manifest: dict[str, Any] | None = None
-                    if m_enum == Market.A_SHARE:
-                        u_man_p = Path(self.config.system.data_dir) / "a_share" / "universe_snapshots" / target_close / "universe_manifest.json"
-                        if u_man_p.exists():
-                            try:
-                                uni_manifest = _json.loads(u_man_p.read_text(encoding="utf-8"))
-                            except Exception:
-                                uni_manifest = None
-                    if uni_manifest is None:
-                        uni_manifest = {
-                            "market": m_enum.value,
-                            "target_close_date": target_close,
-                            "universe_count": len(snap_syms),
-                            "universe_snapshot_hash": str(job_rec.get("universe_snapshot_hash") or ""),
-                            "dynamic_full_market": bool(m_cfg.universe.dynamic_full_market),
-                        }
-                    uni_diff = (claims.get(m_enum) or {}).get("universe_repair_diff")
+                    # P0-2 (F23): ALWAYS bind universe_manifest directly to THIS attempt's actual scanned symbols
+                    # and attempt_id; never attach an independent post-refresh disk manifest that could diverge!
+                    src_man = cov.get("universe_source_manifest") or {}
+                    uni_manifest: dict[str, Any] = {
+                        "market": m_enum.value,
+                        "target_close_date": target_close,
+                        "job_id": str(job_ids.get(m, "")),
+                        "attempt_id": str(attempt_ids.get(m, "")),
+                        "dynamic_full_market": bool(m_cfg.universe.dynamic_full_market),
+                        "static_symbols": sorted(set(str(s) for s in m_cfg.universe.all_symbols)),
+                        "scanned_symbols": sorted(set(snap_syms)),
+                        "universe_count": len(set(snap_syms)),
+                        "universe_snapshot_hash": str(job_rec.get("universe_snapshot_hash") or ""),
+                        "universe_refresh_ready": bool(cov.get("universe_refresh_ready", True)),
+                        "universe_trade_date": cov.get("universe_trade_date") or target_close,
+                    }
+                    if src_man:
+                        uni_manifest["source_manifest_trade_date"] = src_man.get("trade_date")
+                        uni_manifest["source_raw_sha256"] = cov.get("universe_raw_sha256") or src_man.get("raw_sha256")
+                        uni_manifest["source_eligible_sha256"] = cov.get("universe_eligible_sha256") or src_man.get("eligible_sha256")
+                        uni_manifest["source_rules"] = src_man.get("rules")
+                        uni_manifest["source_filter_stats"] = src_man.get("filter_stats")
+                    uni_diff = (claims.get(m_enum) or {}).get("universe_repair_diff") or (
+                        (job_rec.get("summary") or {}).get("universe_diff")
+                    )
                     snap_path = save_frozen_window_snapshot(
                         snapshot_root=snap_root,
                         config=self.config,

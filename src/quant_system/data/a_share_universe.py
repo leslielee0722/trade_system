@@ -525,6 +525,232 @@ def fetch_tencent_fqkline(symbol: str, bars: int = 360, timeout: float = 10.0) -
     return normalize_ohlcv(pd.DataFrame())
 
 
+def load_authoritative_a_share_universe_for_date(
+    data_dir: str | Path,
+    target_close_date: str,
+    *,
+    static_symbols: list[str] | None = None,
+    check_running: bool = True,
+) -> dict[str, Any]:
+    """P0-1 / P0-2 (F23): Strictly verify that A-share dynamic universe refresh for `target_close_date`
+    completed cleanly with archived raw snapshot, filter decisions, rules, trade date & SHA-256 digests.
+
+    Returns a structured verdict dict including `ready`, `reason`, `eligible_symbols`, `authoritative_union`,
+    and `manifest`. Never silently accepts a stale prior-day `universe.parquet` as ready for `target_close_date`.
+    """
+    base_dir = Path(data_dir) / "a_share"
+    meta_path = base_dir / "universe_meta.json"
+    snap_dir = base_dir / "universe_snapshots" / str(target_close_date)
+    static_clean = list(dict.fromkeys(str(s) for s in (static_symbols or [])))
+
+    meta: dict[str, Any] = {}
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+
+    if check_running and bool(_SYNC_STATE.get("running")):
+        return {
+            "ready": False,
+            "running": True,
+            "reason": "UNIVERSE_REFRESH_RUNNING",
+            "detail": f"A股动态候选池正在刷新中（phase={_SYNC_STATE.get('phase')}），禁止将旧池认作当日完整覆盖",
+            "target_close_date": str(target_close_date),
+            "trade_date": meta.get("trade_date"),
+            "phase": str(_SYNC_STATE.get("phase") or "RUNNING"),
+            "snapshot_dir": str(snap_dir),
+            "eligible_symbols": None,
+            "authoritative_union": None,
+            "symbol_names": {},
+            "manifest": None,
+        }
+
+    meta_phase = str(meta.get("phase") or "")
+    meta_error = str(meta.get("error") or "")
+    meta_trade_date = str(meta.get("trade_date") or "")
+    if meta_phase == "ERROR" or bool(meta_error):
+        return {
+            "ready": False,
+            "running": False,
+            "reason": "UNIVERSE_REFRESH_FAILED",
+            "detail": f"A股动态候选池刷新失败（error={meta_error or 'ERROR'}），禁止将旧池认作当日完整覆盖",
+            "target_close_date": str(target_close_date),
+            "trade_date": meta_trade_date or None,
+            "phase": meta_phase or "ERROR",
+            "snapshot_dir": str(snap_dir),
+            "eligible_symbols": None,
+            "authoritative_union": None,
+            "symbol_names": {},
+            "manifest": None,
+        }
+
+    if meta_trade_date == str(target_close_date) and meta_phase and meta_phase != "READY":
+        return {
+            "ready": False,
+            "running": False,
+            "reason": "UNIVERSE_REFRESH_PENDING",
+            "detail": f"A股动态候选池当日刷新未达到 READY 状态（phase={meta_phase}）",
+            "target_close_date": str(target_close_date),
+            "trade_date": meta_trade_date,
+            "phase": meta_phase,
+            "snapshot_dir": str(snap_dir),
+            "eligible_symbols": None,
+            "authoritative_union": None,
+            "symbol_names": {},
+            "manifest": None,
+        }
+
+    manifest_path = snap_dir / "universe_manifest.json"
+    raw_path = snap_dir / "raw_snapshot.parquet"
+    dec_path = snap_dir / "filter_decisions.parquet"
+    elig_path = snap_dir / "eligible_universe.parquet"
+
+    if not snap_dir.exists() or not manifest_path.exists():
+        return {
+            "ready": False,
+            "running": False,
+            "reason": "UNIVERSE_REFRESH_PENDING",
+            "detail": (
+                f"缺少 {target_close_date} 当日动态候选池刷新快照"
+                f"（当前 universe_meta.trade_date={meta_trade_date or 'NONE'}），等待当日动态池刷新完成"
+            ),
+            "target_close_date": str(target_close_date),
+            "trade_date": meta_trade_date or None,
+            "phase": meta_phase or "NOT_INITIALIZED",
+            "snapshot_dir": str(snap_dir),
+            "eligible_symbols": None,
+            "authoritative_union": None,
+            "symbol_names": {},
+            "manifest": None,
+        }
+
+    if not (raw_path.exists() and dec_path.exists() and elig_path.exists()):
+        return {
+            "ready": False,
+            "running": False,
+            "reason": "UNIVERSE_SNAPSHOT_INVALID",
+            "detail": f"{target_close_date} 动态池快照缺少原始截面/筛选记录/入选清单文件",
+            "target_close_date": str(target_close_date),
+            "trade_date": meta_trade_date or None,
+            "phase": meta_phase or "INVALID",
+            "snapshot_dir": str(snap_dir),
+            "eligible_symbols": None,
+            "authoritative_union": None,
+            "symbol_names": {},
+            "manifest": None,
+        }
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if str(manifest.get("trade_date") or "") != str(target_close_date):
+            return {
+                "ready": False,
+                "running": False,
+                "reason": "UNIVERSE_SNAPSHOT_INVALID",
+                "detail": f"动态池清单 trade_date={manifest.get('trade_date')} 与目标交易日 {target_close_date} 不一致",
+                "target_close_date": str(target_close_date),
+                "trade_date": str(manifest.get("trade_date") or "") or None,
+                "phase": meta_phase or "INVALID",
+                "snapshot_dir": str(snap_dir),
+                "eligible_symbols": None,
+                "authoritative_union": None,
+                "symbol_names": {},
+                "manifest": manifest,
+            }
+        actual_raw_sha = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+        actual_elig_sha = hashlib.sha256(elig_path.read_bytes()).hexdigest()
+        exp_raw_sha = str(manifest.get("raw_sha256") or "")
+        exp_elig_sha = str(manifest.get("eligible_sha256") or "")
+        if not exp_raw_sha or not exp_elig_sha or actual_raw_sha != exp_raw_sha or actual_elig_sha != exp_elig_sha:
+            return {
+                "ready": False,
+                "running": False,
+                "reason": "UNIVERSE_SNAPSHOT_INVALID",
+                "detail": f"{target_close_date} 动态池快照 SHA-256 摘要校验失败",
+                "target_close_date": str(target_close_date),
+                "trade_date": str(target_close_date),
+                "phase": meta_phase or "INVALID",
+                "snapshot_dir": str(snap_dir),
+                "eligible_symbols": None,
+                "authoritative_union": None,
+                "symbol_names": {},
+                "manifest": manifest,
+            }
+        if not isinstance(manifest.get("rules"), dict):
+            return {
+                "ready": False,
+                "running": False,
+                "reason": "UNIVERSE_SNAPSHOT_INVALID",
+                "detail": f"{target_close_date} 动态池清单缺少筛选规则 rules",
+                "target_close_date": str(target_close_date),
+                "trade_date": str(target_close_date),
+                "phase": meta_phase or "INVALID",
+                "snapshot_dir": str(snap_dir),
+                "eligible_symbols": None,
+                "authoritative_union": None,
+                "symbol_names": {},
+                "manifest": manifest,
+            }
+        elig_df = pd.read_parquet(elig_path)
+        if elig_df.empty or "symbol" not in elig_df.columns:
+            return {
+                "ready": False,
+                "running": False,
+                "reason": "UNIVERSE_SNAPSHOT_INVALID",
+                "detail": f"{target_close_date} 动态池入选清单为空或缺少 symbol 列",
+                "target_close_date": str(target_close_date),
+                "trade_date": str(target_close_date),
+                "phase": meta_phase or "INVALID",
+                "snapshot_dir": str(snap_dir),
+                "eligible_symbols": None,
+                "authoritative_union": None,
+                "symbol_names": {},
+                "manifest": manifest,
+            }
+        elig_syms = list(dict.fromkeys(str(s) for s in elig_df["symbol"].dropna().tolist()))
+        names = (
+            {str(r["symbol"]): str(r["name"]) for _, r in elig_df[["symbol", "name"]].iterrows()}
+            if "name" in elig_df.columns
+            else {}
+        )
+        union_syms = list(dict.fromkeys(static_clean + elig_syms))
+    except Exception as exc:
+        return {
+            "ready": False,
+            "running": False,
+            "reason": "UNIVERSE_SNAPSHOT_INVALID",
+            "detail": f"{target_close_date} 动态池快照读取失败: {type(exc).__name__}",
+            "target_close_date": str(target_close_date),
+            "trade_date": meta_trade_date or None,
+            "phase": meta_phase or "INVALID",
+            "snapshot_dir": str(snap_dir),
+            "eligible_symbols": None,
+            "authoritative_union": None,
+            "symbol_names": {},
+            "manifest": None,
+        }
+
+    return {
+        "ready": True,
+        "running": False,
+        "reason": "OK",
+        "detail": "OK",
+        "target_close_date": str(target_close_date),
+        "trade_date": str(target_close_date),
+        "phase": "READY",
+        "snapshot_dir": str(snap_dir),
+        "manifest_path": str(manifest_path),
+        "eligible_path": str(elig_path),
+        "raw_sha256": actual_raw_sha,
+        "eligible_sha256": actual_elig_sha,
+        "eligible_symbols": elig_syms,
+        "authoritative_union": union_syms,
+        "symbol_names": names,
+        "manifest": manifest,
+    }
+
+
 class AShareUniverseManager:
     """Manages the dynamic full A-share candidate pool, local metadata, and incremental daily history."""
 
@@ -538,6 +764,15 @@ class AShareUniverseManager:
     @property
     def u_cfg(self) -> UniverseConfig:
         return self.config.markets[Market.A_SHARE].universe
+
+    def check_target_date_readiness(self, target_close_date: str) -> dict[str, Any]:
+        """Verify whether A-share dynamic universe refresh for `target_close_date` has completed cleanly."""
+        return load_authoritative_a_share_universe_for_date(
+            self.config.system.data_dir,
+            target_close_date,
+            static_symbols=list(self.u_cfg.all_symbols),
+            check_running=True,
+        )
 
     def load_universe_df(self) -> pd.DataFrame:
         if not self.universe_path.exists():
@@ -852,7 +1087,17 @@ class AShareUniverseManager:
 
             _SYNC_STATE["phase"] = "READY"
             _SYNC_STATE["completed_at"] = _utc_now_iso()
-            self._save_meta({"filter_stats": filter_stats, "trade_date": trade_date})
+            self._save_meta(
+                {
+                    "filter_stats": filter_stats,
+                    "trade_date": trade_date,
+                    "latest_snapshot_dir": str(snap_dir),
+                    "raw_sha256": raw_sha,
+                    "eligible_sha256": elig_sha,
+                    "completed_at": _SYNC_STATE["completed_at"],
+                    "diff_vs_previous": manifest_payload["diff_vs_previous"],
+                }
+            )
             logger.info(
                 "A-share full universe sync complete: raw=%d eligible=%d synced=%d appended=%d backfill=%d failed=%d",
                 _SYNC_STATE["total_raw"],

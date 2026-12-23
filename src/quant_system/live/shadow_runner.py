@@ -1538,7 +1538,7 @@ class ShadowObservationStore:
         with self._connect() as conn:
             win_rows = conn.execute(
                 """
-                SELECT market, target_close_date, decision_diff_verified, replay_diffs_count
+                SELECT market, target_close_date, decision_diff_verified, replay_diffs_count, detail_json
                 FROM shadow_windows
                 WHERE batch_id = ? AND (on_time = 1 OR delayed_recovered = 1)
                 ORDER BY market, target_close_date
@@ -1550,6 +1550,7 @@ class ShadowObservationStore:
         failed_verifications: list[dict[str, Any]] = []
         verified_windows: list[dict[str, Any]] = []
         latest_by_market: dict[str, dict[str, Any]] = {}
+        eff_data_dir = Path(ledger_db_path).parent if ledger_db_path is not None else Path(snapshot_root).parent
 
         for row in win_rows:
             m_str = str(row["market"])
@@ -1557,21 +1558,35 @@ class ShadowObservationStore:
                 continue
             d_str = str(row["target_close_date"])
             win_dir = sroot / m_str / d_str
-            # Prefer immutable per-attempt v2.0 snapshot subdirectories over legacy flat diagnostic snapshots
+            # P0-2 (F23): Prefer the EXACT attempt_id recorded on the committed window before mtime fallback!
+            rec_attempt_id = ""
+            try:
+                rec_detail = json.loads(str(row["detail_json"] or "{}"))
+                rec_attempt_id = str(rec_detail.get("attempt_id") or "").strip()
+            except Exception:
+                rec_attempt_id = ""
             snap_dir: Path | None = None
-            for base_wdir in [win_dir] + ([fb_root / m_str / d_str] if fb_root is not None else []):
-                if base_wdir.exists():
-                    cand = sorted(
-                        (p for p in base_wdir.iterdir() if p.is_dir() and (p / "snapshot_meta.json").exists()),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                    if cand:
-                        snap_dir = cand[0]
+            base_dirs = [win_dir] + ([fb_root / m_str / d_str] if fb_root is not None else [])
+            if rec_attempt_id:
+                for base_wdir in base_dirs:
+                    exact_dir = base_wdir / rec_attempt_id
+                    if exact_dir.is_dir() and (exact_dir / "snapshot_meta.json").exists():
+                        snap_dir = exact_dir
                         break
-                    if (base_wdir / "snapshot_meta.json").exists():
-                        snap_dir = base_wdir
-                        break
+            if snap_dir is None:
+                for base_wdir in base_dirs:
+                    if base_wdir.exists():
+                        cand = sorted(
+                            (p for p in base_wdir.iterdir() if p.is_dir() and (p / "snapshot_meta.json").exists()),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                        if cand:
+                            snap_dir = cand[0]
+                            break
+                        if (base_wdir / "snapshot_meta.json").exists():
+                            snap_dir = base_wdir
+                            break
             if snap_dir is None:
                 missing_snapshots.append({"market": m_str, "target_close_date": d_str, "expected_dir": str(win_dir)})
                 continue
@@ -1584,6 +1599,7 @@ class ShadowObservationStore:
                     ledger_db_path=ledger_db_path,
                     output_dir=out_dir,
                     target_batch_id=batch_id,
+                    data_dir=eff_data_dir,
                 )
             except Exception as exc:
                 failed_verifications.append(
@@ -2545,9 +2561,12 @@ def replay_frozen_window_snapshot(
     ledger_db_path: str | Path | None = None,
     output_dir: str | Path | None = None,
     target_batch_id: str | None = None,
+    data_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """P0-1 / P0-3: Independent-process replay of a frozen scan snapshot -> integrity & ledger check -> diff -> write back."""
+    """P0-1 / P0-3 / F23: Independent-process replay of a frozen scan snapshot -> integrity, exact
+    symbol-set parity (authoritative target-date universe ∪ static vs ledger vs snapshot) -> diff -> write back."""
     from quant_system.core.config import AppConfig
+    from quant_system.data.a_share_universe import load_authoritative_a_share_universe_for_date
     from quant_system.strategies.decision_kernel import BarDecision
 
     sdir = Path(snapshot_dir)
@@ -2567,19 +2586,34 @@ def replay_frozen_window_snapshot(
     bars_file = sdir / "visible_bars.parquet"
     bars_dir = sdir / "bars"
     bm_path = sdir / "benchmark.parquet"
+    if data_dir is not None:
+        eff_data_dir = Path(data_dir)
+    elif ledger_db_path is not None:
+        eff_data_dir = Path(ledger_db_path).parent
+    elif len(sdir.parents) >= 5 and sdir.parents[3].name == "shadow_snapshots":
+        eff_data_dir = sdir.parents[4]
+    else:
+        eff_data_dir = Path(cfg.system.data_dir)
 
-    def _fail_payload(status: str, detail: str, *, obs_cnt: int = 0) -> dict[str, Any]:
+    def _fail_payload(
+        status: str,
+        detail: str,
+        *,
+        obs_cnt: int = 0,
+        universe_check: dict[str, Any] | None = None,
+        unexplained_cnt: int = 1,
+    ) -> dict[str, Any]:
         shadow = ShadowObservationStore(shadow_db_path)
         with shadow._connect() as conn:
             conn.execute(
                 """
                 UPDATE shadow_windows
-                SET decision_diff_verified = 0, replay_diffs_count = MAX(replay_diffs_count, 1)
+                SET decision_diff_verified = 0, replay_diffs_count = MAX(replay_diffs_count, ?)
                 WHERE batch_id = ? AND market = ? AND target_close_date = ?
                 """,
-                (eff_batch, market.value, target_close_date),
+                (max(1, int(unexplained_cnt)), eff_batch, market.value, target_close_date),
             )
-        payload = {
+        payload: dict[str, Any] = {
             "verified": False,
             "status": status,
             "detail": detail,
@@ -2599,9 +2633,11 @@ def replay_frozen_window_snapshot(
             "compared_rows": 0,
             "missing_rows": exp_sym_count,
             "mismatched_rows": 0,
-            "unexplained_mismatches": 1,
+            "unexplained_mismatches": max(1, int(unexplained_cnt)),
             "decision_diff_csv": None,
         }
+        if universe_check is not None:
+            payload["universe_check"] = universe_check
         if output_dir is not None:
             out_p = Path(output_dir)
             out_p.mkdir(parents=True, exist_ok=True)
@@ -2666,8 +2702,56 @@ def replay_frozen_window_snapshot(
 
     raw_obs = json.loads((sdir / "observed_decisions.json").read_text(encoding="utf-8"))
     observed_decisions = [BarDecision(**row) for row in raw_obs]
+    obs_sym_list = [str(d.symbol) for d in observed_decisions]
+    obs_sym_set = set(obs_sym_list)
+    bars_sym_set = set(vis_bars.keys())
 
-    # 4. Optional read-only cross-check against committed scan_symbol_results in ledger.db
+    if len(obs_sym_list) != len(obs_sym_set):
+        return _fail_payload(
+            "DUPLICATE_OBSERVED_SYMBOLS",
+            f"快照 observed_decisions 存在重复标的 ({len(obs_sym_list)} vs unique {len(obs_sym_set)})",
+            obs_cnt=len(observed_decisions),
+        )
+
+    # 4a. Check attempt-bound universe_manifest.json inside snapshot dir (if present)
+    snap_manifest_path = sdir / "universe_manifest.json"
+    if snap_manifest_path.exists():
+        try:
+            snap_man = json.loads(snap_manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return _fail_payload(
+                "UNIVERSE_MANIFEST_CORRUPT",
+                f"快照内 universe_manifest.json 无法解析: {type(exc).__name__}",
+                obs_cnt=len(observed_decisions),
+            )
+        man_att = str(snap_man.get("attempt_id") or "")
+        if man_att and attempt_id and man_att != attempt_id:
+            return _fail_payload(
+                "UNIVERSE_MANIFEST_ATTEMPT_MISMATCH",
+                f"快照清单 attempt_id({man_att}) 与快照元数据 attempt_id({attempt_id}) 不一致",
+                obs_cnt=len(observed_decisions),
+            )
+        if isinstance(snap_man.get("scanned_symbols"), list):
+            man_syms = {str(s) for s in snap_man["scanned_symbols"]}
+            if man_syms != obs_sym_set:
+                miss_m = sorted(man_syms - obs_sym_set)
+                extra_m = sorted(obs_sym_set - man_syms)
+                return _fail_payload(
+                    "UNIVERSE_SET_MISMATCH",
+                    f"快照清单 scanned_symbols 与观测集合不一致 (missing={miss_m[:10]}, extra={extra_m[:10]})",
+                    obs_cnt=len(observed_decisions),
+                    universe_check={
+                        "verified": False,
+                        "source": "SNAPSHOT_MANIFEST_VS_OBSERVED",
+                        "missing_from_scan": miss_m,
+                        "extra_in_scan": extra_m,
+                        "equal_count_replacement": len(man_syms) == len(obs_sym_set) and bool(miss_m or extra_m),
+                    },
+                    unexplained_cnt=len(miss_m) + len(extra_m),
+                )
+
+    # 4b. Read-only exact symbol-set & decision cross-check against committed scan_symbol_results in ledger.db
+    ledger_sym_set: set[str] | None = None
     if ledger_db_path is not None and attempt_id and Path(ledger_db_path).exists():
         lconn = sqlite3.connect(f"file:{Path(ledger_db_path).resolve()}?mode=ro", uri=True)
         lconn.row_factory = sqlite3.Row
@@ -2678,29 +2762,130 @@ def replay_frozen_window_snapshot(
             ).fetchall()
         finally:
             lconn.close()
-        if lrows:
-            if len(lrows) != len(observed_decisions):
-                return _fail_payload(
-                    "LEDGER_SNAPSHOT_MISMATCH",
-                    f"账本 scan_symbol_results 行数({len(lrows)})与快照观测行数({len(observed_decisions)})不一致",
-                    obs_cnt=len(observed_decisions),
-                )
-            obs_map = {d.symbol: d for d in observed_decisions}
-            for lr in lrows:
-                sym = str(lr["symbol"])
-                st = str(lr["status"])
-                ob = obs_map.get(sym)
-                if ob is None:
-                    return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"快照缺少账本标的 {sym}", obs_cnt=len(observed_decisions))
-                if st == "SIGNAL_APPROVED" and ob.action != "ENTER":
-                    return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"{sym} 账本为 SIGNAL_APPROVED 但快照为 {ob.action}", obs_cnt=len(observed_decisions))
-                if st == "SIGNAL_BLOCKED" and ob.action != "BLOCKED":
-                    return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"{sym} 账本为 SIGNAL_BLOCKED 但快照为 {ob.action}", obs_cnt=len(observed_decisions))
-                if st == "NO_SIGNAL" and ob.action != "NO_SIGNAL":
-                    return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"{sym} 账本为 NO_SIGNAL 但快照为 {ob.action}", obs_cnt=len(observed_decisions))
+        if not lrows:
+            return _fail_payload(
+                "LEDGER_ATTEMPT_MISSING",
+                f"主账本 scan_symbol_results 中不存在尝试 {attempt_id} ({market.value}) 的逐标的记录",
+                obs_cnt=len(observed_decisions),
+            )
+        ledger_sym_set = {str(lr["symbol"]) for lr in lrows}
+        if ledger_sym_set != obs_sym_set or ledger_sym_set != bars_sym_set:
+            miss_l = sorted(ledger_sym_set - obs_sym_set)
+            extra_l = sorted(obs_sym_set - ledger_sym_set)
+            miss_lb = sorted(ledger_sym_set - bars_sym_set)
+            extra_lb = sorted(bars_sym_set - ledger_sym_set)
+            return _fail_payload(
+                "UNIVERSE_SET_MISMATCH",
+                f"主账本 scan_symbol_results 集合与快照不一致 (missing={miss_l[:10]}, extra={extra_l[:10]})",
+                obs_cnt=len(observed_decisions),
+                universe_check={
+                    "verified": False,
+                    "source": "LEDGER_VS_SNAPSHOT",
+                    "ledger_count": len(ledger_sym_set),
+                    "scanned_count": len(obs_sym_set),
+                    "missing_from_scan": miss_l,
+                    "extra_in_scan": extra_l,
+                    "missing_from_bars": miss_lb,
+                    "extra_in_bars": extra_lb,
+                    "equal_count_replacement": len(ledger_sym_set) == len(obs_sym_set) and bool(miss_l or extra_l),
+                },
+                unexplained_cnt=max(1, len(miss_l) + len(extra_l) + len(miss_lb) + len(extra_lb)),
+            )
+        obs_map = {d.symbol: d for d in observed_decisions}
+        for lr in lrows:
+            sym = str(lr["symbol"])
+            st = str(lr["status"])
+            ob = obs_map[sym]
+            if st == "SIGNAL_APPROVED" and ob.action != "ENTER":
+                return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"{sym} 账本为 SIGNAL_APPROVED 但快照为 {ob.action}", obs_cnt=len(observed_decisions))
+            if st == "SIGNAL_BLOCKED" and ob.action != "BLOCKED":
+                return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"{sym} 账本为 SIGNAL_BLOCKED 但快照为 {ob.action}", obs_cnt=len(observed_decisions))
+            if st == "NO_SIGNAL" and ob.action != "NO_SIGNAL":
+                return _fail_payload("LEDGER_SNAPSHOT_MISMATCH", f"{sym} 账本为 NO_SIGNAL 但快照为 {ob.action}", obs_cnt=len(observed_decisions))
+
+    # 4c. P0-2 (F23): Independent exact symbol-set equality against authoritative target-date A-share union!
+    # Catches additions, removals, AND equal-count replacements (e.g. swapping 600036.SH -> 601318.SH).
+    universe_check: dict[str, Any] = {
+        "verified": True,
+        "market": market.value,
+        "target_close_date": target_close_date,
+        "scanned_count": len(obs_sym_set),
+        "missing_from_scan": [],
+        "extra_in_scan": [],
+        "equal_count_replacement": False,
+    }
+    if market == Market.A_SHARE and cfg.markets[Market.A_SHARE].universe.dynamic_full_market:
+        auth = load_authoritative_a_share_universe_for_date(
+            eff_data_dir,
+            target_close_date,
+            static_symbols=list(cfg.markets[Market.A_SHARE].universe.all_symbols),
+            check_running=False,
+        )
+        if not auth.get("ready"):
+            return _fail_payload(
+                str(auth.get("reason") or "UNIVERSE_REFRESH_PENDING"),
+                str(auth.get("detail") or f"无法核验 {target_close_date} A 股权威动态池"),
+                obs_cnt=len(observed_decisions),
+                universe_check={
+                    "verified": False,
+                    "reason": auth.get("reason"),
+                    "detail": auth.get("detail"),
+                    "authoritative_trade_date": auth.get("trade_date"),
+                    "scanned_count": len(obs_sym_set),
+                },
+            )
+        auth_union_set = set(auth["authoritative_union"] or [])
+        missing_from_scan = sorted(auth_union_set - obs_sym_set)
+        extra_in_scan = sorted(obs_sym_set - auth_union_set)
+        missing_from_bars = sorted(auth_union_set - bars_sym_set)
+        extra_in_bars = sorted(bars_sym_set - auth_union_set)
+        missing_from_ledger = sorted(auth_union_set - ledger_sym_set) if ledger_sym_set is not None else []
+        extra_in_ledger = sorted(ledger_sym_set - auth_union_set) if ledger_sym_set is not None else []
+        eq_swap = len(auth_union_set) == len(obs_sym_set) and bool(missing_from_scan or extra_in_scan)
+        universe_check = {
+            "verified": not (
+                missing_from_scan
+                or extra_in_scan
+                or missing_from_bars
+                or extra_in_bars
+                or missing_from_ledger
+                or extra_in_ledger
+            ),
+            "source": "AUTHORITATIVE_TARGET_DATE_UNION",
+            "authoritative_trade_date": target_close_date,
+            "authoritative_count": len(auth_union_set),
+            "scanned_count": len(obs_sym_set),
+            "eligible_sha256": auth.get("eligible_sha256"),
+            "missing_from_scan": missing_from_scan,
+            "extra_in_scan": extra_in_scan,
+            "missing_from_bars": missing_from_bars,
+            "extra_in_bars": extra_in_bars,
+            "missing_from_ledger": missing_from_ledger,
+            "extra_in_ledger": extra_in_ledger,
+            "equal_count_replacement": eq_swap,
+        }
+        if not universe_check["verified"]:
+            diff_total = (
+                len(missing_from_scan)
+                + len(extra_in_scan)
+                + len(missing_from_bars)
+                + len(extra_in_bars)
+                + len(missing_from_ledger)
+                + len(extra_in_ledger)
+            )
+            return _fail_payload(
+                "UNIVERSE_SET_MISMATCH",
+                (
+                    f"当日权威名单并集({len(auth_union_set)})与实际扫描/复算集合({len(obs_sym_set)})存在逐代码差异: "
+                    f"missing={missing_from_scan[:10]}, extra={extra_in_scan[:10]}"
+                ),
+                obs_cnt=len(observed_decisions),
+                universe_check=universe_check,
+                unexplained_cnt=max(1, diff_total),
+            )
 
     shadow = ShadowObservationStore(shadow_db_path)
-    return shadow.verify_window_decision_parity(
+    res = shadow.verify_window_decision_parity(
         config=cfg,
         market=market,
         target_close_date=target_close_date,
@@ -2725,3 +2910,10 @@ def replay_frozen_window_snapshot(
         config_hash=str(meta["config_hash"]),
         output_dir=output_dir,
     )
+    res["universe_check"] = universe_check
+    if output_dir is not None:
+        (Path(output_dir) / "decision_parity.json").write_text(
+            json.dumps(res, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    return res

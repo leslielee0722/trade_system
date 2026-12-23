@@ -449,9 +449,13 @@ class PortfolioLedger:
                 ("rule_version", "TEXT NOT NULL DEFAULT ''"),
                 ("config_hash", "TEXT NOT NULL DEFAULT ''"),
                 ("version_superseded", "INTEGER NOT NULL DEFAULT 0"),
+                ("universe_refresh_transition", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in cols_attempts:
                     conn.execute(f"ALTER TABLE scan_attempts ADD COLUMN {col_name} {col_def}")
+            cols_jobs = [r["name"] for r in conn.execute("PRAGMA table_info(scan_jobs)").fetchall()]
+            if "universe_refresh_ready" not in cols_jobs:
+                conn.execute("ALTER TABLE scan_jobs ADD COLUMN universe_refresh_ready INTEGER NOT NULL DEFAULT 1")
             conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('schema_version', ?, ?)",
                 (json.dumps({"version": SCHEMA_VERSION}), _utc_now_iso()),
@@ -1664,6 +1668,7 @@ class PortfolioLedger:
         universe_known: bool = False,
         universe_symbols: list[str] | None = None,
         allow_rerun_completed: bool = False,
+        allow_universe_refresh_transition: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically create or claim a scan window with TTL fencing lease.
 
@@ -1696,6 +1701,8 @@ class PortfolioLedger:
             ).fetchone()
 
             universe_repair_diff: dict[str, Any] | None = None
+            universe_refresh_transition = False
+            pre_refresh_frozen_symbols: list[str] | None = None
             if row is None:
                 job_id = f"scan_{market}_{target_close_date}_{uuid.uuid4().hex[:8]}"
                 attempt_no = 1
@@ -1705,10 +1712,11 @@ class PortfolioLedger:
                     INSERT INTO scan_jobs (
                         job_id, market, target_close_date, scheduled_at, rule_version, config_hash,
                         trigger_type, status, universe_known, universe_count, universe_snapshot_hash,
-                        universe_snapshot_json, attempt_count, max_retries, lease_owner, lease_token,
-                        lease_expires_at, heartbeat_at, started_at, completed_at, end_reason,
-                        recovery_only, is_complete_coverage, latest_attempt_id, summary_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL, '', ?, 0, ?, '{}', ?)
+                        universe_snapshot_json, universe_refresh_ready, attempt_count, max_retries,
+                        lease_owner, lease_token, lease_expires_at, heartbeat_at, started_at,
+                        completed_at, end_reason, recovery_only, is_complete_coverage,
+                        latest_attempt_id, summary_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, NULL, '', ?, 0, ?, '{}', ?)
                     """,
                     (
                         job_id, market, target_close_date, scheduled_at, rule_version, config_hash,
@@ -1783,7 +1791,24 @@ class PortfolioLedger:
                 from quant_system.data.a_share_universe import repair_invalid_cn_symbols_in_place
 
                 prev_frozen = json.loads(row["universe_snapshot_json"] or "[]") if int(row["universe_known"] or 0) else []
-                keep_known = bool(int(row["universe_known"] or 0)) and not version_changed
+                prev_uni_ready = int(row["universe_refresh_ready"] if "universe_refresh_ready" in row.keys() else 1)
+                prev_end_reason = str(row["end_reason"] or "")
+                was_pre_refresh = (
+                    prev_uni_ready == 0
+                    or prev_end_reason.startswith("UNIVERSE_REFRESH_")
+                    or prev_end_reason == "UNIVERSE_SNAPSHOT_INVALID"
+                )
+                # F23 / P0-1: Only when the prior attempt ran BEFORE target_close_date dynamic pool
+                # finished refreshing (universe_refresh_ready=0) AND the target-date pool is now verified
+                # ready, allow a one-time transition to the authoritative target-date universe while
+                # preserving the pre-refresh attempt untouched. Once a target-date-verified pool is locked
+                # (universe_refresh_ready=1), unexpected same-version swaps remain strictly blocked!
+                if was_pre_refresh and allow_universe_refresh_transition and not version_changed:
+                    universe_refresh_transition = True
+                    pre_refresh_frozen_symbols = list(prev_frozen)
+                    keep_known = False
+                else:
+                    keep_known = bool(int(row["universe_known"] or 0)) and not version_changed
                 universe_repair_diff: dict[str, Any] | None = None
                 if keep_known:
                     if market == "A_SHARE" and prev_frozen:
@@ -1832,21 +1857,24 @@ class PortfolioLedger:
                     ),
                 )
 
-            init_summary = json.dumps(
-                {"universe_repair_diff": universe_repair_diff} if universe_repair_diff else {},
-                ensure_ascii=False,
-            )
+            init_payload: dict[str, Any] = {}
+            if universe_repair_diff:
+                init_payload["universe_repair_diff"] = universe_repair_diff
+            if universe_refresh_transition:
+                init_payload["universe_refresh_transition"] = True
+                init_payload["pre_refresh_frozen_symbols"] = pre_refresh_frozen_symbols or []
+            init_summary = json.dumps(init_payload, ensure_ascii=False)
             conn.execute(
                 """
                 INSERT INTO scan_attempts (
                     attempt_id, job_id, attempt_no, trigger_type, recovery_only,
-                    rule_version, config_hash, version_superseded,
+                    rule_version, config_hash, version_superseded, universe_refresh_transition,
                     lease_owner, lease_token, started_at, heartbeat_at, status, end_reason, summary_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', '', ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', '', ?)
                 """,
                 (
                     attempt_id, job_id, attempt_no, trigger_type, int(recovery_only),
-                    rule_version, config_hash, int(version_changed),
+                    rule_version, config_hash, int(version_changed), int(universe_refresh_transition),
                     lease_owner, lease_token, now_iso, now_iso, init_summary,
                 ),
             )
@@ -1863,6 +1891,8 @@ class PortfolioLedger:
                 "recovery_only": recovery_only,
                 "frozen_symbols": frozen,
                 "universe_repair_diff": universe_repair_diff,
+                "universe_refresh_transition": universe_refresh_transition,
+                "pre_refresh_frozen_symbols": pre_refresh_frozen_symbols,
             }
         except Exception:
             if conn.in_transaction:
@@ -1938,13 +1968,14 @@ class PortfolioLedger:
         symbol_results: list[dict[str, Any]],
         is_complete_coverage: bool,
         summary: dict[str, Any],
+        universe_refresh_ready: bool = True,
     ) -> dict[str, Any]:
         """Atomically persist symbol coverage results and finalize attempt iff lease token is still valid."""
         snap_syms = list(dict.fromkeys(universe_symbols or []))
         snap_json = json.dumps(snap_syms, ensure_ascii=False)
         snap_hash = hashlib.sha256(snap_json.encode("utf-8")).hexdigest()[:16] if universe_known else ""
         uni_count = len(snap_syms) if universe_known else None
-        if not universe_known:
+        if not universe_known or not universe_refresh_ready:
             is_complete_coverage = False
 
         conn = self._connect_immediate()
@@ -1953,13 +1984,14 @@ class PortfolioLedger:
             row = conn.execute(
                 """
                 SELECT market, status, lease_token, lease_expires_at,
-                       universe_known, universe_snapshot_json, universe_snapshot_hash, universe_count
+                       universe_known, universe_snapshot_json, universe_snapshot_hash, universe_count,
+                       universe_refresh_ready
                 FROM scan_jobs WHERE job_id = ?
                 """,
                 (job_id,),
             ).fetchone()
             att_row = conn.execute(
-                "SELECT version_superseded FROM scan_attempts WHERE attempt_id = ?",
+                "SELECT version_superseded, universe_refresh_transition, summary_json FROM scan_attempts WHERE attempt_id = ?",
                 (attempt_id,),
             ).fetchone()
             if (
@@ -1987,17 +2019,38 @@ class PortfolioLedger:
                         f"覆盖明细与冻结候选池不一致: expected={len(snap_syms)}, got={len(result_syms)} (unique={len(result_syms)})"
                     )
 
-            # P0-2 / T34: Forbid treating an unexpected same-version universe pool swap as filling gaps!
+            # P0-2 / T34 + F23: Forbid treating an unexpected same-version universe pool swap as filling gaps!
+            # Only an authorized post-refresh transition from a pre-refresh diagnostic attempt
+            # (`universe_refresh_transition=1` and `universe_refresh_ready=True`) may replace the stale pool.
             eff_summary = dict(summary or {})
-            eff_status = status
+            eff_status = status if universe_refresh_ready else "DEGRADED"
             eff_end_reason = end_reason
-            eff_complete = is_complete_coverage
+            eff_complete = is_complete_coverage and universe_refresh_ready
             keep_job_uni_json = snap_json
             keep_job_uni_hash = snap_hash
             keep_job_uni_count = uni_count
             keep_job_uni_known = int(universe_known)
+            keep_job_uni_ready = int(bool(universe_refresh_ready))
             ver_sup = bool(int(att_row["version_superseded"] or 0)) if att_row is not None else False
-            if int(row["universe_known"] or 0) == 1 and universe_known and not ver_sup:
+            uni_trans = bool(int(att_row["universe_refresh_transition"] or 0)) if att_row is not None else False
+            prev_uni_ready = int(row["universe_refresh_ready"] if "universe_refresh_ready" in row.keys() else 1)
+
+            if uni_trans and universe_refresh_ready and att_row is not None:
+                att_init = json.loads(att_row["summary_json"] or "{}")
+                pre_syms = list(att_init.get("pre_refresh_frozen_symbols") or [])
+                if pre_syms:
+                    eff_summary["universe_diff"] = {
+                        "changed": set(pre_syms) != set(snap_syms),
+                        "change_reason": "TARGET_DATE_UNIVERSE_REFRESH_COMPLETED",
+                        "prev_count": len(pre_syms),
+                        "next_count": len(snap_syms),
+                        "common_count": len(set(pre_syms) & set(snap_syms)),
+                        "removed_symbols": sorted(set(pre_syms) - set(snap_syms)),
+                        "added_symbols": sorted(set(snap_syms) - set(pre_syms)),
+                        "pool_swap_detected": False,
+                        "pool_swap_blocks_completion": False,
+                    }
+            elif int(row["universe_known"] or 0) == 1 and prev_uni_ready == 1 and universe_known and not ver_sup and not uni_trans:
                 prev_frozen_syms = json.loads(row["universe_snapshot_json"] or "[]")
                 unexp_rem = sorted(set(prev_frozen_syms) - set(snap_syms))
                 unexp_add = sorted(set(snap_syms) - set(prev_frozen_syms))
@@ -2017,6 +2070,7 @@ class PortfolioLedger:
                     keep_job_uni_hash = str(row["universe_snapshot_hash"] or "")
                     keep_job_uni_count = row["universe_count"]
                     keep_job_uni_known = 1
+                    keep_job_uni_ready = 1
 
             market = str(row["market"])
             if symbol_results:
@@ -2058,15 +2112,15 @@ class PortfolioLedger:
                 """
                 UPDATE scan_jobs
                 SET status = ?, universe_known = ?, universe_count = ?, universe_snapshot_hash = ?,
-                    universe_snapshot_json = ?, heartbeat_at = ?,
+                    universe_snapshot_json = ?, universe_refresh_ready = ?, heartbeat_at = ?,
                     completed_at = COALESCE(?, completed_at), end_reason = ?,
                     is_complete_coverage = ?, latest_attempt_id = ?, summary_json = ?,
                     lease_token = NULL, lease_expires_at = NULL, updated_at = ?
                 WHERE job_id = ?
                 """,
                 (
-                    eff_status, keep_job_uni_known, keep_job_uni_count, keep_job_uni_hash, keep_job_uni_json, now_iso,
-                    completed_at, eff_end_reason, int(eff_complete), attempt_id,
+                    eff_status, keep_job_uni_known, keep_job_uni_count, keep_job_uni_hash, keep_job_uni_json,
+                    keep_job_uni_ready, now_iso, completed_at, eff_end_reason, int(eff_complete), attempt_id,
                     summary_str, now_iso, job_id,
                 ),
             )
@@ -2143,10 +2197,12 @@ class PortfolioLedger:
             raise KeyError(f"Scan job {job_id} not found")
         d = dict(row)
         d["universe_known"] = bool(int(d.get("universe_known") or 0))
+        d["universe_refresh_ready"] = bool(int(d.get("universe_refresh_ready", 1)))
         d["recovery_only"] = bool(int(d.get("recovery_only") or 0))
         d["is_complete_coverage"] = bool(int(d.get("is_complete_coverage") or 0))
         d["summary"] = json.loads(d.pop("summary_json", "{}") or "{}")
-        d.pop("universe_snapshot_json", None)
+        raw_uni = d.pop("universe_snapshot_json", None)
+        d["universe_symbols"] = json.loads(raw_uni or "[]") if d["universe_known"] else []
         attempts = [
             {
                 **dict(a),

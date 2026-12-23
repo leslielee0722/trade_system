@@ -23,7 +23,7 @@ import pandas as pd
 import pytest
 
 from quant_system.core.config import load_config
-from quant_system.core.models import Market
+from quant_system.core.models import Market, Timeframe
 from quant_system.data.a_share_universe import (
     AShareUniverseManager,
     audit_scan_attempt_universe_diff,
@@ -1006,5 +1006,416 @@ def test_f22_shadow_api_forward_review_and_readiness_agree_on_controlled_evidenc
     # E. Restore exact matching valid evidence -> ALL agree on PASSED!
     ev_path.write_bytes(valid_bytes)
     _check_all(True, "OK")
+
+
+# ===========================================================================
+# F23: Dynamic A-share universe refresh vs first scan race & exact set parity
+# ===========================================================================
+
+
+class _F23OfflineProvider:
+    def __init__(self, bars_map: dict[str, pd.DataFrame]) -> None:
+        self.bars_map = bars_map
+
+    def fetch_ohlcv(self, symbol: str, start, end, timeframe: Timeframe) -> pd.DataFrame:
+        df = self.bars_map.get(symbol)
+        if df is None or df.empty:
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume", "turnover"])
+        return df.loc[(df.index >= start) & (df.index <= end)].copy()
+
+
+def _f23_make_bars(end_date: str, periods: int = 180, base: float = 100.0) -> pd.DataFrame:
+    idx = pd.bdate_range(end=end_date, periods=periods)
+    closes = [base * (1.0 + 0.0005 * i) for i in range(periods)]
+    return pd.DataFrame(
+        {
+            "open": [c * 0.998 for c in closes],
+            "high": [c * 1.01 for c in closes],
+            "low": [c * 0.99 for c in closes],
+            "close": closes,
+            "volume": [2_000_000.0] * periods,
+            "turnover": [c * 2_000_000.0 for c in closes],
+        },
+        index=idx,
+    )
+
+
+def _f23_raw_snapshot_df(trade_date: str, rows: list[tuple[str, str, float, float, float]]) -> pd.DataFrame:
+    """rows: (symbol, name, close, float_mktcap_yi, amount_cny)."""
+    out = []
+    for sym, name, close, mktcap_yi, amount in rows:
+        code, exch = sym.split(".", 1)
+        out.append(
+            {
+                "symbol": sym,
+                "code": code,
+                "name": name,
+                "exchange": exch,
+                "open": close * 0.995 if close > 0 else 0.0,
+                "high": close * 1.01 if close > 0 else 0.0,
+                "low": close * 0.99 if close > 0 else 0.0,
+                "close": close,
+                "prev_close": close * 0.998 if close > 0 else 0.0,
+                "volume": 2_000_000.0 if close > 0 else 0.0,
+                "amount": amount,
+                "mktcap_yi": mktcap_yi,
+                "float_mktcap_yi": mktcap_yi,
+                "change_pct": 0.2,
+                "turnover_pct": 1.0,
+                "pe": 15.0,
+                "pb": 2.0,
+                "ticktime": "15:00:00",
+                "trade_date": trade_date,
+            }
+        )
+    return pd.DataFrame(out)
+
+
+def _f23_setup_env(tmp_path: Path):
+    from quant_system.data.a_share_universe import AShareUniverseManager
+    from quant_system.data.store import DataWarehouse
+    from quant_system.live.scan_jobs import ScanJobCoordinator
+    from quant_system.live.scanner import LiveSignalScanner
+
+    cfg = load_config("config/default.yaml")
+    cfg.system.data_dir = str(tmp_path / "data_store")
+    cfg.system.reports_dir = str(tmp_path / "reports")
+    cfg.markets[Market.A_SHARE].enabled = True
+    cfg.markets[Market.BTC].enabled = False
+    cfg.markets[Market.US_STOCK].enabled = False
+    cfg.markets[Market.A_SHARE].universe.dynamic_full_market = True
+    cfg.markets[Market.A_SHARE].universe.etfs = []
+    cfg.markets[Market.A_SHARE].universe.watchlist = ["600519.SH"]
+
+    bars_1224 = {
+        "000300.SH": _f23_make_bars("2026-12-24", periods=180, base=3900.0),
+        "600519.SH": _f23_make_bars("2026-12-24", periods=180, base=1500.0),
+        "600036.SH": _f23_make_bars("2026-12-24", periods=180, base=36.0),
+        "601318.SH": _f23_make_bars("2026-12-24", periods=180, base=52.0),
+    }
+    wh = DataWarehouse(tmp_path / "data_store", providers={Market.A_SHARE: _F23OfflineProvider(bars_1224)})
+    for sym, df in bars_1224.items():
+        wh.save_ohlcv(Market.A_SHARE, sym, df, Timeframe.D1)
+
+    mgr = AShareUniverseManager(cfg, wh)
+
+    def _kline_for(trade_date: str):
+        def _fn(sym: str, bars: int = 200) -> pd.DataFrame:
+            df = bars_1224[sym]
+            return df.loc[df.index <= pd.Timestamp(trade_date)].copy()
+        return _fn
+
+    # Seed 2026-12-23 dynamic pool = [600036.SH] via real refresh_and_sync (offline!)
+    raw_1223 = _f23_raw_snapshot_df(
+        "2026-12-23",
+        [
+            ("600036.SH", "招商银行", 36.0, 8000.0, 2e9),
+            ("601318.SH", "中国平安", 52.0, 9000.0, 1e7),  # below liquidity threshold on 12-23
+        ],
+    )
+    res_1223 = mgr.refresh_and_sync(
+        force_full_history=False,
+        max_workers=1,
+        snapshot_fetcher=lambda: raw_1223,
+        kline_fetcher=_kline_for("2026-12-23"),
+    )
+    assert res_1223["status"] == "COMPLETED"
+    assert mgr.load_eligible_symbols() == ["600036.SH"]
+
+    # Re-seed full 2026-12-24 bars so all 3 stocks + benchmark have 12-24 bars available at 15:05
+    for sym, df in bars_1224.items():
+        wh.save_ohlcv(Market.A_SHARE, sym, df, Timeframe.D1)
+
+    ledger = PortfolioLedger(tmp_path / "data_store" / "ledger.db", cfg)
+    scanner = LiveSignalScanner(cfg, wh, ledger)
+    return cfg, wh, mgr, ledger, scanner, bars_1224, _kline_for
+
+
+def test_f23_case1_scan_before_refresh_addition_blocked_then_backfilled_and_verified(tmp_path: Path) -> None:
+    """F23 Case 1: 15:05 scan BEFORE 15:18 refresh (which adds 601318.SH) must stay DEGRADED/pending,
+    never be accepted as complete coverage, fail replay if an old 2-symbol snapshot is replayed against
+    the 3-symbol authoritative union, and pass 3/3 after post-refresh read-only recovery backfill."""
+    from quant_system.live.scan_jobs import ScanJobCoordinator
+    from quant_system.live.shadow_runner import replay_frozen_window_snapshot, save_frozen_window_snapshot
+    from quant_system.strategies.decision_kernel import build_observed_decisions_from_scan
+
+    cfg, wh, mgr, ledger, scanner, bars_1224, _kline_for = _f23_setup_env(tmp_path)
+    t_1505 = pd.Timestamp("2026-12-24T07:05:00Z")  # 15:05 CST
+    t_1519 = pd.Timestamp("2026-12-24T07:19:00Z")  # 15:19 CST
+
+    # 1. 15:05 scan runs BEFORE 12-24 dynamic universe refresh
+    coord_1505 = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: t_1505)
+    res_1505 = coord_1505.run_scan(trigger_type="SCHEDULED", refresh=True, push_webhooks=False, as_of=t_1505)
+    job_1505 = res_1505["persisted_jobs"]["A_SHARE"]
+    att1_id = res_1505["attempt_ids"]["A_SHARE"]
+    assert job_1505["status"] == "DEGRADED"
+    assert job_1505["is_complete_coverage"] is False
+    assert job_1505["end_reason"] == "UNIVERSE_REFRESH_PENDING"
+    assert "A_SHARE" not in res_1505["parity_snapshots"]
+
+    # 2. 15:18 dynamic universe refresh completes for 12-24, adding 601318.SH -> union = {600519, 600036, 601318}
+    raw_1224 = _f23_raw_snapshot_df(
+        "2026-12-24",
+        [
+            ("600036.SH", "招商银行", 36.2, 8050.0, 2.2e9),
+            ("601318.SH", "中国平安", 52.5, 9100.0, 3.0e9),
+        ],
+    )
+    ref_1224 = mgr.refresh_and_sync(
+        force_full_history=False,
+        max_workers=1,
+        snapshot_fetcher=lambda: raw_1224,
+        kline_fetcher=_kline_for("2026-12-24"),
+    )
+    assert ref_1224["status"] == "COMPLETED"
+    assert set(mgr.load_eligible_symbols()) == {"600036.SH", "601318.SH"}
+
+    # 3. P0-2 adversarial check: if the stale 2-symbol attempt #1 snapshot is replayed against 12-24
+    # authoritative pool, replay MUST FAIL with UNIVERSE_SET_MISMATCH listing missing_from_scan=['601318.SH']!
+    cov1 = res_1505["market_coverage"]["A_SHARE"]
+    obs1 = build_observed_decisions_from_scan(
+        config=cfg, market=Market.A_SHARE, target_close_date="2026-12-24", symbol_results=cov1["symbol_results"]
+    )
+    stale_snap = save_frozen_window_snapshot(
+        snapshot_root=tmp_path / "data_store" / "shadow_snapshots",
+        config=cfg,
+        market=Market.A_SHARE,
+        target_close_date="2026-12-24",
+        visible_bars={s: bars_1224[s] for s in ["600519.SH", "600036.SH"]},
+        benchmark_bars=bars_1224["000300.SH"],
+        observed_decisions=obs1,
+        global_equity_base=500000.0,
+        free_cash_ccy=200000.0,
+        job_id=res_1505["job_ids"]["A_SHARE"],
+        attempt_id=att1_id,
+        expected_symbol_count=2,
+        observed_source="LIVE_SCANNER_COMMITTED",
+    )
+    shadow_db = tmp_path / "data_store" / "shadow_ledger.db"
+    ShadowObservationStore(shadow_db)
+    ver_stale = replay_frozen_window_snapshot(
+        snapshot_dir=stale_snap,
+        shadow_db_path=shadow_db,
+        ledger_db_path=ledger.db_path,
+        data_dir=tmp_path / "data_store",
+    )
+    assert ver_stale["verified"] is False
+    assert ver_stale["status"] == "UNIVERSE_SET_MISMATCH"
+    assert ver_stale["universe_check"]["missing_from_scan"] == ["601318.SH"]
+    assert ver_stale["universe_check"]["extra_in_scan"] == []
+
+    # 4. 15:19 read-only recovery backfill completes full 3-symbol coverage while preserving attempt #1
+    coord_1519 = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: t_1519)
+    rec = coord_1519.recover_on_startup(refresh=True, as_of=t_1519)
+    assert rec["status"] == "RECOVERED"
+    assert rec["approved_orders"] == 0
+    job_1519 = rec["scan_result"]["persisted_jobs"]["A_SHARE"]
+    att2_id = rec["scan_result"]["attempt_ids"]["A_SHARE"]
+    assert att2_id != att1_id
+    assert job_1519["status"] == "COMPLETED"
+    assert job_1519["is_complete_coverage"] is True
+    assert set(job_1519["universe_symbols"]) == {"600519.SH", "600036.SH", "601318.SH"}
+
+    # Attempt #1 preserved untouched (2 rows), attempt #2 has all 3 rows
+    with sqlite3.connect(ledger.db_path) as conn:
+        a1_syms = {r[0] for r in conn.execute("SELECT symbol FROM scan_symbol_results WHERE attempt_id=?", (att1_id,)).fetchall()}
+        a2_syms = {r[0] for r in conn.execute("SELECT symbol FROM scan_symbol_results WHERE attempt_id=?", (att2_id,)).fetchall()}
+    assert a1_syms == {"600519.SH", "600036.SH"}
+    assert a2_syms == {"600519.SH", "600036.SH", "601318.SH"}
+
+    # Attempt #2 frozen snapshot is bound strictly to att2_id and replays 3/3 with VERIFIED_ZERO_DIFF
+    snap2 = Path(rec["scan_result"]["parity_snapshots"]["A_SHARE"])
+    snap2_man = json.loads((snap2 / "universe_manifest.json").read_text(encoding="utf-8"))
+    assert snap2_man["attempt_id"] == att2_id
+    assert set(snap2_man["scanned_symbols"]) == {"600519.SH", "600036.SH", "601318.SH"}
+
+    # Shadow sync + verify_pending_snapshots MUST select exact committed att2_id (ignoring stale att1_id dir!)
+    shadow_store = ShadowObservationStore(shadow_db)
+    shadow_store.sync_from_ledger_readonly(
+        ledger.db_path,
+        environment=cfg.system.environment,
+        active_rule_version=cfg.framework.rule_version,
+        active_config_hash=cfg.config_hash(),
+    )
+    diag_batch = make_batch_id(cfg.system.environment, cfg.framework.rule_version, cfg.config_hash())
+    pend = shadow_store.verify_pending_snapshots(
+        snapshot_root=tmp_path / "data_store" / "shadow_snapshots",
+        batch_id=diag_batch,
+        enabled_markets=["A_SHARE"],
+        ledger_db_path=ledger.db_path,
+    )
+    assert pend["verified_count"] == 1
+    assert pend["failed_verify_count"] == 0
+    assert pend["verified_windows"][0]["attempt_id"] == att2_id
+    assert pend["verified_windows"][0]["compared_rows"] == 3
+
+    ver_ok = replay_frozen_window_snapshot(
+        snapshot_dir=snap2,
+        shadow_db_path=shadow_db,
+        ledger_db_path=ledger.db_path,
+        data_dir=tmp_path / "data_store",
+    )
+    assert ver_ok["verified"] is True
+    assert ver_ok["status"] == "VERIFIED_ZERO_DIFF"
+    assert ver_ok["compared_rows"] == 3
+    assert ver_ok["universe_check"]["verified"] is True
+    assert ver_ok["universe_check"]["missing_from_scan"] == []
+    assert ver_ok["universe_check"]["extra_in_scan"] == []
+
+
+def test_f23_case2_equal_count_replacement_caught_by_set_equality_and_recovered(tmp_path: Path) -> None:
+    """F23 Case 2: 15:05 scan before 15:18 refresh that REPLACES 600036.SH with 601318.SH (keeping total
+    count=2!) MUST fail set-equality replay with exact missing/extra symbols, then pass 2/2 after recovery."""
+    from quant_system.live.scan_jobs import ScanJobCoordinator
+    from quant_system.live.shadow_runner import replay_frozen_window_snapshot, save_frozen_window_snapshot
+    from quant_system.strategies.decision_kernel import build_observed_decisions_from_scan
+
+    cfg, wh, mgr, ledger, scanner, bars_1224, _kline_for = _f23_setup_env(tmp_path)
+    t_1505 = pd.Timestamp("2026-12-24T07:05:00Z")
+    t_1519 = pd.Timestamp("2026-12-24T07:19:00Z")
+
+    coord_1505 = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: t_1505)
+    res_1505 = coord_1505.run_scan(trigger_type="SCHEDULED", refresh=True, push_webhooks=False, as_of=t_1505)
+    assert res_1505["persisted_jobs"]["A_SHARE"]["status"] == "DEGRADED"
+    assert res_1505["persisted_jobs"]["A_SHARE"]["is_complete_coverage"] is False
+
+    # 15:18 refresh replaces 600036.SH (suspended) with 601318.SH -> authoritative union = {600519.SH, 601318.SH} (count=2!)
+    raw_1224_swap = _f23_raw_snapshot_df(
+        "2026-12-24",
+        [
+            ("600036.SH", "招商银行", 0.0, 8050.0, 0.0),      # suspended -> excluded
+            ("601318.SH", "中国平安", 52.5, 9100.0, 3.0e9),   # newly eligible
+        ],
+    )
+    ref = mgr.refresh_and_sync(
+        force_full_history=False,
+        max_workers=1,
+        snapshot_fetcher=lambda: raw_1224_swap,
+        kline_fetcher=_kline_for("2026-12-24"),
+    )
+    assert ref["status"] == "COMPLETED"
+    assert mgr.load_eligible_symbols() == ["601318.SH"]
+
+    # Equal-count 2 vs 2 replay MUST FAIL with exact missing=['601318.SH'] and extra=['600036.SH']!
+    cov1 = res_1505["market_coverage"]["A_SHARE"]
+    obs1 = build_observed_decisions_from_scan(
+        config=cfg, market=Market.A_SHARE, target_close_date="2026-12-24", symbol_results=cov1["symbol_results"]
+    )
+    stale_snap = save_frozen_window_snapshot(
+        snapshot_root=tmp_path / "data_store" / "shadow_snapshots",
+        config=cfg,
+        market=Market.A_SHARE,
+        target_close_date="2026-12-24",
+        visible_bars={s: bars_1224[s] for s in ["600519.SH", "600036.SH"]},
+        benchmark_bars=bars_1224["000300.SH"],
+        observed_decisions=obs1,
+        global_equity_base=500000.0,
+        free_cash_ccy=200000.0,
+        job_id=res_1505["job_ids"]["A_SHARE"],
+        attempt_id=res_1505["attempt_ids"]["A_SHARE"],
+        expected_symbol_count=2,
+        observed_source="LIVE_SCANNER_COMMITTED",
+    )
+    shadow_db = tmp_path / "data_store" / "shadow_ledger.db"
+    ShadowObservationStore(shadow_db)
+    ver_swap = replay_frozen_window_snapshot(
+        snapshot_dir=stale_snap,
+        shadow_db_path=shadow_db,
+        ledger_db_path=ledger.db_path,
+        data_dir=tmp_path / "data_store",
+    )
+    assert ver_swap["verified"] is False
+    assert ver_swap["status"] == "UNIVERSE_SET_MISMATCH"
+    assert ver_swap["universe_check"]["missing_from_scan"] == ["601318.SH"]
+    assert ver_swap["universe_check"]["extra_in_scan"] == ["600036.SH"]
+    assert ver_swap["universe_check"]["equal_count_replacement"] is True
+
+    # 15:19 recovery backfill scans exact {600519.SH, 601318.SH} and passes 2/2 replay!
+    coord_1519 = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: t_1519)
+    rec = coord_1519.recover_on_startup(refresh=True, as_of=t_1519)
+    assert rec["status"] == "RECOVERED"
+    job_1519 = rec["scan_result"]["persisted_jobs"]["A_SHARE"]
+    assert job_1519["status"] == "COMPLETED"
+    assert set(job_1519["universe_symbols"]) == {"600519.SH", "601318.SH"}
+    snap2 = Path(rec["scan_result"]["parity_snapshots"]["A_SHARE"])
+    ver_ok = replay_frozen_window_snapshot(
+        snapshot_dir=snap2,
+        shadow_db_path=shadow_db,
+        ledger_db_path=ledger.db_path,
+        data_dir=tmp_path / "data_store",
+    )
+    assert ver_ok["verified"] is True
+    assert ver_ok["compared_rows"] == 2
+
+
+def test_f23_case3_refresh_before_scan_plus_running_and_failed_refresh_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F23 Case 3 + Overlap/Error Guards: Refresh first -> first scan covers 3/3 and passes 3/3 replay;
+    overlapping in-progress refresh or failed refresh marks DEGRADED and never claims complete coverage."""
+    from quant_system.data import a_share_universe as asu_mod
+    from quant_system.live.scan_jobs import ScanJobCoordinator
+    from quant_system.live.shadow_runner import replay_frozen_window_snapshot
+
+    cfg, wh, mgr, ledger, scanner, _bars, _kline_for = _f23_setup_env(tmp_path)
+    t_1519 = pd.Timestamp("2026-12-24T07:19:00Z")
+
+    # Guard A: Overlapping running refresh -> MUST mark DEGRADED (UNIVERSE_REFRESH_RUNNING)!
+    monkeypatch.setitem(asu_mod._SYNC_STATE, "running", True)
+    monkeypatch.setitem(asu_mod._SYNC_STATE, "phase", "BACKFILLING_HISTORY")
+    coord = ScanJobCoordinator(cfg, wh, ledger, scanner, clock=lambda: t_1519)
+    res_run = coord.run_scan(trigger_type="SCHEDULED", refresh=False, push_webhooks=False, as_of=t_1519)
+    assert res_run["persisted_jobs"]["A_SHARE"]["status"] == "DEGRADED"
+    assert res_run["persisted_jobs"]["A_SHARE"]["is_complete_coverage"] is False
+    assert res_run["persisted_jobs"]["A_SHARE"]["end_reason"] == "UNIVERSE_REFRESH_RUNNING"
+    monkeypatch.setitem(asu_mod._SYNC_STATE, "running", False)
+    monkeypatch.setitem(asu_mod._SYNC_STATE, "phase", "IDLE")
+
+    # Guard B: Failed refresh -> MUST mark DEGRADED (UNIVERSE_REFRESH_FAILED)!
+    def _boom():
+        raise RuntimeError("simulated sina outage")
+
+    fail_res = mgr.refresh_and_sync(force_full_history=False, max_workers=1, snapshot_fetcher=_boom)
+    assert fail_res["status"] == "FAILED"
+    res_fail = coord.run_scan(trigger_type="SCHEDULED", refresh=False, push_webhooks=False, as_of=t_1519)
+    assert res_fail["persisted_jobs"]["A_SHARE"]["status"] == "DEGRADED"
+    assert res_fail["persisted_jobs"]["A_SHARE"]["is_complete_coverage"] is False
+    assert res_fail["persisted_jobs"]["A_SHARE"]["end_reason"] == "UNIVERSE_REFRESH_FAILED"
+
+    # Case 3 clean control group (fresh tmp dir): refresh first, then first scan at 15:19 -> 3/3 COMPLETED + 3/3 replay!
+    clean_root = tmp_path / "clean_case3"
+    cfg3, wh3, mgr3, ledger3, scanner3, _bars3, _kline3 = _f23_setup_env(clean_root)
+    raw_1224 = _f23_raw_snapshot_df(
+        "2026-12-24",
+        [
+            ("600036.SH", "招商银行", 36.2, 8050.0, 2.2e9),
+            ("601318.SH", "中国平安", 52.5, 9100.0, 3.0e9),
+        ],
+    )
+    ref3 = mgr3.refresh_and_sync(
+        force_full_history=False,
+        max_workers=1,
+        snapshot_fetcher=lambda: raw_1224,
+        kline_fetcher=_kline3("2026-12-24"),
+    )
+    assert ref3["status"] == "COMPLETED"
+    coord3 = ScanJobCoordinator(cfg3, wh3, ledger3, scanner3, clock=lambda: t_1519)
+    res3 = coord3.run_scan(trigger_type="SCHEDULED", refresh=True, push_webhooks=False, as_of=t_1519)
+    job3 = res3["persisted_jobs"]["A_SHARE"]
+    assert job3["status"] == "COMPLETED"
+    assert job3["is_complete_coverage"] is True
+    assert set(job3["universe_symbols"]) == {"600519.SH", "600036.SH", "601318.SH"}
+    shadow_db3 = clean_root / "data_store" / "shadow_ledger.db"
+    ShadowObservationStore(shadow_db3)
+    ver3 = replay_frozen_window_snapshot(
+        snapshot_dir=Path(res3["parity_snapshots"]["A_SHARE"]),
+        shadow_db_path=shadow_db3,
+        ledger_db_path=ledger3.db_path,
+        data_dir=clean_root / "data_store",
+    )
+    assert ver3["verified"] is True
+    assert ver3["status"] == "VERIFIED_ZERO_DIFF"
+    assert ver3["compared_rows"] == 3
+
 
 

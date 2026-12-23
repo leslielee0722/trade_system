@@ -429,46 +429,79 @@ class LiveSignalScanner:
         symbol_outcomes: dict[Market, dict[str, dict[str, Any]]] = {}
         universe_meta: dict[Market, dict[str, Any]] = {}
 
-        def _resolve_frozen_universe(m: Market, m_cfg: Any) -> tuple[bool, list[str], dict[str, str]]:
+        def _resolve_frozen_universe(
+            m: Market, m_cfg: Any, target_close_str: str
+        ) -> tuple[bool, list[str], dict[str, str], dict[str, Any]]:
             core = list(m_cfg.universe.all_symbols)
-            if frozen_universes is not None and m in frozen_universes:
-                names = self.a_share_universe.load_symbol_names() if m == Market.A_SHARE else {}
-                return True, list(dict.fromkeys(frozen_universes[m])), names
+            default_ready = {
+                "ready": True,
+                "reason": "OK",
+                "trade_date": target_close_str,
+                "manifest": None,
+                "raw_sha256": None,
+                "eligible_sha256": None,
+                "eligible_symbols": None,
+            }
             if m == Market.A_SHARE and m_cfg.universe.dynamic_full_market:
+                readiness = self.a_share_universe.check_target_date_readiness(target_close_str)
+                if frozen_universes is not None and m in frozen_universes:
+                    names = (
+                        dict(readiness.get("symbol_names") or {})
+                        if readiness.get("ready")
+                        else self.a_share_universe.load_symbol_names()
+                    )
+                    if not readiness.get("ready"):
+                        gaps.append(str(readiness.get("detail") or f"A_SHARE {target_close_str} 动态池尚未刷新完成"))
+                    return True, list(dict.fromkeys(frozen_universes[m])), names, readiness
+                if readiness.get("ready"):
+                    extra = list(readiness.get("eligible_symbols") or [])
+                    names = dict(readiness.get("symbol_names") or {})
+                    return True, list(dict.fromkeys(core + extra)), names, readiness
+                # F23 / P0-1: Target-date dynamic universe refresh is pending/running/failed ->
+                # retain diagnostic scan using existing universe.parquet if readable, NEVER mark complete!
+                gaps.append(str(readiness.get("detail") or f"A_SHARE {target_close_str} 动态池尚未刷新完成"))
                 try:
                     if not self.a_share_universe.universe_path.exists():
                         gaps.append("A_SHARE 动态候选池文件缺失（分母未知，禁止显示全覆盖）")
-                        return False, core, {}
+                        return False, core, {}, readiness
                     uni_df = pd.read_parquet(self.a_share_universe.universe_path)
                     if uni_df.empty or "symbol" not in uni_df.columns:
                         gaps.append("A_SHARE 动态候选池为空或结构异常（分母未知，禁止显示全覆盖）")
-                        return False, core, {}
+                        return False, core, {}, readiness
                     extra = [str(s) for s in uni_df["symbol"].dropna().tolist()]
                     if not extra:
                         gaps.append("A_SHARE 动态候选池为空（分母未知，禁止显示全覆盖）")
-                        return False, core, {}
+                        return False, core, {}, readiness
                     names = (
                         {str(r["symbol"]): str(r["name"]) for _, r in uni_df[["symbol", "name"]].iterrows()}
                         if "name" in uni_df.columns
                         else {}
                     )
-                    return True, list(dict.fromkeys(core + extra)), names
+                    return True, list(dict.fromkeys(core + extra)), names, readiness
                 except Exception as exc:
                     gaps.append(f"A_SHARE 动态候选池加载失败 ({type(exc).__name__}，分母未知，禁止显示全覆盖)")
-                    return False, core, {}
-            return True, list(dict.fromkeys(core)), {}
+                    return False, core, {}, readiness
+            if frozen_universes is not None and m in frozen_universes:
+                names = self.a_share_universe.load_symbol_names() if m == Market.A_SHARE else {}
+                return True, list(dict.fromkeys(frozen_universes[m])), names, default_ready
+            return True, list(dict.fromkeys(core)), {}, default_ready
 
         for m, m_cfg in self.config.markets.items():
             if not m_cfg.enabled or m not in target_markets or m in calendar_paused:
                 continue
             tf = self._exec_tf(m)
-            uni_known, scan_syms, sym_names = _resolve_frozen_universe(m, m_cfg)
+            target_close_str = str(expected[m].date()) if tf == Timeframe.D1 else expected[m].isoformat()
+            uni_known, scan_syms, sym_names, uni_readiness = _resolve_frozen_universe(m, m_cfg, target_close_str)
             universe_meta[m] = {
                 "universe_known": uni_known,
                 "universe_symbols": list(scan_syms) if uni_known else None,
                 "universe_count": len(scan_syms) if uni_known else None,
-                "target_close_date": str(expected[m].date()) if tf == Timeframe.D1 else expected[m].isoformat(),
+                "target_close_date": target_close_str,
                 "benchmark_fresh": False,
+                "universe_refresh_ready": bool(uni_readiness.get("ready", True)),
+                "universe_refresh_reason": str(uni_readiness.get("reason") or "OK"),
+                "universe_trade_date": uni_readiness.get("trade_date"),
+                "universe_readiness": uni_readiness,
             }
             outcomes = symbol_outcomes.setdefault(m, {})
 
@@ -1081,6 +1114,10 @@ class LiveSignalScanner:
                     is_expired_sig = True
                     block_reason = "补扫恢复任务仅记录决策，信号已过期禁止入单"
                     block_code = "RECOVERY_ONLY_EXPIRED"
+                elif not universe_meta.get(m, {}).get("universe_refresh_ready", True):
+                    u_reason = str(universe_meta.get(m, {}).get("universe_refresh_reason") or "UNIVERSE_REFRESH_PENDING")
+                    block_reason = f"当日动态候选池尚未刷新完成（{u_reason}），仅保留诊断结果，禁止发单"
+                    block_code = u_reason
                 elif symbol_stale:
                     block_reason = f"标的行情滞后（应为 {exp_dt_str}，实际 {last_dt_str}），请刷新后重新扫描"
                     block_code = "STALE_DATA"
@@ -1259,13 +1296,23 @@ class LiveSignalScanner:
             for r in results_list:
                 counts[r["status"]] = counts.get(r["status"], 0) + 1
             fault_cnt = sum(counts.get(st, 0) for st in SCAN_FAULT_STATUSES)
-            is_complete = bool(meta["universe_known"]) and bool(meta["benchmark_fresh"]) and fault_cnt == 0
+            uni_refresh_ready = bool(meta.get("universe_refresh_ready", True))
+            uni_refresh_reason = str(meta.get("universe_refresh_reason") or "OK")
+            uni_readiness = meta.get("universe_readiness") or {}
+            is_complete = bool(meta["universe_known"]) and uni_refresh_ready and bool(meta["benchmark_fresh"]) and fault_cnt == 0
             market_coverage[m.value] = {
                 "market": m.value,
                 "target_close_date": meta["target_close_date"],
                 "universe_known": bool(meta["universe_known"]),
                 "universe_count": meta["universe_count"],
                 "universe_symbols": meta["universe_symbols"],
+                "universe_refresh_ready": uni_refresh_ready,
+                "universe_refresh_reason": uni_refresh_reason,
+                "universe_trade_date": meta.get("universe_trade_date"),
+                "universe_raw_sha256": uni_readiness.get("raw_sha256"),
+                "universe_eligible_sha256": uni_readiness.get("eligible_sha256"),
+                "universe_source_manifest": uni_readiness.get("manifest"),
+                "universe_eligible_symbols": uni_readiness.get("eligible_symbols"),
                 "benchmark_fresh": bool(meta["benchmark_fresh"]),
                 "is_complete_coverage": is_complete,
                 "fault_count": fault_cnt,

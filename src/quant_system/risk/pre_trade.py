@@ -48,6 +48,7 @@ class PreTradeRiskGate:
         check_exchange_env: bool = False,
         simulated: bool = True,
         check_duplicate: bool = True,
+        exclude_intent_id: str | None = None,
     ) -> PreTradeCheckResult:
         # 0. P0-8 Environment Guardrail (blocks research profiles from touching exchanges / unsafe live params)
         if check_exchange_env:
@@ -69,13 +70,40 @@ class PreTradeRiskGate:
                 f"全局急停开关 (Kill Switch / {ks.get('mode', 'BLOCK_NEW_ORDERS')}) 已开启: {ks.get('reason') or '禁止一切发单'}",
             )
 
-        # 3. P0-4 Pending Reconciliation Lock on same symbol/inst_id
+        # 3. P0-4 / P1-1 Pending Reconciliation & Unknown-Frozen Intent Lock on same symbol/inst_id
         for key in {k for k in (inst_id, symbol) if k}:
             if self.ledger.has_pending_reconciliation_order(key):
                 return PreTradeCheckResult(
                     False,
                     f"{key} 存在待确认/未对账订单 (PENDING_RECONCILIATION)，对账完成前冻结该标的新发单！",
                 )
+        try:
+            with self.ledger._connect() as conn:
+                if exclude_intent_id:
+                    frz = conn.execute(
+                        """
+                        SELECT intent_id, cl_ord_id, state FROM strategy_intents
+                        WHERE inst_id = ? AND intent_id != ? AND state IN ('UNKNOWN_FROZEN', 'TIMEOUT_QUERY_FIRST', 'SENDING')
+                        LIMIT 1
+                        """,
+                        (inst_id, exclude_intent_id),
+                    ).fetchone()
+                else:
+                    frz = conn.execute(
+                        """
+                        SELECT intent_id, cl_ord_id, state FROM strategy_intents
+                        WHERE inst_id = ? AND state IN ('UNKNOWN_FROZEN', 'TIMEOUT_QUERY_FIRST', 'SENDING')
+                        LIMIT 1
+                        """,
+                        (inst_id,),
+                    ).fetchone()
+            if frz is not None:
+                return PreTradeCheckResult(
+                    False,
+                    f"{inst_id} 存在未知/冻结意图 {frz['intent_id']} ({frz['cl_ord_id']} · {frz['state']})，禁止换号绕过对账确认！",
+                )
+        except Exception:
+            pass
 
         # 4. Market eligibility & direction constraint
         m_cfg = self.config.markets[market]

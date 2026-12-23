@@ -385,3 +385,127 @@ def run_controlled_v3_comparison(
         "inputs_manifest": inputs_manifest,
         "output_dir": str(output_dir),
     }
+
+
+def run_separated_factor_study(
+    *,
+    root_dir: Path,
+    output_dir: Path,
+    eval_start: str = "2023-07-01",
+    eval_end: str = "2026-12-22",
+    seed: int = 42,
+    include_dynamic_pool: bool = True,
+) -> dict[str, Any]:
+    """P1-2 (T36 / T37): Controlled fixed-interval study separating:
+    1) Version effect (`v3.0-control-global-dd` vs `v3.0-shadow` on identical verified static pool)
+    2) Pool effect (static verified 10-symbol A-share pool vs cached dynamic A-share pool)
+    3) Cost effect (1x baseline vs 2x stress on both pools)
+    Honestly discloses survivorship / delisting / sample-size caveats; never overrides BTC pause.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    static_out = output_dir / "static_verified_10"
+    static_res = run_controlled_v3_comparison(
+        root_dir=root_dir,
+        output_dir=static_out,
+        eval_start=eval_start,
+        eval_end=eval_end,
+        use_static_a_share_pool=True,
+        strict_universe=True,
+        seed=seed,
+    )
+
+    dyn_res: dict[str, Any] | None = None
+    if include_dynamic_pool:
+        dyn_out = output_dir / "cached_dynamic_pool"
+        dyn_res = run_controlled_v3_comparison(
+            root_dir=root_dir,
+            output_dir=dyn_out,
+            eval_start=eval_start,
+            eval_end=eval_end,
+            use_static_a_share_pool=False,
+            strict_universe=False,
+            seed=seed,
+        )
+
+    sc = static_res["runs"]["control_global_dd"]
+    sd = static_res["runs"]["deployed_v3_shadow"]
+    version_delta_1x = round(sd["global_1x_return_pct"] - sc["global_1x_return_pct"], 2)
+    cost_delta_static = round(sd["global_2x_return_pct"] - sd["global_1x_return_pct"], 2)
+
+    pool_section: dict[str, Any] = {"executed": False}
+    if dyn_res is not None:
+        dd = dyn_res["runs"]["deployed_v3_shadow"]
+        pool_section = {
+            "executed": True,
+            "dynamic_loaded_symbols": len(dyn_res["inputs_manifest"].get("loaded_symbols", [])),
+            "dynamic_excluded_or_invalid": len(dyn_res["inputs_manifest"].get("invalid_symbols", {})),
+            "deployed_1x_return_pct": dd["global_1x_return_pct"],
+            "deployed_2x_return_pct": dd["global_2x_return_pct"],
+            "deployed_1x_max_dd_pct": dd["global_1x_max_dd_pct"],
+            "cycles_count": dd["cycles_count"],
+            "pool_delta_1x_pct": round(dd["global_1x_return_pct"] - sd["global_1x_return_pct"], 2),
+            "cost_delta_dynamic_pct": round(dd["global_2x_return_pct"] - dd["global_1x_return_pct"], 2),
+            "markets": dd["markets"],
+            "bundle_verified": bool(dyn_res["bundle_verification"].get("recomputation_verified")),
+        }
+
+    caveats = [
+        "缓存动态池仅含当前存续标的，缺失历史已退市股票的完整 PIT 成分（存在幸存者偏差，不可直接外推为实盘收益）",
+        "固定区间 2023-07-01 ~ 2026-12-22 与其他短区间报告不可直接混比收益差",
+        "BTC 当前研究裁决维持暂停推进，US_STOCK 保持停用，A 股样本继续取样",
+    ]
+    summary = {
+        "generated_at_utc": now_iso,
+        "git_commit": static_res["inputs_manifest"]["git_commit"],
+        "fixed_window": f"{eval_start} ~ {eval_end}",
+        "seed": seed,
+        "version_effect_on_static_10": {
+            "control_1x_pct": sc["global_1x_return_pct"],
+            "deployed_1x_pct": sd["global_1x_return_pct"],
+            "delta_1x_pct": version_delta_1x,
+            "first_divergence_date": sd.get("equity_index_first_diff"),
+        },
+        "cost_effect_on_static_10": {
+            "deployed_1x_pct": sd["global_1x_return_pct"],
+            "deployed_2x_pct": sd["global_2x_return_pct"],
+            "delta_2x_vs_1x_pct": cost_delta_static,
+        },
+        "pool_effect": pool_section,
+        "static_markets": sd["markets"],
+        "static_bundle_verified": bool(static_res["bundle_verification"].get("recomputation_verified")),
+        "caveats": caveats,
+    }
+    (output_dir / "factor_separation.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    lines = [
+        f"# T36 / T37 固定区间三因子分离研究报告 (`{summary['git_commit']}`)",
+        "",
+        f"- 固定评估区间: `{eval_start} ~ {eval_end}` | 随机种子: `{seed}` | 生成时间 (UTC): `{now_iso}`",
+        "",
+        "## 一、版本影响（同静态 10 标的池、同区间，仅变更 `per_market_dd_throttle`）",
+        f"- 对照组 (`v3.0-control-global-dd`): `{sc['global_1x_return_pct']:+.2f}%`（2x 成本 `{sc['global_2x_return_pct']:+.2f}%`）",
+        f"- 部署版 (`v3.0-shadow`): `{sd['global_1x_return_pct']:+.2f}%`（2x 成本 `{sd['global_2x_return_pct']:+.2f}%`，最大回撤 `{sd['global_1x_max_dd_pct']:.2f}%`）",
+        f"- **版本净差 (1x)**: `{version_delta_1x:+.2f}%` | 首次净值分歧日: `{sd.get('equity_index_first_diff') or '无差异'}`",
+        "",
+        "## 二、成本影响（同静态 10 标的池、同部署版，1x vs 2x 成本压力）",
+        f"- 1x 基准收益 `{sd['global_1x_return_pct']:+.2f}%` → 2x 压力收益 `{sd['global_2x_return_pct']:+.2f}%`（差值 `{cost_delta_static:+.2f}%`）",
+        "",
+        "## 三、股票池影响（同区间、同部署版：静态 10 池 vs 缓存动态池）",
+    ]
+    if pool_section.get("executed"):
+        lines.extend([
+            f"- 缓存动态池载入 `{pool_section['dynamic_loaded_symbols']}` 只 A 股标的：1x 收益 `{pool_section['deployed_1x_return_pct']:+.2f}%`、2x 成本 `{pool_section['deployed_2x_return_pct']:+.2f}%`、最大回撤 `{pool_section['deployed_1x_max_dd_pct']:.2f}%`、完整周期 `{pool_section['cycles_count']}`",
+            f"- **股票池差值 (1x)**: `{pool_section['pool_delta_1x_pct']:+.2f}%` | 动态池 2x vs 1x 成本差: `{pool_section['cost_delta_dynamic_pct']:+.2f}%`",
+        ])
+    else:
+        lines.append("- 本次未启用动态池对照 (`include_dynamic_pool=False`)。")
+    lines.extend(["", "## 四、退市、幸存者偏差与分市场边界披露"])
+    for c in caveats:
+        lines.append(f"- {c}")
+    (output_dir / "factor_separation.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return summary

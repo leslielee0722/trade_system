@@ -375,11 +375,20 @@ class OrderManagementSystem:
             if not matrix_dec.allowed:
                 raise ValueError(f"统一风控矩阵拦截: {'; '.join(matrix_dec.blocking_reasons)}")
 
-        # 1. T20 unified stable intent & atomic claim-before-send (also rejects frozen instruments!)
+        # 1. T20 / P1-1 unified stable intent & atomic claim-before-send (also rejects frozen instruments!)
         nonce = idempotency_nonce or datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
         eff_intent_id = intent_id
         claimed_intent: dict[str, Any] | None = None
         if eff_intent_id:
+            # P1-1: NEVER allow bypassing an UNKNOWN_FROZEN / SENDING intent on the same instrument
+            # by swapping to a brand-new intent_id!
+            frozen_list = self.event_ledger.list_frozen_intents(environment=env_id, account_id=acct_id, inst_id=inst_id)
+            other_frozen = [f for f in frozen_list if str(f.get("intent_id")) != str(eff_intent_id)]
+            if other_frozen:
+                f0 = other_frozen[0]
+                raise IntentFrozenError(
+                    f"标的 {inst_id} 存在未决冻结意图 {f0['intent_id']} ({f0['cl_ord_id']} · {f0['state']})，禁止通过更换 intent_id 绕过对账确认"
+                )
             claimed, claimed_intent = self.event_ledger.claim_intent_for_send(
                 intent_id=eff_intent_id,
                 environment=env_id,
@@ -438,6 +447,7 @@ class OrderManagementSystem:
             check_exchange_env=True,
             simulated=self.adapter.creds.simulated,
             check_duplicate=(not bool(eff_intent_id)),
+            exclude_intent_id=eff_intent_id,
         )
         if not gate_res.passed:
             if eff_intent_id:

@@ -10,6 +10,47 @@ import {
 } from "../api";
 import { fmtNum, fmtPrice, fmtTimeShort, MARKET_LABELS, resolveDefaultInstId } from "../utils/format";
 
+// P1-1: Durable in-memory fallback when window.sessionStorage is disabled or throws SecurityError/QuotaExceededError.
+// Ensures cross-minute / post-timeout retries still reuse the exact same client intent_id.
+const memoryDraftIntents = new Map<string, string>();
+const TERMINAL_ORDER_STATUSES = new Set(["FILLED", "REJECTED", "CANCELED", "IDEMPOTENT_REPLAY"]);
+
+function resolveDraftIntentId(draftKey: string): string {
+  const mint = () => {
+    const rnd = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    return `ui_${rnd}`;
+  };
+  try {
+    const existing = window.sessionStorage.getItem(draftKey);
+    if (existing) {
+      memoryDraftIntents.set(draftKey, existing);
+      return existing;
+    }
+    const mem = memoryDraftIntents.get(draftKey);
+    const id = mem || mint();
+    memoryDraftIntents.set(draftKey, id);
+    window.sessionStorage.setItem(draftKey, id);
+    return id;
+  } catch {
+    const mem = memoryDraftIntents.get(draftKey);
+    if (mem) return mem;
+    const id = mint();
+    memoryDraftIntents.set(draftKey, id);
+    return id;
+  }
+}
+
+function clearDraftIntentId(draftKey: string): void {
+  memoryDraftIntents.delete(draftKey);
+  try {
+    window.sessionStorage.removeItem(draftKey);
+  } catch {
+    // ignore storage cleanup errors
+  }
+}
+
 export interface OrderDrawerSeed {
   channel: "OKX" | "LOCAL";
   market: Market;
@@ -61,6 +102,7 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewErr, setPreviewErr] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
   const reqSeqRef = useRef(0);
 
   // Re-initialize cleanly whenever seed changes
@@ -238,12 +280,13 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
       : Boolean(preview && preview.can_submit && preview.contracts > 0 && quoteMatched && (isDemo || liveConfirmed)));
 
   const handleSubmit = async () => {
-    if (!canSubmit || submitting) return;
+    if (!canSubmit || submitting || submitLockRef.current) return;
     if (channel === "OKX" && (!preview?.quoted_at || Date.now() - Date.parse(preview.quoted_at) >= 90_000)) {
       void runPreview();
       onError("报价已过期，正在刷新，请复核后重新提交");
       return;
     }
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       if (channel === "LOCAL") {
@@ -262,23 +305,11 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
         onSubmitted(`已写入本地账本：${market} ${symbol} ${direction}（未向交易所发单）`);
         onClose();
       } else if (preview) {
-        // P0-4: Persist an explicit client request_id/intent_id per confirmation draft in sessionStorage.
-        // Retrying after a network drop (even across minute boundaries) reuses the exact same intent_id;
-        // once settled, clearing the draft key ensures a new confirmation mints a brand-new intent_id!
+        // P0-4 / P1-1: Persist an explicit client request_id/intent_id per confirmation draft
+        // in sessionStorage with durable in-memory fallback when storage is unavailable.
+        // Only clear once a definitive terminal status returns; preserve on timeout/unknown/network error!
         const draftKey = `yc_okx_intent_v1:${isDemo ? "demo" : "live"}:${preview.inst_id}:${direction}:${preview.contracts}:${Number(stopPrice)}:${Number(leverage) || 1}:${orderType}:${limitPrice || ""}`;
-        let activeIntentId = "";
-        try {
-          activeIntentId = window.sessionStorage.getItem(draftKey) || "";
-          if (!activeIntentId) {
-            const rnd = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-              ? crypto.randomUUID()
-              : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-            activeIntentId = `ui_${rnd}`;
-            window.sessionStorage.setItem(draftKey, activeIntentId);
-          }
-        } catch {
-          activeIntentId = `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-        }
+        const activeIntentId = resolveDraftIntentId(draftKey);
         const res = await api.placeOKXOrder({
           simulated: isDemo,
           plan,
@@ -295,10 +326,8 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
           intent_id: activeIntentId,
           request_id: activeIntentId,
         });
-        try {
-          window.sessionStorage.removeItem(draftKey);
-        } catch {
-          // ignore storage cleanup errors
+        if (TERMINAL_ORDER_STATUSES.has(String(res.status || "").toUpperCase())) {
+          clearDraftIntentId(draftKey);
         }
         onSubmitted(
           `已提交 OKX ${isDemo ? "模拟盘" : "实盘"}委托：${preview.inst_id} ${preview.contracts} ${preview.inst_type === "SWAP" ? "张" : preview.ct_val_ccy} · 状态 ${res.status} · 意图 ${activeIntentId}`
@@ -308,6 +337,7 @@ export function OrderDrawer({ seed, snapshot, onClose, onSubmitted, onError }: P
     } catch (e: any) {
       onError(e?.message || "提交失败");
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };

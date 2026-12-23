@@ -1,0 +1,316 @@
+"""Out-of-Process Independent Watchdog, 4-Axis Health Separation & Alert Lifecycle (T06).
+
+Observes from outside the trading loop:
+- Service reachability, last successful reconcile age (>5 min => expired & blocks new risk)
+- Scan gaps, disk usage, latest backup freshness, and optional TLS certificate expiry
+- Separates 4 axes: service_reachable, market_data_fresh, protection_valid, notification_delivered
+- Coalesces identical ongoing faults, tracks retry/ack/recovery/silence, and marks unverified external
+  channels explicitly as `UNVERIFIED` until an actual delivery receipt succeeds.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import shutil
+import socket
+import ssl
+from typing import Any
+import uuid
+
+import requests
+
+from quant_system.live.ledger import PortfolioLedger
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        s = str(ts).strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def check_tls_cert_days(hostname: str, port: int = 443, timeout: float = 3.0) -> float | None:
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((hostname, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
+                cert = ssock.getpeercert()
+        not_after = cert.get("notAfter")
+        if not not_after:
+            return None
+        exp = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        return round((exp - _utc_now()).total_seconds() / 86400.0, 1)
+    except Exception:
+        return None
+
+
+class AlertLifecycleManager:
+    """Coalesces identical faults, tracks first_seen/retry/ack/recovery/silence, and verifies webhook receipts."""
+
+    def __init__(self, ledger: PortfolioLedger) -> None:
+        self.ledger = ledger
+
+    def report_fault(
+        self,
+        *,
+        fault_key: str,
+        market: str,
+        symbol: str,
+        alert_type: str,
+        severity: str,
+        title: str,
+        message: str,
+        webhook_url: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        now = now_dt or _utc_now()
+        now_s = _iso(now)
+
+        with self.ledger._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM alerts WHERE dedup_key = ? AND resolved = 0 ORDER BY created_at DESC LIMIT 1",
+                (fault_key,),
+            ).fetchone()
+
+            if existing is not None:
+                silenced = _parse_iso(existing["silenced_until"])
+                occ = int(existing["occurrence_count"] or 1) + 1
+                conn.execute(
+                    "UPDATE alerts SET last_seen_at = ?, occurrence_count = ?, message = ? WHERE alert_id = ?",
+                    (now_s, occ, message, existing["alert_id"]),
+                )
+                return {
+                    "alert_id": str(existing["alert_id"]),
+                    "coalesced": True,
+                    "occurrence_count": occ,
+                    "silenced": bool(silenced and silenced > now),
+                    "delivery_status": "VERIFIED" if int(existing["delivery_verified"] or 0) else "UNVERIFIED",
+                }
+
+        delivery_verified = False
+        retry_count = 0
+        delivered_channels: list[str] = []
+        if webhook_url:
+            for attempt in range(2):
+                retry_count = attempt
+                try:
+                    r = requests.post(
+                        webhook_url,
+                        json={"fault_key": fault_key, "severity": severity, "title": title, "message": message, "time_utc": now_s},
+                        timeout=3.0,
+                    )
+                    if 200 <= r.status_code < 300:
+                        delivery_verified = True
+                        delivered_channels.append("webhook_verified")
+                        break
+                except Exception:
+                    continue
+
+        alert_id = f"ALT-{uuid.uuid4().hex[:10].upper()}"
+        with self.ledger._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO alerts (
+                    alert_id, dedup_key, created_at, market, symbol, alert_type, severity,
+                    title, message, detail_json, delivered_channels, acknowledged, resolved,
+                    first_seen_at, last_seen_at, occurrence_count, retry_count, delivery_verified
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, 1, ?, ?)
+                """,
+                (
+                    alert_id, fault_key, now_s, market, symbol, alert_type, severity,
+                    title, message, json.dumps({"fault_key": fault_key}), json.dumps(delivered_channels),
+                    now_s, now_s, retry_count, int(delivery_verified),
+                ),
+            )
+        return {
+            "alert_id": alert_id,
+            "coalesced": False,
+            "occurrence_count": 1,
+            "retry_count": retry_count,
+            "delivery_verified": delivery_verified,
+            "delivery_status": "VERIFIED" if delivery_verified else "UNVERIFIED",
+        }
+
+    def silence_fault(self, alert_id: str, *, minutes: int = 60, now_dt: datetime | None = None) -> str:
+        until = _iso((now_dt or _utc_now()) + timedelta(minutes=minutes))
+        with self.ledger._connect() as conn:
+            conn.execute("UPDATE alerts SET silenced_until = ? WHERE alert_id = ?", (until, alert_id))
+        return until
+
+    def record_recovery(
+        self,
+        *,
+        fault_key: str,
+        webhook_url: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_s = _iso(now_dt or _utc_now())
+        with self.ledger._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM alerts WHERE dedup_key = ? AND resolved = 0 ORDER BY created_at DESC LIMIT 1",
+                (fault_key,),
+            ).fetchone()
+            if existing is None:
+                return None
+            conn.execute(
+                "UPDATE alerts SET resolved = 1, resolved_at = ?, recovered_at = ? WHERE alert_id = ?",
+                (now_s, now_s, existing["alert_id"]),
+            )
+        delivered = False
+        if webhook_url:
+            try:
+                r = requests.post(
+                    webhook_url,
+                    json={"fault_key": fault_key, "event": "RECOVERED", "recovered_at": now_s},
+                    timeout=3.0,
+                )
+                delivered = 200 <= r.status_code < 300
+            except Exception:
+                delivered = False
+        return {
+            "alert_id": str(existing["alert_id"]),
+            "fault_key": fault_key,
+            "recovered_at": now_s,
+            "recovery_notified": delivered,
+        }
+
+
+class ExternalWatchdog:
+    """Independent observer checking service, data freshness, 5-min protection TTL, backups & disk."""
+
+    def __init__(
+        self,
+        ledger: PortfolioLedger,
+        *,
+        health_url: str | None = None,
+        backup_dir: Path | None = None,
+        protection_max_age_seconds: float = 300.0,
+        backup_max_age_hours: float = 36.0,
+        disk_warn_pct: float = 85.0,
+        tls_host: str | None = None,
+    ) -> None:
+        self.ledger = ledger
+        self.health_url = health_url
+        self.backup_dir = backup_dir
+        self.protection_max_age_seconds = protection_max_age_seconds
+        self.backup_max_age_hours = backup_max_age_hours
+        self.disk_warn_pct = disk_warn_pct
+        self.tls_host = tls_host
+        self.alerts = AlertLifecycleManager(ledger)
+
+    def inspect(
+        self,
+        *,
+        now_dt: datetime | None = None,
+        webhook_url: str | None = None,
+        enforce_block_on_stale_protection: bool = True,
+    ) -> dict[str, Any]:
+        now = now_dt or _utc_now()
+        now_s = _iso(now)
+
+        # 1. Service reachability
+        service_reachable: bool | None = None
+        if self.health_url:
+            try:
+                r = requests.get(self.health_url, timeout=3.0)
+                service_reachable = r.status_code == 200
+            except Exception:
+                service_reachable = False
+
+        # 2. Protection validity (strict 5-minute TTL!)
+        rec = self.ledger.get_last_reconcile_report()
+        prot_valid = False
+        prot_reason = "NEVER_RUN"
+        prot_age: float | None = None
+        if rec and rec.get("status") == "MATCHED":
+            chk = _parse_iso(rec.get("checked_at"))
+            if chk is not None:
+                prot_age = (now - chk).total_seconds()
+                if 0 <= prot_age <= self.protection_max_age_seconds:
+                    prot_valid = True
+                    prot_reason = "FRESH_MATCHED"
+                else:
+                    prot_reason = f"EXPIRED ({prot_age:.0f}s > {self.protection_max_age_seconds:.0f}s)"
+            else:
+                prot_reason = "INVALID_TIMESTAMP"
+        elif rec:
+            prot_reason = str(rec.get("status"))
+
+        blocks_new_risk = not prot_valid
+        if blocks_new_risk and enforce_block_on_stale_protection:
+            # Automatically disable auto-trading & record coalesced fault without clearing safety locks
+            self.ledger.save_okx_auto_config({"enabled": False})
+            self.alerts.report_fault(
+                fault_key="WATCHDOG:PROTECTION_STALE",
+                market="GLOBAL",
+                symbol="PROTECTION",
+                alert_type="WATCHDOG_PROTECTION_STALE",
+                severity="CRITICAL",
+                title="保护监控过期或异常 — 已阻断新增风险",
+                message=f"对账/保护状态: `{prot_reason}`（上限 {self.protection_max_age_seconds:.0f}s），自动交易已关闭。",
+                webhook_url=webhook_url,
+                now_dt=now,
+            )
+        elif prot_valid:
+            self.alerts.record_recovery(fault_key="WATCHDOG:PROTECTION_STALE", webhook_url=webhook_url, now_dt=now)
+
+        # 3. Scan coverage / market data freshness
+        cov = self.ledger.get_scan_coverage_summary()
+        unfinished_cnt = sum(len(m.get("unfinished_jobs", [])) for m in cov.get("markets", {}).values())
+        market_data_fresh = unfinished_cnt == 0 and bool(cov.get("markets"))
+
+        # 4. Disk & backup freshness
+        disk_usage = shutil.disk_usage(self.ledger.db_path.parent)
+        disk_pct = round(disk_usage.used / max(disk_usage.total, 1) * 100.0, 2)
+        backup_age_hours: float | None = None
+        if self.backup_dir and self.backup_dir.exists():
+            snaps = sorted(self.backup_dir.glob("*.db*"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if snaps:
+                mtime = datetime.fromtimestamp(snaps[0].stat().st_mtime, timezone.utc)
+                backup_age_hours = round((now - mtime).total_seconds() / 3600.0, 2)
+
+        # 5. Notification channel verification status (explicitly UNVERIFIED unless receipt confirmed!)
+        wh_cfg = self.ledger.get_webhook_config()
+        notif_status = "DISABLED"
+        if webhook_url:
+            notif_status = "CONFIGURED_LOCAL_RECEIVER"
+        elif wh_cfg.get("enabled"):
+            notif_status = "UNVERIFIED_EXTERNAL"
+
+        tls_days = check_tls_cert_days(self.tls_host) if self.tls_host else None
+
+        return {
+            "checked_at": now_s,
+            "axes": {
+                "service_reachable": service_reachable,
+                "market_data_fresh": market_data_fresh,
+                "protection_valid": prot_valid,
+                "notification_delivered": notif_status,
+            },
+            "protection": {
+                "valid": prot_valid,
+                "reason": prot_reason,
+                "age_seconds": round(prot_age, 1) if prot_age is not None else None,
+                "blocks_new_risk": blocks_new_risk,
+            },
+            "scan_unfinished_count": unfinished_cnt,
+            "disk_used_pct": disk_pct,
+            "disk_warning": disk_pct >= self.disk_warn_pct,
+            "backup_age_hours": backup_age_hours,
+            "backup_stale": (backup_age_hours is None or backup_age_hours > self.backup_max_age_hours) if self.backup_dir else None,
+            "tls_days_remaining": tls_days,
+        }

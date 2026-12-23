@@ -35,11 +35,18 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from quant_system import __version__
+from quant_system.api.security import (
+    ROLE_OPERATOR,
+    ROLE_READONLY,
+    check_csrf_origin,
+    check_role_permission,
+)
 from quant_system.backtest.archive import compare_cache, run_directory
 from quant_system.backtest.framework_research import run_framework_research
 from quant_system.backtest.inputs import Venue, load_inputs
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig, load_config
+from quant_system.core.config_audit import ConfigAuditManager
 from quant_system.core.models import (
     ConvictionTier,
     Direction,
@@ -48,6 +55,7 @@ from quant_system.core.models import (
     Timeframe,
 )
 from quant_system.data.store import DataWarehouse
+from quant_system.execution.event_ledger import ReplayableExecutionLedger
 from quant_system.execution.legacy_audit import (
     audit_btc_legacy_position,
     audit_nvda_legacy_position,
@@ -72,6 +80,8 @@ from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.live.operations import Operations
 from quant_system.live.scan_jobs import ScanJobCoordinator
 from quant_system.live.scanner import LiveSignalScanner
+from quant_system.live.watchdog import ExternalWatchdog
+from quant_system.ops.dr_rehearsal import check_reports_capacity
 from quant_system.regime.ma60_filter import compute_daily_direction_series
 from quant_system.risk.exchange import check_account
 from quant_system.risk.pre_trade import PreTradeRiskGate
@@ -386,6 +396,9 @@ def create_app(
         cfg.system.reports_dir=str(Path(env_path).parent/"reports")
     warehouse = DataWarehouse(data_dir=cfg.system.data_dir)
     ledger = PortfolioLedger(db_path=Path(cfg.system.data_dir) / "ledger.db", config=cfg)
+    event_ledger = ReplayableExecutionLedger(ledger)
+    config_auditor = ConfigAuditManager(ledger)
+    watchdog = ExternalWatchdog(ledger)
     scanner = LiveSignalScanner(cfg, warehouse, ledger)
     scan_coordinator = ScanJobCoordinator(cfg, warehouse, ledger, scanner)
     a_share_universe = scanner.a_share_universe
@@ -592,6 +605,8 @@ def create_app(
     if os.environ.get("REQUIRE_DASHBOARD_AUTH")=="1" and dashboard_password in ("","change_me_to_a_strong_password"):
         raise RuntimeError("云端看板需要独立登录密码")
     dashboard_user = (os.environ.get("DASHBOARD_USER") or env_file_map.get("DASHBOARD_USER") or "admin").strip() or "admin"
+    readonly_user = (os.environ.get("DASHBOARD_READONLY_USER") or env_file_map.get("DASHBOARD_READONLY_USER") or "").strip()
+    readonly_password = (os.environ.get("DASHBOARD_READONLY_PASSWORD") or env_file_map.get("DASHBOARD_READONLY_PASSWORD") or "").strip()
     auth_max_failures = max(3, int(os.environ.get("AUTH_MAX_FAILURES") or env_file_map.get("AUTH_MAX_FAILURES") or "5"))
     auth_lockout_seconds = max(60, int(os.environ.get("AUTH_LOCKOUT_SECONDS") or env_file_map.get("AUTH_LOCKOUT_SECONDS") or "900"))
     session_ttl_seconds = max(600, int(os.environ.get("AUTH_SESSION_TTL_SECONDS") or env_file_map.get("AUTH_SESSION_TTL_SECONDS") or "43200"))
@@ -663,6 +678,11 @@ def create_app(
             return auth_lockout_seconds
         return 0
 
+    def _user_role(username: str | None) -> str:
+        if readonly_user and username == readonly_user and readonly_user != dashboard_user:
+            return ROLE_READONLY
+        return ROLE_OPERATOR
+
     def _authenticate_request(request: Request) -> tuple[bool, str | None]:
         """Verify either HttpOnly server-backed session cookie or HTTP Basic Auth header."""
         if not dashboard_password:
@@ -673,7 +693,7 @@ def create_app(
             sess = ledger.verify_auth_session(raw_cookie, pw_fingerprint)
             if sess is not None:
                 return True, sess["username"]
-        # 2) HTTP Basic Auth (API/script compatibility)
+        # 2) HTTP Basic Auth (API/script compatibility, supports OPERATOR & READONLY roles)
         auth_header = request.headers.get("Authorization", "")
         if auth_header.startswith("Basic "):
             try:
@@ -681,6 +701,13 @@ def create_app(
                 req_user, _, req_pass = decoded.partition(":")
                 if secrets.compare_digest(req_user, dashboard_user) and secrets.compare_digest(req_pass, dashboard_password):
                     return True, dashboard_user
+                if (
+                    readonly_user
+                    and readonly_password
+                    and secrets.compare_digest(req_user, readonly_user)
+                    and secrets.compare_digest(req_pass, readonly_password)
+                ):
+                    return True, readonly_user
             except Exception:
                 return False, None
         return False, None
@@ -691,6 +718,14 @@ def create_app(
             origin=request.headers.get("origin")
             if origin and origin != f"{'https' if _is_https_request(request) else 'http'}://{request.headers.get('host')}" and origin not in cors_origins:
                 return JSONResponse(status_code=403,content={"detail":"请求来源与看板不符"})
+            csrf_ok, csrf_reason = check_csrf_origin(
+                method=request.method,
+                origin=origin if origin not in cors_origins else None,
+                referer=request.headers.get("referer"),
+                host=request.headers.get("host"),
+            )
+            if not csrf_ok:
+                return JSONResponse(status_code=403, content={"detail": csrf_reason})
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -761,7 +796,13 @@ def create_app(
                     headers=headers,
                 )
 
+            role = _user_role(authed_user)
+            allowed, role_reason = check_role_permission(role, request.method, path)
+            if not allowed:
+                return JSONResponse(status_code=403, content={"detail": role_reason})
+
             request.state.authenticated_user = authed_user
+            request.state.authenticated_role = role
             failed_attempts.pop(client_ip, None)
             return await call_next(request)
 
@@ -1421,15 +1462,47 @@ def create_app(
         if req.exit_mode not in {"FIXED_2R", "MA20_TRAILING"}:
             raise HTTPException(status_code=400, detail="exit_mode 必须为 FIXED_2R 或 MA20_TRAILING")
         nonlocal cfg_hash
-        cfg.framework.exit_mode = req.exit_mode
-        cfg.framework.enable_pyramiding = req.enable_pyramiding
-        cfg.framework.enable_correlated_us_cap = req.enable_correlated_us_cap
-        cfg.framework.enable_us_volume_confirm = req.enable_us_volume_confirm
-        cfg.framework.max_entry_gap_atr = req.max_entry_gap_atr
+        config_auditor.apply_persistent_change(
+            cfg=cfg,
+            updates={
+                "exit_mode": req.exit_mode,
+                "enable_pyramiding": req.enable_pyramiding,
+                "enable_correlated_us_cap": req.enable_correlated_us_cap,
+                "enable_us_volume_confirm": req.enable_us_volume_confirm,
+                "max_entry_gap_atr": req.max_entry_gap_atr,
+            },
+            operator=dashboard_user,
+            role=ROLE_OPERATOR,
+            reason="API_PUT_FRAMEWORK_CONFIG",
+        )
         state["last_scan"] = None
         cfg_hash = cfg.config_hash()
         ledger.check_and_record_runtime_version(rule_version=cfg.framework.rule_version, config_hash=cfg_hash, deployment_commit=deploy_commit)
         return cfg.framework.model_dump()
+
+    @app.get("/api/config/audit")
+    def get_config_audit(limit: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
+        return {"changes": config_auditor.list_changes(limit=limit), "config_hash": cfg.config_hash()}
+
+    @app.get("/api/execution/cycles")
+    def get_execution_cycles() -> dict[str, Any]:
+        snap = event_ledger.snapshot_summary()
+        return {
+            "intents_count": snap.intents_count,
+            "fills_count": snap.fills_count,
+            "fee_events_count": snap.fee_events_count,
+            "discrepancies_count": snap.discrepancies_count,
+            "cycles": snap.cycles,
+            "discrepancies": event_ledger.list_discrepancies(),
+        }
+
+    @app.get("/api/ops/watchdog")
+    def get_ops_watchdog() -> dict[str, Any]:
+        return watchdog.inspect(enforce_block_on_stale_protection=False)
+
+    @app.get("/api/ops/capacity")
+    def get_ops_capacity(warn_mb: float = Query(default=500.0, ge=10.0)) -> dict[str, Any]:
+        return check_reports_capacity(Path(cfg.system.reports_dir), warn_mb=warn_mb)
 
     # --- P0/P1/P2 Institutional Control Endpoints ---
 

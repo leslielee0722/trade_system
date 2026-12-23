@@ -211,6 +211,44 @@ def release_drain(
     console.print_json(data=res)
 
 
+@app.command("watchdog")
+def watchdog_cmd(
+    health_url: str | None = typer.Option(None, help="Optional /api/health URL to probe"),
+    backup_dir: Path | None = typer.Option(None, help="Backup directory to check freshness"),
+    enforce_block: bool = typer.Option(False, help="Disable auto-trading when protection is stale"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Out-of-process independent watchdog checking service, data freshness, 5-min protection & backups (T06)."""
+    from quant_system.live.ledger import PortfolioLedger
+    from quant_system.live.watchdog import ExternalWatchdog
+
+    cfg = load_config(config_path)
+    ledger = PortfolioLedger(Path(cfg.system.data_dir) / "ledger.db", cfg)
+    wd = ExternalWatchdog(ledger, health_url=health_url, backup_dir=backup_dir)
+    console.print_json(data=wd.inspect(enforce_block_on_stale_protection=enforce_block))
+
+
+@app.command("dr-verify")
+def dr_verify_cmd(
+    backup_file: Path = typer.Argument(..., exists=True, dir_okay=False),
+    expected_sha256: str | None = typer.Option(None, help="Expected SHA-256 digest"),
+    decrypt_key_env: str | None = typer.Option(None, help="Env var holding Fernet key for encrypted backup"),
+) -> None:
+    """Rehearse off-host SQLite backup restore in isolation with trading & scheduler disabled (T08)."""
+    import os
+    from quant_system.ops.dr_rehearsal import rehearse_isolated_restore
+
+    key_bytes = os.environ.get(decrypt_key_env, "").encode("utf-8") if decrypt_key_env else None
+    res = rehearse_isolated_restore(
+        backup_path=backup_file,
+        expected_sha256=expected_sha256,
+        decryption_key=key_bytes if key_bytes else None,
+    )
+    console.print_json(data=res)
+    if not res.get("verified"):
+        raise typer.Exit(code=1)
+
+
 @app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),

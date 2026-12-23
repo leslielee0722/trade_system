@@ -23,7 +23,7 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 class ScanLeaseBusyError(RuntimeError):
@@ -252,6 +252,120 @@ class PortfolioLedger:
                     detail_json TEXT NOT NULL DEFAULT '{}'
                 );
 
+                CREATE TABLE IF NOT EXISTS strategy_intents (
+                    intent_id TEXT PRIMARY KEY,
+                    environment TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    inst_id TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    action_type TEXT NOT NULL DEFAULT 'OPEN',
+                    cl_ord_id TEXT NOT NULL UNIQUE,
+                    state TEXT NOT NULL DEFAULT 'CREATED',
+                    frozen_reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS order_fills (
+                    fill_id TEXT PRIMARY KEY,
+                    environment TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    exchange_event_id TEXT NOT NULL,
+                    intent_id TEXT,
+                    cycle_id TEXT,
+                    cl_ord_id TEXT,
+                    exchange_ord_id TEXT,
+                    inst_id TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    qty_dec TEXT NOT NULL,
+                    price_dec TEXT NOT NULL,
+                    fee_dec TEXT NOT NULL DEFAULT '0',
+                    currency TEXT NOT NULL DEFAULT 'USDT',
+                    event_time_utc TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    UNIQUE(environment, account_id, exchange_event_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS fee_events (
+                    fee_id TEXT PRIMARY KEY,
+                    environment TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    exchange_event_id TEXT NOT NULL,
+                    cycle_id TEXT,
+                    inst_id TEXT NOT NULL,
+                    fee_type TEXT NOT NULL,
+                    amount_dec TEXT NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'USDT',
+                    event_time_utc TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    UNIQUE(environment, account_id, exchange_event_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS position_cycles (
+                    cycle_id TEXT PRIMARY KEY,
+                    environment TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    inst_id TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    open_qty_dec TEXT NOT NULL DEFAULT '0',
+                    max_qty_dec TEXT NOT NULL DEFAULT '0',
+                    avg_entry_dec TEXT NOT NULL DEFAULT '0',
+                    realized_pnl_dec TEXT NOT NULL DEFAULT '0',
+                    total_fees_dec TEXT NOT NULL DEFAULT '0',
+                    total_funding_dec TEXT NOT NULL DEFAULT '0',
+                    currency TEXT NOT NULL DEFAULT 'USDT',
+                    opened_at TEXT NOT NULL,
+                    closed_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS reconciliation_discrepancies (
+                    disc_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    environment TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    cycle_id TEXT,
+                    symbol TEXT NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'USDT',
+                    expected_amount TEXT NOT NULL,
+                    actual_amount TEXT NOT NULL,
+                    diff_amount TEXT NOT NULL,
+                    tolerance TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    detail_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE TABLE IF NOT EXISTS account_cashflows (
+                    cf_id TEXT PRIMARY KEY,
+                    recorded_at TEXT NOT NULL,
+                    environment TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    key_version TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    amount_dec TEXT NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'USDT',
+                    continuity_verified INTEGER NOT NULL DEFAULT 1,
+                    note TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS config_audit_log (
+                    change_id TEXT PRIMARY KEY,
+                    changed_at TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'OPERATOR',
+                    scope TEXT NOT NULL DEFAULT 'PERSISTENT',
+                    old_hash TEXT NOT NULL,
+                    new_hash TEXT NOT NULL,
+                    diff_json TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    rolled_back_from TEXT
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_scan_jobs_market_close
                     ON scan_jobs(market, target_close_date DESC);
                 CREATE INDEX IF NOT EXISTS idx_scan_attempts_job
@@ -260,6 +374,12 @@ class PortfolioLedger:
                     ON scan_symbol_results(job_id, status);
                 CREATE INDEX IF NOT EXISTS idx_ledger_adjustments_pos
                     ON ledger_adjustments(position_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_order_fills_cycle
+                    ON order_fills(cycle_id, event_time_utc);
+                CREATE INDEX IF NOT EXISTS idx_position_cycles_open
+                    ON position_cycles(environment, account_id, inst_id, status);
+                CREATE INDEX IF NOT EXISTS idx_cashflows_acct
+                    ON account_cashflows(environment, account_id, recorded_at DESC);
                 """
             )
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(market_accounts)").fetchall()]
@@ -309,6 +429,18 @@ class PortfolioLedger:
                 conn.execute("ALTER TABLE alerts ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0")
             if "resolved_at" not in cols_alerts:
                 conn.execute("ALTER TABLE alerts ADD COLUMN resolved_at TEXT")
+            for col_name, col_def in (
+                ("first_seen_at", "TEXT"),
+                ("last_seen_at", "TEXT"),
+                ("occurrence_count", "INTEGER NOT NULL DEFAULT 1"),
+                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("acknowledged_at", "TEXT"),
+                ("recovered_at", "TEXT"),
+                ("silenced_until", "TEXT"),
+                ("delivery_verified", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in cols_alerts:
+                    conn.execute(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_def}")
             conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('schema_version', ?, ?)",
                 (json.dumps({"version": SCHEMA_VERSION}), _utc_now_iso()),

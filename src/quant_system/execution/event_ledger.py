@@ -40,6 +40,14 @@ class IntentFrozenError(RuntimeError):
     """Raised when attempting to resend an intent whose previous order is UNKNOWN/TIMEOUT."""
 
 
+class IntentPayloadConflictError(ValueError):
+    """Raised when reusing an intent_id with conflicting critical fields (symbol/direction/qty/stop)."""
+
+
+class IntentAlreadyClaimedError(RuntimeError):
+    """Raised when a concurrent worker/double-click tries to claim an intent already claimed or sent."""
+
+
 @dataclass(frozen=True)
 class ReplaySummary:
     intents_count: int
@@ -60,6 +68,164 @@ class ReplayableExecutionLedger:
     def deterministic_cl_ord_id(environment: str, account_id: str, intent_id: str) -> str:
         digest = hashlib.sha256(f"{environment}:{account_id}:{intent_id}".encode("utf-8")).hexdigest()[:20].upper()
         return f"QSI{digest}"
+
+    @staticmethod
+    def payload_fingerprint(
+        *,
+        market: str,
+        symbol: str,
+        inst_id: str,
+        direction: str,
+        action_type: str,
+        size: float,
+        stop_loss_price: float,
+    ) -> str:
+        raw = json.dumps(
+            {
+                "market": str(market).upper(),
+                "symbol": str(symbol).upper(),
+                "inst_id": str(inst_id).upper(),
+                "direction": str(direction).upper(),
+                "action_type": str(action_type).upper(),
+                "size": f"{float(size):.8f}",
+                "stop_loss_price": f"{float(stop_loss_price):.6f}",
+            },
+            sort_keys=True,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _ensure_payload_hash_column(self, conn) -> None:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(strategy_intents)").fetchall()}
+        if "payload_hash" not in cols:
+            conn.execute("ALTER TABLE strategy_intents ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''")
+
+    def list_frozen_intents(
+        self,
+        *,
+        environment: str | None = None,
+        account_id: str | None = None,
+        inst_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["state IN ('UNKNOWN_FROZEN', 'TIMEOUT_QUERY_FIRST', 'SENDING')"]
+        params: list[Any] = []
+        if environment:
+            clauses.append("environment = ?")
+            params.append(environment)
+        if account_id:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if inst_id:
+            clauses.append("inst_id = ?")
+            params.append(inst_id)
+        with self.ledger._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM strategy_intents WHERE {' AND '.join(clauses)} ORDER BY created_at ASC",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def claim_intent_for_send(
+        self,
+        *,
+        intent_id: str,
+        environment: str,
+        account_id: str,
+        market: str,
+        symbol: str,
+        inst_id: str,
+        direction: str,
+        action_type: str = "OPEN",
+        size: float = 0.0,
+        stop_loss_price: float = 0.0,
+        now_iso: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Atomically persist & claim exclusive send right in SQLite BEFORE any network call (T20).
+
+        - Rejects same intent_id with conflicting critical fields (`IntentPayloadConflictError`)
+        - Rejects ANY new intent for the same (env, account, inst_id) while an existing intent is frozen (`IntentFrozenError`)
+        - Guarantees at most ONE concurrent caller obtains `claimed=True`; duplicates receive `(False, existing_row)`.
+        """
+        ts = now_iso or _utc_now()
+        cl_ord_id = self.deterministic_cl_ord_id(environment, account_id, intent_id)
+        p_hash = self.payload_fingerprint(
+            market=market, symbol=symbol, inst_id=inst_id, direction=direction,
+            action_type=action_type, size=size, stop_loss_price=stop_loss_price,
+        )
+        conn = self.ledger._connect_immediate()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._ensure_payload_hash_column(conn)
+            # 1. Check for ANY frozen/unknown intent on the same instrument (blocks bypassing freeze with a new ID!)
+            frozen_other = conn.execute(
+                """
+                SELECT * FROM strategy_intents
+                WHERE environment = ? AND account_id = ? AND inst_id = ?
+                  AND state IN ('UNKNOWN_FROZEN', 'TIMEOUT_QUERY_FIRST')
+                LIMIT 1
+                """,
+                (environment, account_id, inst_id),
+            ).fetchone()
+            if frozen_other is not None:
+                conn.rollback()
+                raise IntentFrozenError(
+                    f"标的 {inst_id} 存在未决冻结意图 {frozen_other['intent_id']} ({frozen_other['cl_ord_id']} · {frozen_other['state']})，"
+                    "必须先按原编号查询核对回执，严禁换编号或重复发单"
+                )
+
+            # 2. Check existing row for this intent_id
+            row = conn.execute("SELECT * FROM strategy_intents WHERE intent_id = ?", (intent_id,)).fetchone()
+            if row is not None:
+                existing_hash = str(row["payload_hash"] or "")
+                if existing_hash and existing_hash != p_hash:
+                    conn.rollback()
+                    self.record_discrepancy(
+                        environment=environment,
+                        account_id=account_id,
+                        market=market,
+                        symbol=symbol,
+                        discrepancy_type="INTENT_PAYLOAD_CONFLICT",
+                        detail=f"重复意图 {intent_id} 的关键字段与已落库委托不一致 (old={existing_hash}, new={p_hash})",
+                    )
+                    raise IntentPayloadConflictError(
+                        f"意图 {intent_id} 关键字段冲突（数量/方向/标的/止损不一致），已拒绝发送并留痕"
+                    )
+                st = str(row["state"])
+                if st in {"UNKNOWN_FROZEN", "TIMEOUT_QUERY_FIRST"}:
+                    conn.rollback()
+                    raise IntentFrozenError(
+                        f"意图 {intent_id} ({row['cl_ord_id']}) 处于 {st} 冻结态，必须先查询原委托"
+                    )
+                if st == "CREATED":
+                    conn.execute(
+                        "UPDATE strategy_intents SET state = 'SENDING', payload_hash = ?, updated_at = ? WHERE intent_id = ?",
+                        (p_hash, ts, intent_id),
+                    )
+                    claimed_row = conn.execute("SELECT * FROM strategy_intents WHERE intent_id = ?", (intent_id,)).fetchone()
+                    conn.commit()
+                    return True, dict(claimed_row)
+                # Already SENDING / SUBMITTED / FILLED / CANCELED / REJECTED -> do NOT double-send!
+                conn.commit()
+                return False, dict(row)
+
+            # 3. Fresh insert directly into SENDING (atomic single-winner claim)
+            conn.execute(
+                """
+                INSERT INTO strategy_intents (
+                    intent_id, environment, account_id, market, symbol, inst_id,
+                    direction, action_type, cl_ord_id, state, frozen_reason, payload_hash, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SENDING', '', ?, ?, ?)
+                """,
+                (intent_id, environment, account_id, market, symbol, inst_id, direction.upper(), action_type.upper(), cl_ord_id, p_hash, ts, ts),
+            )
+            created = conn.execute("SELECT * FROM strategy_intents WHERE intent_id = ?", (intent_id,)).fetchone()
+            conn.commit()
+            return True, dict(created)
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def prepare_intent(
         self,
@@ -477,6 +643,33 @@ class ReplayableExecutionLedger:
             cycles=cycles,
             discrepancies_count=disc_n,
         )
+
+    def record_discrepancy(
+        self,
+        *,
+        environment: str,
+        account_id: str,
+        market: str,
+        symbol: str,
+        discrepancy_type: str,
+        detail: str,
+        cycle_id: str | None = None,
+    ) -> dict[str, Any]:
+        did = f"disc_{uuid.uuid4().hex[:12]}"
+        now = _utc_now()
+        payload = {"discrepancy_type": discrepancy_type, "market": market, "detail": detail}
+        with self.ledger._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO reconciliation_discrepancies (
+                    disc_id, created_at, environment, account_id, cycle_id, symbol,
+                    currency, expected_amount, actual_amount, diff_amount, tolerance, status, detail_json
+                ) VALUES (?, ?, ?, ?, ?, ?, 'USDT', '0', '0', '0', '0', 'OPEN', ?)
+                """,
+                (did, now, environment, account_id, cycle_id or "", symbol, json.dumps(payload, ensure_ascii=False)),
+            )
+            conn.commit()
+        return {"disc_id": did, "discrepancy_type": discrepancy_type, "status": "OPEN", "detail": detail}
 
     def list_discrepancies(self, status: str | None = None) -> list[dict[str, Any]]:
         with self.ledger._connect() as conn:

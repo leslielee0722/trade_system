@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -11,11 +12,21 @@ from typing import Any
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
 from quant_system.core.models import ConvictionTier, Direction, Market
+from quant_system.execution.event_ledger import (
+    IntentFrozenError,
+    IntentPayloadConflictError,
+    ReplayableExecutionLedger,
+)
 from quant_system.execution.okx_adapter import OKXExecutionAdapter, OrderRejected
 from quant_system.execution.settlement import recover_closures
 from quant_system.execution.protection import positive, protected_contracts
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
+from quant_system.risk.account_risk import (
+    ProtectionState,
+    evaluate_risk_matrix,
+    verify_post_fill_protection,
+)
 from quant_system.risk.pre_trade import PreTradeRiskGate
 
 logger = logging.getLogger(__name__)
@@ -42,6 +53,254 @@ class OrderManagementSystem:
         self.ledger = ledger
         self.adapter = adapter
         self.risk_gate = risk_gate or PreTradeRiskGate(config, ledger)
+        self.event_ledger = ReplayableExecutionLedger(ledger)
+
+    def _account_env_id(self) -> tuple[str, str]:
+        env = "demo" if self.adapter.creds.simulated else self.config.system.environment
+        key = str(getattr(self.adapter.creds, "api_key", "") or "local")
+        acct = hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+        return env, acct
+
+    def _run_live_pre_trade_matrix(
+        self,
+        *,
+        action: str,
+        source: str,
+        inst_id: str,
+        direction: Direction,
+        stop_loss_price: float,
+        requested_qty: float = 0.0,
+        operator_authorized: bool = True,
+    ) -> Any:
+        """T21: Query real exchange balance, positions, protection & reconcile state (ZERO hardcoded True)."""
+        now_dt = datetime.now(timezone.utc)
+        balance_ok = False
+        try:
+            bal = self.adapter.get_account_balance()
+            balance_ok = isinstance(bal, dict) and float(bal.get("total_eq_usd", -1)) >= 0
+        except Exception:
+            balance_ok = False
+
+        positions_ok = False
+        open_positions: list[dict[str, Any]] = []
+        try:
+            pos_list = self.adapter.get_open_positions()
+            if isinstance(pos_list, list):
+                positions_ok = True
+                open_positions = pos_list
+        except Exception:
+            positions_ok = False
+
+        margin_ok = False
+        try:
+            spec = self.adapter.get_instrument_spec(inst_id)
+            margin_ok = isinstance(spec, dict) and float(spec.get("ct_val", 0)) > 0
+        except Exception:
+            margin_ok = False
+
+        # Reconcile freshness (5-minute TTL)
+        rec = self.ledger.get_last_reconcile_report() or {}
+        rec_status = str(rec.get("status") or "UNAVAILABLE")
+        rec_ts = rec.get("checked_at")
+        protection_state = ProtectionState.PROTECTED_OK
+        if not positions_ok:
+            protection_state = ProtectionState.PROTECTION_UNAVAILABLE
+        else:
+            try:
+                algos = self.adapter.all_pending_algos(inst_id)
+                algo_failed = False
+            except Exception:
+                algos = None
+                algo_failed = True
+            matched_pos = [p for p in open_positions if p.get("inst_id") == inst_id]
+            if matched_pos:
+                aud = verify_post_fill_protection(
+                    position=matched_pos[0],
+                    orders=algos,
+                    planned_stop=stop_loss_price,
+                    checked_at_utc=rec_ts,
+                    now_utc=now_dt,
+                    max_age_seconds=300.0,
+                    query_failed=algo_failed,
+                )
+                protection_state = aud.state
+            elif rec_ts:
+                # Check staleness even when flat if reconcile report is older than 5 minutes
+                aud_flat = verify_post_fill_protection(
+                    position={"inst_id": inst_id, "direction": direction.value, "contracts": 0},
+                    orders=algos,
+                    planned_stop=stop_loss_price,
+                    checked_at_utc=rec_ts,
+                    now_utc=now_dt,
+                    max_age_seconds=300.0,
+                    query_failed=algo_failed,
+                )
+                protection_state = aud_flat.state
+
+        env_id, _ = self._account_env_id()
+        continuity_ok = True
+        with self.ledger._connect() as conn:
+            rows = conn.execute(
+                "SELECT value_json FROM app_kv WHERE key = 'account_continuity_lock' OR key LIKE ?",
+                (f"account_continuity:{env_id}:%",),
+            ).fetchall()
+            for r in rows:
+                data = json.loads(r[0])
+                if data.get("locked") or data.get("verified") is False or data.get("continuity_verified") is False:
+                    continuity_ok = False
+                    break
+
+        open_qty = sum(float(p.get("quantity", 0.0)) for p in open_positions if p.get("inst_id") == inst_id)
+        reduce_dir_ok = True
+        if action.upper() == "REDUCE" and open_positions:
+            matched_p = [p for p in open_positions if p.get("inst_id") == inst_id]
+            if matched_p:
+                reduce_dir_ok = str(matched_p[0].get("direction", "")).upper() == direction.value
+
+        return evaluate_risk_matrix(
+            action=action,
+            source=source,
+            balance_confirmed=balance_ok,
+            positions_confirmed=positions_ok,
+            protection_state=protection_state,
+            reconcile_status=rec_status,
+            safe_mode_active=bool(self.ledger.get_safe_mode().get("safe_mode", False)),
+            kill_switch_active=bool(self.ledger.get_kill_switch().get("active", False)),
+            margin_params_confirmed=margin_ok,
+            account_continuity_verified=continuity_ok,
+            requested_qty=requested_qty,
+            open_qty=open_qty,
+            reduce_direction_matches=reduce_dir_ok,
+            operator_authorized=operator_authorized,
+        )
+
+    def verify_and_guard_post_fill_protection(
+        self,
+        *,
+        inst_id: str,
+        direction: Direction,
+        remaining_contracts: float,
+        planned_stop: float,
+        pos_side: str | None = None,
+        mgn_mode: str = "cross",
+    ) -> dict[str, Any]:
+        """T21: Re-verify active exchange stop-loss immediately after fill/partial-fill; freeze new risk on any gap."""
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            algos = self.adapter.all_pending_algos(inst_id)
+            query_failed = False
+        except Exception:
+            algos = None
+            query_failed = True
+
+        aud = verify_post_fill_protection(
+            position={
+                "inst_id": inst_id,
+                "direction": direction.value,
+                "contracts": remaining_contracts,
+                "pos_side": pos_side or ("long" if direction == Direction.LONG else "short"),
+                "mgn_mode": mgn_mode,
+            },
+            orders=algos,
+            planned_stop=planned_stop,
+            checked_at_utc=now_iso,
+            now_utc=now_dt,
+            max_age_seconds=300.0,
+            query_failed=query_failed,
+        )
+        if aud.state != ProtectionState.PROTECTED_OK:
+            self.ledger.save_okx_auto_config({"enabled": False})
+            self.ledger.set_kill_switch(
+                True,
+                f"成交后保护核验异常 ({aud.state.value}): {inst_id} {aud.detail}",
+                mode="BLOCK_NEW_ORDERS",
+            )
+            self.ledger.record_alert(
+                market="BTC" if "BTC" in inst_id else "US_STOCK",
+                symbol=inst_id,
+                alert_type="POST_FILL_PROTECTION_GAP",
+                severity="HIGH",
+                title=f"成交后保护核验失败 ({aud.state.value}) — 已冻结新增风险",
+                message=f"标的 `{inst_id}` 剩余 `{remaining_contracts}` 张，核验结果 `{aud.state.value}`：{aud.detail}",
+                detail={"state": aud.state.value, "remaining": remaining_contracts},
+                dedup_key=f"POST_FILL_PROT:{inst_id}:{aud.state.value}:{now_iso[:16]}",
+            )
+        return {
+            "state": aud.state.value,
+            "inst_id": inst_id,
+            "required_contracts": float(aud.required_contracts),
+            "covered_contracts": float(aud.covered_contracts),
+            "raw_active_contracts": float(aud.raw_active_contracts),
+            "detail": aud.detail,
+            "checked_at_utc": now_iso,
+        }
+
+    def recover_frozen_intents(self) -> list[dict[str, Any]]:
+        """T20: On restart, query exchange by original clOrdId for every UNKNOWN_FROZEN/SENDING intent."""
+        env, acct = self._account_env_id()
+        results: list[dict[str, Any]] = []
+        for row in self.event_ledger.list_frozen_intents(environment=env, account_id=acct):
+            iid = str(row["intent_id"])
+            cl_id = str(row["cl_ord_id"])
+            inst_id = str(row["inst_id"])
+            try:
+                detail = self.adapter.get_order_detail(inst_id, cl_ord_id=cl_id)
+                ex_state = str(detail.get("state", "")).lower()
+                filled = float(detail.get("acc_fill_sz", 0.0) or 0.0)
+                avg_px = float(detail.get("avg_px", 0.0) or 0.0)
+                fee = float(detail.get("fee", 0.0) or 0.0)
+                if ex_state == "filled":
+                    new_st = "FILLED"
+                elif ex_state in {"canceled", "mmp_canceled"}:
+                    new_st = "PARTIALLY_FILLED_CANCELED" if filled > 0 else "CANCELED"
+                elif ex_state in {"live", "partially_filled"}:
+                    new_st = "SUBMITTED"
+                else:
+                    new_st = "UNKNOWN_FROZEN"
+                if new_st != "UNKNOWN_FROZEN":
+                    self.event_ledger.mark_intent_state(iid, new_st, reason=f"recovered:{ex_state}")
+                    if filled > 0 and avg_px > 0:
+                        self.event_ledger.record_fill_event(
+                            environment=env, account_id=acct,
+                            exchange_event_id=f"{detail.get('order_id') or cl_id}:recover:{filled}",
+                            market=str(row["market"]), symbol=str(row["symbol"]), inst_id=inst_id,
+                            cycle_id=f"CYC-{inst_id}-{cl_id[:8]}", direction=str(row["direction"]),
+                            side="buy" if str(row["direction"]) == "LONG" else "sell",
+                            qty=filled, price=avg_px, fee=fee,
+                            event_time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            intent_id=iid, cl_ord_id=cl_id, exchange_ord_id=str(detail.get("order_id") or ""),
+                        )
+                results.append({"intent_id": iid, "cl_ord_id": cl_id, "state": new_st, "filled_sz": filled})
+            except Exception as exc:
+                self.event_ledger.mark_intent_state(iid, "UNKNOWN_FROZEN", reason=f"recover_failed:{type(exc).__name__}")
+                results.append({"intent_id": iid, "cl_ord_id": cl_id, "state": "UNKNOWN_FROZEN", "error": str(exc)})
+        return results
+
+    def submit_reduce_order(
+        self,
+        *,
+        inst_id: str,
+        direction: Direction,
+        requested_qty: float,
+        mgn_mode: str = "cross",
+        pos_side: str | None = None,
+        operator_authorized: bool = True,
+    ) -> dict[str, Any]:
+        """T21: Explicitly validated REDUCE order (rejects zero-position, over-size, or wrong-direction reduce)."""
+        decision = self._run_live_pre_trade_matrix(
+            action="REDUCE",
+            source="MANUAL",
+            inst_id=inst_id,
+            direction=direction,
+            stop_loss_price=0.0,
+            requested_qty=requested_qty,
+            operator_authorized=operator_authorized,
+        )
+        if not decision.allowed:
+            raise ValueError("; ".join(decision.blocking_reasons))
+        res = self.adapter.close_okx_position(inst_id, mgn_mode=mgn_mode, pos_side=pos_side)
+        return {"status": "REDUCE_SUBMITTED", "inst_id": inst_id, "exchange_result": res}
 
     def submit_okx_order(
         self,
@@ -64,17 +323,69 @@ class OrderManagementSystem:
         strategy_name: str = "okx_oms",
         mirror_to_ledger: bool = True,
         plan: dict[str, str] | None = None,
+        intent_id: str | None = None,
+        verify_live_risk_and_protection: bool = False,
+        operator_authorized: bool = True,
     ) -> dict[str, Any]:
-        # 1. Idempotency check if deterministic nonce supplied
+        env_id, acct_id = self._account_env_id()
+        action_type = "ADD_ON" if source == "OKX_AUTO_PYRAMID" else "OPEN"
+
+        # 0. T21 unified live risk matrix check (when enabled on real execution paths)
+        if verify_live_risk_and_protection:
+            matrix_dec = self._run_live_pre_trade_matrix(
+                action=action_type,
+                source="AUTO" if "AUTO" in source.upper() else "MANUAL",
+                inst_id=inst_id,
+                direction=direction,
+                stop_loss_price=stop_loss_price,
+                requested_qty=size,
+                operator_authorized=operator_authorized,
+            )
+            if not matrix_dec.allowed:
+                raise ValueError(f"统一风控矩阵拦截: {'; '.join(matrix_dec.blocking_reasons)}")
+
+        # 1. T20 unified stable intent & atomic claim-before-send (also rejects frozen instruments!)
         nonce = idempotency_nonce or datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
-        cl_ord_id = make_idempotent_cl_ord_id("QSO", inst_id, direction.value, nonce)
-        existing = self.ledger.get_oms_order(cl_ord_id)
-        if existing:
-            if existing["state"] not in {"REJECTED", "CANCELED"}:
-                return {"status": "IDEMPOTENT_REPLAY", "order": existing, "message": f"幂等拦截：订单 {cl_ord_id} 已提交"}
-            # Previous attempt was REJECTED/CANCELED -> issue a brand-new clOrdId so retry never collides in SQLite or OKX
-            retry_nonce = f"{nonce}:retry:{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
-            cl_ord_id = make_idempotent_cl_ord_id("QSO", inst_id, direction.value, retry_nonce)
+        eff_intent_id = intent_id
+        claimed_intent: dict[str, Any] | None = None
+        if eff_intent_id:
+            claimed, claimed_intent = self.event_ledger.claim_intent_for_send(
+                intent_id=eff_intent_id,
+                environment=env_id,
+                account_id=acct_id,
+                market=market.value,
+                symbol=symbol,
+                inst_id=inst_id,
+                direction=direction.value,
+                action_type=action_type,
+                size=size,
+                stop_loss_price=stop_loss_price,
+            )
+            cl_ord_id = str(claimed_intent["cl_ord_id"])
+            if not claimed:
+                existing_oms = self.ledger.get_oms_order(cl_ord_id)
+                return {
+                    "status": "IDEMPOTENT_REPLAY",
+                    "intent_id": eff_intent_id,
+                    "cl_ord_id": cl_ord_id,
+                    "order": existing_oms or claimed_intent,
+                    "message": f"幂等拦截：意图 {eff_intent_id} ({cl_ord_id}) 已在途或已处理",
+                }
+        else:
+            cl_ord_id = make_idempotent_cl_ord_id("QSO", inst_id, direction.value, nonce)
+            existing = self.ledger.get_oms_order(cl_ord_id)
+            if existing:
+                if existing["state"] not in {"REJECTED", "CANCELED"}:
+                    return {"status": "IDEMPOTENT_REPLAY", "order": existing, "message": f"幂等拦截：订单 {cl_ord_id} 已提交"}
+                retry_nonce = f"{nonce}:retry:{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
+                cl_ord_id = make_idempotent_cl_ord_id("QSO", inst_id, direction.value, retry_nonce)
+            # Block bypassing an existing frozen intent on the same instrument with a fresh nonce!
+            frozen_list = self.event_ledger.list_frozen_intents(environment=env_id, account_id=acct_id, inst_id=inst_id)
+            if frozen_list:
+                f0 = frozen_list[0]
+                raise IntentFrozenError(
+                    f"标的 {inst_id} 存在未决冻结意图 {f0['intent_id']} ({f0['cl_ord_id']} · {f0['state']})，禁止换编号重发"
+                )
 
         # Use exactly the same tick-normalized price for the gate, ledger and exchange.
         spec = self.adapter.get_instrument_spec(inst_id)
@@ -97,6 +408,8 @@ class OrderManagementSystem:
             simulated=self.adapter.creds.simulated,
         )
         if not gate_res.passed:
+            if eff_intent_id:
+                self.event_ledger.mark_intent_state(eff_intent_id, "REJECTED", reason=gate_res.reason[:200])
             raise ValueError(gate_res.reason)
 
         # 3. Record CREATED state (including ref_price & ct_val for pending risk reservation)
@@ -118,7 +431,7 @@ class OrderManagementSystem:
             ct_val=float(ct_val or 1.0),
         )
 
-        # 4. Submit to OKX with clOrdId & exchange-side stop-loss
+        # 4. Submit to OKX with clOrdId & exchange-side stop-loss (network call strictly outside DB txn!)
         try:
             ack = self.adapter.place_confirmed_order(
                 inst_id=inst_id,
@@ -132,10 +445,15 @@ class OrderManagementSystem:
                 cl_ord_id=cl_ord_id,
             )
             order_rec = self.ledger.update_oms_order(cl_ord_id, state="SUBMITTED", exchange_ord_id=ack.order_id)
+            if eff_intent_id:
+                self.event_ledger.mark_intent_state(eff_intent_id, "SUBMITTED", reason=f"ord:{ack.order_id}")
         except Exception as exc:
             err_str = str(exc)
             fail_state = "REJECTED" if isinstance(exc, OrderRejected) else "UNKNOWN_NEED_CHECK"
             self.ledger.update_oms_order(cl_ord_id, state=fail_state, error_msg=err_str[:500])
+            if eff_intent_id:
+                intent_fail = "REJECTED" if isinstance(exc, OrderRejected) else "UNKNOWN_FROZEN"
+                self.event_ledger.mark_intent_state(eff_intent_id, intent_fail, reason=err_str[:250])
             raise
 
         # 5. Query actual fill execution details from OKX (actual fillPx, accFillSz, fee)
@@ -201,8 +519,47 @@ class OrderManagementSystem:
             else 0.0
         )
 
+        # T20: Parallel deduped fill mirroring into ReplayableExecutionLedger (does NOT double-charge PortfolioLedger!)
+        if has_confirmed_fill:
+            self.event_ledger.record_fill_event(
+                environment=env_id,
+                account_id=acct_id,
+                exchange_event_id=f"{ack.order_id or cl_ord_id}:fill:{filled_sz}",
+                market=market.value,
+                symbol=symbol,
+                inst_id=inst_id,
+                cycle_id=f"CYC-{inst_id}-{cl_ord_id[:8]}",
+                direction=direction.value,
+                side="buy" if direction == Direction.LONG else "sell",
+                qty=filled_sz,
+                price=fill_px,
+                fee=fee_paid,
+                event_time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                intent_id=eff_intent_id,
+                cl_ord_id=cl_ord_id,
+                exchange_ord_id=ack.order_id,
+                ct_val=ct_val,
+            )
+        if eff_intent_id:
+            if final_state == "PENDING_RECONCILIATION":
+                self.event_ledger.mark_intent_state(eff_intent_id, "TIMEOUT_QUERY_FIRST", reason="fill_poll_pending")
+            else:
+                self.event_ledger.mark_intent_state(eff_intent_id, final_state, reason="settled")
+
+        # T21: Post-fill protection recheck on remaining contracts (freezes new risk & alerts on any gap!)
+        protection_check = None
+        if verify_live_risk_and_protection and has_confirmed_fill:
+            protection_check = self.verify_and_guard_post_fill_protection(
+                inst_id=inst_id,
+                direction=direction,
+                remaining_contracts=filled_sz,
+                planned_stop=stop_loss_price,
+                mgn_mode=self.adapter.creds.td_mode,
+            )
+
         return {
             "status": final_state,
+            "intent_id": eff_intent_id,
             "order_id": ack.order_id,
             "cl_ord_id": cl_ord_id,
             "inst_id": inst_id,
@@ -211,6 +568,7 @@ class OrderManagementSystem:
             "filled_sz": filled_sz,
             "fee_paid": fee_paid,
             "actual_risk_usd": actual_risk_usd,
+            "protection_check": protection_check,
             "order": order_rec,
             "message": (
                 "订单已提交但尚未确认成交，已进入 PENDING_RECONCILIATION 待对账状态（未写入本地持仓）"

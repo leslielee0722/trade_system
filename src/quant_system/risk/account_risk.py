@@ -134,7 +134,8 @@ def verify_post_fill_protection(
         else:
             raw_active += positive(o.get("sz"))
 
-    covered = protected_contracts(position, orders, planned_stop)
+    pos_norm = {**position, "contracts": required}
+    covered = protected_contracts(pos_norm, orders, planned_stop)
 
     if required <= 0:
         if raw_active > 0:
@@ -225,6 +226,8 @@ def evaluate_risk_matrix(
 
     if act in {"REDUCE", "EMERGENCY_FLATTEN"}:
         if act == "REDUCE":
+            if open_qty <= 0:
+                reasons.append("ZERO_POSITION_REDUCE（当前无在途持仓，禁止零仓减仓或反向开仓）")
             if not reduce_direction_matches:
                 reasons.append("减仓方向与当前持仓方向不匹配")
             if requested_qty <= 0 or (open_qty > 0 and requested_qty > open_qty + 1e-9):

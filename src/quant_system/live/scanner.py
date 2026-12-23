@@ -56,7 +56,7 @@ from quant_system.data.providers.base import normalize_ohlcv
 from quant_system.data.store import DataWarehouse
 from quant_system.live.discipline import closes, evidence, observations
 from quant_system.live.ledger import PortfolioLedger
-from quant_system.live.market_clock import latest_bar
+from quant_system.live.market_clock import CalendarCoverageError, latest_bar, try_latest_bar
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.policy.retriever import PolicyRetriever
 from quant_system.regime.ma60_filter import (
@@ -171,11 +171,32 @@ class LiveSignalScanner:
         a_share_scanned_count = 0
         a_bench_gate_open = True
         a_bench_dir_state = ""
-        expected = {m: latest_bar(m, self._exec_tf(m), as_of) for m, mc in self.config.markets.items() if mc.enabled}
+        expected: dict[Market, pd.Timestamp] = {}
+        calendar_paused: dict[Market, dict[str, Any]] = {}
+        for m, mc in self.config.markets.items():
+            if not mc.enabled:
+                continue
+            bar_ts, cal_err = try_latest_bar(m, self._exec_tf(m), as_of)
+            if cal_err is not None or bar_ts is None:
+                calendar_paused[m] = {
+                    "market": m.value,
+                    "status": "PAUSED_CALENDAR_UNAVAILABLE",
+                    "calendar_covered": False,
+                    "last_trusted_date": cal_err.last_trusted_date if cal_err else None,
+                    "reason": str(cal_err) if cal_err else f"{m.value} 交易日历不可用",
+                    "is_complete_coverage": False,
+                    "universe_known": False,
+                    "universe_symbols": [],
+                    "symbol_results": [],
+                    "status_counts": {},
+                    "fault_count": 0,
+                }
+            else:
+                expected[m] = bar_ts
         skipped_dynamic = 0
         last_closed = self.ledger.last_exits()
         load_errors: dict[tuple[Market, str], tuple[str, str]] = {}
-        market_coverage: dict[str, dict[str, Any]] = {}
+        market_coverage: dict[str, dict[str, Any]] = {m.value: info for m, info in calendar_paused.items()}
 
         # Preload data per market/symbol
         live_bars = {}
@@ -184,9 +205,11 @@ class LiveSignalScanner:
         dir_cache: dict[tuple[Market, str], pd.DataFrame] = {}
 
         for m, m_cfg in self.config.markets.items():
-            if not m_cfg.enabled:
-                # Disabled markets do not scan for new entries, but their existing sub-account cash/positions
-                # remain part of total portfolio equity so pausing a market never creates a phantom drawdown.
+            if not m_cfg.enabled or m in calendar_paused:
+                # Disabled or calendar-paused markets do not scan for new entries, but their existing
+                # sub-account cash/positions remain part of total portfolio equity (no phantom drawdown).
+                if m in calendar_paused and m in target_markets:
+                    gaps.append(calendar_paused[m]["reason"])
                 acct = accounts.get(m.value, {})
                 fx = self.config.fx_to_base(m_cfg.currency)
                 init_cap = float(acct.get("initial_capital", m_cfg.initial_capital))
@@ -433,7 +456,7 @@ class LiveSignalScanner:
             return True, list(dict.fromkeys(core)), {}
 
         for m, m_cfg in self.config.markets.items():
-            if not m_cfg.enabled or m not in target_markets:
+            if not m_cfg.enabled or m not in target_markets or m in calendar_paused:
                 continue
             tf = self._exec_tf(m)
             uni_known, scan_syms, sym_names = _resolve_frozen_universe(m, m_cfg)
@@ -464,7 +487,8 @@ class LiveSignalScanner:
                     }
                 continue
 
-            benchmark_fresh = bm_df.index[-1] == latest_bar(m, Timeframe.D1, as_of)
+            d_expected, d_cal_err = try_latest_bar(m, Timeframe.D1, as_of)
+            benchmark_fresh = (d_cal_err is None and d_expected is not None and bm_df.index[-1] == d_expected)
             universe_meta[m]["benchmark_fresh"] = benchmark_fresh
             last_row = bm_dir.iloc[-1]
             dir_state = str(last_row["direction_state"])
@@ -1141,6 +1165,8 @@ class LiveSignalScanner:
         a_warmup_skips = 0
         a_suspended_skips = 0
         for m in sorted(target_markets, key=lambda x: x.value):
+            if m in calendar_paused:
+                continue
             meta = universe_meta.get(m, {"universe_known": False, "universe_symbols": None, "universe_count": None, "target_close_date": "", "benchmark_fresh": False})
             out_map = symbol_outcomes.get(m, {})
             results_list = list(out_map.values())
@@ -1204,6 +1230,7 @@ class LiveSignalScanner:
             "watchlist": sorted(watchlist, key=lambda x: x["distance_atr"]),
             "data_gaps": gaps,
             "market_coverage": market_coverage,
+            "paused_calendar_markets": {m.value: info for m, info in calendar_paused.items()},
             "position_monitors": position_monitors,
             "new_alerts_count": len(new_alerts),
             "accounts": self.ledger.get_market_accounts(),

@@ -23,7 +23,7 @@ from quant_system.execution.okx_adapter import OKXExecutionAdapter, resolve_okx_
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
 from quant_system.live.discipline import closes
 from quant_system.risk.exchange import check_account
-from quant_system.live.market_clock import current_signal, latest_bar
+from quant_system.live.market_clock import CalendarCoverageError, current_signal, latest_bar
 from quant_system.risk.allocator import excessive_gap, strategy_leverage_cap
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
@@ -373,7 +373,13 @@ class OKXDemoAutoTrader:
             e_df = e_df.loc[closes(e_df.index, m_guess, tf) <= now_utc]
             if d_df.empty or len(e_df) < max(self.fw.pullback_ma_period, 30):
                 continue
-            if e_df.index[-1]!=latest_bar(m_guess,tf,now_utc) or d_df.index[-1]!=latest_bar(m_guess,Timeframe.D1,now_utc):
+            try:
+                exp_exec_bar = latest_bar(m_guess, tf, now_utc)
+                exp_daily_bar = latest_bar(m_guess, Timeframe.D1, now_utc)
+            except CalendarCoverageError as cal_exc:
+                actions.append({"action": "PAUSED_CALENDAR", "inst_id": inst_id, "reason": str(cal_exc)})
+                continue
+            if e_df.index[-1] != exp_exec_bar or d_df.index[-1] != exp_daily_bar:
                 actions.append({"action":"STALE","inst_id":inst_id,"reason":"行情滞后，保留交易所保护单"})
                 continue
             d_dir = compute_daily_direction_series(

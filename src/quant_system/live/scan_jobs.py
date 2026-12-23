@@ -28,7 +28,7 @@ from quant_system.live.ledger import (
     ScanLeaseBusyError,
     ScanLeaseLostError,
 )
-from quant_system.live.market_clock import latest_bar
+from quant_system.live.market_clock import CalendarCoverageError, try_latest_bar
 from quant_system.live.scanner import (
     SCAN_FAULT_STATUSES,
     SCAN_STATUS_NOT_EVALUATED,
@@ -79,21 +79,57 @@ class ScanJobCoordinator:
         raw = self.config.framework.execution_timeframes.get(market.value, "1D").upper()
         return Timeframe.H4 if raw == "4H" else Timeframe.D1
 
-    def expected_windows(self, as_of: pd.Timestamp | None = None) -> dict[Market, tuple[pd.Timestamp, str]]:
+    def expected_windows_with_status(
+        self, as_of: pd.Timestamp | None = None
+    ) -> tuple[dict[Market, tuple[pd.Timestamp, str]], dict[str, dict[str, Any]]]:
+        """Resolve per-market expected windows while isolating single-market CalendarCoverageError.
+
+        If one market's verified exchange calendar expires (e.g. A_SHARE XSHG on 2027-01-01),
+        ONLY that market is paused (`PAUSED_CALENDAR_UNAVAILABLE`); other markets (e.g. BTC)
+        continue normal scanning without falling back to generic weekdays.
+        """
         now_ts = self.clock() if as_of is None else as_of
         now_utc = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
         out: dict[Market, tuple[pd.Timestamp, str]] = {}
+        paused: dict[str, dict[str, Any]] = {}
         for m, mc in self.config.markets.items():
             if not mc.enabled:
                 continue
             tf = self._exec_tf(m)
-            bar_ts = latest_bar(m, tf, now_utc)
+            bar_ts, cal_err = try_latest_bar(m, tf, now_utc)
+            if cal_err is not None or bar_ts is None:
+                paused[m.value] = {
+                    "market": m.value,
+                    "status": "PAUSED_CALENDAR_UNAVAILABLE",
+                    "calendar_covered": False,
+                    "last_trusted_date": cal_err.last_trusted_date if cal_err else None,
+                    "reason": str(cal_err) if cal_err else f"{m.value} 交易日历不可用",
+                }
+                continue
             out[m] = (bar_ts, _target_close_str(bar_ts, tf))
-        return out
+        return out, paused
+
+    def expected_windows(self, as_of: pd.Timestamp | None = None) -> dict[Market, tuple[pd.Timestamp, str]]:
+        windows, _ = self.expected_windows_with_status(as_of)
+        return windows
 
     def coverage_summary(self, as_of: pd.Timestamp | None = None) -> dict[str, Any]:
-        expected = {m.value: close_str for m, (_ts, close_str) in self.expected_windows(as_of).items()}
-        return self.ledger.get_scan_coverage_summary(expected_by_market=expected)
+        windows, paused_cal = self.expected_windows_with_status(as_of)
+        expected = {m.value: close_str for m, (_ts, close_str) in windows.items()}
+        summary = self.ledger.get_scan_coverage_summary(expected_by_market=expected)
+        summary["paused_calendar_markets"] = paused_cal
+        if paused_cal:
+            mkts = summary.setdefault("markets", {})
+            for m_str, info in paused_cal.items():
+                mkts[m_str] = {
+                    **mkts.get(m_str, {}),
+                    "status": "PAUSED_CALENDAR_UNAVAILABLE",
+                    "calendar_covered": False,
+                    "last_trusted_date": info.get("last_trusted_date"),
+                    "reason": info.get("reason"),
+                    "is_complete_coverage": False,
+                }
+        return summary
 
     def run_scan(
         self,
@@ -111,10 +147,27 @@ class ScanJobCoordinator:
         now_ts = self.clock() if as_of is None else as_of
         now_utc = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
         now_iso = _ts_to_iso(now_utc)
-        windows = self.expected_windows(now_utc)
+        windows, paused_cal = self.expected_windows_with_status(now_utc)
         selected_markets = [
             m for m in sorted(windows.keys(), key=lambda x: x.value) if markets is None or m in markets
         ]
+        affected_paused = {
+            m_str: info
+            for m_str, info in paused_cal.items()
+            if markets is None or Market(m_str) in markets
+        }
+        for m_str, info in affected_paused.items():
+            logger.warning("Paused scan for %s due to exchange calendar coverage: %s", m_str, info["reason"])
+            self.ledger.record_alert(
+                market=m_str,
+                symbol=self.config.markets[Market(m_str)].benchmark or m_str,
+                alert_type="CALENDAR_COVERAGE_EXCEEDED",
+                severity="WARNING",
+                title=f"交易所日历覆盖已到期，仅暂停 {m_str} 扫描",
+                message=f"{info['reason']}。系统已仅暂停 `{m_str}` 扫描（严禁用普通工作日替代），其余市场继续独立运行。",
+                detail=info,
+                dedup_key=f"CAL_EXCEEDED:{m_str}:{now_utc.strftime('%Y-%m-%d')}",
+            )
 
         cfg_hash = self.config.config_hash()
         rule_version = self.config.framework.rule_version
@@ -153,13 +206,14 @@ class ScanJobCoordinator:
                 "recovery_only": recovery_only,
                 "trigger_type": trigger_type,
                 "skipped_markets": skipped_markets,
+                "paused_calendar_markets": affected_paused,
                 "job_ids": {},
                 "attempt_ids": {},
                 "regimes": {},
                 "entry_signals": [],
                 "watchlist": [],
-                "data_gaps": [],
-                "market_coverage": {},
+                "data_gaps": [info["reason"] for info in affected_paused.values()],
+                "market_coverage": {m_str: info for m_str, info in affected_paused.items()},
                 "position_monitors": [],
                 "new_alerts_count": 0,
                 "accounts": self.ledger.get_market_accounts(),
@@ -284,6 +338,9 @@ class ScanJobCoordinator:
         result["attempt_ids"] = attempt_ids
         result["persisted_jobs"] = persisted_jobs
         result["skipped_markets"] = skipped_markets
+        result["paused_calendar_markets"] = affected_paused
+        if affected_paused:
+            result.setdefault("market_coverage", {}).update(affected_paused)
         return result
 
     def recover_on_startup(
@@ -312,7 +369,7 @@ class ScanJobCoordinator:
             force_all_running=False,
         )
 
-        windows = self.expected_windows(now_utc)
+        windows, paused_cal = self.expected_windows_with_status(now_utc)
         needed: list[Market] = []
         exhausted: list[str] = []
         for m, (_bar_ts, close_str) in sorted(windows.items(), key=lambda x: x[0].value):
@@ -346,6 +403,7 @@ class ScanJobCoordinator:
                 "interrupted_reclaimed": interrupted,
                 "recovered_markets": [],
                 "exhausted_markets": exhausted,
+                "paused_calendar_markets": paused_cal,
             }
 
         try:

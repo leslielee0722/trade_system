@@ -48,6 +48,19 @@ def latest_bar(market: Market, tf: Timeframe, now: pd.Timestamp) -> pd.Timestamp
     return closes.index[idx]
 
 
+def try_latest_bar(
+    market: Market,
+    tf: Timeframe,
+    now: pd.Timestamp,
+) -> tuple[pd.Timestamp | None, CalendarCoverageError | None]:
+    """Per-market safe wrapper around `latest_bar` that isolates `CalendarCoverageError`
+    without EVER substituting ordinary weekdays for a missing exchange calendar."""
+    try:
+        return latest_bar(market, tf, now), None
+    except CalendarCoverageError as exc:
+        return None, exc
+
+
 def session_close_utc(market: Market, session_date: str) -> pd.Timestamp:
     """Return exact exchange close UTC timestamp for a session (captures US DST & early closes)."""
     if market == Market.BTC:

@@ -1,4 +1,6 @@
-"""Online SQLite backup including committed WAL transactions + SHA-256 manifest & optional encryption (T08)."""
+"""Online SQLite backup including committed WAL transactions + SHA-256 manifest & optional encryption (T08). Compatible with Python 3.8."""
+
+from __future__ import annotations
 
 import argparse
 from contextlib import closing

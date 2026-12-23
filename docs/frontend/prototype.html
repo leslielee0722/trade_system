@@ -1,0 +1,1312 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'"
+    />
+    <title>YC Trading · 六页看板设计预览</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --base: #0c1118;
+        --panel: #131b25;
+        --line: #26313f;
+        --muted: #a1afc1;
+        --aqua: #53e1c2;
+        --amber: #ffc46e;
+        --red: #ff9186;
+        --blue: #86baff;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--base);
+        color: #edf3fa;
+        font:
+          14px/1.55 -apple-system,
+          BlinkMacSystemFont,
+          "PingFang SC",
+          "Microsoft YaHei",
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 26px;
+        letter-spacing: 0.02em;
+      }
+      h2 {
+        font-size: 16px;
+        font-weight: 600;
+      }
+      h3 {
+        font-size: 15px;
+      }
+      button,
+      summary {
+        cursor: pointer;
+        color: inherit;
+        font: inherit;
+        touch-action: manipulation;
+      }
+      button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        background: transparent;
+        border: 0;
+        padding: 0;
+        border-radius: 7px;
+        min-height: 36px;
+      }
+      button:hover,
+      summary:hover {
+        color: white;
+        background: #ffffff0b;
+      }
+      :focus-visible {
+        outline: 2px solid var(--aqua);
+        outline-offset: 3px;
+      }
+      svg {
+        display: block;
+        flex: none;
+      }
+      .wrap {
+        width: min(1280px, 92%);
+        margin: auto;
+      }
+      header {
+        background: #101720;
+        border-bottom: 1px solid var(--line);
+      }
+      .between,
+      .row,
+      header .wrap,
+      nav,
+      .brand,
+      .chip,
+      .label,
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .between,
+      header .wrap {
+        justify-content: space-between;
+      }
+      header .wrap {
+        min-height: 70px;
+        gap: 18px;
+      }
+      .brand {
+        font:
+          650 19px -apple-system,
+          BlinkMacSystemFont,
+          sans-serif;
+        gap: 10px;
+        letter-spacing: -0.6px;
+      }
+      .brand svg {
+        color: var(--aqua);
+      }
+      nav {
+        align-self: stretch;
+        gap: clamp(4px, 1.8vw, 32px);
+      }
+      nav button {
+        position: relative;
+        font-weight: 500;
+        color: var(--muted);
+        border-radius: 0;
+        height: 100%;
+        padding: 0 3px;
+      }
+      nav button[aria-current] {
+        color: var(--aqua);
+      }
+      nav button[aria-current]::after {
+        content: "";
+        height: 3px;
+        background: currentColor;
+        position: absolute;
+        bottom: 0;
+        left: 0;
+        right: 0;
+      }
+      .chip {
+        display: inline-flex;
+        gap: 6px;
+        padding: 4px 9px;
+        font-size: 12px;
+        line-height: 1.4;
+        border-radius: 5px;
+        background: #ffffff0b;
+        white-space: nowrap;
+      }
+      .green {
+        color: var(--aqua);
+      }
+      .red {
+        color: var(--red);
+      }
+      .amber {
+        color: var(--amber);
+      }
+      .blue {
+        color: var(--blue);
+      }
+      .chip.green {
+        background: #163732;
+      }
+      .chip.amber {
+        background: #3b3021;
+      }
+      .chip.red {
+        background: #43292d;
+      }
+      .chip.blue {
+        background: #1c304c;
+      }
+      .dot {
+        width: 6px;
+        height: 6px;
+        background: currentColor;
+        border-radius: 50%;
+        display: inline-block;
+      }
+      small,
+      .muted,
+      .label {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .mono,
+      time,
+      .value {
+        font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        letter-spacing: -0.025em;
+      }
+      main {
+        padding: 26px 0 40px;
+      }
+      .heading {
+        margin-bottom: 22px;
+      }
+      .heading .row {
+        gap: 16px;
+      }
+      .segment {
+        padding: 3px;
+        display: flex;
+        gap: 2px;
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        background: #0a0f15;
+      }
+      .segment button {
+        color: var(--muted);
+        min-height: 32px;
+        padding: 0 14px;
+        font-size: 13px;
+      }
+      .segment button[aria-pressed="true"] {
+        background: #293646;
+        color: #fff;
+        box-shadow: 0 1px 4px #0004;
+      }
+      .stack {
+        display: grid;
+        gap: 16px;
+      }
+      .grid {
+        display: grid;
+        gap: 16px;
+        grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+      }
+      .metrics {
+        display: grid;
+        gap: 16px;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+      .panel,
+      .alert {
+        padding: 20px 22px;
+        border: 1px solid var(--line);
+        background: var(--panel);
+        border-radius: 12px;
+        min-width: 0;
+      }
+      .alert {
+        background: #261d23;
+        border-color: #62383b;
+        padding-block: 16px;
+        gap: 16px;
+      }
+      .alert.ok {
+        background: #102725;
+        border-color: #245449;
+      }
+      .alert.old {
+        background: #27231e;
+        border-color: #59442b;
+      }
+      .alert p {
+        margin-top: 3px;
+        color: #c1cad6;
+        font-size: 13px;
+      }
+      .alert .row {
+        gap: 16px;
+      }
+      .alert button,
+      .btn {
+        padding: 0 14px;
+        font-size: 13px;
+        font-weight: 550;
+        border: 1px solid #415064;
+        flex-shrink: 0;
+        background: #ffffff04;
+      }
+      .alert button {
+        color: var(--red);
+        border-color: #754447;
+      }
+      .ok button {
+        color: var(--aqua);
+        border-color: #34635d;
+      }
+      .old button {
+        color: var(--amber);
+        border-color: #6f5634;
+      }
+      .alert button:hover,
+      .btn:hover {
+        background: #ffffff0c;
+      }
+      .value {
+        font-size: clamp(24px, 2.15vw, 32px);
+        line-height: 1.25;
+        font-weight: 550;
+        letter-spacing: -0.045em;
+        margin: 9px 0;
+      }
+      .value span {
+        font-size: 15px;
+        font-weight: 400;
+        color: var(--muted);
+        letter-spacing: 0;
+      }
+      .label {
+        gap: 8px;
+      }
+      .track {
+        height: 6px;
+        margin: 12px 0;
+        display: flex;
+        background: #2a3644;
+        border-radius: 6px;
+        overflow: hidden;
+      }
+      .track i {
+        background: var(--aqua);
+      }
+      .track i + i {
+        background: var(--blue);
+      }
+      .link {
+        color: var(--aqua);
+        font-size: 13px;
+        min-height: 28px;
+      }
+      .panel > h2,
+      .panel > .between:first-child:has(h2) {
+        margin-bottom: 14px;
+      }
+      .status {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        padding: 15px 0;
+      }
+      .status > div {
+        padding: 0 20px;
+        border-right: 1px solid var(--line);
+      }
+      .status > div:last-child {
+        border-right: 0;
+      }
+      .status strong {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 14px;
+        margin-top: 4px;
+        font-weight: 550;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        text-align: left;
+        font-size: 13px;
+      }
+      th {
+        color: var(--muted);
+        font-weight: 400;
+        font-size: 12px;
+        padding: 4px 0 10px;
+      }
+      td {
+        padding: 13px 0;
+        border-top: 1px solid var(--line);
+      }
+      th:last-child,
+      td:last-child {
+        text-align: right;
+      }
+      td:first-child {
+        font-size: 14px;
+        font-weight: 550;
+      }
+      .item {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 14px 0;
+        border-top: 1px solid var(--line);
+        width: 100%;
+        border-radius: 0;
+        text-align: left;
+        overflow-wrap: anywhere;
+      }
+      .item:last-child {
+        padding-bottom: 3px;
+      }
+      .item div {
+        flex: 1;
+        min-width: 0;
+      }
+      .item small {
+        display: block;
+        margin-top: 4px;
+      }
+      .item > .icon {
+        color: var(--muted);
+      }
+      .tile {
+        flex: none;
+        display: grid;
+        place-items: center;
+        width: 36px;
+        height: 36px;
+        background: #ffffff09;
+        border: 1px solid #ffffff0d;
+        border-radius: 9px;
+      }
+      details {
+        margin-top: 12px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      summary {
+        padding: 7px 0;
+      }
+      details p {
+        margin: 8px 0;
+        overflow-wrap: anywhere;
+      }
+      .chart {
+        width: 100%;
+        height: auto;
+        margin: 20px 0 8px;
+      }
+      .chart text {
+        font: 13px monospace;
+        fill: var(--muted);
+      }
+      footer {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        margin-top: 22px;
+        color: var(--muted);
+      }
+      [hidden] {
+        display: none !important;
+      }
+      .mobile {
+        display: none;
+      }
+      @media (max-width: 1100px) {
+        .wrap {
+          width: 94%;
+        }
+        nav button svg {
+          display: none;
+        }
+        .panel {
+          padding: 16px;
+        }
+        .status {
+          padding: 14px 0;
+        }
+        .status > div {
+          padding: 0 12px;
+        }
+        .grid {
+          grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+        }
+        .item {
+          gap: 10px;
+        }
+        .grid .tile {
+          display: none;
+        }
+      }
+      @media (max-width: 900px) {
+        .grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .grid .tile {
+          display: grid;
+        }
+        .heading .row {
+          display: block;
+        }
+        .metrics,
+        .grid,
+        .stack {
+          gap: 12px;
+        }
+        .status > div {
+          padding: 0 9px;
+        }
+        .status strong {
+          font-size: 13px;
+        }
+        .brand {
+          font-size: 16px;
+        }
+        .brand svg {
+          width: 26px;
+        }
+        header .wrap {
+          gap: 8px;
+        }
+        .desktop-extra {
+          display: none;
+        }
+      }
+      @media (max-width: 760px) {
+        body {
+          font-size: 14px;
+        }
+        .wrap {
+          width: calc(100% - 28px);
+        }
+        header .wrap {
+          min-height: 55px;
+        }
+        nav {
+          position: fixed;
+          bottom: 0;
+          left: 0;
+          right: 0;
+          background: #101720;
+          border-top: 1px solid var(--line);
+          z-index: 3;
+          display: grid;
+          grid-template-columns: repeat(6, 1fr);
+          gap: 0;
+          padding-bottom: env(safe-area-inset-bottom);
+        }
+        nav button {
+          flex-direction: column;
+          gap: 4px;
+          font-size: 12px;
+          padding: 10px 0 9px;
+        }
+        nav button[aria-current]::after {
+          top: 0;
+          bottom: auto;
+        }
+        nav button svg,
+        .mobile {
+          display: block;
+        }
+        .desktop {
+          display: none;
+        }
+        main {
+          padding: 15px 0 calc(96px + env(safe-area-inset-bottom));
+        }
+        .heading {
+          flex-wrap: wrap;
+          gap: 10px;
+          margin-bottom: 12px;
+        }
+        .heading .row {
+          display: flex;
+          justify-content: space-between;
+          width: 100%;
+          gap: 5px;
+        }
+        .heading .muted {
+          font-size: 12px;
+        }
+        h1 {
+          font-size: 21px;
+        }
+        .actions {
+          width: 100%;
+          justify-content: space-between;
+        }
+        .segment button {
+          min-height: 44px;
+          padding: 0 12px;
+        }
+        .link,
+        button,
+        .btn,
+        summary {
+          min-height: 44px;
+        }
+        .metrics {
+          grid-template-columns: 1fr;
+        }
+        .alert {
+          align-items: stretch;
+          flex-direction: column;
+          padding: 15px;
+          gap: 12px;
+        }
+        .alert .row {
+          align-items: flex-start;
+          gap: 10px;
+        }
+        .alert .row svg {
+          width: 20px;
+          height: 23px;
+        }
+        .alert h2 {
+          font-size: 15px;
+        }
+        .status {
+          grid-template-columns: repeat(2, 1fr);
+          padding: 0 14px;
+        }
+        .status > div {
+          padding: 10px 0;
+          border: 0;
+          border-bottom: 1px solid var(--line);
+        }
+        .status > div:last-child {
+          display: flex;
+          grid-column: 1/-1;
+          align-items: center;
+          justify-content: space-between;
+          border: 0;
+        }
+        .status strong {
+          margin-top: 2px;
+        }
+        .panel > h2,
+        .panel > .between:first-child:has(h2) {
+          margin-bottom: 7px;
+        }
+        .panel:not(.status) {
+          padding: 14px;
+        }
+        .value {
+          font-size: 26px;
+        }
+        .item {
+          gap: 9px;
+        }
+        .item small {
+          font-size: 12px;
+        }
+        .chip {
+          padding: 4px 7px;
+        }
+        .tile,
+        .grid .tile {
+          display: none;
+        }
+        table,
+        tbody {
+          display: block;
+        }
+        thead {
+          position: absolute;
+          clip-path: inset(50%);
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+        }
+        tr {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          border-top: 1px solid var(--line);
+          padding: 11px 0;
+          row-gap: 9px;
+          align-items: center;
+        }
+        td {
+          border: 0;
+          padding: 0;
+        }
+        td:first-child {
+          grid-area: 1/1/2/3;
+        }
+        td:last-child {
+          grid-area: 1/3/2/4;
+        }
+        td[data-label]::before {
+          display: block;
+          content: attr(data-label);
+          font:
+            12px/1.6 -apple-system,
+            sans-serif;
+          color: var(--muted);
+        }
+        .chart text {
+          font-size: 19px;
+        }
+        footer {
+          flex-wrap: wrap;
+        }
+        .stack > section {
+          scroll-margin-bottom: 90px;
+        }
+      }
+      @media (max-width: 360px) {
+        .heading .row,
+        .actions {
+          flex-wrap: wrap;
+        }
+        .segment button {
+          padding: 0 8px;
+        }
+        .item {
+          flex-wrap: wrap;
+        }
+        .item div {
+          min-width: 130px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap">
+        <div class="brand">
+          <svg aria-hidden="true" width="33" height="33" viewBox="0 0 34 34" fill="none">
+            <rect width="34" height="34" rx="9" fill="#53e1c2" />
+            <path
+              d="M6 12l9 10v6m0-6L27 7M8 6l7 8 6-8"
+              stroke="#0b1a20"
+              stroke-width="3"
+              stroke-linejoin="round"
+            /></svg
+          >YC Trading
+        </div>
+        <nav aria-label="主导航" id="nav"></nav>
+        <div class="row">
+          <span class="chip blue">OKX 模拟盘</span><small class="desktop-extra">自动交易关闭</small>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="between heading">
+        <div class="row">
+          <h1 id="title" tabindex="-1"></h1>
+          <span class="muted" id="stamp"></span>
+        </div>
+        <div class="actions">
+          <small>离线原型</small>
+          <div class="segment" role="group" aria-label="切换示例快照">
+            <button data-state="issue">有异常</button><button data-state="ok">正常</button
+            ><button data-state="lost">失联</button>
+          </div>
+        </div>
+      </div>
+      <div class="stack" id="view"></div>
+      <footer><span>离线设计预览 · 全部为虚构数据</span><span>只读 · 不连接交易服务</span></footer>
+    </main>
+    <script>
+      const paths = {
+        home: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+        chart: "M5 3v4m0 9v5M2.5 7h5v9h-5z M14 2v3m0 8v6M11.5 5h5v8h-5z M21 8v13",
+        box: "M3 7h18v13H3zM8 7V4h8v3M3 12h18m-10 0v2h2v-2",
+        shield: "M12 2l9 4v5q0 7-9 11-9-4-9-11V6zM8 12l3 3 5-6",
+        lab: "M9 3h6M10 3v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M7 15h10",
+        sliders: "M3 7h4m4 0h10M3 17h10m4 0h4M7 4h4v6H7zM13 14h4v6h-4z",
+        warn: "M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v5m0 3v.2",
+        arrow: "M4 12h16m-6-6 6 6-6 6",
+        right: "M9 5l7 7-7 7",
+        wallet: "M20 8V5H4a2 2 0 0 0 0 4h17v12H4a2 2 0 0 1-2-2V7m19 6h-6v4h6",
+        down: "M3 5l6 7 4-4 8 10m-7 0h7v-7",
+        gauge: "M3 18a10 10 0 1 1 18 0H3zm9-4 5-6",
+        pulse: "M2 12h5l3-8 4 16 3-8h5",
+      };
+      const icon = (name, size = 17) =>
+        '<svg class="icon" aria-hidden="true" width="' +
+        size +
+        '" height="' +
+        size +
+        '" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="' +
+        paths[name] +
+        '"/></svg>';
+      const pages = [
+        ["工作台", "首页", "home"],
+        ["信号与图表", "信号", "chart"],
+        ["持仓与订单", "持仓", "box"],
+        ["风控与对账", "风控", "shield"],
+        ["回测与研究", "研究", "lab"],
+        ["设置", "设置", "sliders"],
+      ];
+      const nav = document.getElementById("nav");
+      nav.innerHTML = pages
+        .map(
+          ([name, short, i], n) =>
+            '<button data-page="' +
+            n +
+            '" aria-label="' +
+            name +
+            '">' +
+            icon(i) +
+            '<span class="desktop">' +
+            name +
+            '</span><span class="mobile">' +
+            short +
+            "</span></button>",
+        )
+        .join("");
+      let page = 0,
+        state = "issue",
+        lost = false,
+        issue = true,
+        selected = 0,
+        focusScan = false;
+      const chip = (text, color = "") => '<span class="chip ' + color + '">' + text + "</span>";
+      const go = (n, label, cls = "link") =>
+        '<button class="' + cls + '" data-page="' + n + '">' + label + icon("arrow", 15) + "</button>";
+      const section = (title, body, extra = "") =>
+        '<section class="panel"><div class="between"><h2>' +
+        title +
+        "</h2>" +
+        extra +
+        "</div>" +
+        body +
+        "</section>";
+      const grid = (a, b) => '<div class="grid">' + a + b + "</div>";
+      const item = (title, sub, tag = "", target = null, symbol = "", focus = "") => {
+        const body =
+          (symbol ? '<span class="tile">' + icon(symbol, 19) + "</span>" : "") +
+          "<div><b>" +
+          title +
+          "</b><small>" +
+          sub +
+          "</small></div>" +
+          tag;
+        return target === null
+          ? '<div class="item">' + body + "</div>"
+          : '<button class="item" data-focus="' +
+              focus +
+              '" data-page="' +
+              target +
+              '">' +
+              body +
+              icon("right", 15) +
+              "</button>";
+      };
+      const disclosure = (label, detail) =>
+        "<details><summary>" + label + "</summary><p>" + detail + "</p></details>";
+      const metric = (name, ic, value, caption, note = "", bar = "") =>
+        '<section class="panel"><div class="between"><span class="label">' +
+        icon(ic) +
+        name +
+        "</span>" +
+        note +
+        '</div><div class="value">' +
+        value +
+        "</div>" +
+        bar +
+        "<small>" +
+        caption +
+        "</small></section>";
+      function banner() {
+        const [color, heading, detail, label, target] = lost
+          ? [
+              "amber",
+              "快照失联 · 执行许可待核验",
+              "最近成功接收于 15:35:10，已超过 7 分钟。当前仓位与保护状态未知。",
+              "查看核验信息",
+              3,
+            ]
+          : issue
+            ? [
+                "red",
+                "BTC 永续止损保护缺 2 张 · 已限制 OKX 增仓",
+                "持仓 10 张，已核实保护 8 张。最近对账 15:41:28，自动交易已关闭。",
+                "核查保护缺口",
+                3,
+              ]
+            : [
+                "green",
+                "持仓保护核对一致 · 允许 OKX 增仓",
+                "最近对账 15:41:28，账户级许可已通过。单笔委托仍需独立预检。",
+                "审阅候选信号",
+                1,
+              ];
+        return (
+          '<section role="status" class="between alert ' +
+          (lost ? "old" : issue ? "" : "ok") +
+          '"><div class="row ' +
+          color +
+          '">' +
+          icon(!issue && !lost ? "shield" : "warn", 24) +
+          "<div><h2>" +
+          heading +
+          "</h2><p>" +
+          detail +
+          "</p></div></div>" +
+          (page === target ? "" : go(target, label, "btn")) +
+          "</section>"
+        );
+      }
+      function status() {
+        const states = [
+          ["交易所通道", "模拟盘已连接", "green"],
+          ["持仓与保护单", issue ? "核对有差异" : "核对一致", issue ? "red" : "green"],
+          ["行情扫描", issue ? "2 项缺口" : "三市场完整", issue ? "amber" : "green"],
+          ["OKX 增仓许可", issue ? "已限制" : "允许", issue ? "red" : "green"],
+          ["外部通知", "关闭", ""],
+        ];
+        return (
+          '<section class="panel status" aria-label="运行状态">' +
+          states
+            .map(
+              ([name, value, color]) =>
+                "<div><small>" +
+                name +
+                '</small><strong class="' +
+                (lost ? "amber" : color) +
+                '"><i class="dot"></i>' +
+                (lost ? "待核验" : value) +
+                "</strong></div>",
+            )
+            .join("") +
+          "</section>"
+        );
+      }
+      function coverage(showReturn = true) {
+        const rows = [
+          ["A 股", "12-23", issue ? "12-22" : "12-23", issue ? "518 / 520" : "520 / 520"],
+          ["美股科技", "12-22", "12-22", "18 / 18"],
+          ["BTC 永续", "12-22", "12-22", "1 / 1"],
+        ];
+        const headers = ["市场", "应跑收盘日", "最近完整日", "分类 / 总数", "状态"];
+        const table =
+          "<table><thead><tr>" +
+          headers.map((h) => "<th>" + h + "</th>").join("") +
+          "</tr></thead><tbody>" +
+          rows
+            .map(
+              ([name, ...data], i) =>
+                "<tr><td>" +
+                name +
+                "</td>" +
+                data
+                  .map(
+                    (d, k) =>
+                      '<td class="mono" data-label="' + headers[k + 1] + '">' + (lost ? "—" : d) + "</td>",
+                  )
+                  .join("") +
+                "<td>" +
+                (lost
+                  ? chip("待核验", "amber")
+                  : issue && !i
+                    ? chip("待补扫", "amber")
+                    : chip("完整", "green")) +
+                "</td></tr>",
+            )
+            .join("") +
+          "</tbody></table>";
+        return section(
+          "三市场扫描覆盖",
+          table +
+            disclosure(
+              "查看收盘日口径与任务详情",
+              lost
+                ? "无法获取最新任务记录。"
+                : "按上海、纽约和 UTC 分别计算收盘日。" +
+                    (issue
+                      ? "A 股任务 CN-1223，12 月 23 日仍有 2 个标的未分类，最近完整日为 12 月 22 日。"
+                      : "三个市场均完成对应收盘日的分类。"),
+            ),
+          page === 1 ? (showReturn ? go(0, "返回工作台") : "") : go(1, "查看信号"),
+        );
+      }
+      function queue() {
+        return section(
+          "优先核查",
+          lost
+            ? item("持仓与保护状态未知", "请先核验快照和对账时间。", chip("失联", "amber"), 3, "warn")
+            : item(
+                "BTC / USDT",
+                issue ? "多头 · 止损保护不足" : "多头 · 已核实全部保护",
+                chip(issue ? "8 / 10 张" : "10 / 10 张", issue ? "red" : "green"),
+                2,
+                "shield",
+              ) +
+                item(
+                  "A 股日线扫描",
+                  issue ? "12 月 23 日 · 2 个标的未分类" : "12 月 23 日 · 已完整分类",
+                  chip(issue ? "待补扫" : "已完成", issue ? "amber" : "green"),
+                  1,
+                  "pulse",
+                  "scan",
+                ) +
+                item("待审候选信号", "美股科技 · 最近一次完整扫描", chip("2 个候选", "blue"), 1, "chart"),
+        );
+      }
+      function home() {
+        const budget =
+          '<div class="track" aria-hidden="true"><i style="width:40%"></i><i style="width:20%"></i></div>';
+        const cards = lost
+          ? ""
+          : '<div class="metrics">' +
+            metric(
+              "OKX 账户权益",
+              "wallet",
+              "128,460.00 <span>USD</span>",
+              '可用 95,000.00 · 未实现盈亏 <span class="green">+200.00</span>',
+              chip("模拟盘", "blue"),
+            ) +
+            metric(
+              "组合回撤",
+              "down",
+              "−2.18<span> %</span>",
+              "本地账本 · 历史峰值 1,026,000 CNY",
+              chip("常规档"),
+            ) +
+            metric(
+              "名义风险预算",
+              "gauge",
+              "4.80% <span>/ 8.00%</span>",
+              '<span class="green">已承诺 3.20%</span>　<span class="blue">新增预留 1.60%</span>',
+              chip("剩余 3.20%"),
+              budget,
+            ) +
+            "</div>";
+        return banner() + status() + grid(coverage(), queue()) + cards;
+      }
+      function plot(research) {
+        const values = research
+          ? [
+              100, 102, 101, 103, 104, 102, 101, 105, 106, 108, 110, 108, 111, 112, 110, 108, 107, 109, 113,
+              114, 112, 116, 118, 117, 116, 119, 121, 123, 122, 124,
+            ]
+          : selected
+            ? [
+                127, 129, 128, 124, 123, 125, 127, 126, 129, 131, 130, 128, 132, 135, 134, 135, 138, 137, 136,
+                138, 140, 141, 139, 142, 144, 141, 143, 146, 145, 148,
+              ]
+            : [
+                186, 189, 188, 190, 193, 194, 191, 188, 189, 186, 188, 193, 195, 194, 193, 195, 197, 199, 198,
+                202, 204, 203, 201, 204, 202, 204, 208, 207, 210, 212,
+              ];
+        const x = (i) => 10 + i * 19,
+          y = (v) => 182 - (v - Math.min(...values)) * 5;
+        const title = research
+          ? "示例净值从 1.00 升至 1.24"
+          : (selected ? "MSFT" : "NVDA") + " 近 30 根日线示意，末根收盘 " + values.at(-1) + " 美元";
+        const lines = [32, 82, 132, 182]
+          .map(
+            (v, i) =>
+              '<path stroke="#293849" d="M0 ' +
+              v +
+              'H578"/><text x="595" y="' +
+              (v + 5) +
+              '">' +
+              ((Math.min(...values) + 30 - i * 10) / (research ? 100 : 1)).toFixed(research ? 2 : 0) +
+              "</text>",
+          )
+          .join("");
+        const candles = values
+          .map((v, i) => {
+            const a = y(values[i - 1] ?? v - 1),
+              b = y(v),
+              c = a > b ? "#53e1c2" : "#ff9186";
+            return (
+              '<path stroke="' +
+              c +
+              '" d="M' +
+              x(i) +
+              " " +
+              (Math.min(a, b) - 5 - (i % 7)) +
+              "V" +
+              (Math.max(a, b) + 6 + (i % 5)) +
+              '"/><rect width="10" x="' +
+              (x(i) - 5) +
+              '" y="' +
+              Math.min(a, b) +
+              '" height="' +
+              Math.abs(a - b) +
+              '" fill="' +
+              c +
+              '"/>'
+            );
+          })
+          .join("");
+        const curve =
+          '<polyline stroke="#53e1c2" stroke-width="3" fill="none" points="' +
+          values.map((v, i) => x(i) + "," + y(v)).join(" ") +
+          '"/>';
+        return (
+          '<svg class="chart" viewBox="0 0 650 215" role="img" aria-label="' +
+          title +
+          '">' +
+          lines +
+          (research ? curve : candles) +
+          "</svg>"
+        );
+      }
+      function signals() {
+        if (lost) return banner() + coverage() + section("候选信号", "快照已失联，无法核实当前候选。");
+        if (focusScan)
+          return (
+            section(
+              "A 股日线 · 12 月 23 日",
+              item(
+                "任务 CN-1223",
+                "上海时间 · 收盘日 12 月 23 日",
+                chip(issue ? "待补扫" : "已完成", issue ? "amber" : "green"),
+              ) +
+                item(
+                  "分类覆盖",
+                  issue ? "尚有 2 个标的未分类，当前结果不完整。" : "本批已完整分类。",
+                  issue ? "518 / 520" : "520 / 520",
+                ) +
+                item(
+                  "最近完整收盘日",
+                  "历史完整批次与最新任务分开展示。",
+                  issue ? "12 月 22 日" : "12 月 23 日",
+                ) +
+                go(1, "查看美股候选", "btn"),
+              go(0, "返回工作台"),
+            ) + coverage(false)
+          );
+        const names = ["NVDA", "MSFT"];
+        const tabs = names
+          .map(
+            (name, i) =>
+              '<button data-symbol="' + i + '" aria-pressed="' + (i === selected) + '">' + name + "</button>",
+          )
+          .join("");
+        return (
+          (issue ? banner() : "") +
+          grid(
+            section(
+              names[selected] + " · 美股日线",
+              plot(false) + "<small>近 30 根日线 · USD · 12 月 22 日收盘 · 纽约时间</small>",
+              '<div class="segment" role="group" aria-label="选择标的">' + tabs + "</div>",
+            ),
+            section(
+              "信号复核",
+              item(
+                "策略候选 · 排名 " + (selected + 1) + " / 2",
+                "收盘突破 · 多头",
+                chip(selected ? "82 分" : "91 分", "blue"),
+              ) +
+                item(
+                  "参考价 / 止损价",
+                  "信号价格，未获取实时报价",
+                  selected ? "148 / 139 USD" : "212 / 201 USD",
+                ) +
+                item(
+                  "账户许可",
+                  issue ? "BTC 保护不足，限制 OKX 增仓。" : "仍需核实报价和单笔预检结果。",
+                  chip(issue ? "已限制" : "允许", issue ? "red" : "green"),
+                ) +
+                disclosure(
+                  "查看信号依据",
+                  "示例信号按美股收盘批次 US-1222 排序，确认时间为纽约时间 12 月 22 日 16:00。信号有效期未记录。",
+                ),
+            ),
+          ) +
+          coverage()
+        );
+      }
+      function protection() {
+        return section(
+          "BTC-USDT-SWAP · 多头",
+          item("交易所持仓", "OKX 模拟盘 · 合约张数", lost ? "—" : "10 张") +
+            item(
+              "有效止损保护",
+              lost ? "无最新核验记录" : "对账时间 15:41:28",
+              lost ? "—" : issue ? "8 张" : "10 张",
+            ) +
+            item(
+              "保护缺口",
+              lost ? "无法核实持仓和保护" : issue ? "核查交易所保护单和最近成交" : "持仓与保护张数一致",
+              chip(lost ? "待核验" : issue ? "缺 2 张" : "无缺口", lost ? "amber" : issue ? "red" : "green"),
+            ),
+        );
+      }
+      function positions() {
+        return (
+          (issue || lost ? banner() : "") +
+          grid(
+            protection(),
+            section(
+              "委托时间线",
+              lost
+                ? "当前委托状态未知，请勿重复提交。"
+                : item(
+                    "15:41:28　核对保护单",
+                    "成交后复查交易所覆盖",
+                    chip(issue ? "有差异" : "已覆盖", issue ? "red" : "green"),
+                  ) +
+                    item("15:40:16　全部成交", "累计 10 / 10 张 · 费用 0.42 USD") +
+                    item("15:40:11　委托已受理", "模拟委托 DEMO-BTC-015 · 10 张"),
+            ),
+          ) +
+          section(
+            "A 股本地账本",
+            lost ? "当前状态未知。" : "本地未记录持仓。该账本与 OKX 模拟账户分别核对。",
+            go(3, "前往对账"),
+          )
+        );
+      }
+      function risk() {
+        return (
+          banner() +
+          grid(
+            protection(),
+            section(
+              "核查步骤",
+              item(
+                "01　核实数据时间",
+                lost ? "先恢复只读快照，再核实最新对账时间。" : "最近对账 15:41:28 · 北京时间",
+              ) +
+                item("02　比对仓位、成交和止损单", "查看 BTC 永续委托时间线。", "", 2) +
+                item("03　确认最新执行许可", "以重新对账后服务端返回的全部限制为准。"),
+            ),
+          ) +
+          section(
+            "操作范围",
+            item("禁止新开仓", "暂停自动交易并阻止新开仓，保留已有持仓。", chip("操作说明")) +
+              disclosure(
+                "模拟盘紧急全平",
+                "这是独立的高风险指令，需单独确认。提交后仍需核实剩余仓位、委托与最终对账结果。原型不执行操作。",
+              ),
+          )
+        );
+      }
+      function research() {
+        return (
+          grid(
+            section(
+              "历史研究 · 组合净值",
+              plot(true) + "<small>2024-01 至 2026-06 · 初始净值 1.00 · 人民币口径 · 虚构示例</small>",
+              chip("历史批次", "blue"),
+            ),
+            section(
+              "批次 R-0626",
+              item("规则版本", "v2.8-execution · 固定基线") +
+                item("行情载入", "请求 32 个标的，已载入 31 个", chip("缺 1 个", "amber")) +
+                item("美股价格代理", "按模拟合约上市日限制入场。") +
+                disclosure(
+                  "查看成本与复现记录",
+                  "示例成本包含手续费和滑点。复现结果未记录，缺失标的与参数需在真实报告中核实。",
+                ),
+            ),
+          ) +
+          section(
+            "结果边界",
+            "研究批次独立于当前账户快照。历史成交仅包含已平仓交易，期末权益还包括未平仓损益。",
+          )
+        );
+      }
+      function settings() {
+        return (
+          (lost ? banner() : "") +
+          grid(
+            section(
+              "账户与权限",
+              item("OKX 交易通道", "示例环境 · 不展示密钥", chip(lost ? "待核验" : "模拟盘", "blue")) +
+                item("自动交易", "独立于连接状态和账户级许可", chip(lost ? "待核验" : "关闭")) +
+                item("外部通知", "配置开关与实际送达分别核实", chip(lost ? "待核验" : "关闭")),
+            ),
+            section(
+              "配置作用范围",
+              item("策略框架参数", "网页修改仅在当前进程生效。", chip("临时参数", "amber")) +
+                item("长期参数", "版本控制中的 YAML 配置。变更规则可能触发安全锁。") +
+                disclosure(
+                  "查看变更前核对清单",
+                  "记录原值、新值及生效环境，核对在途委托、持仓、退出提示和保护单。",
+                ),
+            ),
+          ) +
+          section(
+            "版本信息",
+            lost ? "无法核验当前部署版本。" : "策略规则 v2.8-execution · 演示配置 · 无真实账户数据",
+          )
+        );
+      }
+      function render() {
+        issue = state === "issue";
+        lost = state === "lost";
+        document.getElementById("title").textContent = pages[page][0];
+        document.getElementById("stamp").textContent = "12 月 23 日　15:42:18 北京时间";
+        document.querySelector("header .chip").textContent = lost ? "环境待核验" : "OKX 模拟盘";
+        document.querySelector("header small").textContent = lost ? "自动交易待核验" : "自动交易关闭";
+        nav
+          .querySelectorAll("button")
+          .forEach((el, i) =>
+            i === page ? el.setAttribute("aria-current", "page") : el.removeAttribute("aria-current"),
+          );
+        document
+          .querySelectorAll("[data-state]")
+          .forEach((el) => el.setAttribute("aria-pressed", el.dataset.state === state));
+        document.getElementById("view").innerHTML = [home, signals, positions, risk, research, settings][
+          page
+        ]();
+      }
+      document.addEventListener("click", (event) => {
+        const b = event.target.closest("button");
+        if (!b) return;
+        if (b.dataset.page !== undefined) {
+          page = Number(b.dataset.page);
+          focusScan = b.dataset.focus === "scan";
+          render();
+          document.getElementById("title").focus({ preventScroll: true });
+          window.scrollTo(0, 0);
+        } else if (b.dataset.state) {
+          state = b.dataset.state;
+          render();
+        } else if (b.dataset.symbol !== undefined) {
+          selected = Number(b.dataset.symbol);
+          render();
+          document.querySelector('[data-symbol="' + selected + '"]').focus({ preventScroll: true });
+        }
+      });
+      render();
+    </script>
+  </body>
+</html>

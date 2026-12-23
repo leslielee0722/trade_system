@@ -438,7 +438,7 @@ def test_a_share_universe_refresh_persists_raw_snapshot_and_suspended_filter(tmp
         )
 
     def _kline(sym: str, bars: int = 360) -> pd.DataFrame:
-        idx = pd.date_range("2026-06-01", periods=150, freq="B")
+        idx = pd.bdate_range(end="2026-12-23", periods=150)
         return pd.DataFrame({"open": 10.0, "high": 10.5, "low": 9.5, "close": 10.2, "volume": 1e6, "turnover": 1e7}, index=idx)
 
     res = mgr.refresh_and_sync(snapshot_fetcher=_snap_day1, kline_fetcher=_kline, max_workers=1)

@@ -951,7 +951,13 @@ export function RiskReconcilePage({
 
       {/* 7. Preserved Evidence: G1/G2 Shadow & Readiness Gates, Historical Frozen Legacy Audit & Data Quality */}
       {!isLost && (
-        <details className="panel-disclosure" open={state.focusSection === "legacy"}>
+        <details
+          className="panel-disclosure"
+          open={
+            state.focusSection === "legacy" ||
+            Boolean(shadowRep && (!shadowRep.shadow_acceptance_met || shadowRep.controlled_g1_evidence?.status !== "OK"))
+          }
+        >
           <summary>
             展开 G1/G2 准入证据、历史冻结遗留疑点与行情数据质量巡检
           </summary>
@@ -962,10 +968,10 @@ export function RiskReconcilePage({
               <div className="record-card">
                 <div className="between">
                   <strong>正式影子观察与准入门禁（G1 / G2）</strong>
-                  <div className="row" style={{ gap: 6 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                     {shadowRep && (
                       <span className={`chip ${shadowRep.batch_kind === "FORMAL_SHADOW" ? "blue" : "amber"}`}>
-                        {shadowRep.batch_kind === "FORMAL_SHADOW" ? "正式批次 FORMAL_SHADOW" : "诊断批次 DIAGNOSTIC"}
+                        {shadowRep.batch_kind === "FORMAL_SHADOW" ? "正式批次 FORMAL_SHADOW" : "仅诊断采集 DIAGNOSTIC"}
                       </span>
                     )}
                     {shadowRep?.controlled_g1_evidence && (
@@ -982,6 +988,18 @@ export function RiskReconcilePage({
                     )}
                   </div>
                 </div>
+
+                {shadowRep &&
+                  (shadowRep.batch_kind !== "FORMAL_SHADOW" ||
+                    shadowRep.controlled_g1_evidence?.status !== "OK") && (
+                    <div className="warn-box" role="status" data-testid="g1-readonly-diagnostic-notice">
+                      <strong>只读诊断提示（G1 准入证据不足）：</strong>
+                      <div style={{ marginTop: 4 }}>
+                        当前配置仅作只读诊断采集。即便部分单市场已完成诊断回放（零差异），亦不代表四市场整体覆盖完整；在补齐覆盖全部启用市场的新受控 G1 证据并正式立项前，系统保持只读提示、不累计 30 天正式观察资格且禁止开启自动交易。
+                        {shadowRep.controlled_g1_evidence?.reason ? `（当前状态：${shadowRep.controlled_g1_evidence.reason}）` : ""}
+                      </div>
+                    </div>
+                  )}
 
                 {shadowRep && (
                   <div style={{ display: "grid", gap: 6, fontSize: 12.5 }}>
@@ -1002,7 +1020,7 @@ export function RiskReconcilePage({
                         </>
                       )}
                     </div>
-                    <div className="row" style={{ gap: 8 }}>
+                    <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                       <span className="chip">
                         自然日：{shadowRep.observation_progress?.natural_calendar_span_days ?? shadowRep.observation_progress?.calendar_span_days ?? 0} /{" "}
                         {shadowRep.observation_progress?.required_calendar_days ?? 30}
@@ -1012,9 +1030,43 @@ export function RiskReconcilePage({
                         {shadowRep.observation_progress?.required_a_share_days ?? 20}
                       </span>
                       <span className="chip">
+                        美股交易日：{shadowRep.observation_progress?.us_trading_days ?? 0} /{" "}
+                        {shadowRep.observation_progress?.required_us_days ?? 20}
+                      </span>
+                      <span className="chip">
+                        大宗商品窗口：{shadowRep.observation_progress?.commodity_daily_windows ?? 0} /{" "}
+                        {shadowRep.observation_progress?.required_commodity_days ?? 30}
+                      </span>
+                      <span className="chip">
                         BTC 日窗口：{shadowRep.observation_progress?.btc_daily_windows ?? 0} /{" "}
                         {shadowRep.observation_progress?.required_btc_days ?? 30}
                       </span>
+                      {shadowRep.markets && (
+                        <span
+                          className="chip amber"
+                          data-testid="partial-market-replay-summary"
+                          style={{ whiteSpace: "normal", maxWidth: "100%", height: "auto", lineHeight: 1.4 }}
+                        >
+                          单市场回放：
+                          {
+                            Object.values(shadowRep.markets as Record<string, any>).filter(
+                              (m: any) =>
+                                m &&
+                                m.status !== "NOT_APPLICABLE" &&
+                                Number(m.expected_windows ?? 0) > 0 &&
+                                Number(m.still_missing ?? 1) === 0 &&
+                                Number(m.unverified_windows ?? 0) === 0
+                            ).length
+                          }{" "}
+                          /{" "}
+                          {
+                            Object.values(shadowRep.markets as Record<string, any>).filter(
+                              (m: any) => m && m.status !== "NOT_APPLICABLE"
+                            ).length
+                          }{" "}
+                          已核验（部分≠全覆盖）
+                        </span>
+                      )}
                       <span className={`chip ${shadowRep.shadow_acceptance_met ? "green" : "amber"}`}>
                         T44 验收：{shadowRep.shadow_acceptance_met ? "通过" : "未通过"}
                       </span>

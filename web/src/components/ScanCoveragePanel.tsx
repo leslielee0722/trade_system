@@ -41,10 +41,10 @@ export function ScanCoveragePanel({
   };
 
   return (
-    <section className="panel" aria-label="三市场扫描覆盖">
+    <section className="panel" aria-label="四市场扫描覆盖">
       <div className="between" style={{ marginBottom: 12 }}>
         <div className="row" style={{ gap: 8 }}>
-          <h2>三市场扫描覆盖</h2>
+          <h2>四市场扫描覆盖</h2>
           {drainActive && (
             <span className="chip amber">排水暂停中 · {scanCoverage?.drain?.reason || "维护中"}</span>
           )}

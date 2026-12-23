@@ -219,7 +219,7 @@ export function WorkbenchPage({
                 <div className="value muted">
                   未接入 <span>USD</span>
                 </div>
-                <small>美股合约与 BTC 共用资金池仅计一次；未配置密钥时不与本地 CNY 账本混加。</small>
+                <small>大宗商品、美股与 BTC 永续合约共用 OKX 资金池仅计一次；未配置密钥时不与本地 CNY 账本混加。</small>
               </>
             ) : okxStatus === "SYNC_FAILED" ? (
               <>

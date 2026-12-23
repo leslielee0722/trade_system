@@ -254,6 +254,12 @@ def validate_controlled_g1_evidence(
                     dec_err_parts.append(f"{m} 缺少任务尝试号 attempt_id")
                 if len(str(me.get("input_sha256", data.get("input_sha256", ""))).strip()) < 16:
                     dec_err_parts.append(f"{m} 缺少冻结输入摘要 input_sha256")
+                if me.get("proxy_contaminated") is True or me.get("contract_source_verified") is False:
+                    dec_err_parts.append(f"{m} 使用了股票/期货代理行情或合约来源未核实，禁止计作合约 G1 证据")
+                if me.get("clock_consistent") is False:
+                    dec_err_parts.append(f"{m} 扫描时钟与合约收盘边界不一致，禁止计作合约 G1 证据")
+                if me.get("upstream_universe_verified") is False:
+                    dec_err_parts.append(f"{m} 上游名单分页或截面交易日校验未通过")
                 exp_r = me.get("expected_rows")
                 obs_r = me.get("observed_rows")
                 cmp_r = me.get("compared_rows")

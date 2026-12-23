@@ -148,10 +148,18 @@ def test_t01_schema_v5_upgrade_preserves_legacy_rows_and_pending_exit(tmp_path: 
     assert ledger2.list_scan_jobs() == []
 
 
+class _OfflineNoopProvider:
+    def fetch_ohlcv(self, symbol: str, start, end, timeframe: Timeframe) -> pd.DataFrame:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume", "turnover"])
+
+
 def test_t01_all_six_injected_outcomes_and_unknown_universe_denominator(tmp_path: Path) -> None:
     """Inject timeout, warmup-insufficient, suspended, stale, storage-error & no-signal; verify exact 1-to-1 classification."""
     cfg = _make_cfg(tmp_path, a_share=True, us_stock=True, btc=False, dynamic_a=True)
-    wh = DataWarehouse(cfg.system.data_dir)
+    wh = DataWarehouse(
+        cfg.system.data_dir,
+        providers={Market.A_SHARE: _OfflineNoopProvider(), Market.US_STOCK: _OfflineNoopProvider()},
+    )
     clock_now = pd.Timestamp("2026-12-23T01:37:00Z")  # 09:37 CST (latest completed close = 2026-12-22 for both)
 
     # Seed US_STOCK: SPY fresh (NO_SIGNAL), NVDA fresh breakout, MSFT stale, AAPL download timeout
@@ -174,10 +182,10 @@ def test_t01_all_six_injected_outcomes_and_unknown_universe_denominator(tmp_path
     wh.save_ohlcv(Market.A_SHARE, "600519.SH", _bars(260, end="2026-12-22", base=1500.0), Timeframe.D1)
 
     dyn_rows = []
-    # 14 newly listed IPOs with 11..118 bars (exact reproduction of release_eb85e49 finding!)
+    # 14 newly listed IPOs with 11..50 bars (< 60-bar MA60 warmup in v3.1, reproducing release_eb85e49!)
     for idx in range(14):
         sym = f"301{idx:03d}.SZ"
-        wh.save_ohlcv(Market.A_SHARE, sym, _bars(11 + idx * 8, end="2026-12-22", base=25.0), Timeframe.D1)
+        wh.save_ohlcv(Market.A_SHARE, sym, _bars(11 + idx * 3, end="2026-12-22", base=25.0), Timeframe.D1)
         dyn_rows.append({"symbol": sym, "name": f"次新股{idx}"})
     # 1 suspended stock
     wh.save_ohlcv(Market.A_SHARE, "000100.SZ", _bars(260, end="2026-12-22", base=10.0, suspended_last=True), Timeframe.D1)

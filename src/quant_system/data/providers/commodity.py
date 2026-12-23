@@ -26,10 +26,17 @@ OKX_BAR_MAP = {
 
 @provider_registry.register("commodity_okx_swap")
 class CommodityOKXSwapProvider(DataProvider):
-    """Fetches authentic OKX Commodity *-USDT-SWAP candles (XAU, XAG, XPT, XPD, XCU, CL, BZ, NG)
-    and stitches earlier pre-listing daily history from Yahoo Finance continuous futures for multi-year backtests."""
+    """Fetches authentic OKX Commodity *-USDT-SWAP candles (XAU, XAG, XPT, XPD, XCU, CL, BZ, NG).
+
+    Defaults to `allow_prelisting_proxy=False` so live/shadow data_store remains 100% pure `okx:swap`
+    (zero Yahoo Finance futures proxy mixed in); offline multi-year research may explicitly pass
+    `allow_prelisting_proxy=True`.
+    """
 
     market = Market.COMMODITY
+
+    def __init__(self, *, allow_prelisting_proxy: bool = False) -> None:
+        self.allow_prelisting_proxy = allow_prelisting_proxy
 
     @staticmethod
     def _to_inst_id(symbol: str) -> tuple[str, str]:
@@ -180,16 +187,18 @@ class CommodityOKXSwapProvider(DataProvider):
 
         okx_df = self._fetch_okx_swap(inst_id, start_dt, end_dt, timeframe)
         if not okx_df.empty:
-            # If requested range starts earlier than OKX's earliest swap bar, prepend pre-listing futures history
-            earliest_okx = okx_df.index.min()
-            if timeframe == Timeframe.D1 and earliest_okx > start_dt + pd.Timedelta(days=15):
-                pre_df = self._fetch_yfinance_futures(base, start_dt, earliest_okx - pd.Timedelta(days=1), timeframe)
-                if not pre_df.empty:
-                    pre_df = pre_df.loc[pre_df.index < earliest_okx]
+            if self.allow_prelisting_proxy:
+                earliest_okx = okx_df.index.min()
+                if timeframe == Timeframe.D1 and earliest_okx > start_dt + pd.Timedelta(days=15):
+                    pre_df = self._fetch_yfinance_futures(base, start_dt, earliest_okx - pd.Timedelta(days=1), timeframe)
                     if not pre_df.empty:
-                        combined = pd.concat([pre_df, okx_df])
-                        combined = combined[~combined.index.duplicated(keep="last")].sort_index()
-                        return combined
+                        pre_df = pre_df.loc[pre_df.index < earliest_okx]
+                        if not pre_df.empty:
+                            combined = pd.concat([pre_df, okx_df])
+                            combined = combined[~combined.index.duplicated(keep="last")].sort_index()
+                            return combined
             return okx_df
 
-        return self._fetch_yfinance_futures(base, start_dt, end_dt, timeframe)
+        if self.allow_prelisting_proxy:
+            return self._fetch_yfinance_futures(base, start_dt, end_dt, timeframe)
+        return normalize_ohlcv(pd.DataFrame())

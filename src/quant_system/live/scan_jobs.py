@@ -302,8 +302,10 @@ class ScanJobCoordinator:
             uni_syms = cov.get("universe_symbols")
             uni_refresh_ready = bool(cov.get("universe_refresh_ready", True))
             uni_refresh_reason = str(cov.get("universe_refresh_reason") or "OK")
+            clock_ok = bool(cov.get("clock_consistent", True))
+            clock_status = str(((cov.get("contract_source_audit") or {}).get("clock") or {}).get("clock_status") or "OK")
             sym_results = list(cov.get("symbol_results", []))
-            is_complete = bool(cov.get("is_complete_coverage", False)) and uni_refresh_ready
+            is_complete = bool(cov.get("is_complete_coverage", False)) and uni_refresh_ready and clock_ok
             status_counts = dict(cov.get("status_counts", {}))
             fault_cnt = int(cov.get("fault_count", 0))
             if not uni_known:
@@ -313,6 +315,10 @@ class ScanJobCoordinator:
             elif not uni_refresh_ready:
                 final_status = "DEGRADED"
                 end_reason = uni_refresh_reason
+                is_complete = False
+            elif not clock_ok:
+                final_status = "DEGRADED"
+                end_reason = f"CONTRACT_CLOCK_UNALIGNED:{clock_status}"
                 is_complete = False
             elif is_complete:
                 final_status = "COMPLETED"
@@ -396,12 +402,23 @@ class ScanJobCoordinator:
                 )
                 end_dt = pd.Timestamp(target_close)
                 start_dt = end_dt - pd.Timedelta(days=360)
+                from quant_system.core.models import is_okx_swap_market
+                from quant_system.data.contract_catalog import (
+                    is_proxy_bar_source,
+                    summarize_visible_bars_contract_purity,
+                )
+                from quant_system.live.discipline import bar_closes
+
                 vis_bars: dict[str, pd.DataFrame] = {}
                 for sym in snap_syms:
                     p_path = self.warehouse._parquet_path(m_enum, sym, Timeframe.D1)
                     if p_path.exists():
                         try:
                             df_s = self.warehouse.cached_ohlcv(m_enum, sym, Timeframe.D1)
+                            if not df_s.empty and is_okx_swap_market(m_enum) and "bar_source" in df_s.columns:
+                                df_s = df_s.loc[~df_s["bar_source"].map(is_proxy_bar_source)]
+                            if not df_s.empty:
+                                df_s = df_s.loc[bar_closes(df_s, m_enum, Timeframe.D1) <= now_utc]
                             df_s = df_s.loc[(df_s.index >= start_dt) & (df_s.index <= end_dt)]
                             vis_bars[sym] = df_s
                         except Exception:
@@ -413,7 +430,19 @@ class ScanJobCoordinator:
                     bm_path = self.warehouse._parquet_path(m_enum, m_cfg.benchmark, Timeframe.D1)
                     if bm_path.exists():
                         b0 = self.warehouse.cached_ohlcv(m_enum, m_cfg.benchmark, Timeframe.D1)
+                        if not b0.empty and is_okx_swap_market(m_enum) and "bar_source" in b0.columns:
+                            b0 = b0.loc[~b0["bar_source"].map(is_proxy_bar_source)]
+                        if not b0.empty:
+                            b0 = b0.loc[bar_closes(b0, m_enum, Timeframe.D1) <= now_utc]
                         bm_df = b0.loc[(b0.index >= start_dt) & (b0.index <= end_dt)]
+                contract_purity = summarize_visible_bars_contract_purity(
+                    m_enum,
+                    vis_bars,
+                    target_close_date=target_close,
+                    as_of_utc=now_utc,
+                )
+                if not contract_purity["contract_pure"] or not contract_purity["clock_consistent"]:
+                    continue
                 if vis_bars:
                     g_eq = float(p_ctx.get("global_equity_base", 500000.0))
                     f_cash = float((p_ctx.get("free_cash_by_market") or {}).get(m, m_cfg.initial_capital))
@@ -450,6 +479,10 @@ class ScanJobCoordinator:
                         "universe_snapshot_hash": str(job_rec.get("universe_snapshot_hash") or ""),
                         "universe_refresh_ready": bool(cov.get("universe_refresh_ready", True)),
                         "universe_trade_date": cov.get("universe_trade_date") or target_close,
+                        "contract_source_audit": {
+                            **(cov.get("contract_source_audit") or {}),
+                            "frozen_bars_purity": contract_purity,
+                        },
                     }
                     if src_man:
                         uni_manifest["source_manifest_trade_date"] = src_man.get("trade_date")
@@ -457,6 +490,7 @@ class ScanJobCoordinator:
                         uni_manifest["source_eligible_sha256"] = cov.get("universe_eligible_sha256") or src_man.get("eligible_sha256")
                         uni_manifest["source_rules"] = src_man.get("rules")
                         uni_manifest["source_filter_stats"] = src_man.get("filter_stats")
+                        uni_manifest["source_upstream_integrity"] = src_man.get("upstream_integrity")
                     uni_diff = (claims.get(m_enum) or {}).get("universe_repair_diff") or (
                         (job_rec.get("summary") or {}).get("universe_diff")
                     )

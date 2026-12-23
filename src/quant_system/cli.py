@@ -237,6 +237,46 @@ def audit_universe_diff_cmd(
     console.print_json(data=res)
 
 
+@app.command("contract-audit")
+def contract_audit_cmd(
+    venue: str = typer.Option("okx", help="Target OKX venue: 'okx' (live catalog) or 'demo' (simulated)"),
+    as_of_utc: str | None = typer.Option(None, help="Optional UTC ISO evaluation timestamp"),
+    output_path: Path | None = typer.Option(None, help="Optional JSON output file path"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """P0-2 / F28: Build read-only contract verification table for 60 US_STOCK + 8 COMMODITY + BTC swaps."""
+    import json
+    from quant_system.data.contract_catalog import build_contract_verification_table
+
+    cfg = load_config(config_path)
+    res = build_contract_verification_table(cfg, as_of_utc=as_of_utc, venue=venue)
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    console.print_json(data={k: v for k, v in res.items() if k != "contracts"})
+
+
+@app.command("release-preflight")
+def release_preflight_cmd(
+    venue: str = typer.Option("okx", help="Target OKX venue: 'okx' or 'demo'"),
+    as_of_utc: str | None = typer.Option(None, help="Optional UTC ISO evaluation timestamp"),
+    output_path: Path | None = typer.Option(None, help="Optional JSON output file path"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """P0-3 / T38 / T43: Pre-release & G1 check across config_hash, enabled markets, data purity & batch lineage."""
+    import json
+    import os
+    from quant_system.ops.release_preflight import evaluate_release_preflight
+
+    cfg = load_config(config_path)
+    deploy_commit = os.environ.get("DEPLOYMENT_COMMIT", "local")
+    res = evaluate_release_preflight(cfg, deployment_commit=deploy_commit, as_of_utc=as_of_utc, venue=venue)
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    console.print_json(data=res)
+
+
 @app.command("shadow-verify")
 def shadow_verify_cmd(
     snapshot_dir: Path = typer.Option(..., exists=True, file_okay=False, help="Frozen scan snapshot directory"),

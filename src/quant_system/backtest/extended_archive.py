@@ -184,7 +184,23 @@ def verify_bundle_offline(bundle_path: Path, *, recompute: bool = False) -> dict
                         bms[Market(mkt_s)] = deserialize_ohlcv_csv(zf.read(fn))
 
                 # 1) Primary 1x run with full margin_stress recomputation (T36)
-                res = FrameworkPortfolioBacktester(cfg).run(
+                run_cfg = cfg
+                if Market.A_SHARE in cfg.markets:
+                    from quant_system.core.asset_master import validate_a_share_symbol_exchange
+
+                    a_loaded = set((daily.get(Market.A_SHARE) or {}).keys())
+                    a_mc = cfg.markets[Market.A_SHARE]
+                    bad_unloaded = [
+                        s
+                        for s in a_mc.universe.watchlist
+                        if s not in a_loaded and not validate_a_share_symbol_exchange(s, asset_type="EQUITY")[0]
+                    ]
+                    if bad_unloaded:
+                        run_cfg = cfg.model_copy(deep=True)
+                        run_cfg.markets[Market.A_SHARE].universe.watchlist = [
+                            s for s in a_mc.universe.watchlist if s not in set(bad_unloaded)
+                        ]
+                res = FrameworkPortfolioBacktester(run_cfg).run(
                     daily,
                     eval_start=manifest.get("eval_start"),
                     eval_end=manifest.get("eval_end"),
@@ -268,7 +284,7 @@ def verify_bundle_offline(bundle_path: Path, *, recompute: bool = False) -> dict
 
                 # Axis D: Per-Market Statistical Verdicts recomputation (2x cost stress + E1 + block bootstrap CI!)
                 verdict_diffs: list[str] = []
-                cfg_2x = deepcopy(cfg)
+                cfg_2x = deepcopy(run_cfg)
                 for mc in cfg_2x.markets.values():
                     mc.commission_rate *= 2.0
                     mc.stamp_duty_sell_rate *= 2.0

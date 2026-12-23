@@ -102,8 +102,19 @@ class DataWarehouse:
         fetched = provider.fetch_ohlcv(symbol=symbol, start=start_dt, end=end_dt, timeframe=timeframe)
         if not fetched.empty:
             if not cached.empty:
+                # F28: If refreshing pure OKX SWAP bars, purge any legacy yfinance stock/futures proxy rows from cache!
+                cached_clean = cached
+                if (
+                    market in {Market.US_STOCK, Market.COMMODITY, Market.BTC}
+                    and "bar_source" in fetched.columns
+                    and "bar_source" in cached.columns
+                    and fetched["bar_source"].astype(str).str.lower().eq("okx:swap").all()
+                ):
+                    cached_clean = cached.loc[
+                        ~cached["bar_source"].fillna("").astype(str).str.lower().str.startswith("yfinance:")
+                    ]
                 # Merge old history with refreshed bars; refreshed rows override overlapping timestamps
-                combined = pd.concat([cached, fetched])
+                combined = pd.concat([cached_clean, fetched])
                 combined = combined[~combined.index.duplicated(keep="last")].sort_index()
                 merged = normalize_ohlcv(combined)
             else:

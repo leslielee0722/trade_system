@@ -235,6 +235,17 @@ def _seed_verified_a_share_universe(
             "history_bars": 200,
         },
         "filter_stats": {"total_raw": len(df), "eligible": len(df)},
+        "upstream_integrity": {
+            "verified": True,
+            "pagination_complete": True,
+            "date_verified": True,
+            "failed_pages": [],
+            "duplicate_pages": [],
+            "cross_section_trade_date": trade_date,
+            "benchmark_trade_date": trade_date,
+            "source_total": len(df),
+            "dedup_stats": {"raw_rows": len(df), "unique_symbols": len(df)},
+        },
         "raw_sha256": raw_sha,
         "eligible_sha256": elig_sha,
     }

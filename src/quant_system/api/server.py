@@ -2811,6 +2811,34 @@ def create_app(
             raise HTTPException(status_code=404, detail="尚未生成交易日志 CSV，请先运行一次研究回测。")
         return FileResponse(path=str(csv_path), filename="framework_trades_30fields.csv", media_type="text/csv")
 
+    @app.get("/api/contracts/audit")
+    def get_contracts_audit(venue: str = "okx", as_of_utc: str | None = None) -> dict[str, Any]:
+        """P0-2 / F28: Strictly read-only contract verification table separating equity/futures proxy vs OKX SWAP."""
+        from quant_system.data.contract_catalog import build_contract_verification_table
+
+        eff_venue = "demo" if str(venue).strip().lower() == "demo" else "okx"
+        return build_contract_verification_table(
+            cfg,
+            data_dir=cfg.system.data_dir,
+            as_of_utc=as_of_utc,
+            venue=eff_venue,
+        )
+
+    @app.get("/api/ops/release-preflight")
+    def get_release_preflight(venue: str = "okx", as_of_utc: str | None = None) -> dict[str, Any]:
+        """P0-3 / T38 / T43: Strictly read-only pre-release config, market data purity, G1 coverage & batch check."""
+        from quant_system.ops.release_preflight import evaluate_release_preflight
+
+        eff_venue = "demo" if str(venue).strip().lower() == "demo" else "okx"
+        return evaluate_release_preflight(
+            cfg,
+            data_dir=cfg.system.data_dir,
+            reports_dir=cfg.system.reports_dir,
+            deployment_commit=deploy_commit,
+            as_of_utc=as_of_utc,
+            venue=eff_venue,
+        )
+
     @app.get("/api/research/latest")
     def get_latest_research() -> dict[str, Any]:
         if research_cache_path.exists():

@@ -28,6 +28,20 @@ def closes(index, market, tf):
     return regular
 
 
+def bar_closes(df: pd.DataFrame, market: Market, tf: Timeframe) -> pd.DatetimeIndex:
+    """F28 source-aware bar completion UTC timestamps: OKX `1Dutc` swap bars NEVER close before `D + 24h UTC`."""
+    base_closes = closes(df.index, market, tf)
+    if df.empty or "bar_source" not in df.columns or market in {Market.BTC, Market.COMMODITY} or tf == Timeframe.H4:
+        return base_closes
+    is_swap = df["bar_source"].fillna("").astype(str).str.strip().str.lower().isin({"okx:swap", "ccxt:okx_swap"})
+    if not is_swap.any():
+        return base_closes
+    idx_utc = pd.DatetimeIndex(df.index)
+    idx_utc = idx_utc.tz_localize("UTC") if idx_utc.tz is None else idx_utc.tz_convert("UTC")
+    swap_closes = idx_utc + pd.Timedelta(hours=24)
+    return pd.DatetimeIndex(swap_closes.where(is_swap.to_numpy(), base_closes))
+
+
 def observations(market, symbol, tf, bars, daily, ind, aligned, fw, allow_short):
     """Only prior extremes / fully elapsed weeks. Never consume subsequent bars."""
     side = str(aligned.direction_state.iloc[-1])

@@ -2717,6 +2717,33 @@ def replay_frozen_window_snapshot(
         )
 
     # 4a. Check attempt-bound universe_manifest.json inside snapshot dir (if present)
+    from quant_system.core.models import is_okx_swap_market
+    from quant_system.data.contract_catalog import summarize_visible_bars_contract_purity
+
+    if is_okx_swap_market(market):
+        purity = summarize_visible_bars_contract_purity(
+            market,
+            vis_bars,
+            target_close_date=target_close_date,
+        )
+        if not purity["contract_pure"]:
+            return _fail_payload(
+                "PROXY_DATA_FORBIDDEN_FOR_CONTRACT_PARITY",
+                (
+                    f"{market.value} 冻结输入包含股票/期货代理行情，禁止计作合约准入验证: "
+                    f"proxy_symbols={purity['proxy_contaminated_symbols'][:10]}"
+                ),
+                obs_cnt=len(observed_decisions),
+            )
+        if bm_df is not None and not bm_df.empty and "bar_source" in bm_df.columns:
+            from quant_system.data.contract_catalog import is_proxy_bar_source
+            if bm_df["bar_source"].fillna("").astype(str).map(is_proxy_bar_source).any():
+                return _fail_payload(
+                    "PROXY_DATA_FORBIDDEN_FOR_CONTRACT_PARITY",
+                    f"{market.value} 基准行情包含股票/期货代理来源，禁止计作合约准入验证",
+                    obs_cnt=len(observed_decisions),
+                )
+
     snap_manifest_path = sdir / "universe_manifest.json"
     if snap_manifest_path.exists():
         try:
@@ -2727,6 +2754,22 @@ def replay_frozen_window_snapshot(
                 f"快照内 universe_manifest.json 无法解析: {type(exc).__name__}",
                 obs_cnt=len(observed_decisions),
             )
+        csa = snap_man.get("contract_source_audit")
+        if isinstance(csa, dict) and is_okx_swap_market(market):
+            clk = csa.get("clock")
+            if isinstance(clk, dict) and clk.get("clock_consistent") is False:
+                return _fail_payload(
+                    "CONTRACT_SESSION_CLOCK_MISMATCH",
+                    f"{market.value} 扫描时钟与 OKX 1Dutc 合约收盘边界不一致: {clk.get('clock_status')}",
+                    obs_cnt=len(observed_decisions),
+                )
+            fb_pur = csa.get("frozen_bars_purity")
+            if isinstance(fb_pur, dict) and fb_pur.get("contract_pure") is False:
+                return _fail_payload(
+                    "PROXY_DATA_FORBIDDEN_FOR_CONTRACT_PARITY",
+                    f"{market.value} 快照清单标记存在代理行情污染: {fb_pur.get('proxy_contaminated_symbols')}",
+                    obs_cnt=len(observed_decisions),
+                )
         man_att = str(snap_man.get("attempt_id") or "")
         if man_att and attempt_id and man_att != attempt_id:
             return _fail_payload(
@@ -2734,6 +2777,23 @@ def replay_frozen_window_snapshot(
                 f"快照清单 attempt_id({man_att}) 与快照元数据 attempt_id({attempt_id}) 不一致",
                 obs_cnt=len(observed_decisions),
             )
+        src_up = snap_man.get("source_upstream_integrity")
+        if src_up is not None:
+            if (
+                not isinstance(src_up, dict)
+                or src_up.get("verified") is not True
+                or src_up.get("pagination_complete") is not True
+                or src_up.get("date_verified") is not True
+                or bool(src_up.get("failed_pages"))
+                or bool(src_up.get("duplicate_pages"))
+                or str(src_up.get("cross_section_trade_date") or "") != target_close_date
+                or str(src_up.get("benchmark_trade_date") or "") != target_close_date
+            ):
+                return _fail_payload(
+                    "UPSTREAM_UNIVERSE_INCOMPLETE",
+                    f"快照清单上游完整性或截面日期校验未通过: {src_up}",
+                    obs_cnt=len(observed_decisions),
+                )
         if isinstance(snap_man.get("scanned_symbols"), list):
             man_syms = {str(s) for s in snap_man["scanned_symbols"]}
             if man_syms != obs_sym_set:

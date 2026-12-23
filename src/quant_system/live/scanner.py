@@ -55,11 +55,12 @@ def _is_suspended_bar(df: pd.DataFrame) -> bool:
 
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
-from quant_system.core.models import Direction, DirectionState, Market, Timeframe
+from quant_system.core.models import Direction, DirectionState, Market, Timeframe, is_okx_swap_market
 from quant_system.data.a_share_universe import AShareUniverseManager
+from quant_system.data.contract_catalog import evaluate_close_boundaries, is_proxy_bar_source
 from quant_system.data.providers.base import normalize_ohlcv
 from quant_system.data.store import DataWarehouse
-from quant_system.live.discipline import closes, evidence, observations
+from quant_system.live.discipline import bar_closes, closes, evidence, observations
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.market_clock import CalendarCoverageError, latest_bar, try_latest_bar
 from quant_system.live.notifiers import NotificationDispatcher
@@ -232,6 +233,7 @@ class LiveSignalScanner:
             m_open = [p for p in open_positions if p["market"] == m.value]
             open_syms = {p["symbol"] for p in m_open}
             in_target = m in target_markets
+            proxy_rejected_syms: list[str] = []
             syms = (
                 list(dict.fromkeys([m_cfg.benchmark] + m_cfg.universe.all_symbols + list(open_syms)))
                 if in_target
@@ -255,12 +257,37 @@ class LiveSignalScanner:
                     continue
                 if sym in open_syms and not d_df.empty and tf == Timeframe.D1:
                     live_bars[(m, sym)] = d_df.iloc[-1]
+                # F28: Enforce source-aware completion boundaries (okx:swap 1Dutc closes at D+24h UTC)
+                # and strictly reject equity/futures proxy rows (yfinance:*) on OKX SWAP markets!
+                if not d_df.empty and is_okx_swap_market(m) and "bar_source" in d_df.columns:
+                    proxy_mask = d_df["bar_source"].map(is_proxy_bar_source)
+                    if proxy_mask.any():
+                        d_df = d_df.loc[~proxy_mask]
+                        if d_df.empty:
+                            proxy_rejected_syms.append(sym)
+                            load_errors[(m, sym)] = (
+                                SCAN_STATUS_STALE_DATA,
+                                "仅存在股票/期货代理行情(yfinance)，缺少已确认okx:swap合约行情，禁止计入合约扫描",
+                            )
+                            if in_target:
+                                gaps.append(f"{m.value} {sym} 仅存在代理行情(yfinance)，缺少已确认okx:swap合约行情")
+                            continue
                 if not d_df.empty:
-                    d_df = d_df.loc[closes(d_df.index, m, Timeframe.D1) <= as_of]
+                    d_df = d_df.loc[bar_closes(d_df, m, Timeframe.D1) <= as_of]
                 if d_df.empty:
-                    load_errors[(m, sym)] = (SCAN_STATUS_DOWNLOAD_TIMEOUT, "日线缺失")
+                    dual_gap = (
+                        is_okx_swap_market(m)
+                        and m in expected
+                        and evaluate_close_boundaries(m, str(expected[m].date()), as_of)["in_dual_boundary_gap"]
+                    )
+                    dtl = (
+                        "美股现金日历已收盘，但 OKX 1Dutc 合约日线需至 00:00 UTC 收盘确认 (DUAL_CLOCK_PENDING_UTC_CLOSE)"
+                        if dual_gap
+                        else "日线缺失"
+                    )
+                    load_errors[(m, sym)] = (SCAN_STATUS_STALE_DATA if dual_gap else SCAN_STATUS_DOWNLOAD_TIMEOUT, dtl)
                     if in_target:
-                        gaps.append(f"{m.value} {sym} 日线缺失")
+                        gaps.append(f"{m.value} {sym} {dtl}")
                     continue
                 try:
                     e_df = self.warehouse.load_ohlcv(m, sym, start=start_dt, end=end_dt, timeframe=tf, refresh=(refresh and in_target)) if tf == Timeframe.H4 else d_df
@@ -282,7 +309,9 @@ class LiveSignalScanner:
                 if tf == Timeframe.H4:
                     if sym in open_syms:
                         live_bars[(m, sym)] = e_df.iloc[-1]
-                    e_df = e_df.loc[closes(e_df.index, m, tf) <= as_of]
+                    if is_okx_swap_market(m) and "bar_source" in e_df.columns:
+                        e_df = e_df.loc[~e_df["bar_source"].map(is_proxy_bar_source)]
+                    e_df = e_df.loc[bar_closes(e_df, m, tf) <= as_of]
                 if e_df.empty:
                     load_errors[(m, sym)] = (SCAN_STATUS_STALE_DATA, f"{tf.value} 无已收盘K线")
                     continue
@@ -1302,7 +1331,19 @@ class LiveSignalScanner:
             uni_refresh_ready = bool(meta.get("universe_refresh_ready", True))
             uni_refresh_reason = str(meta.get("universe_refresh_reason") or "OK")
             uni_readiness = meta.get("universe_readiness") or {}
-            is_complete = bool(meta["universe_known"]) and uni_refresh_ready and bool(meta["benchmark_fresh"]) and fault_cnt == 0
+            clock_audit = (
+                evaluate_close_boundaries(m, meta["target_close_date"], as_of)
+                if (is_okx_swap_market(m) and meta.get("target_close_date"))
+                else None
+            )
+            clock_ok = True if clock_audit is None else bool(clock_audit.get("clock_consistent", True))
+            is_complete = (
+                bool(meta["universe_known"])
+                and uni_refresh_ready
+                and bool(meta["benchmark_fresh"])
+                and fault_cnt == 0
+                and clock_ok
+            )
             market_coverage[m.value] = {
                 "market": m.value,
                 "target_close_date": meta["target_close_date"],
@@ -1317,6 +1358,13 @@ class LiveSignalScanner:
                 "universe_source_manifest": uni_readiness.get("manifest"),
                 "universe_eligible_symbols": uni_readiness.get("eligible_symbols"),
                 "benchmark_fresh": bool(meta["benchmark_fresh"]),
+                "clock_consistent": clock_ok,
+                "contract_source_audit": {
+                    "is_swap_market": is_okx_swap_market(m),
+                    "signal_price_source": "okx:swap" if is_okx_swap_market(m) else "exchange_bar",
+                    "execution_contract_source": "okx:swap" if is_okx_swap_market(m) else "local_ledger",
+                    "clock": clock_audit,
+                },
                 "is_complete_coverage": is_complete,
                 "fault_count": fault_cnt,
                 "status_counts": counts,

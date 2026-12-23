@@ -31,7 +31,7 @@ class DailyDigestReporter:
         title = f"量化系统每日复盘日报 | {date_str}"
 
         regime_lines = []
-        for m in ("A_SHARE", "US_STOCK", "BTC"):
+        for m in ("A_SHARE", "US_STOCK", "COMMODITY", "BTC"):
             r = regimes.get(m)
             if not r:
                 continue

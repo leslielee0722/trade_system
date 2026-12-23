@@ -28,6 +28,9 @@ jobs:
           uv python install 3.12
           uv sync --frozen --extra dev --extra web
 
+      - name: Run Ruff F821 undefined-name check
+        run: uv run --frozen --extra dev --extra web ruff check --select F821 src/quant_system tests
+
       - name: Run full pytest suite
         run: uv run --frozen --extra dev --extra web pytest -q
 

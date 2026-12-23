@@ -30,7 +30,9 @@ PLAN = {"reason": "区间突破", "invalidation": "跌回区间", "exit_rule": "
 
 @pytest.fixture
 def ledger(tmp_path):
-    return PortfolioLedger(tmp_path / "paper.db", load_config("config/default.yaml"))
+    cfg = load_config("config/default.yaml")
+    cfg.risk.cooldown_bars = 5  # Explicitly exercise loss-streak cooldown countdown logic
+    return PortfolioLedger(tmp_path / "paper.db", cfg)
 
 
 def open_trade(ledger):

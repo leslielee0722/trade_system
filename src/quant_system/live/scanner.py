@@ -168,6 +168,11 @@ class LiveSignalScanner:
         global_init_base = 0.0
         global_eq_base = 0.0
         market_dd_pct_map: dict[Market, float] = {}
+        market_eq_ccy: dict[Market, float] = {}
+        market_init_ccy: dict[Market, float] = {}
+        market_open_risk_base: dict[Market, float] = {}
+        market_pending_risk_base: dict[Market, float] = dict.fromkeys(self.config.markets, 0.0)
+        independent = bool(fw.per_market_independent_sizing)
         global_hwm_base = 0.0
         current_open_risk_base = 0.0
         us_long_risk_base = 0.0
@@ -355,6 +360,7 @@ class LiveSignalScanner:
                 risk_dist = max(0.0, avg_e - cur_stop) if p["direction"] == "LONG" else max(0.0, cur_stop - avg_e)
                 r_base = risk_dist * qty * fx
                 current_open_risk_base += r_base
+                market_open_risk_base[m] = market_open_risk_base.get(m, 0.0) + r_base
                 if m == Market.US_STOCK:
                     if p["direction"] == "LONG":
                         us_long_risk_base += r_base
@@ -363,6 +369,8 @@ class LiveSignalScanner:
 
             global_init_base += init_cap * fx
             global_eq_base += m_eq * fx
+            market_eq_ccy[m] = m_eq
+            market_init_ccy[m] = init_cap
             # Track per-market HWM strictly for per-market diagnostics & optional v3.0 per-market DD throttling (NEVER summed into portfolio HWM!)
             m_hwm_rec = self.ledger.update_market_equity_hwm(m, m_eq)
             market_dd_pct_map[m] = float(m_hwm_rec.get("drawdown_pct", 0.0))
@@ -428,6 +436,7 @@ class LiveSignalScanner:
             if p_ref > 0 and p_sl > 0 and rem_sz > 0:
                 remaining_risk = abs(p_ref - p_sl) * rem_sz * p_ct * p_fx
                 pending_order_risk_base += remaining_risk
+                market_pending_risk_base[pm] = market_pending_risk_base.get(pm, 0.0) + remaining_risk
                 pending_margin[pm] += p_ref * rem_sz * p_ct / max(float(po["leverage"]), 1)
                 if pm == Market.US_STOCK:
                     if po["direction"] == "LONG":
@@ -445,6 +454,23 @@ class LiveSignalScanner:
             us_long_risk_base=us_long_risk_base,
             us_short_risk_base=us_short_risk_base,
         )
+        # Fully independent sub-accounts: each market reserves risk against its OWN equity and open/pending risk.
+        market_books: dict[Market, RiskReservationBook] = {}
+        if independent:
+            for m_b, mc_b in self.config.markets.items():
+                if not mc_b.enabled:
+                    continue
+                fx_b = self.config.fx_to_base(mc_b.currency)
+                market_books[m_b] = RiskReservationBook(
+                    total_equity_base=max(market_eq_ccy.get(m_b, mc_b.initial_capital), 0.0) * fx_b,
+                    max_portfolio_risk_pct=fw.max_portfolio_risk_pct,
+                    max_correlated_us_risk_pct=fw.max_correlated_us_risk_pct,
+                    enable_correlated_us_cap=fw.enable_correlated_us_cap,
+                    open_position_risk_base=market_open_risk_base.get(m_b, 0.0),
+                    pending_order_risk_base=market_pending_risk_base.get(m_b, 0.0),
+                    us_long_risk_base=us_long_risk_base if m_b == Market.US_STOCK else 0.0,
+                    us_short_risk_base=us_short_risk_base if m_b == Market.US_STOCK else 0.0,
+                )
 
         current_open_risk_pct = risk_book.total_committed_risk_pct
         us_long_risk_pct = (us_long_risk_base / max(global_eq_base, 1e-9)) * 100.0
@@ -649,7 +675,7 @@ class LiveSignalScanner:
                 )
                 stale_position = e_df.index[-1] != expected[m]
                 premise_invalid = bars_held > 0 and sym_dir_state != expected_dir
-                time_stop_due = fw.enable_time_stop and bars_held >= fw.time_stop_bars and u_r < fw.breakeven_trigger_r and not int(p["breakeven_activated"])
+                time_stop_due = fw.enable_time_stop and bars_held >= fw.time_stop_bars and u_r < fw.breakeven_trigger_r_for(m) and not int(p["breakeven_activated"])
                 ma20_trail_exit = bars_held > 0 and eff_exit_mode == "MA20_TRAILING" and (
                     (direction == Direction.LONG and confirmed_close < cur_ma20) or (direction == Direction.SHORT and confirmed_close > cur_ma20)
                 )
@@ -694,21 +720,26 @@ class LiveSignalScanner:
                 if ma20_trail_exit:
                     status_flags.append("MA20_TRAILING_EXIT")
 
-                if not stale_position and not int(p["breakeven_activated"]) and u_r >= fw.breakeven_trigger_r:
+                be_buf = 0.0
+                if fw.breakeven_include_cost_buffer:
+                    be_buf = avg_entry * (2.0 * m_cfg.commission_rate + m_cfg.stamp_duty_sell_rate + 2.0 * m_cfg.slippage_bps / 10000.0) * fw.breakeven_cost_buffer_mult
+                be_stop = avg_entry + be_buf if direction == Direction.LONG else avg_entry - be_buf
+
+                if not stale_position and not int(p["breakeven_activated"]) and u_r >= fw.breakeven_trigger_r_for(m):
                     status_flags.append("BREAKEVEN_READY")
                     alert = self._emit_alert(
                         dispatcher, push_webhooks, f"BE:{p['position_id']}:{bar_key}",
                         m.value, sym, "BREAKEVEN_READY", "HIGH",
-                        f"保本推损提示 (+1R) | {sym}",
-                        f"- 浮盈已达 `{u_r:+.2f}R`，按文档第 9.4 节立即将止损推至成本价 `{avg_entry:.4f}`。",
-                        {"position_id": p["position_id"], "suggested_be_stop": round(avg_entry, 4)},
+                        f"保本推损提示 (+{fw.breakeven_trigger_r_for(m):g}R) | {sym}",
+                        f"- 浮盈已达 `{u_r:+.2f}R`，将止损推至成本价加往返费用缓冲 `{be_stop:.4f}`。",
+                        {"position_id": p["position_id"], "suggested_be_stop": round(be_stop, 4)},
                     )
                     if alert:
                         new_alerts.append(alert)
 
                 # Tony 3-Premise Pyramid Add-on check (per-market max_adds/ratios + synced stop lift!)
                 adds_cnt = int(p["adds_count"])
-                eff_max_adds, _eff_pyr_ratios = fw.pyramiding_rules_for(m)
+                eff_max_adds, eff_pyr_ratios = fw.pyramiding_rules_for(m)
                 req_add_r = (
                     fw.pyramid_trigger_r_steps[adds_cnt]
                     if adds_cnt < len(fw.pyramid_trigger_r_steps)
@@ -717,7 +748,7 @@ class LiveSignalScanner:
                 if (
                     not stale_position and fw.enable_pyramiding
                     and adds_cnt < eff_max_adds
-                    and int(p["breakeven_activated"]) == 1
+                    and (not fw.pyramid_requires_breakeven or int(p["breakeven_activated"]) == 1)
                     and not p.get("pending_exit")
                     and not acct.get("cooldown_until") and upnl > 0
                     and u_r >= req_add_r
@@ -745,8 +776,18 @@ class LiveSignalScanner:
                         )
                     )
                     if re_sig is not None and re_sig.direction == direction:
+                        ratio = eff_pyr_ratios[adds_cnt] if adds_cnt < len(eff_pyr_ratios) else (0.5 ** (adds_cnt + 1))
                         step_lbl = "②50%加仓+利润兜底" if adds_cnt == 0 else "③25%加速再加+锁盈"
                         status_flags.append(f"TONY_PYRAMID_READY:{step_lbl}")
+                        alert = self._emit_alert(
+                            dispatcher, push_webhooks, f"PYR:{p['position_id']}:STEP{adds_cnt + 1}:{bar_key}",
+                            m.value, sym, "PYRAMID_READY", "HIGH",
+                            f"浮盈滚仓提示 ({step_lbl}) | {sym}",
+                            f"- 首仓浮盈已达 `{u_r:+.2f}R`（门槛 `+{req_add_r:g}R`），建议按首仓 `{ratio*100:.0f}%` 递减加仓并同步上移全仓止损至综合保本+费用位。",
+                            {"position_id": p["position_id"], "add_step": adds_cnt + 1, "qty_ratio": ratio},
+                        )
+                        if alert:
+                            new_alerts.append(alert)
 
                 position_monitors.append(
                     {
@@ -760,7 +801,7 @@ class LiveSignalScanner:
                         "target_2r_price": round(tp_2r, 4) if eff_exit_mode == "FIXED_2R" else None,
                         "daily_direction": sym_dir_state,
                         "liquidation_price": None,
-                        "suggested_breakeven_stop": round(avg_entry, 4),
+                        "suggested_breakeven_stop": round(be_stop, 4),
                         "suggested_trailing_stop": round(cur_ma20, 4),
                         "status_flags": status_flags,
                     }
@@ -1116,13 +1157,17 @@ class LiveSignalScanner:
                         allow_heavy = False
 
                 conv_mult = sig.risk_multiplier if (fw.enable_conviction_sizing and allow_heavy) else (0.5 if sig.conviction_tier == "LOW" else 1.0)
-                eff_risk_pct = fw.initial_risk_pct * conv_mult * dd_mult
+                eff_risk_pct = fw.initial_risk_pct_for(m) * conv_mult * dd_mult
+                comp_cap = fw.compounding_cap_for(m)
+                if comp_cap > 1.0 and market_init_ccy.get(m, 0.0) > 0:
+                    eff_risk_pct *= min(comp_cap, max(1.0, market_eq_ccy.get(m, 0.0) / market_init_ccy[m]))
 
                 slip_rate = m_cfg.slippage_bps / 10000.0
                 est_unit_cost = entry_ref * (2.0 * m_cfg.commission_rate + m_cfg.stamp_duty_sell_rate + 2.0 * slip_rate)
-                risk_budget_base = global_eq_base * eff_risk_pct
                 m_cash = float(acct.get("active_cash", m_cfg.initial_capital))
-                risk_budget_base = min(risk_budget_base, m_cash * fx * fw.max_sub_account_trade_risk_pct, global_eq_base * fw.idea_max_risk_pct)
+                sizing_eq_base = (max(market_eq_ccy.get(m, m_cash), 0.0) * fx) if independent else global_eq_base
+                risk_budget_base = sizing_eq_base * eff_risk_pct
+                risk_budget_base = min(risk_budget_base, m_cash * fx * fw.max_sub_account_trade_risk_pct, sizing_eq_base * fw.idea_max_risk_pct)
                 risk_budget_ccy = risk_budget_base / max(fx, 1e-9)
                 raw_qty = risk_budget_ccy / max(stop_dist + est_unit_cost, 1e-9)
 
@@ -1133,7 +1178,7 @@ class LiveSignalScanner:
 
                 actual_risk_base = stop_dist * qty * fx
                 est_cost_base = est_unit_cost * qty * fx
-                actual_risk_pct = ((actual_risk_base + est_cost_base) / max(global_eq_base, 1e-9)) * 100.0
+                actual_risk_pct = ((actual_risk_base + est_cost_base) / max(sizing_eq_base, 1e-9)) * 100.0
                 notional = entry_ref * qty
                 lev = round(min(lev_cap, max(1.0, notional / max(m_cash * 0.85, 1e-6))), 2) if notional > m_cash else 1.0
                 margin_req = notional / max(lev, 1.0)
@@ -1257,7 +1302,8 @@ class LiveSignalScanner:
                     sig_item["block_reason"] = "可用保证金不足（含预留）"
                     sig_item["block_code"] = "INSUFFICIENT_MARGIN"
                 else:
-                    alloc = risk_book.try_reserve(
+                    book = market_books.get(m, risk_book) if independent else risk_book
+                    alloc = book.try_reserve(
                         market=m, symbol=sym, direction=sig.direction, risk_base=risk, estimated_cost_base=costs,
                         high_conviction_boost=(sig.conviction_tier == "HIGH" and allow_heavy),
                     )
@@ -1268,7 +1314,7 @@ class LiveSignalScanner:
                     else:
                         sig_item["block_reason"] = alloc.reason
                         sig_item["block_code"] = alloc.reason
-            sig_item["reserved_portfolio_risk_pct"] = round(risk_book.total_committed_risk_pct, 3)
+            sig_item["reserved_portfolio_risk_pct"] = round((market_books.get(m, risk_book) if independent else risk_book).total_committed_risk_pct, 3)
             sig_item["approved"] = (not sig_item["block_reason"]) and (not recovery_only)
             entry_signals.append(sig_item)
             if sig_sym_stale:
@@ -1425,6 +1471,7 @@ class LiveSignalScanner:
             "position_monitors": position_monitors,
             "new_alerts_count": len(new_alerts),
             "accounts": self.ledger.get_market_accounts(),
+            "market_equity": {mk.value: round(v, 2) for mk, v in market_eq_ccy.items()},
             "a_share_scan_stats": {
                 "dynamic_enabled": a_u_cfg.dynamic_full_market,
                 "universe_known": a_cov.get("universe_known", not a_u_cfg.dynamic_full_market),

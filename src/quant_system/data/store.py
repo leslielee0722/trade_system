@@ -21,6 +21,7 @@ from quant_system.data.providers import (
     USStockYFinanceProvider,
     normalize_ohlcv,
 )
+from quant_system.data.pit_a_share import audit_and_record_qfq_revision
 from quant_system.data.quality import DataLineageStore, DataQualityReport, DataQualityValidator
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,13 @@ class DataWarehouse:
         fetched = provider.fetch_ohlcv(symbol=symbol, start=start_dt, end=end_dt, timeframe=timeframe)
         if not fetched.empty:
             if not cached.empty:
+                if market == Market.A_SHARE and timeframe == Timeframe.D1:
+                    audit_and_record_qfq_revision(
+                        cached,
+                        fetched,
+                        symbol=symbol,
+                        data_dir=self.data_dir,
+                    )
                 # F28: If refreshing pure OKX SWAP bars, purge any legacy yfinance stock/futures proxy rows from cache!
                 cached_clean = cached
                 if (

@@ -375,6 +375,59 @@ class OKXExecutionAdapter(ExecutionAdapter):
         except Exception:
             return None
 
+    def get_orderbook_top(self, inst_id: str, depth: int = 5) -> dict[str, Any] | None:
+        """Fetch top-N bid/ask book levels and compute spread_bps & top-of-book depth for slippage protection."""
+        # If a test double overrides `get_ticker_price` without overriding `_request` or `get_orderbook_top`,
+        # do not make unmocked live network calls to OKX public books.
+        if (
+            type(self) is not OKXExecutionAdapter
+            and type(self).get_orderbook_top is OKXExecutionAdapter.get_orderbook_top
+            and type(self)._request is OKXExecutionAdapter._request
+        ):
+            return None
+        try:
+            res = self._request("GET", "/api/v5/market/books", params={"instId": inst_id, "sz": str(max(1, depth))})
+            row = res["data"][0] if res.get("data") else {}
+            bids = row.get("bids") or []
+            asks = row.get("asks") or []
+            if not bids or not asks:
+                return None
+            bid1 = float(bids[0][0])
+            ask1 = float(asks[0][0])
+            if bid1 <= 0 or ask1 <= 0 or ask1 < bid1:
+                return None
+            mid = 0.5 * (bid1 + ask1)
+            spread_bps = ((ask1 - bid1) / mid) * 10000.0 if mid > 0 else 0.0
+            bid_contracts = sum(float(b[1]) for b in bids[:depth] if len(b) >= 2)
+            ask_contracts = sum(float(a[1]) for a in asks[:depth] if len(a) >= 2)
+            return {
+                "inst_id": inst_id,
+                "bid1": bid1,
+                "ask1": ask1,
+                "mid": round(mid, 6),
+                "spread_bps": round(spread_bps, 2),
+                "bid_depth_contracts": round(bid_contracts, 4),
+                "ask_depth_contracts": round(ask_contracts, 4),
+                "ts": row.get("ts"),
+            }
+        except Exception:
+            return None
+
+    @classmethod
+    def compute_protected_limit_price(
+        cls,
+        direction: Direction,
+        ref_or_touch_price: float,
+        *,
+        slippage_bps: float = 15.0,
+        tick_sz_str: str = "0.01",
+    ) -> float:
+        """Compute marketable limit collar price capped at `slippage_bps` from touch/reference price."""
+        collar = max(0.0, float(slippage_bps)) / 10000.0
+        raw = ref_or_touch_price * (1.0 + collar) if direction == Direction.LONG else ref_or_touch_price * (1.0 - collar)
+        rounding = ROUND_DOWN if direction == Direction.LONG else ROUND_HALF_UP
+        return float(cls.format_to_step(max(raw, 1e-8), tick_sz_str or "0.01", rounding=rounding))
+
     def get_account_pos_mode(self) -> str:
         """Query & cache OKX account position mode ('long_short_mode' vs 'net_mode')."""
         if self._pos_mode_cache:

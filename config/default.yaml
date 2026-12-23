@@ -1,10 +1,11 @@
-# YC_Trading 全局核心配置文件（四市场架构：A股本地账本 + OKX 三大永续合约市场：美股 / 大宗商品 / BTC）
-# 核心架构：
-#   - A股（仅本地账本·仅做多）：日线 MA60 + 沪深300大盘闸门 + 全市场 S7 强度主排序 + 蓄势 q30/3根 + 10 席分散 + MA30 跟踪
-#   - 美股（OKX 永续合约 *-USDT-SWAP · 支持多空）：60 只经 OKX 实盘核验的宽基/行业 ETF 与全行业龙头合约，1D 双向趋势突破 + MA30 跟踪
-#   - 大宗商品（OKX 永续合约 *-USDT-SWAP · 支持多空）：贵金属（黄金 XAU / 白银 XAG / 铂金 XPT / 钯金 XPD）+ 工业金属（铜 XCU）+ 能源（WTI 原油 CL / 布伦特 BZ / 天然气 NG），1D 双向趋势突破 + MA30 跟踪
-#   - BTC（OKX 永续合约 BTC-USDT-SWAP · 支持多空）：日线 1D 双向 + 20日突破 + 4R 固定止盈 + 3x 低杠杆硬封顶
-#   - 执行铁律：大宗商品、美股、BTC 全部在 OKX 仅通过永续合约 (SWAP) 交易（严禁现货），强制附带交易所保护止损单
+# YC_Trading 全局核心配置文件（v3.2 OKX 四市场独立滚仓高弹性版）
+# 核心架构（基于 2026-12-24 OKX 全量永续合约普查、四市场独立滚仓网格回测、上市后纯合约校验与保证金强平压测）：
+#   - 统一交易哲学 + 完全独立子账户：四类市场共用「日线 MA60 定方向 + 区间突破入场 + 2×ATR 初始止损 + MA30 趋势长持」框架；各市场子账户权益、风险预算、回撤降档（20%→0.60x / 28%→0.35x）与 35% 极限强平熔断完全独立隔离，位级零交叉干扰
+#   - 经典浮盈滚仓（PYR2）：三大 OKX 永续市场启用 4:2:1 递减加仓（+1.25R 加首仓 50%、+2.50R 再加首仓 25%），加仓同步将全仓合并止损抬升至「合并均价 + 往返交易成本缓冲」（单腿不加仓时保本仍为 +2.5R 含成本缓冲，避免首仓在 +1.25R 被提前震出）；整轮周期严格限加 2 次；采用子账户净值自然线性复利，拒绝超线性风险比例放大（COMP 经全市场证伪在净值高点放大回撤）
+#   - A股（AS01 · 启用 · 本地账本纯多头 · 仅首仓）：沪深300 MA60总闸门 + S7强度排序 + 20日放量突破（无蓄势限制） + 0.5 ATR防追高 + 1.00%独立风险 + 10席轮动（1x现金市场经实证首仓轮动 +169.63% 显著优于加仓挤占现金）
+#   - 美股（US01/US02 · 启用 · OKX 69只非杠杆高流动性 *-USDT-SWAP · 纯多头 + 4:2:1滚仓）：严格剔除杠杆ETF，8席 + 1.00%独立风险 + HV=1.0 + 1.0 ATR跳空 + 常规3x/最高5x全仓杠杆 + PYR2滚仓（6年 +530.48% / 近3.5年 +491.80% / 上市后纯OKX窗口 1x +5.17%、2x +5.22%）
+#   - 大宗商品（CM01 · 启用 · OKX 7只去天然气 *-USDT-SWAP · 55日纯多头 + 4:2:1滚仓）：剔除年化 +36.4% 极端多头资金费损耗的 NG，保留贵金属/铜/双油 7 合约，55日突破纯多头（双油负资金费空头年化损耗17%～39%已证伪做空） + 4席 + 1.25%独立风险 + PYR2滚仓（6年 +40.66% / 近3.5年 +37.87% / 上市后纯OKX窗口 1x +3.20%）
+#   - BTC（BTC01 · 启用 · OKX BTC-USDT-SWAP · 20日双向 + 4:2:1滚仓）：20日双向突破 + MA30跟踪 + 3.00%独立风险 + HV=1.0 + 3x全仓硬封顶 + PYR2滚仓（6.5年实盘永续 +324.42%、2x +264.21%，全仓/3x逐仓强平次数均为 0）
 
 system:
   environment: "paper"
@@ -17,34 +18,39 @@ system:
   reports_dir: "reports"
 
 framework:
-  rule_version: "v3.0-shadow"
-  # 1. 日线 MA60 纯净方向过滤器
+  rule_version: "v3.2-okx-rolling"
+  # 1. 日线 MA60 纯净方向过滤器（四市场统一方向锚）
   direction_ma_period: 60
   direction_confirm_bars: 2
   direction_cross_lookback: 20
   direction_max_crosses: 3
 
-  # 2. 趋势跟踪长持均线（主离场规则）
+  # 2. 趋势跟踪长持均线（主离场规则：收盘破 MA30 下一根开盘离场）
   pullback_ma_period: 30
   use_daily_exit_for_intraday: false
 
-  # 3. 核心入场规则：分市场趋势突破（A股 q30/3根收敛突破；美股/大宗商品/BTC 20日双向趋势突破）
+  # 3. 核心入场规则：股票/BTC 20 日突破，大宗商品 55 日突破
   bb_period: 20
   bb_std: 2.0
   bb_width_window: 120
-  bb_width_quantile: 0.30
-  bb_min_squeeze_bars: 3
+  bb_width_quantile: 1.00
+  bb_min_squeeze_bars: 1
   market_bb_width_quantile:
-    A_SHARE: 0.30
+    A_SHARE: 1.00
     US_STOCK: 1.00
     COMMODITY: 1.00
     BTC: 1.00
   market_bb_min_squeeze_bars:
-    A_SHARE: 3
+    A_SHARE: 1
     US_STOCK: 1
     COMMODITY: 1
     BTC: 1
   breakout_lookback: 20
+  market_breakout_lookback:
+    A_SHARE: 20
+    US_STOCK: 20
+    COMMODITY: 55
+    BTC: 20
   enable_us_volume_confirm: true
   volume_confirm_mult: 1.2
   volume_confirm_window: 20
@@ -53,12 +59,17 @@ framework:
   enable_a_share_benchmark_gate: true
   enable_a_share_strength_ranking: true
 
-  # 4. 高确定性三档仓位模型
+  # 4. 高确定性三档仓位模型（A股与大宗保留高波 0.5x 防假突破；美股与 BTC 高波不二次砍半 HV=1.0）
   enable_conviction_sizing: true
   high_conviction_score_threshold: 65.0
   high_conviction_risk_mult: 2.0
+  market_high_vol_risk_mult:
+    A_SHARE: 0.5
+    US_STOCK: 1.0
+    COMMODITY: 0.5
+    BTC: 1.0
 
-  # 5. 止损、分市场止盈/跟踪与保本规则
+  # 5. 止损、MA30 趋势跟踪与 +2.5R 含成本缓冲保本规则
   atr_period: 14
   initial_stop_atr_mult: 2.0
   exit_mode: "MA20_TRAILING"
@@ -67,51 +78,72 @@ framework:
     A_SHARE: "MA20_TRAILING"
     US_STOCK: "MA20_TRAILING"
     COMMODITY: "MA20_TRAILING"
-    BTC: "FIXED_2R"
+    BTC: "MA20_TRAILING"
   market_fixed_tp_r_mult:
     BTC: 4.0
-  breakeven_trigger_r: 1.0
+  breakeven_trigger_r: 2.5
+  market_breakeven_trigger_r:
+    A_SHARE: 2.5
+    US_STOCK: 2.5
+    COMMODITY: 2.5
+    BTC: 2.5
+  breakeven_include_cost_buffer: true
+  breakeven_counts_as_loss: false
   enable_time_stop: false
   time_stop_bars: 10
   max_entry_gap_atr: 0.5
+  market_max_entry_gap_atr:
+    A_SHARE: 0.5
+    US_STOCK: 1.0
+    COMMODITY: 1.0
+    BTC: 1.0
   enforce_idea_risk_cap: true
   breakeven_cost_buffer_mult: 1.0
 
-  # 6. 资金管理、仅首仓稳健配置与分市场独立回撤降档 + 组合级 25% 防爆兜底
-  idea_max_risk_pct: 0.0150
-  initial_risk_pct: 0.0055
-  addon_risk_pct: 0.0030
-  max_sub_account_trade_risk_pct: 0.03
-  enable_pyramiding: false
-  max_adds: 0
+  # 6. 完全独立子账户定仓、PYR2 经典 4:2:1 浮盈滚仓与分市场独立 35% 回撤风控包络
+  per_market_independent_sizing: true
+  idea_max_risk_pct: 0.0750
+  initial_risk_pct: 0.0055               # 未配置市场与 CF01 原型的保守兜底风险；四类正式市场严格以 market_initial_risk_pct 为准
+  market_initial_risk_pct:
+    A_SHARE: 0.0100
+    US_STOCK: 0.0100
+    COMMODITY: 0.0125
+    BTC: 0.0300
+  addon_risk_pct: 0.0050
+  max_sub_account_trade_risk_pct: 0.08
+  enable_pyramiding: true
+  max_adds: 2
   market_pyramiding:
     A_SHARE:
       max_adds: 0
       ratios: []
     US_STOCK:
-      max_adds: 0
-      ratios: []
+      max_adds: 2
+      ratios: [0.50, 0.25]
     COMMODITY:
-      max_adds: 0
-      ratios: []
+      max_adds: 2
+      ratios: [0.50, 0.25]
     BTC:
-      max_adds: 0
-      ratios: []
+      max_adds: 2
+      ratios: [0.50, 0.25]
   enable_tony_pyramid: false
+  pyramid_count_full_cycle: true         # 整轮首仓至全平严格计加仓次数，防止分腿先退重复加仓
+  pyramid_requires_breakeven: false      # PYR2 经典滚仓：+1.25R/+2.50R 加仓本身同步上移全仓止损至综合保本+成本位，单腿首仓保本维持 +2.5R
   pyramid_qty_ratios: [0.50, 0.25]
   pyramid_trigger_r_steps: [1.25, 2.50]
   pyramid_allow_pullback_relay: true
   pyramid_sync_stop_lift: true
-  max_portfolio_risk_pct: 0.08
+  compounding_cap: 1.0                   # 采用子账户净值自然线性复利，关闭 >1.0x 超线性风险比例放大
+  max_portfolio_risk_pct: 0.30           # 独立子账户模式下为各子账户自身在途总风险上限
   enable_correlated_us_cap: true
-  max_correlated_us_risk_pct: 0.045
+  max_correlated_us_risk_pct: 0.30
   enable_tiered_dd_throttle: true
-  per_market_dd_throttle: true           # 分市场子账户独立回撤降档
-  dd_tier1_pct: 0.10
+  per_market_dd_throttle: true           # 分市场子账户完全独立回撤降档与独立 35% 熔断
+  dd_tier1_pct: 0.20
   dd_tier1_mult: 0.60
-  dd_tier2_pct: 0.15
+  dd_tier2_pct: 0.28
   dd_tier2_mult: 0.35
-  drawdown_halt_pct: 0.25                # 组合级极限回撤 >= 25% 强平熔断
+  drawdown_halt_pct: 0.35                # 单个子账户回撤 >= 35% 仅熔断平仓该子账户，绝不波及其他三个市场
 
   # 7. 执行周期：四市场统一日线 1D
   execution_timeframes:
@@ -152,10 +184,10 @@ markets:
       max_entry_signals: 50
 
   US_STOCK:
-    enabled: true                        # OKX 美股永续合约 (*-USDT-SWAP)，仅做合约，支持双向多空
+    enabled: true                        # OKX 美股/ETF 永续合约池（69 只严格非杠杆高流动性 *-USDT-SWAP，纯多头 + 4:2:1 浮盈滚仓）
     currency: "USDT"
     initial_capital: 30000.0
-    allow_short: true
+    allow_short: false
     max_leverage: 5.0
     normal_leverage_cap: 3.0
     t_plus_one: false
@@ -168,81 +200,86 @@ markets:
     maintenance_margin_rate: 0.05
     benchmark: "SPY"
     policy_switch: "NEUTRAL"
-    max_open_positions: 6
+    max_open_positions: 8
     universe:
       etfs:
         - "SPY"
         - "QQQ"
-        - "IWM"
-        - "SMH"
         - "SOXX"
-        - "XLE"
-        - "XLF"
-        - "XLV"
-        - "TLT"
+        - "EWY"
       watchlist:
-        # 科技七巨头与 AI 核心
-        - "NVDA"
+        # 全部对应 OKX 实盘 24h 成交额 >= 25万 USDT 且经价格核验的非杠杆美股 *-USDT-SWAP（共 4 ETF + 65 正股 = 69 标的）
+        - "AAOI"
         - "AAPL"
-        - "MSFT"
-        - "GOOGL"
-        - "AMZN"
-        - "META"
-        - "TSLA"
-        # 半导体、存储与算力硬件（全部对应 OKX 活跃 *-USDT-SWAP）
-        - "AVGO"
-        - "AMD"
-        - "TSM"
-        - "ASML"
-        - "ARM"
-        - "MU"
+        - "ABBV"
+        - "ADI"
         - "AMAT"
-        - "LRCX"
-        - "KLAC"
-        - "QCOM"
-        - "MRVL"
-        - "INTC"
-        - "SNDK"
-        - "WDC"
-        - "DELL"
-        - "SMCI"
-        - "VRT"
-        # 企业软件、云与网络安全
-        - "ORCL"
-        - "CRM"
-        - "ADBE"
-        - "NOW"
-        - "PLTR"
-        - "CRWD"
-        - "PANW"
-        - "SNOW"
-        - "DDOG"
-        - "NET"
-        - "SHOP"
-        # 互联网、消费与加密生态美股
-        - "NFLX"
+        - "AMD"
+        - "AMZN"
+        - "APP"
+        - "ARM"
+        - "ASML"
+        - "ASTS"
+        - "AVGO"
+        - "AXTI"
+        - "BB"
+        - "BE"
+        - "BMNR"
+        - "CBRS"
+        - "COHR"
         - "COIN"
-        - "MSTR"
+        - "CRCL"
+        - "CRDO"
+        - "CRML"
+        - "CRWD"
+        - "CRWV"
+        - "CYPH"
+        - "DELL"
+        - "DJT"
+        - "DRAM"
+        - "FLY"
+        - "GLW"
+        - "GOOGL"
         - "HOOD"
-        - "COST"
-        - "WMT"
-        - "DIS"
-        # 金融、医药、核电与传统能源巨头
-        - "JPM"
-        - "GS"
-        - "V"
-        - "BRKB"
-        - "LLY"
-        - "UNH"
-        - "CEG"
-        - "VST"
-        - "XOM"
+        - "INTC"
+        - "IONQ"
+        - "IREN"
+        - "JD"
+        - "KSTR"
+        - "LITE"
+        - "MARA"
+        - "META"
+        - "MP"
+        - "MRNA"
+        - "MRVL"
+        - "MSFT"
+        - "MSTR"
+        - "MU"
+        - "NBIS"
+        - "NET"
+        - "NFLX"
+        - "NVDA"
+        - "ONDS"
+        - "ORCL"
+        - "PANW"
+        - "PLTR"
+        - "POET"
+        - "PURR"
+        - "QCOM"
+        - "QNT"
+        - "RKLB"
+        - "SNDK"
+        - "STRC"
+        - "TSLA"
+        - "TSM"
+        - "USAR"
+        - "WDC"
 
   COMMODITY:
-    enabled: true                        # OKX 大宗商品永续合约 (*-USDT-SWAP)，仅做合约，支持双向多空
+    enabled: true                        # OKX 大宗商品永续合约（7 品种去 NG 高资金费损耗，55 日突破纯多头 + 4:2:1 浮盈滚仓）
     currency: "USDT"
     initial_capital: 20000.0
-    allow_short: true
+    allow_short: false                   # OKX 原油负资金费（-16.8%～-38.6%/年）严重惩罚空头且 6 年双向回测证伪做空，严格只做多
     max_leverage: 5.0
     normal_leverage_cap: 3.0
     t_plus_one: false
@@ -264,12 +301,11 @@ markets:
         - "XPT"   # 铂金永续 XPT-USDT-SWAP
         - "XPD"   # 钯金永续 XPD-USDT-SWAP
         - "XCU"   # 铜永续 XCU-USDT-SWAP
-        - "CL"    # WTI 原油永续 CL-USDT-SWAP
-        - "BZ"    # 布伦特原油永续 BZ-USDT-SWAP
-        - "NG"    # 天然气永续 NG-USDT-SWAP
+        - "CL"    # WTI 原油永续 CL-USDT-SWAP（负资金费对多头形成年化正展期补贴）
+        - "BZ"    # 布伦特原油永续 BZ-USDT-SWAP（剔除年化 +36.4% 多头重税的 NG-USDT-SWAP）
 
   BTC:
-    enabled: true                        # OKX BTC 永续合约 (BTC-USDT-SWAP)，仅做合约，支持双向多空
+    enabled: true                        # OKX BTC 永续合约 (BTC-USDT-SWAP)，仅做合约，20 日双向多空 + 4:2:1 浮盈滚仓
     currency: "USDT"
     initial_capital: 15000.0
     allow_short: true
@@ -293,6 +329,6 @@ markets:
 risk:
   pyramiding_max_add_ratio: 0.50
   max_consecutive_losses: 3
-  cooldown_bars: 5
+  cooldown_bars: 0                       # 取消一刀切全市场连亏停 5 天，由子账户独立风险与分级回撤降档控险
   vault_trigger_gain_pct: 0.50
   vault_skim_ratio: 0.50

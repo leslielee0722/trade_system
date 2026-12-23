@@ -679,6 +679,8 @@ export default function App() {
                 onRunScan={() => void handleRefreshAndScan()}
                 scanning={scanning}
                 retryingSnapshot={retryingSnapshot}
+                onRefresh={() => void loadSnapshot(false, false)}
+                onToast={showToast}
               />
             )}
 

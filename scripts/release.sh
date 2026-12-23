@@ -50,19 +50,20 @@ docker tag "$image:$DEPLOYMENT_COMMIT" "$image:latest"
 # T02: Stop claiming new scans and wait for in-flight scans (or explicitly register INTERRUPTED) before container switch.
 # Protection monitoring (ops.watch) stays independent and uninterrupted.
 docker exec quant-system /app/.venv/bin/qsys release-drain --action start --wait-seconds 45 --reason "RELEASE_${DEPLOYMENT_COMMIT}" || true
-if docker compose up -d --no-deps --no-build --wait --wait-timeout 150 quant-system &&
+if docker compose up -d --no-deps --no-build --wait --wait-timeout 150 quant-system quant-worker &&
    [[ "$(docker exec quant-system printenv DEPLOYMENT_COMMIT)" == "$DEPLOYMENT_COMMIT" ]] &&
+   [[ "$(docker exec quant-worker printenv DEPLOYMENT_COMMIT)" == "$DEPLOYMENT_COMMIT" ]] &&
    curl -fsS http://127.0.0.1:8000/api/health; then
     docker exec quant-system /app/.venv/bin/qsys release-drain --action clear >/dev/null || true
     # P0-1: Trigger non-blocking zero-order post-drain recovery so newly deployed version backfills
     # any missing/degraded/old-config windows immediately after lifting drain!
-    docker exec -d quant-system /app/.venv/bin/qsys release-drain --action recover || true
-    echo "Healthy at $DEPLOYMENT_COMMIT"
+    docker exec -d quant-worker /app/.venv/bin/qsys release-drain --action recover || true
+    echo "Healthy at $DEPLOYMENT_COMMIT (quant-system + quant-worker)"
 else
     echo "Health check failed. Reverting application. Retaining all ledger writes." >&2
     docker tag "$running" "$image:latest"
     git reset --keep "$old"
-    docker compose up -d --no-deps --no-build --wait --wait-timeout 150 quant-system
+    docker compose up -d --no-deps --no-build --wait --wait-timeout 150 quant-system quant-worker
     docker exec quant-system /app/.venv/bin/qsys release-drain --action clear >/dev/null || true
     exit 1
 fi

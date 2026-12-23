@@ -23,6 +23,7 @@ import pandas as pd
 from quant_system.backtest.margin import MarginProbe
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig, FrameworkConfig
+from quant_system.core.industry_map import resolve_symbol_industry
 from quant_system.core.models import (
     Direction,
     DirectionState,
@@ -31,6 +32,7 @@ from quant_system.core.models import (
     StandardTradeLog,
     Timeframe,
 )
+from quant_system.data.pit_a_share import is_limit_up_unbuyable, is_one_word_limit_down_unsellable
 from quant_system.regime.ma60_filter import (
     align_daily_direction_to_execution,
     compute_daily_direction_series,
@@ -193,7 +195,12 @@ class FrameworkPortfolioBacktester:
         eval_start: str | pd.Timestamp | None = None,
         eval_end: str | pd.Timestamp | None = None,
         benchmark_data: dict[Market, pd.DataFrame] | None = None,
-        *, margin_stress: bool = False,
+        *,
+        margin_stress: bool = False,
+        funding_rates: dict[tuple[Market, str], pd.Series] | None = None,
+        funding_cost_scale: float = 1.0,
+        symbol_industries: dict[str, str] | None = None,
+        symbol_names: dict[str, str] | None = None,
     ) -> FrameworkBacktestResult:
         """Run unified multi-market, multi-timeframe simulation.
 
@@ -321,6 +328,9 @@ class FrameworkPortfolioBacktester:
         last_close_price: dict[tuple[Market, str], float] = {}
         trades: list[StandardTradeLog] = []
         idea_pnl = dict.fromkeys(prepared, 0.0)
+        adds_done = dict.fromkeys(prepared, 0)  # add-ons filled per idea (first entry -> fully flat)
+        independent = bool(fw.per_market_independent_sizing)
+        market_halted: dict[Market, bool] = {}
         losses = dict.fromkeys(active_markets, 0)
         cooldown = dict.fromkeys(active_markets, 0)
         lock_started = {}
@@ -352,6 +362,16 @@ class FrameworkPortfolioBacktester:
                 fx = self.config.fx_to_base(self.config.markets[mk].currency)
                 for lg in legs:
                     tot += lg.open_risk_ccy() * fx
+            return tot
+
+        def _current_market_risk_base(mk_only: Market) -> float:
+            tot = 0.0
+            fx_m = self.config.fx_to_base(self.config.markets[mk_only].currency)
+            for (mk, _sym), legs in open_legs.items():
+                if mk != mk_only:
+                    continue
+                for lg in legs:
+                    tot += lg.open_risk_ccy() * fx_m
             return tot
 
         def _current_us_direction_risk_base(direction: Direction) -> float:
@@ -396,15 +416,20 @@ class FrameworkPortfolioBacktester:
             open_legs[key].remove(leg)
             idea_pnl[key] += net_pnl
             if not open_legs[key]:
-                if idea_pnl[key] < 0:
+                counts_as_loss = idea_pnl[key] < 0 and (
+                    fw.breakeven_counts_as_loss or exit_reason != FrameworkExitReason.BREAKEVEN.value
+                )
+                eff_cooldown = fw.cooldown_bars_for(m, self.config.risk.cooldown_bars)
+                if counts_as_loss:
                     losses[m] += 1
-                    if losses[m] >= self.config.risk.max_consecutive_losses:
+                    if eff_cooldown > 0 and losses[m] >= self.config.risk.max_consecutive_losses:
                         losses[m] = 0
-                        cooldown[m] = self.config.risk.cooldown_bars
+                        cooldown[m] = eff_cooldown
                         lock_started[m] = exit_ts
                 elif idea_pnl[key] > 0:
                     losses[m] = 0
                 idea_pnl[key] = 0.0
+                adds_done[key] = 0
             eq_after = _global_equity_base()
 
             init_risk_ccy = abs(leg.entry_price - leg.initial_stop) * leg.quantity * leg.contract_multiplier
@@ -482,6 +507,21 @@ class FrameworkPortfolioBacktester:
                         # Respect T+1 for A-share
                         if mc.t_plus_one and ts.normalize() <= lg.entry_time.normalize():
                             surviving.append(lg)
+                        elif (
+                            m == Market.A_SHARE
+                            and fw.enforce_cn_limit_locks
+                            and lg.direction == Direction.LONG
+                            and i >= 1
+                            and is_one_word_limit_down_unsellable(
+                                float(p["ohlc"][i - 1, 3]),
+                                open_px,
+                                float(p["ohlc"][i, 2]),
+                                float(p["ohlc"][i, 1]),
+                                sym,
+                                name=(symbol_names or {}).get(sym, ""),
+                            )
+                        ):
+                            surviving.append(lg)
                         else:
                             _close_leg(key, lg, ts, open_px, lg.pending_exit_reason)
                     else:
@@ -499,15 +539,47 @@ class FrameworkPortfolioBacktester:
                 mc = self.config.markets[m]
                 pend = pending_entries[key]
                 pending_entries[key] = None
-                if pend is not None and not risk_halted:
+                if pend is not None and not risk_halted and not market_halted.get(m):
                     if cooldown[m] or pend.is_addon != bool(open_legs[key]):
                         continue
                     if not pend.is_addon:
                         occupied = sum(1 for (market, _), legs in open_legs.items() if market == m and legs)
                         if occupied >= mc.max_open_positions:
                             continue
+                        if m == Market.A_SHARE and fw.max_positions_per_industry > 0:
+                            cand_ind = (symbol_industries or {}).get(sym) or resolve_symbol_industry(
+                                m, sym, name=(symbol_names or {}).get(sym, "")
+                            )
+                            same_ind = sum(
+                                1
+                                for (mk_o, sym_o), legs_o in open_legs.items()
+                                if mk_o == m
+                                and legs_o
+                                and (
+                                    ((symbol_industries or {}).get(sym_o) or resolve_symbol_industry(m, sym_o, name=(symbol_names or {}).get(sym_o, "")))
+                                    == cand_ind
+                                )
+                            )
+                            if same_ind >= fw.max_positions_per_industry:
+                                continue
                     sig = pend.signal
-                    if excessive_gap(sig.direction, open_px, sig.signal_close, sig.signal_atr, fw.max_entry_gap_atr):
+                    if (
+                        m == Market.A_SHARE
+                        and fw.enforce_cn_limit_locks
+                        and sig.direction == Direction.LONG
+                        and i >= 1
+                        and is_limit_up_unbuyable(
+                            float(p["ohlc"][i - 1, 3]),
+                            open_px,
+                            float(p["ohlc"][i, 2]),
+                            float(p["ohlc"][i, 1]),
+                            sym,
+                            name=(symbol_names or {}).get(sym, ""),
+                        )
+                    ):
+                        rejected_gap_entries += 1
+                        continue
+                    if excessive_gap(sig.direction, open_px, sig.signal_close, sig.signal_atr, fw.max_entry_gap_atr_for(m)):
                         rejected_gap_entries += 1
                         continue
 
@@ -555,15 +627,19 @@ class FrameworkPortfolioBacktester:
                     if fw.tony_canonical_mode and not pend.is_addon:
                         base_risk_pct = min(base_risk_pct, fw.tony_trial_loss_cap_pct)
                     eff_risk_pct = base_risk_pct * conv_mult * dd_mult
+                    comp_cap = fw.compounding_cap_for(m)
+                    if comp_cap > 1.0 and market_init.get(m, 0.0) > 0:
+                        eff_risk_pct *= min(comp_cap, max(1.0, _market_equity_ccy(m) / market_init[m]))
 
                     # Risk-based sizing formula (strictly floored + sub-account own-equity protection)
                     global_eq = _global_equity_base()
                     fx = self.config.fx_to_base(mc.currency)
                     sub_eq_ccy = max(_market_equity_ccy(m), 0.0)
-                    risk_budget_base = global_eq * eff_risk_pct
+                    sizing_eq_base = (sub_eq_ccy * fx) if fw.per_market_independent_sizing else global_eq
+                    risk_budget_base = sizing_eq_base * eff_risk_pct
                     # Prevent small sub-account over-betting: cap per-trade risk at max_sub_account_trade_risk_pct of sub-account equity
                     max_sub_risk_base = sub_eq_ccy * fx * fw.max_sub_account_trade_risk_pct
-                    risk_budget_base = min(risk_budget_base, max_sub_risk_base, global_eq * fw.idea_max_risk_pct)
+                    risk_budget_base = min(risk_budget_base, max_sub_risk_base, sizing_eq_base * fw.idea_max_risk_pct)
                     risk_budget_ccy = risk_budget_base / max(fx, 1e-9)
                     contract_mult = 1.0
                     est_unit_cost = entry_px * (2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * slip_rate)
@@ -609,7 +685,7 @@ class FrameworkPortfolioBacktester:
                     if fw.enforce_idea_risk_cap and pend.is_addon and open_legs[key]:
                         used_idea_risk_pct = sum(x.initial_risk_pct for x in open_legs[key])
                         idea_cap = fw.idea_max_risk_pct
-                        rem_idea_risk_base = max(0.0, (idea_cap - used_idea_risk_pct) * global_eq)
+                        rem_idea_risk_base = max(0.0, (idea_cap - used_idea_risk_pct) * sizing_eq_base)
                         if rem_idea_risk_base <= 1e-6:
                             continue
                         if actual_risk_base > rem_idea_risk_base:
@@ -623,14 +699,15 @@ class FrameworkPortfolioBacktester:
 
                     # Portfolio simultaneous risk cap (scales slightly for verified HIGH conviction opportunities)
                     port_cap_mult = 1.25 if (sig.conviction_tier == "HIGH" and allow_heavy) else 1.0
-                    if _current_portfolio_risk_base() + actual_risk_base > global_eq * fw.max_portfolio_risk_pct * port_cap_mult + 1e-6:
+                    open_risk_now = _current_market_risk_base(m) if independent else _current_portfolio_risk_base()
+                    if open_risk_now + actual_risk_base > sizing_eq_base * fw.max_portfolio_risk_pct * port_cap_mult + 1e-6:
                         continue
                     # Optional correlated US same-direction risk cap
                     if (
                         m == Market.US_STOCK
                         and fw.enable_correlated_us_cap
                         and _current_us_direction_risk_base(sig.direction) + actual_risk_base
-                        > global_eq * fw.max_correlated_us_risk_pct * port_cap_mult + 1e-6
+                        > sizing_eq_base * fw.max_correlated_us_risk_pct * port_cap_mult + 1e-6
                     ):
                         continue
 
@@ -666,7 +743,7 @@ class FrameworkPortfolioBacktester:
                         signal_bar_low=sig.signal_bar_low,
                         signal_bar_high=sig.signal_bar_high,
                         atr_at_entry=sig.signal_atr,
-                        initial_risk_pct=actual_risk_base / max(global_eq, 1e-9),
+                        initial_risk_pct=actual_risk_base / max(sizing_eq_base, 1e-9),
                         quantity=qty,
                         contract_multiplier=contract_mult,
                         margin_used=margin_needed,
@@ -681,6 +758,8 @@ class FrameworkPortfolioBacktester:
                         add_step=pend.add_step,
                     )
                     open_legs[key].append(leg)
+                    if pend.is_addon:
+                        adds_done[key] += 1
 
                     # Tony Pyramid Rule #2 (SYNCHRONIZED FULL-POSITION STOP-LIFT with breathing room):
                     # Add #1 (止损上移① · 利润兜底): lift ALL legs' stop to combined breakeven (zero principal loss),
@@ -726,9 +805,23 @@ class FrameworkPortfolioBacktester:
 
                 surviving_b: list[_OpenLeg] = []
                 for lg in list(open_legs[key]):
-                    # Accrue holding cost (OKX SWAP 8h funding for BTC/COMMODITY/US_STOCK swaps, or margin/borrow daily)
+                    # Accrue holding cost (signed real funding if supplied, else fixed proxy)
                     notional_now = close_px * lg.quantity * lg.contract_multiplier
-                    if mc.funding_rate_8h > 0:
+                    signed_rate: float | None = None
+                    if funding_rates is not None:
+                        fr_s = funding_rates.get(key)
+                        if fr_s is not None:
+                            day_ts = ts.normalize()
+                            if day_ts in fr_s.index:
+                                signed_rate = float(fr_s.loc[day_ts])
+                    if signed_rate is not None:
+                        # Positive rate: LONG pays (+cost), SHORT receives (-cost).
+                        # Under stress (funding_cost_scale > 1), scale costs up without inflating rebates!
+                        raw_cost = notional_now * (signed_rate if lg.direction == Direction.LONG else -signed_rate)
+                        if funding_cost_scale > 1.0 and raw_cost > 0:
+                            raw_cost *= funding_cost_scale
+                        lg.funding_or_borrow_cost += raw_cost
+                    elif mc.funding_rate_8h > 0:
                         step_fund = mc.funding_rate_8h * (0.5 if lg.timeframe == Timeframe.H4 else 3.0)
                         lg.funding_or_borrow_cost += notional_now * step_fund
                     elif m == Market.US_STOCK and mc.margin_annual_rate > 0:
@@ -747,6 +840,25 @@ class FrameworkPortfolioBacktester:
                         )
                         # Conservative tie-breaker: SL evaluated before TP if both touched in same bar
                         if stop_hit:
+                            if (
+                                m == Market.A_SHARE
+                                and fw.enforce_cn_limit_locks
+                                and lg.direction == Direction.LONG
+                                and i >= 1
+                                and is_one_word_limit_down_unsellable(
+                                    float(p["ohlc"][i - 1, 3]),
+                                    open_px,
+                                    high_px,
+                                    low_px,
+                                    sym,
+                                    name=(symbol_names or {}).get(sym, ""),
+                                )
+                            ):
+                                lg.pending_exit_reason = lg.pending_exit_reason or (
+                                    FrameworkExitReason.BREAKEVEN.value if lg.breakeven_activated else FrameworkExitReason.STOP_LOSS.value
+                                )
+                                surviving_b.append(lg)
+                                continue
                             fill_ref = min(open_px, lg.current_stop) if lg.direction == Direction.LONG else max(open_px, lg.current_stop)
                             reason = FrameworkExitReason.BREAKEVEN.value if lg.breakeven_activated else FrameworkExitReason.STOP_LOSS.value
                             _close_leg(key, lg, ts, fill_ref, reason)
@@ -772,7 +884,23 @@ class FrameworkPortfolioBacktester:
                 market_dd_ratio[m_dd] = max(0.0, 1.0 - (m_eq_now / max(market_hwm[m_dd], 1e-9)))
 
             halt_drawdown = fw.tony_account_halt_drawdown_pct if fw.tony_canonical_mode else fw.drawdown_halt_pct
-            if not risk_halted and dd_now >= halt_drawdown:
+            if independent:
+                # Fully independent sub-accounts: each market halts on its OWN drawdown; no cross-market flattening.
+                for m_h in active_markets:
+                    if market_halted.get(m_h) or market_dd_ratio.get(m_h, 0.0) < halt_drawdown:
+                        continue
+                    market_halted[m_h] = True
+                    risk_halt_time = risk_halt_time or str(ts)
+                    for k_all, legs_all in open_legs.items():
+                        if k_all[0] != m_h or not legs_all:
+                            continue
+                        px_flat = last_close_price.get(k_all, legs_all[0].entry_price)
+                        for lg in list(legs_all):
+                            _close_leg(k_all, lg, ts, px_flat, FrameworkExitReason.RISK_HALT.value, f"{m_h.value} {halt_drawdown*100:.0f}%子账户回撤强平停机")
+                        open_legs[k_all] = []
+                        pending_entries[k_all] = None
+                global_eq_now = _global_equity_base()
+            elif not risk_halted and dd_now >= halt_drawdown:
                 risk_halted = True
                 risk_halt_time = str(ts)
                 # Flatten ALL open positions immediately with exit_reason = RISK_HALT
@@ -795,6 +923,8 @@ class FrameworkPortfolioBacktester:
             # --- PHASE D: Bar Close Lifecycle Management & New Signal Detection ---
             if not risk_halted:
                 for key in step_keys:
+                    if market_halted.get(key[0]):
+                        continue
                     p = prepared[key]
                     i = p["ts_to_idx"][ts]
                     if not open_legs[key] and p["possible"] is not None and not p["possible"][i]:
@@ -848,16 +978,31 @@ class FrameworkPortfolioBacktester:
                                 if lg.direction == Direction.LONG
                                 else (lg.entry_price - low_px) / r_dist
                             )
-                            if favorable_r >= fw.breakeven_trigger_r:
+                            eff_be_r = fw.breakeven_trigger_r_for(m)
+                            if favorable_r >= eff_be_r:
                                 lg.reached_1r = True
                                 if not lg.breakeven_activated:
-                                    # Sec. 9.4: Move stop to entry price (never widen!)
-                                    if lg.direction == Direction.LONG and lg.entry_price > lg.current_stop:
-                                        lg.current_stop = lg.entry_price
-                                        lg.breakeven_activated = True
-                                    elif lg.direction == Direction.SHORT and lg.entry_price < lg.current_stop:
-                                        lg.current_stop = lg.entry_price
-                                        lg.breakeven_activated = True
+                                    # Move stop to breakeven (optionally covering round-trip fees, slippage & accrued funding; never widen!)
+                                    be_buf = 0.0
+                                    if fw.breakeven_include_cost_buffer:
+                                        slip_r = mc.slippage_bps / 10000.0
+                                        unit_fund = max(0.0, lg.funding_or_borrow_cost) / max(lg.quantity * lg.contract_multiplier, 1e-9)
+                                        be_buf = (
+                                            lg.entry_price
+                                            * (2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * slip_r)
+                                            * fw.breakeven_cost_buffer_mult
+                                            + unit_fund
+                                        )
+                                    if lg.direction == Direction.LONG:
+                                        be_px = lg.entry_price + be_buf
+                                        if be_px > lg.current_stop:
+                                            lg.current_stop = be_px
+                                            lg.breakeven_activated = True
+                                    elif lg.direction == Direction.SHORT:
+                                        be_px = lg.entry_price - be_buf
+                                        if be_px < lg.current_stop:
+                                            lg.current_stop = be_px
+                                            lg.breakeven_activated = True
 
                             # Check direction flip
                             expected_dir = DirectionState.LONG_ONLY.value if lg.direction == Direction.LONG else DirectionState.SHORT_ONLY.value
@@ -894,7 +1039,7 @@ class FrameworkPortfolioBacktester:
                                     continue
 
                         # Check Pyramiding Add-on (supports optional per-market max_adds & ratios via fw.pyramiding_rules_for)
-                        current_adds = len(legs) - 1
+                        current_adds = adds_done.get(key, 0) if fw.pyramid_count_full_cycle else len(legs) - 1
                         eff_max_adds, eff_pyr_ratios = fw.pyramiding_rules_for(m)
                         if fw.enable_pyramiding and current_adds < eff_max_adds and len(legs) >= 1:
                             init_leg = legs[0]
@@ -918,14 +1063,17 @@ class FrameworkPortfolioBacktester:
                             all_healthy = all(not x.direction_ever_flipped and x.pending_exit_reason is None for x in legs)
                             v_reg_now = str(p["aligned"]["volatility_regime"].iloc[i])
                             global_eq_now_chk = _global_equity_base()
-                            risk_avail = _current_portfolio_risk_base() < global_eq_now_chk * fw.max_portfolio_risk_pct
+                            if independent:
+                                risk_avail = _current_market_risk_base(m) < _market_equity_ccy(m) * self.config.fx_to_base(mc.currency) * fw.max_portfolio_risk_pct
+                            else:
+                                risk_avail = _current_portfolio_risk_base() < global_eq_now_chk * fw.max_portfolio_risk_pct
                             if can_add_on(
                                 entry_price=init_leg.entry_price,
                                 mark_price=close_px,
                                 direction=init_leg.direction.value,
                                 current_r=cur_init_r,
                                 min_required_r=req_r,
-                                stop_is_breakeven=bool(init_leg.reached_1r and init_leg.breakeven_activated),
+                                stop_is_breakeven=(True if not fw.pyramid_requires_breakeven else bool(init_leg.reached_1r and init_leg.breakeven_activated)),
                                 direction_is_valid=all_healthy,
                                 structure_confirmed=not init_leg.is_addon,
                                 portfolio_risk_available=risk_avail,
@@ -959,7 +1107,7 @@ class FrameworkPortfolioBacktester:
                                         else float(win_df["high"].max()) + 0.20 * sig.signal_atr
                                     )
                                     # Decreasing risk & strict decreasing qty cap relative to initial leg
-                                    add_risk = fw.initial_risk_pct * qty_ratio
+                                    add_risk = fw.initial_risk_pct_for(m) * qty_ratio
                                     pending_entries[key] = _PendingEntry(
                                         signal=sig,
                                         is_addon=True,
@@ -989,7 +1137,7 @@ class FrameworkPortfolioBacktester:
                             pending_entries[key] = _PendingEntry(
                                 signal=sig,
                                 is_addon=False,
-                                risk_pct=fw.initial_risk_pct,
+                                risk_pct=fw.initial_risk_pct_for(m),
                             )
 
             # Record daily snapshot (latest timestamp of each calendar day overwrites)
@@ -1043,7 +1191,7 @@ class FrameworkPortfolioBacktester:
             trades=trades,
             convert_to_base=True,
             rejected_gap_entries=rejected_gap_entries,
-            risk_halt_triggered=risk_halted,
+            risk_halt_triggered=(risk_halted or any(market_halted.values())),
         )
 
         # Reconcile the terminal NAV independently of the cash and margin ledger.
@@ -1076,7 +1224,7 @@ class FrameworkPortfolioBacktester:
                 trades=m_trades,
                 convert_to_base=False,
                 rejected_gap_entries=0,
-                risk_halt_triggered=risk_halted,
+                risk_halt_triggered=(risk_halted or any(market_halted.values())),
             )
 
             attribute(market_summaries[m],m)
@@ -1094,7 +1242,7 @@ class FrameworkPortfolioBacktester:
             market_curves=m_curves,
             correlation_matrix=corr_df,
             rejected_gap_entries=rejected_gap_entries,
-            risk_halt_triggered=risk_halted,
+            risk_halt_triggered=(risk_halted or any(market_halted.values())),
             risk_halt_time=risk_halt_time,
             margin_stress=[asdict(s) for s in probe.scenarios] if probe else [],
         )

@@ -595,8 +595,56 @@ def serve(
         "quant_system.api.server:create_app",
         factory=True,
         host=host,
-        port=port,
+        port=int(port),
         reload=reload,
+    )
+
+
+@app.command("worker")
+def worker_cmd(
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Start dedicated background worker (`quant-worker`) isolating protection watch, scans, WS & funding archival."""
+    from quant_system.live.worker import QuantBackgroundWorker
+
+    console.print("[bold green]Starting dedicated YC_Trading background worker...[/bold green]")
+    QuantBackgroundWorker(config_path=config_path).serve_forever()
+
+
+@app.command("worker-health")
+def worker_health_cmd(
+    max_age_seconds: float = typer.Option(120.0, help="Maximum allowed heartbeat age in seconds"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Exit 0 iff dedicated `quant-worker` heartbeat in `ledger.db` is fresh and healthy."""
+    from quant_system.live.ledger import PortfolioLedger
+    from quant_system.live.worker import read_worker_heartbeat
+
+    cfg = load_config(config_path)
+    ledger = PortfolioLedger(db_path=Path(cfg.system.data_dir) / "ledger.db", config=cfg)
+    hb = read_worker_heartbeat(ledger, max_age_seconds=max_age_seconds)
+    console.print_json(data=hb)
+    if not hb.get("healthy"):
+        raise typer.Exit(code=1)
+
+
+@app.command("archive-funding")
+def archive_funding_cmd(
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Incrementally archive signed OKX funding rates into `<data_dir>/okx_funding/*.parquet`."""
+    from quant_system.data.funding_archiver import archive_funding_rates, configured_okx_inst_ids
+
+    cfg = load_config(config_path)
+    out_dir = Path(cfg.system.data_dir) / "okx_funding"
+    res = archive_funding_rates(out_dir=out_dir, inst_ids=configured_okx_inst_ids(cfg))
+    console.print_json(
+        data={
+            "archived_at_utc": res["archived_at_utc"],
+            "contract_count": res["contract_count"],
+            "archived_contracts": len(res["contracts"]),
+            "errors": res["errors"],
+        }
     )
 
 

@@ -4,6 +4,7 @@ import { api, type DashboardPayload, type Market, type ResearchPayload, type Ven
 import { EquityChart } from "../components/EquityChart";
 import { ResearchAudit } from "../components/ResearchAudit";
 import { ExposureHistory } from "../components/RiskMetrics";
+import { StrategyLedgerPanel } from "../components/StrategyLedgerPanel";
 import { TimeText } from "../components/TimeText";
 import type { DisplayTimezone, ResearchPageState } from "../types/navigation";
 import { fmtCloseDate, fmtNum, fmtPct, fmtSignedNum, MARKET_LABELS } from "../utils/format";
@@ -17,9 +18,9 @@ interface Props {
 }
 
 const VENUE_LABELS: Record<Venue, string> = {
-  demo: "按模拟合约上市日限制入场（股票价格代理）",
-  okx: "按正式合约上市日限制入场（股票价格代理）",
-  stock: "股票全历史（不按合约上市日截断）",
+  demo: "按 OKX 模拟盘已上架合约上市日截断",
+  okx: "按 OKX 正式永续合约上市日截断（1Dutc 合约口径）",
+  stock: "全历史长周期序列（离线现金/期货对照口径）",
 };
 
 const STRESS_PHASES: Record<string, string> = {
@@ -152,6 +153,9 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
 
   return (
     <div className="stack">
+      {/* 0. Formal 4-Market Strategy Ledger (AS01 / US01 / BTC01 / CM01) & Correlation Matrix */}
+      <StrategyLedgerPanel />
+
       {/* 1. First-Screen Batch Control & Parameter Binding Header */}
       <section className="panel" aria-label="回测批次与重算控制">
         <div className="between" style={{ marginBottom: 12 }}>

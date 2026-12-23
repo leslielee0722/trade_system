@@ -250,18 +250,18 @@ def test_v3_candidate_per_market_exit_and_frozen_v28_hash() -> None:
 
     c_prod = load_config("config/default.yaml")
     assert c_prod.system.environment == "paper"
-    assert c_prod.framework.rule_version == "v3.0-shadow"
+    assert c_prod.framework.rule_version == "v3.1-four-market"
     assert c_prod.framework.per_market_dd_throttle is True
+    assert c_prod.framework.per_market_independent_sizing is True
     assert c_prod.framework.exit_mode_for(Market.A_SHARE) == "MA20_TRAILING"
-    assert c_prod.framework.exit_mode_for(Market.BTC) == "FIXED_2R"
-    assert c_prod.framework.fixed_tp_r_mult_for(Market.BTC) == 4.0
+    assert c_prod.framework.exit_mode_for(Market.BTC) == "MA20_TRAILING"
+    assert c_prod.framework.breakeven_trigger_r_for(Market.BTC) == 2.5
     assert c_prod.markets[Market.A_SHARE].max_open_positions == 10
     assert c_prod.markets[Market.BTC].max_leverage == 3.0
     assert c_prod.markets[Market.US_STOCK].enabled is True
-    assert c_prod.markets[Market.US_STOCK].allow_short is True
+    assert c_prod.markets[Market.US_STOCK].allow_short is False
     assert len(c_prod.markets[Market.US_STOCK].universe.all_symbols) == 60
-    assert c_prod.markets[Market.COMMODITY].enabled is True
-    assert c_prod.markets[Market.COMMODITY].allow_short is True
+    assert c_prod.markets[Market.COMMODITY].enabled is False
     assert len(c_prod.markets[Market.COMMODITY].universe.all_symbols) == 8
 
     c30 = load_config("config/v3_candidate.yaml")

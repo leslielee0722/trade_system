@@ -17,9 +17,10 @@ import pandas as pd
 
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
+from quant_system.core.industry_map import resolve_symbol_industry
 from quant_system.core.models import Direction, DirectionState, Market, Timeframe
+from quant_system.data.pit_a_share import a_share_price_limit_pct, is_limit_up_unbuyable
 from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
-from quant_system.risk.allocator import RiskReservationBook, allocation_priority, excessive_gap, strategy_leverage_cap
 from quant_system.strategies.framework_modules import (
     FrameworkEntrySignal,
     compute_a_share_strength,
@@ -50,6 +51,225 @@ class BarDecision:
     rule_version: str = ""
     trailing_ma_period: int = 30
     exit_mode: str = "MA20_TRAILING"
+
+
+@dataclass(frozen=True)
+class OpenPositionDecision:
+    market: str
+    symbol: str
+    direction: str
+    action: str  # "HOLD" | "MOVE_STOP_BREAKEVEN" | "EXIT_TRAILING_MA" | "EXIT_PREMISE_INVALID"
+    reason: str
+    current_r: float
+    peak_r: float
+    recommended_stop: float
+    breakeven_stop: float
+    trailing_ma_period: int
+    trailing_ma_value: float | None
+    ma_safety_cushion_pct: float | None
+    t_plus_one_locked: bool = False
+
+
+def compute_breakeven_stop_price(
+    *,
+    config: AppConfig,
+    market: Market,
+    direction: Direction,
+    entry_price: float,
+    quantity: float = 1.0,
+    contract_multiplier: float = 1.0,
+    accrued_funding_ccy: float = 0.0,
+) -> float:
+    """Bit-exact breakeven stop price matching `FrameworkPortfolioBacktester` (round-trip fees + slippage + funding)."""
+    fw = config.framework
+    mc = config.markets[market]
+    be_buf = 0.0
+    if fw.breakeven_include_cost_buffer:
+        slip_r = mc.slippage_bps / 10000.0
+        unit_fund = max(0.0, float(accrued_funding_ccy)) / max(float(quantity) * float(contract_multiplier), 1e-9)
+        be_buf = (
+            float(entry_price)
+            * (2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * slip_r)
+            * fw.breakeven_cost_buffer_mult
+            + unit_fund
+        )
+    if direction == Direction.LONG:
+        return round(float(entry_price) + be_buf, 6)
+    return round(max(1e-6, float(entry_price) - be_buf), 6)
+
+
+def decide_open_position_action(
+    *,
+    config: AppConfig,
+    market: Market,
+    symbol: str,
+    direction: Direction,
+    entry_price: float,
+    initial_stop: float,
+    current_stop: float,
+    mark_price: float,
+    confirmed_close: float,
+    direction_state: str,
+    trailing_ma_value: float | None,
+    signal_atr: float = 0.0,
+    bar_high: float | None = None,
+    bar_low: float | None = None,
+    signal_bar_low: float | None = None,
+    signal_bar_high: float | None = None,
+    quantity: float = 1.0,
+    contract_multiplier: float = 1.0,
+    breakeven_activated: bool = False,
+    accrued_funding_ccy: float = 0.0,
+    t_plus_one_locked: bool = False,
+) -> OpenPositionDecision:
+    """Unified side-effect-free open-position lifecycle kernel shared by AutoTrader, Scanner, and Morning Playbook."""
+    fw = config.framework
+    r_dist = max(abs(float(entry_price) - float(initial_stop)), 1e-9)
+    sign = 1.0 if direction == Direction.LONG else -1.0
+    cur_r = sign * (float(mark_price) - float(entry_price)) / r_dist
+    favorable_px = (
+        max(float(mark_price), float(bar_high) if bar_high is not None else float(mark_price))
+        if direction == Direction.LONG
+        else min(float(mark_price), float(bar_low) if bar_low is not None else float(mark_price))
+    )
+    peak_r = sign * (favorable_px - float(entry_price)) / r_dist
+
+    be_px = compute_breakeven_stop_price(
+        config=config,
+        market=market,
+        direction=direction,
+        entry_price=entry_price,
+        quantity=quantity,
+        contract_multiplier=contract_multiplier,
+        accrued_funding_ccy=accrued_funding_ccy,
+    )
+
+    ma_cushion: float | None = None
+    if trailing_ma_value is not None and np.isfinite(trailing_ma_value) and trailing_ma_value > 0:
+        ma_cushion = round(sign * (float(confirmed_close) - float(trailing_ma_value)) / float(trailing_ma_value) * 100.0, 2)
+
+    expected_dir = DirectionState.LONG_ONLY.value if direction == Direction.LONG else DirectionState.SHORT_ONLY.value
+    if not t_plus_one_locked:
+        if direction_state != expected_dir:
+            return OpenPositionDecision(
+                market=market.value,
+                symbol=symbol,
+                direction=direction.value,
+                action="EXIT_PREMISE_INVALID",
+                reason=f"日线MA{fw.direction_ma_period}方向变为 {direction_state} (依据消失)",
+                current_r=round(cur_r, 3),
+                peak_r=round(peak_r, 3),
+                recommended_stop=float(current_stop),
+                breakeven_stop=be_px,
+                trailing_ma_period=fw.pullback_ma_period,
+                trailing_ma_value=trailing_ma_value,
+                ma_safety_cushion_pct=ma_cushion,
+            )
+        if direction == Direction.LONG and signal_bar_low is not None and signal_bar_low > 0 and confirmed_close < signal_bar_low:
+            return OpenPositionDecision(
+                market=market.value,
+                symbol=symbol,
+                direction=direction.value,
+                action="EXIT_PREMISE_INVALID",
+                reason=f"收盘跌破信号K线低点 {signal_bar_low:.4f} (结构失效)",
+                current_r=round(cur_r, 3),
+                peak_r=round(peak_r, 3),
+                recommended_stop=float(current_stop),
+                breakeven_stop=be_px,
+                trailing_ma_period=fw.pullback_ma_period,
+                trailing_ma_value=trailing_ma_value,
+                ma_safety_cushion_pct=ma_cushion,
+            )
+        if direction == Direction.SHORT and signal_bar_high is not None and signal_bar_high > 0 and confirmed_close > signal_bar_high:
+            return OpenPositionDecision(
+                market=market.value,
+                symbol=symbol,
+                direction=direction.value,
+                action="EXIT_PREMISE_INVALID",
+                reason=f"收盘升破信号K线高点 {signal_bar_high:.4f} (结构失效)",
+                current_r=round(cur_r, 3),
+                peak_r=round(peak_r, 3),
+                recommended_stop=float(current_stop),
+                breakeven_stop=be_px,
+                trailing_ma_period=fw.pullback_ma_period,
+                trailing_ma_value=trailing_ma_value,
+                ma_safety_cushion_pct=ma_cushion,
+            )
+        if (
+            fw.exit_mode_for(market) == "MA20_TRAILING"
+            and trailing_ma_value is not None
+            and np.isfinite(trailing_ma_value)
+            and (
+                (direction == Direction.LONG and confirmed_close < trailing_ma_value)
+                or (direction == Direction.SHORT and confirmed_close > trailing_ma_value)
+            )
+        ):
+            return OpenPositionDecision(
+                market=market.value,
+                symbol=symbol,
+                direction=direction.value,
+                action="EXIT_TRAILING_MA",
+                reason=f"收盘破位 MA{fw.pullback_ma_period} ({trailing_ma_value:.4f}) 趋势跟踪离场",
+                current_r=round(cur_r, 3),
+                peak_r=round(peak_r, 3),
+                recommended_stop=float(current_stop),
+                breakeven_stop=be_px,
+                trailing_ma_period=fw.pullback_ma_period,
+                trailing_ma_value=trailing_ma_value,
+                ma_safety_cushion_pct=ma_cushion,
+            )
+
+    eff_be_r = fw.breakeven_trigger_r_for(market)
+    if peak_r >= eff_be_r and not breakeven_activated:
+        min_gap = max(float(signal_atr) * 0.05, abs(float(entry_price)) * 0.0005)
+        if direction == Direction.LONG and be_px > float(current_stop) + 1e-6 and float(mark_price) > be_px + min_gap:
+            return OpenPositionDecision(
+                market=market.value,
+                symbol=symbol,
+                direction=direction.value,
+                action="MOVE_STOP_BREAKEVEN",
+                reason=f"已达 +{peak_r:.2f}R (>= +{eff_be_r:g}R)，上移至含成本缓冲保本止损 {be_px:.4f}",
+                current_r=round(cur_r, 3),
+                peak_r=round(peak_r, 3),
+                recommended_stop=be_px,
+                breakeven_stop=be_px,
+                trailing_ma_period=fw.pullback_ma_period,
+                trailing_ma_value=trailing_ma_value,
+                ma_safety_cushion_pct=ma_cushion,
+                t_plus_one_locked=t_plus_one_locked,
+            )
+        if direction == Direction.SHORT and (float(current_stop) <= 0 or be_px < float(current_stop) - 1e-6) and float(mark_price) < be_px - min_gap:
+            return OpenPositionDecision(
+                market=market.value,
+                symbol=symbol,
+                direction=direction.value,
+                action="MOVE_STOP_BREAKEVEN",
+                reason=f"已达 +{peak_r:.2f}R (>= +{eff_be_r:g}R)，下移至含成本缓冲保本止损 {be_px:.4f}",
+                current_r=round(cur_r, 3),
+                peak_r=round(peak_r, 3),
+                recommended_stop=be_px,
+                breakeven_stop=be_px,
+                trailing_ma_period=fw.pullback_ma_period,
+                trailing_ma_value=trailing_ma_value,
+                ma_safety_cushion_pct=ma_cushion,
+                t_plus_one_locked=t_plus_one_locked,
+            )
+
+    return OpenPositionDecision(
+        market=market.value,
+        symbol=symbol,
+        direction=direction.value,
+        action="HOLD",
+        reason="趋势完好，继续按保护止损与跟踪均线持有",
+        current_r=round(cur_r, 3),
+        peak_r=round(peak_r, 3),
+        recommended_stop=float(current_stop),
+        breakeven_stop=be_px,
+        trailing_ma_period=fw.pullback_ma_period,
+        trailing_ma_value=trailing_ma_value,
+        ma_safety_cushion_pct=ma_cushion,
+        t_plus_one_locked=t_plus_one_locked,
+    )
 
 
 @dataclass(frozen=True)
@@ -143,11 +363,17 @@ def decide_bar_portfolio(
     us_long_risk_base: float = 0.0,
     us_short_risk_base: float = 0.0,
     next_bar_opens: dict[str, float] | None = None,
+    next_bar_ohlc: dict[str, tuple[float, float, float]] | None = None,
     global_dd_ratio: float = 0.0,
     market_dd_ratio: float = 0.0,
     recovery_only: bool = False,
+    market_equity_ccy: float | None = None,
+    symbol_industries: dict[str, str] | None = None,
+    symbol_names: dict[str, str] | None = None,
 ) -> list[BarDecision]:
     """Pure, deterministic portfolio-level bar decision shared by backtest and live scanner."""
+    from quant_system.risk.allocator import RiskReservationBook, allocation_priority, excessive_gap, strategy_leverage_cap
+
     fw = config.framework
     mc = config.markets[market]
     if not mc.enabled:
@@ -316,14 +542,34 @@ def decide_bar_portfolio(
 
     decisions: list[BarDecision] = []
     cash_rem = float(free_cash_ccy)
+    ind_cap = int(fw.max_positions_per_industry) if market == Market.A_SHARE else 0
+    industry_counts: dict[str, int] = {}
+    if ind_cap > 0:
+        for occ_sym in occupied:
+            occ_ind = (symbol_industries or {}).get(occ_sym) or resolve_symbol_industry(
+                market, occ_sym, name=(symbol_names or {}).get(occ_sym, "")
+            )
+            industry_counts[occ_ind] = industry_counts.get(occ_ind, 0) + 1
+
     for rank_idx, (sig, d_state, pre_block) in enumerate(
         sorted(raw_candidates, key=lambda x: allocation_priority(x[0])), start=1
     ):
         sym = sig.symbol
+        sym_nm = (symbol_names or {}).get(sym, "")
+        sym_ind = (symbol_industries or {}).get(sym) or resolve_symbol_industry(market, sym, name=sym_nm)
         open_ref = float((next_bar_opens or {}).get(sym, sig.signal_close))
         block = pre_block
+        if not block and market == Market.A_SHARE and fw.enforce_cn_limit_locks:
+            if next_bar_ohlc and sym in next_bar_ohlc:
+                nb_open, nb_high, nb_low = next_bar_ohlc[sym]
+                if is_limit_up_unbuyable(sig.signal_close, nb_open, nb_high, nb_low, sym, name=sym_nm):
+                    block = "LIMIT_UP_UNBUYABLE"
+            elif next_bar_opens and sym in next_bar_opens:
+                lim_pct = a_share_price_limit_pct(sym, name=sym_nm)
+                if open_ref >= round(sig.signal_close * (1.0 + lim_pct), 2) * 0.9985:
+                    block = "LIMIT_UP_UNBUYABLE"
         if not block and next_bar_opens and sym in next_bar_opens:
-            if excessive_gap(sig.direction, open_ref, sig.signal_close, sig.signal_atr, fw.max_entry_gap_atr):
+            if excessive_gap(sig.direction, open_ref, sig.signal_close, sig.signal_atr, fw.max_entry_gap_atr_for(market)):
                 block = "EXCESSIVE_GAP"
 
         stop_res = compute_signal_stop(
@@ -345,12 +591,17 @@ def decide_bar_portfolio(
             block = "DD_TIER2_DEFENSE"
 
         conv_mult = sig.risk_multiplier if (fw.enable_conviction_sizing and allow_heavy) else (0.5 if sig.conviction_tier == "LOW" else 1.0)
-        eff_risk_pct = fw.initial_risk_pct * conv_mult * dd_mult
+        eff_risk_pct = fw.initial_risk_pct_for(market) * conv_mult * dd_mult
+        comp_cap = fw.compounding_cap_for(market)
+        if comp_cap > 1.0 and market_equity_ccy and mc.initial_capital > 0:
+            eff_risk_pct *= min(comp_cap, max(1.0, float(market_equity_ccy) / mc.initial_capital))
         est_unit_cost = open_ref * (2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * slip_rate)
+        own_eq_ccy = float(market_equity_ccy) if market_equity_ccy is not None else float(free_cash_ccy)
+        sizing_eq_base = (own_eq_ccy * fx) if fw.per_market_independent_sizing else global_equity_base
         risk_budget_base = min(
-            global_equity_base * eff_risk_pct,
+            sizing_eq_base * eff_risk_pct,
             cash_rem * fx * fw.max_sub_account_trade_risk_pct,
-            global_equity_base * fw.idea_max_risk_pct,
+            sizing_eq_base * fw.idea_max_risk_pct,
         )
         raw_qty = (risk_budget_base / max(fx, 1e-9)) / max(stop_dist + est_unit_cost, 1e-9) if stop_dist > 0 else 0.0
         lev_cap = strategy_leverage_cap(market, mc, fw, sig.conviction_tier == "HIGH" and allow_heavy)
@@ -375,6 +626,8 @@ def decide_bar_portfolio(
                 block = "ALREADY_OCCUPIED"
             elif len(occupied) >= mc.max_open_positions:
                 block = "MARKET_SLOT_CAP"
+            elif ind_cap > 0 and industry_counts.get(sym_ind, 0) >= ind_cap:
+                block = "INDUSTRY_CAP_REACHED"
             elif qty <= 0:
                 block = "QTY_BELOW_MIN_LOT"
             elif margin_req > cash_rem:
@@ -390,6 +643,8 @@ def decide_bar_portfolio(
                 )
                 if alloc.approved:
                     occupied.add(sym)
+                    if ind_cap > 0:
+                        industry_counts[sym_ind] = industry_counts.get(sym_ind, 0) + 1
                     cash_rem -= margin_req
                 else:
                     block = alloc.reason

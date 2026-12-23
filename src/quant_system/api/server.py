@@ -35,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from quant_system import __version__
+from quant_system.api.routers import build_ops_and_infra_router, build_playbook_and_strategy_router
 from quant_system.api.security import (
     ROLE_OPERATOR,
     ROLE_READONLY,
@@ -167,6 +168,7 @@ class WebhookConfigReq(BaseModel):
     serverchan_key: str = ""
     pushplus_token: str = ""
     scan_interval_minutes: int = Field(default=60, ge=5, le=1440)
+    quiet_routine_noise: bool = True
 
 
 class ScanReq(BaseModel):
@@ -563,9 +565,15 @@ def create_app(
             force=force,
         )
 
+    eff_enable_scheduler = (
+        False
+        if os.environ.get("QUANT_ENABLE_SCHEDULER", "1").strip().lower() in {"0", "false", "no"}
+        else enable_scheduler
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if enable_scheduler:
+        if eff_enable_scheduler:
             import threading
 
             sched = BackgroundScheduler()
@@ -620,6 +628,29 @@ def create_app(
             )
             sched.add_job(ops.watch,"interval",minutes=2,id="protect",max_instances=1,
                           coalesce=True,next_run_time=datetime.now(timezone.utc))
+            from quant_system.data.funding_archiver import archive_funding_rates, configured_okx_inst_ids
+            from quant_system.data.fx_service import refresh_fx_rates_snapshot
+
+            sched.add_job(
+                lambda: archive_funding_rates(
+                    out_dir=Path(cfg.system.data_dir) / "okx_funding",
+                    inst_ids=configured_okx_inst_ids(cfg),
+                    proxy_url=env_store.load_okx().proxy_url or None,
+                ),
+                "cron",
+                hour=0,
+                minute=15,
+                timezone="UTC",
+                id="archive_okx_funding",
+            )
+            sched.add_job(
+                lambda: refresh_fx_rates_snapshot(ledger, cfg, proxy_url=env_store.load_okx().proxy_url or None),
+                "cron",
+                hour=0,
+                minute=20,
+                timezone="UTC",
+                id="refresh_fx_rates",
+            )
             sched.start()
             state["scheduler"] = sched
             # T02: Check interrupted / missed scan windows asynchronously on startup (zero-order recovery only)
@@ -1258,7 +1289,7 @@ def create_app(
                 "origin": "HH/HL 纯价格结构接力与加速 + 滚仓三大铁律",
                 "logic": f"趋势明确后，首仓浮盈达 +{fw.pyramid_trigger_r_steps[0]:g}R 在 HL/LH 顺势回调企稳接力点或 10 周期加速点开②仓（≤50%首仓），达 +{fw.pyramid_trigger_r_steps[1]:g}R 加速开③仓（≤25%首仓），三仓张数严格呈 4:2:1（57.1% / 28.6% / 14.3%）递减。",
                 "stop_rule": "每次加仓强制同步抬升全仓合并止损：②仓触发「止损上移① · 利润兜底（不伤本金）」；③仓触发「止损上移② · 锁定盈利」；OKX 端自动撤销旧止损并重挂全仓合并新止损单。",
-                "active_markets": ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"] if fw.enable_pyramiding else [],
+                "active_markets": [mk.value for mk in (Market.A_SHARE, Market.US_STOCK, Market.COMMODITY, Market.BTC) if fw.pyramiding_rules_for(mk)[0] > 0] if fw.enable_pyramiding else [],
                 "status": "ACTIVE" if fw.enable_pyramiding else "TOGGLED_OFF",
             },
         ]
@@ -2870,6 +2901,29 @@ def create_app(
         temp.write_text(json.dumps(payload, default=str, ensure_ascii=False,allow_nan=False), encoding="utf-8")
         temp.replace(research_cache_path)
         return payload
+
+    # Mount domain-modularized routers (Playbook, Attribution, Strategy Ledger, Worker/Funding/FX/Backup Infra)
+    def _latest_scan_for_playbook() -> dict[str, Any] | None:
+        return state.get("last_scan")
+
+    app.include_router(
+        build_playbook_and_strategy_router(
+            cfg=cfg,
+            warehouse=warehouse,
+            ledger=ledger,
+            risk_gate=risk_gate,
+            get_latest_scan=_latest_scan_for_playbook,
+            execution_lock=ops.execution,
+        )
+    )
+    app.include_router(
+        build_ops_and_infra_router(
+            cfg=cfg,
+            ledger=ledger,
+            env_store=env_store,
+            in_process_scheduler_enabled=eff_enable_scheduler,
+        )
+    )
 
     # Serve production frontend build if present
     frontend_dist = Path(__file__).resolve().parents[3] / "web" / "dist"

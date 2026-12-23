@@ -142,11 +142,31 @@ export function SettingsPage({
   const [wh, setWh] = useState<WebhookConfig>(data.webhooks);
   const [whFeedback, setWhFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
 
-  // Server-queryable Config Audit History & System Logic
+  // Server-queryable Config Audit History, System Logic & Infrastructure Health
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [auditHash, setAuditHash] = useState<string>("");
   const [auditLoading, setAuditLoading] = useState(false);
   const [logic, setLogic] = useState<SystemLogicPayload | null>(null);
+  const [infraStatus, setInfraStatus] = useState<{
+    worker?: any;
+    funding?: any;
+    fx?: any;
+    backup?: any;
+    usCash?: any;
+  }>({});
+
+  useEffect(() => {
+    if (isLost) return;
+    Promise.all([
+      api.getWorkerStatus().catch(() => null),
+      api.getFundingStatus().catch(() => null),
+      api.getFXStatus().catch(() => null),
+      api.getBackupStatus().catch(() => null),
+      api.getUSCashBrokerStatus().catch(() => null),
+    ]).then(([worker, funding, fx, backup, usCash]) => {
+      setInfraStatus({ worker, funding, fx, backup, usCash });
+    });
+  }, [isLost]);
 
   const loadConfigAudit = async () => {
     if (isLost) return;
@@ -659,7 +679,7 @@ export function SettingsPage({
                 <b>自动交易与外部通知开关</b>
                 <small>自动交易独立于连接状态；外部通知配置开关与实际送达分别核实</small>
               </div>
-              <div className="row" style={{ gap: 6 }}>
+              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                 <span className={`chip ${isLost ? "amber" : data.okx_auto?.enabled ? "green" : ""}`}>
                   自动交易: {isLost ? "待核验" : data.okx_auto?.enabled ? "开启" : "关闭"}
                 </span>
@@ -667,6 +687,32 @@ export function SettingsPage({
                   通知: {isLost ? "待核验" : data.webhooks?.enabled ? "已启用" : "关闭"}
                 </span>
               </div>
+            </div>
+
+            <div className="queue-item" data-testid="infra-health-summary">
+              <div className="queue-item-main">
+                <b>双容器守护、资金费归档、动态汇率与美股现金通道</b>
+                <small>
+                  汇率 USD/CNY={infraStatus.fx?.rates?.USD ?? "7.20"} ({infraStatus.fx?.source || "默认"}) ·
+                  资金费已归档 {infraStatus.funding?.archived_contracts ?? 0} 合约 ·
+                  美股现金适配器(Alpaca): {infraStatus.usCash?.configured ? "已配置" : "未配置(草稿模式)"}
+                </small>
+              </div>
+              <span
+                className={`chip ${
+                  infraStatus.worker?.dedicated_worker?.healthy
+                    ? "green"
+                    : infraStatus.worker?.web_in_process_scheduler
+                    ? "blue"
+                    : "amber"
+                }`}
+              >
+                {infraStatus.worker?.dedicated_worker?.healthy
+                  ? "独立 Worker 在线"
+                  : infraStatus.worker?.web_in_process_scheduler
+                  ? "单进程内置调度"
+                  : "Worker 待启动"}
+              </span>
             </div>
           </div>
         </section>
@@ -1028,13 +1074,13 @@ export function SettingsPage({
                 />
               </div>
               <div className="field">
-                <label>自动正金字塔加仓</label>
+                <label>自动正金字塔加仓（v3.1 默认关闭）</label>
                 <select
                   value={autoCfg.auto_pyramiding ? "on" : "off"}
                   onChange={(e) => setAutoCfg({ ...autoCfg, auto_pyramiding: e.target.value === "on" })}
                 >
-                  <option value="on">开启（遵守 A1/US1/BTC2）</option>
-                  <option value="off">关闭</option>
+                  <option value="off">关闭（v3.1 实证主方案：仅首仓+2.5R含费保本）</option>
+                  <option value="on">开启（历史滚仓实验模式）</option>
                 </select>
               </div>
             </div>
@@ -1121,14 +1167,6 @@ export function SettingsPage({
               <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input
                   type="checkbox"
-                  checked={enablePyr}
-                  onChange={(e) => setEnablePyr(e.target.checked)}
-                />
-                开启分市场正金字塔加仓（A1 / US1 / BTC2）
-              </label>
-              <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <input
-                  type="checkbox"
                   checked={enableCorrUs}
                   onChange={(e) => setEnableCorrUs(e.target.checked)}
                 />
@@ -1142,6 +1180,19 @@ export function SettingsPage({
                 />
                 开启股票突破放量确认（≥1.2× 20日均量）
               </label>
+              <details>
+                <summary className="muted" style={{ cursor: "pointer" }}>
+                  高级实验项：分市场正金字塔滚仓开关（v3.1 实证默认关闭）
+                </summary>
+                <label style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={enablePyr}
+                    onChange={(e) => setEnablePyr(e.target.checked)}
+                  />
+                  开启分市场正金字塔加仓实验开关
+                </label>
+              </details>
             </div>
 
             {renderDiffAndFeedback(fwDiffs, fwFeedback)}
@@ -1171,13 +1222,22 @@ export function SettingsPage({
             <span className="chip blue">持久配置</span>
           </div>
 
-          <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12, fontSize: 13 }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8, fontSize: 13 }}>
             <input
               type="checkbox"
               checked={wh.enabled}
               onChange={(e) => setWh({ ...wh, enabled: e.target.checked })}
             />
             启用外部微信告警推送（含对账差异与保护缺口预警；实际送达请用下方测试按钮核实）
+          </label>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12, fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={wh.quiet_routine_noise ?? true}
+              onChange={(e) => setWh({ ...wh, quiet_routine_noise: e.target.checked })}
+            />
+            启用两轨降噪值守模式（7×24 实时推送 P0 红警 + 每日 08:10 / 15:25 两次定时作战卡，屏蔽日常 INFO 噪音）
           </label>
 
           <div className="form-grid">

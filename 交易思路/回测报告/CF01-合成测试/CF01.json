@@ -1,0 +1,44 @@
+{
+  "profile": "CF01",
+  "contract": {
+    "symbol": "SYNTH-2606",
+    "currency": "CNY",
+    "capital": 100000.0,
+    "multiplier": 10.0,
+    "tick": 1.0,
+    "margin_rate": 0.12,
+    "margin_budget": 0.3,
+    "max_lots": 5,
+    "open_fee": 3.0,
+    "close_fee": 3.0,
+    "close_today_fee": 6.0,
+    "slip_ticks": 1,
+    "flat_from": "2026-04-10"
+  },
+  "base_hash": "baa84b13b7ef",
+  "bars_sha256": "7e5ffb40829bb656d8e6c896f88bb3e78b8e54105b2161f09f7567f26136d3e6",
+  "start": "2026-01-05",
+  "end": "2026-04-10",
+  "results": [
+    {
+      "cost_multiplier": 1,
+      "closed_trades": 1,
+      "final_equity": 100120.0,
+      "open_lots": 0,
+      "pending_exit": "",
+      "total_return_pct": 0.12,
+      "max_drawdown_pct": -0.065,
+      "closed_costs": 130.0
+    },
+    {
+      "cost_multiplier": 2,
+      "closed_trades": 1,
+      "final_equity": 99990.0,
+      "open_lots": 0,
+      "pending_exit": "",
+      "total_return_pct": -0.01,
+      "max_drawdown_pct": -0.13,
+      "closed_costs": 260.0
+    }
+  ]
+}

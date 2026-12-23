@@ -151,6 +151,7 @@ export interface WebhookConfig {
   serverchan_key: string;
   pushplus_token: string;
   scan_interval_minutes: number;
+  quiet_routine_noise?: boolean;
 }
 
 export interface KillSwitchState {
@@ -1055,4 +1056,29 @@ export const api = {
   getConfigAudit: (limit = 30) => request<any>(`/api/config/audit?limit=${limit}`),
   getShadowReport: () => request<any>("/api/shadow/report"),
   getReadinessReport: () => request<any>("/api/readiness/report"),
+  getTodayPlaybook: (maxCandidates = 10) =>
+    request<any>(`/api/playbook/today?max_candidates=${maxCandidates}`),
+  recordPlaybookFill: (body: {
+    market: Market;
+    symbol: string;
+    direction: Direction;
+    actual_fill_price: number;
+    planned_entry_price: number;
+    max_chase_open_price?: number;
+    quantity: number;
+    stop_price: number;
+    conviction_tier?: ConvictionTier;
+    conviction_score?: number;
+    strategy_name?: string;
+    reason?: string;
+    allow_chase_override?: boolean;
+  }) => request<any>("/api/playbook/record-fill", { method: "POST", body: JSON.stringify(body) }),
+  getPositionsAttribution: (includeClosed = true) =>
+    request<any>(`/api/positions/attribution?include_closed=${includeClosed}`),
+  getStrategyLedger: () => request<any>("/api/strategy-ledger"),
+  getWorkerStatus: () => request<any>("/api/ops/worker-status"),
+  getFundingStatus: () => request<any>("/api/ops/funding-status"),
+  getFXStatus: () => request<any>("/api/ops/fx-status"),
+  getBackupStatus: () => request<any>("/api/ops/backup-status"),
+  getUSCashBrokerStatus: () => request<any>("/api/brokers/us-cash/status"),
 };

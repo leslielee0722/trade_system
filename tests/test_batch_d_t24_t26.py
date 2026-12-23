@@ -172,4 +172,4 @@ def test_t26_rbac_permission_matrix_and_readonly_browsing_zero_writes(
     assert "T28 分市场前向观察与模拟准入评审报告" in md
     assert payload["readiness"]["auto_enables_trading"] is False
     assert payload["readiness"]["markets"]["US_STOCK"]["status"] == "INSUFFICIENT_EVIDENCE"
-    assert payload["readiness"]["markets"]["COMMODITY"]["status"] == "INSUFFICIENT_EVIDENCE"
+    assert payload["readiness"]["markets"]["COMMODITY"]["status"] == "NOT_APPLICABLE"

@@ -981,12 +981,13 @@ class PortfolioLedger:
             "serverchan_key": str(raw.get("serverchan_key", "")),
             "pushplus_token": str(raw.get("pushplus_token", "")),
             "scan_interval_minutes": int(raw.get("scan_interval_minutes", 60)),
+            "quiet_routine_noise": bool(raw.get("quiet_routine_noise", True)),
         }
 
     def save_webhook_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         now = _utc_now_iso()
         cur = self.get_webhook_config()
-        for k in ("enabled", "wecom_url", "serverchan_key", "pushplus_token", "scan_interval_minutes"):
+        for k in ("enabled", "wecom_url", "serverchan_key", "pushplus_token", "scan_interval_minutes", "quiet_routine_noise"):
             if k in payload:
                 cur[k] = payload[k]
         with self._connect() as conn:
@@ -1058,9 +1059,9 @@ class PortfolioLedger:
             "max_positions": int(raw.get("max_positions", 4)),
             "max_daily_orders": int(raw.get("max_daily_orders", 4)),
             "max_leverage": min(15.0, float(raw.get("max_leverage", 15.0))),
-            "risk_per_trade_pct": float(raw.get("risk_per_trade_pct", self.config.framework.initial_risk_pct)),
+            "risk_per_trade_pct": float(raw.get("risk_per_trade_pct", min(0.030, max([self.config.framework.initial_risk_pct, *self.config.framework.market_initial_risk_pct.values()])))),
             "auto_pyramiding": bool(raw.get("auto_pyramiding", True)),
-            "allowed_markets": list(raw.get("allowed_markets", ["BTC", "US_STOCK"])),
+            "allowed_markets": list(raw.get("allowed_markets", ["BTC", "US_STOCK", "COMMODITY"])),
             "last_run_at": raw.get("last_run_at"),
             "last_summary": str(raw.get("last_summary", "")),
         }

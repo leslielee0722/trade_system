@@ -18,7 +18,7 @@ Venue = Literal["okx", "demo", "stock"]
 # No account credentials or network requests are required to reproduce these cutoffs.
 LISTED: dict[str, dict[str, str | None]] = {
     "okx": {
-        # US_STOCK ETFs & Equities (60 contracts)
+        # US_STOCK ETFs & Equities (100 verified OKX *-USDT-SWAP contracts: 60 core + 40 liquid 2026 survey contracts)
         "SPY": "2026-03-04", "QQQ": "2026-03-04", "IWM": "2026-04-10", "SMH": "2026-06-18",
         "SOXX": "2026-11-18", "XLE": "2026-05-11", "XLF": "2026-11-18", "XLV": "2026-11-06",
         "TLT": "2026-10-14", "NVDA": "2026-03-04", "AAPL": "2026-03-04", "MSFT": "2026-03-04",
@@ -34,6 +34,16 @@ LISTED: dict[str, dict[str, str | None]] = {
         "COST": "2026-04-27", "WMT": "2026-08-27", "DIS": "2026-11-30", "JPM": "2026-10-16",
         "GS": "2026-10-16", "V": "2026-10-16", "BRKB": "2026-08-06", "LLY": "2026-04-27",
         "UNH": "2026-07-06", "CEG": "2026-10-27", "VST": "2026-10-22", "XOM": "2026-09-10",
+        "AAOI": "2026-05-26", "ABBV": "2026-10-22", "ADI": "2026-11-02", "AGPU": "2026-11-24",
+        "APP": "2026-07-17", "ASTS": "2026-06-02", "AXTI": "2026-06-16", "BB": "2026-06-01",
+        "BE": "2026-05-27", "BMNR": "2026-04-27", "BWET": "2026-10-02", "CBRS": "2026-05-15",
+        "COHR": "2026-05-13", "CRCL": "2026-02-26", "CRDO": "2026-06-11", "CRML": "2026-10-20",
+        "CRWV": "2026-04-10", "CYPH": "2026-09-23", "DJT": "2026-11-24", "DRAM": "2026-05-08",
+        "EWY": "2026-03-11", "FLY": "2026-07-27", "GLW": "2026-05-18", "INTW": "2026-07-30",
+        "IONQ": "2026-09-03", "IREN": "2026-06-08", "JD": "2026-11-25", "KSTR": "2026-09-23",
+        "LITE": "2026-05-08", "MARA": "2026-08-27", "MP": "2026-10-20", "MRNA": "2026-08-21",
+        "NBIS": "2026-05-19", "ONDS": "2026-06-16", "POET": "2026-06-16", "PURR": "2026-08-21",
+        "QNT": "2026-06-05", "RKLB": "2026-05-12", "STRC": "2026-06-29", "USAR": "2026-04-27",
         # COMMODITY SWAPs (8 contracts)
         "XAU": "2025-04-09", "XAG": "2026-01-28", "XPT": "2026-02-02", "XPD": "2026-02-02",
         "XCU": "2026-03-04", "CL": "2026-03-04", "BZ": "2026-03-24", "NG": "2026-03-10",
@@ -55,6 +65,16 @@ LISTED: dict[str, dict[str, str | None]] = {
         "WMT": None, "DIS": None, "JPM": None, "GS": None,
         "V": None, "BRKB": None, "LLY": "2026-08-31", "UNH": None,
         "CEG": None, "VST": None, "XOM": None,
+        "AAOI": "2026-07-13", "ABBV": None, "ADI": None, "AGPU": None,
+        "APP": None, "ASTS": "2026-06-04", "AXTI": None, "BB": None,
+        "BE": None, "BMNR": "2026-11-18", "BWET": None, "CBRS": None,
+        "COHR": None, "CRCL": "2026-04-08", "CRDO": None, "CRML": None,
+        "CRWV": "2026-04-28", "CYPH": None, "DJT": None, "DRAM": None,
+        "EWY": None, "FLY": None, "GLW": None, "INTW": None,
+        "IONQ": None, "IREN": None, "JD": None, "KSTR": None,
+        "LITE": None, "MARA": None, "MP": None, "MRNA": None,
+        "NBIS": None, "ONDS": None, "POET": None, "PURR": "2026-10-01",
+        "QNT": None, "RKLB": None, "STRC": None, "USAR": None,
         # COMMODITY SWAPs on OKX Simulated Trading
         "XAU": "2025-12-31", "XAG": "2026-01-30", "XPT": None, "XPD": None,
         "XCU": "2026-07-02", "CL": "2026-05-14", "BZ": "2026-06-03", "NG": "2026-07-15",

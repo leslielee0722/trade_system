@@ -1,0 +1,19 @@
+market,scope,metric_group,label,trades,win_rate_pct,avg_r,net_pnl,avg_risk_pct,avg_hold_days,notes
+A_SHARE,AS01-1x,exit_reason,BREAKEVEN,53,0.00,-0.055,-2498.63,0.430,13.7,53/53 net-negative; counted toward consecutive-loss cooldown
+A_SHARE,AS01-1x,exit_reason,PREMISE_INVALIDATED,88,1.14,-0.667,-58040.26,0.399,6.1,39.8% of all exits
+A_SHARE,AS01-1x,exit_reason,STOP_LOSS,31,0.00,-1.069,-36055.54,0.406,7.5,Initial 2ATR stop
+A_SHARE,AS01-1x,exit_reason,TAKE_PROFIT,49,100.00,4.997,206042.70,0.376,58.8,MA30 trailing winners
+A_SHARE,AS01-1x,vol_regime,HIGH_VOL,75,18.67,0.110,2963.38,0.243,,33.9% of trades; halved by 0.5x defense
+A_SHARE,AS01-1x,vol_regime,LOW_VOL,146,24.66,0.972,106484.89,0.484,,66.1% of trades; median notional only 3.7% of equity
+US_STOCK,US01-1x,exit_reason,BREAKEVEN,15,0.00,-0.062,-257.84,0.571,15.1,15/15 net-negative; counted toward consecutive-loss cooldown
+US_STOCK,US01-1x,exit_reason,PREMISE_INVALIDATED,36,19.44,-0.331,-2587.29,0.691,4.8,40.0% of all exits
+US_STOCK,US01-1x,exit_reason,STOP_LOSS,12,0.00,-1.092,-3452.78,0.572,6.3,Initial 2ATR stop
+US_STOCK,US01-1x,exit_reason,TAKE_PROFIT,27,96.30,3.372,24310.14,0.626,64.7,MA30 trailing winners
+US_STOCK,US01-1x,vol_regime,HIGH_VOL,38,34.21,0.338,1323.07,0.266,,42.2% of trades; positive edge but double-penalized by ATR+0.5x
+US_STOCK,US01-1x,vol_regime,LOW_VOL,52,38.46,1.005,16689.16,0.906,,57.8% of trades; avg gross exposure only 0.240
+BTC,BTC01-1x,exit_reason,BREAKEVEN,5,0.00,-0.101,-64.81,0.755,15.2,5/5 net-negative; 4/5 followed by +2.3R~+7.4R moves
+BTC,BTC01-1x,exit_reason,PREMISE_INVALIDATED,8,25.00,-0.026,59.20,0.772,22.3,Direction flip or signal-bar break
+BTC,BTC01-1x,exit_reason,STOP_LOSS,8,0.00,-1.061,-897.72,0.680,5.3,Initial 2ATR stop
+BTC,BTC01-1x,exit_reason,TAKE_PROFIT,5,100.00,3.874,2248.32,0.758,18.4,Fixed 4R cap; r5+=0
+BTC,BTC01-1x,vol_regime,HIGH_VOL,5,20.00,0.196,-11.22,0.200,,19.2% of trades; avg notional 413 USDT
+BTC,BTC01-1x,vol_regime,LOW_VOL,21,28.57,0.438,1356.21,0.866,,80.8% of trades; avg gross exposure 0.037 (69.4% idle days)

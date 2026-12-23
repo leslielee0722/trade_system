@@ -19,17 +19,19 @@ import pandas as pd
 from quant_system.core.asset_master import classify_okx_inst_market
 from quant_system.core.config import AppConfig
 from quant_system.core.models import ConvictionTier, Direction, DirectionState, Market, Timeframe, is_okx_swap_market
+from quant_system.data.funding_archiver import compute_position_accrued_funding
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import OKXExecutionAdapter, resolve_okx_inst_id
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
 from quant_system.live.discipline import closes
 from quant_system.risk.exchange import check_account
-from quant_system.live.market_clock import CalendarCoverageError, current_signal, latest_bar
+from quant_system.live.market_clock import CalendarCoverageError, current_signal, is_session_open, latest_bar
 from quant_system.risk.allocator import excessive_gap, strategy_leverage_cap
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.live.scanner import LiveSignalScanner
 from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
+from quant_system.strategies.decision_kernel import decide_open_position_action
 from quant_system.strategies.framework_modules import (
     detect_framework_signals_at_bar,
     detect_tony_pyramid_signal,
@@ -303,9 +305,41 @@ class OKXDemoAutoTrader:
         max_positions = int(auto_cfg.get("max_positions", 4))
         max_daily_orders = int(auto_cfg.get("max_daily_orders", 4))
         max_leverage = min(15.0, max(1.0, float(auto_cfg.get("max_leverage", 3.0))))
-        initial_risk_pct = min(0.025, max(0.001, float(auto_cfg.get("risk_per_trade_pct", self.fw.initial_risk_pct))))
+        default_risk_cap = max([self.fw.initial_risk_pct, *self.fw.market_initial_risk_pct.values()])
+        initial_risk_pct = min(0.030, max(0.001, float(auto_cfg.get("risk_per_trade_pct", default_risk_cap))))
         auto_pyramiding = bool(auto_cfg.get("auto_pyramiding", self.fw.enable_pyramiding))
         allowed_markets = set(auto_cfg.get("allowed_markets", ["BTC", "US_STOCK", "COMMODITY"]))
+        # Live safety rail: operator ceiling stays clamped to <= 3.0% per trade in simulated mode.
+        operator_risk_ceiling = initial_risk_pct
+        scan_mkt_eq: dict[str, float] = dict(scan.get("market_equity") or {})
+
+        def _mkt_risk(mk: Market) -> float:
+            """Per-market strategy risk (independent sub-account), never above the operator ceiling."""
+            return min(operator_risk_ceiling, max(0.001, self.fw.initial_risk_pct_for(mk)))
+
+        def _mkt_base_eq(mk: Market, okx_eq: float) -> float:
+            """Independent sizing: allocate shared OKX equity proportionally across active OKX sub-accounts."""
+            if not self.fw.per_market_independent_sizing:
+                return okx_eq
+            active_okx_inits = {
+                m_i: float(mc_i.initial_capital)
+                for m_i, mc_i in self.config.markets.items()
+                if mc_i.enabled and is_okx_swap_market(m_i) and float(mc_i.initial_capital) > 0
+            }
+            tot_okx_init = sum(active_okx_inits.values())
+            share_eq = (
+                okx_eq * (active_okx_inits[mk] / tot_okx_init)
+                if (mk in active_okx_inits and tot_okx_init > 0)
+                else okx_eq
+            )
+            m_eq = float(scan_mkt_eq.get(mk.value) or 0.0)
+            return min(share_eq, m_eq) if m_eq > 0 else share_eq
+
+        def _mkt_comp(mk: Market) -> float:
+            cap = self.fw.compounding_cap_for(mk)
+            init = float(self.config.markets[mk].initial_capital) if mk in self.config.markets else 0.0
+            m_eq = float(scan_mkt_eq.get(mk.value) or 0.0)
+            return min(cap, max(1.0, m_eq / init)) if (cap > 1.0 and init > 0 and m_eq > 0) else 1.0
 
         try:
             bal = self.adapter.get_account_balance()
@@ -399,21 +433,65 @@ class OKXDemoAutoTrader:
             sym_dir = str(aligned["direction_state"].iloc[-1])
 
             direction = Direction(pos["direction"])
-            expected_dir = DirectionState.LONG_ONLY.value if direction == Direction.LONG else DirectionState.SHORT_ONLY.value
             mark = float(pos["mark_price"] or e_df["close"].iloc[-1])
             avg_px = float(pos["avg_price"])
             cur_atr = float(ind_df["atr14"].iloc[-1]) if pd.notna(ind_df["atr14"].iloc[-1]) else max(avg_px * 0.02, 1e-6)
-            cur_ma20 = float(ind_df["ma20"].iloc[-1]) if pd.notna(ind_df["ma20"].iloc[-1]) else mark
-
-            premise_invalid = sym_dir != expected_dir
+            cur_ma_trail = float(ind_df["ma20"].iloc[-1]) if pd.notna(ind_df["ma20"].iloc[-1]) else mark
             confirmed = float(e_df.close.iloc[-1])
-            eff_exit_mode = self.fw.exit_mode_for(m_guess)
-            ma20_exit = eff_exit_mode == "MA20_TRAILING" and (
-                (direction == Direction.LONG and confirmed < cur_ma20) or (direction == Direction.SHORT and confirmed > cur_ma20)
+
+            local_open = [
+                lp for lp in self.ledger.list_positions(status="OPEN", market=m_guess)
+                if lp["symbol"] == sym_guess and lp["direction"] == direction.value
+            ]
+            local_pos = local_open[0] if local_open else None
+            plan = (local_pos or {}).get("plan") or {}
+            init_entry = float(plan.get("initial_entry") or (local_pos or {}).get("entry_price") or avg_px)
+            init_stop = float(
+                plan.get("initial_stop")
+                or (local_pos or {}).get("initial_stop_price")
+                or (avg_px - self.fw.initial_stop_atr_mult * cur_atr if direction == Direction.LONG else avg_px + self.fw.initial_stop_atr_mult * cur_atr)
             )
-            if premise_invalid or ma20_exit:
-                exit_required=True
-                reason = f"日线MA60方向变为 {sym_dir} (PREMISE_INVALIDATED)" if premise_invalid else f"MA{self.fw.pullback_ma_period}收盘破位趋势跟踪退出"
+            cur_stop_px = float((local_pos or {}).get("current_stop_price") or init_stop)
+            be_done = bool((local_pos or {}).get("breakeven_activated"))
+            cur_okx_sz = float(pos.get("quantity", 0.0) or 0.0)
+            try:
+                sp_cur = self.adapter.get_instrument_spec(inst_id)
+                ct_val_cur = float(sp_cur.get("ct_val", 1.0) or 1.0)
+            except Exception:
+                ct_val_cur = 1.0
+            fund_info = compute_position_accrued_funding(
+                data_dir=self.config.system.data_dir,
+                market=m_guess,
+                symbol=sym_guess,
+                direction=direction,
+                notional_ccy=avg_px * max(cur_okx_sz * ct_val_cur, 1e-6),
+                opened_at_iso=str((local_pos or {}).get("opened_at") or ""),
+                fallback_rate_8h=self.config.markets[m_guess].funding_rate_8h,
+            )
+            pos_decision = decide_open_position_action(
+                config=self.config,
+                market=m_guess,
+                symbol=sym_guess,
+                direction=direction,
+                entry_price=init_entry,
+                initial_stop=init_stop,
+                current_stop=cur_stop_px,
+                mark_price=mark,
+                confirmed_close=confirmed,
+                direction_state=sym_dir,
+                trailing_ma_value=cur_ma_trail,
+                signal_atr=cur_atr,
+                bar_high=float(e_df["high"].iloc[-1]),
+                bar_low=float(e_df["low"].iloc[-1]),
+                quantity=max(cur_okx_sz, 1e-6),
+                contract_multiplier=ct_val_cur,
+                breakeven_activated=be_done,
+                accrued_funding_ccy=float(fund_info.get("accrued_funding_ccy") or 0.0),
+            )
+
+            if pos_decision.action in {"EXIT_PREMISE_INVALID", "EXIT_TRAILING_MA"}:
+                exit_required = True
+                reason = pos_decision.reason
                 dedup = f"OKX_AUTO_CLOSE:{inst_id}:{today_str}"
                 if not self.ledger.has_alert_dedup(dedup):
                     self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
@@ -429,15 +507,92 @@ class OKXDemoAutoTrader:
                     actions.append(act)
                 continue
 
+            # Unified +2.5R Cost+Funding-Buffered Breakeven Stop Replacement on OKX Exchange!
+            if not exit_required and pos_decision.action == "MOVE_STOP_BREAKEVEN" and cur_okx_sz > 0:
+                be_sl = float(pos_decision.recommended_stop)
+                be_dedup = f"OKX_AUTO_BREAKEVEN:{inst_id}:{round(be_sl, 4)}"
+                if not self.ledger.has_alert_dedup(be_dedup):
+                    try:
+                        self.adapter.replace_position_stop_loss(
+                            inst_id=inst_id,
+                            direction=direction,
+                            total_size=cur_okx_sz,
+                            new_stop_loss_price=be_sl,
+                            mgn_mode=pos.get("mgn_mode", "cross"),
+                            pos_side=pos.get("pos_side"),
+                        )
+                    except Exception as sl_exc:
+                        freeze_reason = f"严重执行异常：{inst_id} 保本止损替换失败 ({sl_exc})，已自动冻结交易！"
+                        self.ledger.save_okx_auto_config({"enabled": False})
+                        self.ledger.set_kill_switch(True, freeze_reason)
+                        self._record_and_notify(
+                            dispatcher, push_webhooks, f"BE_SL_FAIL:{inst_id}:{today_str}",
+                            m_guess.value, inst_id, "OKX_AUTO_SL_REPLACE_FAIL", "CRITICAL",
+                            f"🔴 严重异常：OKX 保本止损同步失败并已冻结 | {inst_id}",
+                            f"- **原因**: 尝试将 `{cur_okx_sz}` 张止损上移至保本位 `{be_sl:.4f}` 失败：`{sl_exc}`",
+                            {"inst_id": inst_id, "target_sl": be_sl, "error": str(sl_exc)},
+                        )
+                        return {
+                            "executed_at": now_str,
+                            "status": "EXECUTION_ERROR_HALTED",
+                            "okx_demo_equity_usd": round(okx_equity, 2),
+                            "orders_sent": orders_sent,
+                            "message": freeze_reason,
+                            "actions": actions,
+                        }
+                    be_prot = self.oms.verify_and_guard_post_fill_protection(
+                        inst_id=inst_id,
+                        direction=direction,
+                        remaining_contracts=cur_okx_sz,
+                        planned_stop=be_sl,
+                        pos_side=pos.get("pos_side"),
+                        mgn_mode=pos.get("mgn_mode", "cross"),
+                        mark_price=mark,
+                    )
+                    if be_prot.get("state") != "PROTECTED_OK":
+                        freeze_reason = f"保本上移后保护核验失败 ({be_prot.get('state')}): {inst_id} 应保 {cur_okx_sz} 张"
+                        return {
+                            "executed_at": now_str,
+                            "status": "EXECUTION_ERROR_HALTED",
+                            "okx_demo_equity_usd": round(okx_equity, 2),
+                            "orders_sent": orders_sent,
+                            "message": freeze_reason,
+                            "actions": actions,
+                        }
+                    if local_pos is not None:
+                        try:
+                            self.ledger.update_position_stop(local_pos["position_id"], be_sl, mark_breakeven=True)
+                        except Exception:
+                            pass
+                    be_act = {
+                        "action": "AUTO_MOVE_BREAKEVEN",
+                        "inst_id": inst_id,
+                        "direction": direction.value,
+                        "new_stop": round(be_sl, 4),
+                        "peak_r": pos_decision.peak_r,
+                        "reason": pos_decision.reason,
+                        "status": "PROTECTED_OK",
+                    }
+                    self._record_and_notify(
+                        dispatcher, push_webhooks, be_dedup, m_guess.value, inst_id,
+                        "OKX_AUTO_BREAKEVEN", "INFO",
+                        f"[虚拟盘保本上移] {inst_id} -> {be_sl:.4f}",
+                        f"- **触发**: {pos_decision.reason}\n- **累计资金费纳入缓冲**: `{fund_info.get('accrued_funding_ccy', 0.0):+.4f} USD`",
+                        be_act,
+                    )
+                    actions.append(be_act)
+
             # Tony Positive Pyramid Rolling (4:2:1 strict decreasing + synced full-position stop-loss lift!)
-            local_open = [
-                lp for lp in self.ledger.list_positions(status="OPEN", market=m_guess)
-                if lp["symbol"] == sym_guess and lp["direction"] == direction.value
-            ]
-            local_pos = local_open[0] if local_open else None
             adds_done = int(local_pos["adds_count"]) if local_pos else 0
             eff_max_adds, eff_pyr_ratios = self.fw.pyramiding_rules_for(m_guess)
-            if not exit_required and self.fw.enable_pyramiding and auto_pyramiding and adds_done < eff_max_adds and daily_sent + orders_sent < max_daily_orders:
+            if (
+                not exit_required
+                and self.fw.enable_pyramiding
+                and auto_pyramiding
+                and adds_done < eff_max_adds
+                and (not self.fw.pyramid_requires_breakeven or (local_pos is not None and int(local_pos["breakeven_activated"]) == 1))
+                and daily_sent + orders_sent < max_daily_orders
+            ):
                 req_r = (
                     self.fw.pyramid_trigger_r_steps[adds_done]
                     if adds_done < len(self.fw.pyramid_trigger_r_steps)
@@ -482,7 +637,7 @@ class OKXDemoAutoTrader:
                         if not self.ledger.has_alert_dedup(dedup):
                             stop_dist = self.fw.initial_stop_atr_mult * re_sig.signal_atr
                             add_tp = (mark + self.fw.fixed_tp_r_mult * stop_dist if direction == Direction.LONG else mark - self.fw.fixed_tp_r_mult * stop_dist) if self.fw.exit_mode == "FIXED_2R" else None
-                            add_risk_usd = okx_equity * (initial_risk_pct * qty_ratio)
+                            add_risk_usd = _mkt_base_eq(m_guess, okx_equity) * (_mkt_risk(m_guess) * _mkt_comp(m_guess) * qty_ratio)
                             base_add_qty = add_risk_usd / max(stop_dist, 1e-6)
                             try:
                                 sp = self.adapter.get_instrument_spec(inst_id)
@@ -692,21 +847,60 @@ class OKXDemoAutoTrader:
                 continue
             inst_id = resolve_okx_inst_id(m_enum, sig["symbol"], "SWAP", available_inst_ids)
             if available_inst_ids is not None and inst_id not in available_inst_ids:
+                actions.append(
+                    {
+                        "action": "DEMO_VENUE_UNLISTED",
+                        "inst_id": inst_id,
+                        "symbol": sig["symbol"],
+                        "reason": "当前 OKX 模拟盘未上架该永续合约，已自动隔离跳过",
+                    }
+                )
                 continue
             if inst_id in open_inst_map:
                 continue
+
+            # Liquidity window guard for US_STOCK perpetual swaps (prevents dark-hours weekend/overnight wide-spread fills)
+            if m_enum == Market.US_STOCK and self.fw.enforce_us_swap_liquidity_hours:
+                try:
+                    if not is_session_open(Market.US_STOCK, pd.Timestamp.now(tz="UTC")):
+                        actions.append(
+                            {
+                                "action": "SKIP_OFF_HOURS_SPREAD_GUARD",
+                                "inst_id": inst_id,
+                                "symbol": sig["symbol"],
+                                "reason": "美股非主力交易时段，已拦截新增开仓以规避暗盘流动性滑点",
+                            }
+                        )
+                        continue
+                except Exception:
+                    pass
 
             dedup = f"OKX_AUTO_ENTRY:{inst_id}:{sig['signal_date']}:{sig['direction']}"
             if self.ledger.has_alert_dedup(dedup):
                 continue
 
             entry_px = float(sig["entry_price"])
-            live_px = self.adapter.get_ticker_price(inst_id)
+            book_top = self.adapter.get_orderbook_top(inst_id, depth=5) if hasattr(self.adapter, "get_orderbook_top") else None
+            if isinstance(book_top, dict) and float(book_top.get("spread_bps", 0.0)) > self.fw.max_orderbook_spread_bps:
+                actions.append(
+                    {
+                        "action": "SKIP_WIDE_SPREAD",
+                        "inst_id": inst_id,
+                        "spread_bps": book_top["spread_bps"],
+                        "reason": f"盘口买一卖一点差 {book_top['spread_bps']:.1f} bps 超过上限 {self.fw.max_orderbook_spread_bps:.1f} bps",
+                    }
+                )
+                continue
+            live_px = (
+                (float(book_top["ask1"]) if sig["direction"] == "LONG" else float(book_top["bid1"]))
+                if isinstance(book_top, dict)
+                else self.adapter.get_ticker_price(inst_id)
+            )
             if not live_px or live_px <= 0 or not math.isfinite(live_px):
                 actions.append({"action": "SKIP_ENTRY", "inst_id": inst_id, "reason": "实时行情不可用"})
                 continue
             if excessive_gap(Direction(sig["direction"]), live_px, entry_px,
-                             float(sig.get("signal_atr") or 0), self.fw.max_entry_gap_atr):
+                             float(sig.get("signal_atr") or 0), self.fw.max_entry_gap_atr_for(m_enum)):
                 actions.append({"action": "SKIP_ENTRY", "inst_id": inst_id, "reason": "跳空超过策略上限"})
                 continue
             entry_px = live_px
@@ -720,10 +914,11 @@ class OKXDemoAutoTrader:
 
             # Take the MINIMUM across all active risk budgets (auto_cfg, framework trial cap, signal budget) + fees/slippage!
             sig_mult = float(sig.get("risk_multiplier", 1.0))
-            fw_base_cap = min(self.fw.initial_risk_pct, self.fw.tony_trial_loss_cap_pct) if self.fw.tony_canonical_mode else self.fw.initial_risk_pct
+            mkt_risk = _mkt_risk(m_enum) * _mkt_comp(m_enum)
+            fw_base_cap = min(mkt_risk, self.fw.tony_trial_loss_cap_pct) if self.fw.tony_canonical_mode else mkt_risk
             sig_budget_raw = float(sig.get("risk_budget_pct") or 0.0) / 100.0
             budget_caps = [
-                initial_risk_pct * max(0.25, sig_mult),
+                operator_risk_ceiling * max(0.25, sig_mult) * _mkt_comp(m_enum),
                 fw_base_cap * max(0.25, sig_mult),
                 self.fw.idea_max_risk_pct,
                 self.fw.max_portfolio_risk_pct,
@@ -734,7 +929,7 @@ class OKXDemoAutoTrader:
 
             mc_e = self.config.markets[m_enum]
             est_unit_friction = entry_px * (2.0 * mc_e.commission_rate + 2.0 * mc_e.slippage_bps / 10000.0)
-            risk_dollars = okx_equity * eff_risk_pct
+            risk_dollars = _mkt_base_eq(m_enum, okx_equity) * eff_risk_pct
             qty_by_risk = risk_dollars / max(stop_dist + est_unit_friction, 1e-9)
             lev_cap = strategy_leverage_cap(m_enum, mc_e, self.fw, sig.get("conviction_tier") == "HIGH" and sig_mult > 1)
             lev = min(max_leverage, lev_cap, max(1.0, float(sig.get("suggested_leverage", 1.0))))
@@ -774,6 +969,17 @@ class OKXDemoAutoTrader:
                 "status": "SUBMITTED",
             }
 
+            order_type_to_use = "market"
+            limit_px_to_use: float | None = None
+            if isinstance(book_top, dict) and self.fw.protected_limit_slippage_bps > 0:
+                order_type_to_use = "limit"
+                limit_px_to_use = OKXExecutionAdapter.compute_protected_limit_price(
+                    Direction(sig["direction"]),
+                    entry_px,
+                    slippage_bps=self.fw.protected_limit_slippage_bps,
+                    tick_sz_str=str(spec.get("tick_sz_str") or spec.get("tick_sz") or "0.01"),
+                )
+
             try:
                 check_account(self.config,self.ledger,self.adapter.creds,okx_equity,m_enum,sig["symbol"],Direction(sig["direction"]),
                               okx_sz*ct_val*(stop_dist+est_unit_friction))
@@ -787,7 +993,8 @@ class OKXDemoAutoTrader:
                     stop_loss_price=stop_px,
                     take_profit_price=tp_px,
                     leverage=lev,
-                    order_type="market",
+                    order_type=order_type_to_use,
+                    limit_price=limit_px_to_use,
                     ref_price=entry_px,
                     ct_val=ct_val,
                     source="OKX_AUTO_ENTRY",

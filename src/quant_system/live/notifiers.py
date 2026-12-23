@@ -90,13 +90,31 @@ class PushPlusNotifier(Notifier):
 
 
 class NotificationDispatcher:
-    """Dispatches formatted alerts exclusively to configured WeChat channels."""
+    """Dispatches formatted alerts exclusively to configured WeChat channels with Two-Tier P0 vs Routine noise control."""
 
     def __init__(self, webhook_cfg: dict[str, Any]) -> None:
         self.webhook_cfg = webhook_cfg
 
-    def dispatch(self, title: str, markdown_body: str, level: str = "INFO", force: bool = False) -> list[str]:
+    def dispatch(
+        self,
+        title: str,
+        markdown_body: str,
+        level: str = "INFO",
+        force: bool = False,
+        *,
+        is_battle_report: bool = False,
+    ) -> list[str]:
         if not force and not self.webhook_cfg.get("enabled", False):
+            return []
+        lvl = (level or "INFO").upper()
+        # Two-Tier Noise Control: when `quiet_routine_noise` is enabled, only P0 CRITICAL alerts
+        # and scheduled twice-daily battle reports (or explicit force=True tests) push externally!
+        if (
+            not force
+            and bool(self.webhook_cfg.get("quiet_routine_noise", False))
+            and lvl not in {"CRITICAL", "ERROR"}
+            and not is_battle_report
+        ):
             return []
         delivered: list[str] = []
         wecom_url = str(self.webhook_cfg.get("wecom_url", "")).strip()

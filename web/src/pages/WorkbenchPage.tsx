@@ -13,6 +13,7 @@ import {
   Wallet,
 } from "lucide-react";
 import type { DashboardPayload, EntrySignal, Market } from "../api";
+import { ActionPlaybookPanel } from "../components/ActionPlaybookPanel";
 import { WatchPool } from "../components/Discipline";
 import { OperationalBanner } from "../components/OperationalBanner";
 import type { OrderDrawerSeed } from "../components/OrderDrawer";
@@ -51,6 +52,8 @@ interface Props {
   onRunScan: () => void;
   scanning: boolean;
   retryingSnapshot?: boolean;
+  onRefresh?: () => void;
+  onToast?: (msg: string, isError?: boolean) => void;
 }
 
 function renderQueueIcon(kind: PriorityQueueItem["iconKind"]) {
@@ -80,6 +83,8 @@ export function WorkbenchPage({
   onRunScan,
   scanning,
   retryingSnapshot = false,
+  onRefresh,
+  onToast,
 }: Props) {
   const isLost = snapshotState === "STALE_LOST";
   const pr = data.portfolio_risk;
@@ -143,7 +148,16 @@ export function WorkbenchPage({
         ))}
       </section>
 
-      {/* 3. First-Screen Core Inspection Grid: 3-Market Scan Coverage + Priority Inspection Queue */}
+      {/* 2.5 Morning Action Playbook: Must-Exit / +2.5R Breakeven / Top New Candidates with Max Chase & Lot Size */}
+      <ActionPlaybookPanel
+        isLost={isLost}
+        refreshTrigger={data.scanned_at}
+        onNavigate={onNavigate}
+        onRefresh={onRefresh}
+        onToast={onToast}
+      />
+
+      {/* 3. First-Screen Core Inspection Grid: 4-Market Scan Coverage + Priority Inspection Queue */}
       <div className="workbench-grid">
         <ScanCoveragePanel
           rows={events.scanRows}

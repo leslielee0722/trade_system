@@ -94,11 +94,65 @@ class DailyDigestReporter:
             global_summary, regimes, quality_audit, reconcile_report, open_positions_count, actionable_signals_count
         )
         dispatcher = NotificationDispatcher(self.ledger.get_webhook_config())
-        delivered = dispatcher.dispatch(title, body, level="INFO", force=force)
+        delivered = dispatcher.dispatch(title, body, level="INFO", force=force, is_battle_report=True)
         alert = self.ledger.record_alert(
             market="GLOBAL",
             symbol="DAILY_DIGEST",
             alert_type="DAILY_DIGEST",
+            severity="INFO",
+            title=title,
+            message=body,
+            delivered_channels=delivered,
+        )
+        return {"title": title, "body": body, "delivered_channels": delivered, "alert_id": alert["alert_id"]}
+
+    def send_battle_report(
+        self,
+        *,
+        slot_label: str,
+        playbook: dict[str, Any],
+        reconcile_report: dict[str, Any] | None = None,
+        fx_status: dict[str, Any] | None = None,
+        funding_status: dict[str, Any] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Dispatch concise twice-daily trader battle card (`08:10` 1Dutc Close & `15:25` A-Share Post-Close)."""
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        counts = playbook.get("counts") or {}
+        title = f"YC_Trading 极简作战卡 ({slot_label}) | {date_str}"
+
+        exits_txt = (
+            "、".join(f"{x['symbol']}({x['action_reason']})" for x in (playbook.get("must_exit") or [])[:4])
+            or "无待平仓"
+        )
+        be_txt = (
+            "、".join(f"{x['symbol']}→保本{x['recommended_stop']}" for x in (playbook.get("move_to_breakeven") or [])[:4])
+            or "无待推保本"
+        )
+        cands = playbook.get("top_new_candidates") or []
+        cand_txt = (
+            "；".join(
+                f"{c['symbol']}{c['name']}({c['industry']}·限追≤{c['max_chase_open_price']}·{c['suggested_lot_qty']:g}股/张)"
+                for c in cands[:4]
+            )
+            or "无新开仓信号（安心空仓/持仓等待）"
+        )
+        rec_st = (reconcile_report or {}).get("status") or "UNVERIFIED"
+        fx_usd = ((fx_status or {}).get("rates") or {}).get("USD", self.config.fx_to_base("USD"))
+        fund_cnt = (funding_status or {}).get("archived_contracts", 0)
+
+        body = (
+            f"- **1. 必卖/离场 (`{counts.get('must_exit', 0)}`)**: {exits_txt}\n"
+            f"- **2. 待推+{playbook.get('breakeven_trigger_r', 2.5):g}R保本 (`{counts.get('move_to_breakeven', 0)}`)**: {be_txt}\n"
+            f"- **3. 新开仓候选 (`{counts.get('top_new_candidates', 0)}`)**: {cand_txt}\n"
+            f"- **4. 对账与底座**: 对账 `{rec_st}` · 汇率 `USD/CNY={fx_usd}` · 资金费归档 `{fund_cnt}` 合约 · 规则 `{playbook.get('rule_version')}`"
+        )
+        dispatcher = NotificationDispatcher(self.ledger.get_webhook_config())
+        delivered = dispatcher.dispatch(title, body, level="INFO", force=force, is_battle_report=True)
+        alert = self.ledger.record_alert(
+            market="GLOBAL",
+            symbol="BATTLE_REPORT",
+            alert_type="BATTLE_REPORT",
             severity="INFO",
             title=title,
             message=body,

@@ -32,6 +32,7 @@ import pandas as pd
 import requests
 
 from quant_system.core.config import AppConfig, UniverseConfig
+from quant_system.core.industry_map import resolve_symbol_industry
 from quant_system.core.models import Market, Timeframe
 from quant_system.data.providers.base import normalize_ohlcv
 from quant_system.data.store import DataWarehouse
@@ -400,6 +401,12 @@ def fetch_sina_full_snapshot(
                 "symbol": sym,
                 "code": str(r.get("code") or sym.split(".")[0]).strip(),
                 "name": str(r.get("name") or "").strip(),
+                "industry": resolve_symbol_industry(
+                    Market.A_SHARE,
+                    sym,
+                    name=str(r.get("name") or "").strip(),
+                    raw_industry=str(r.get("industry") or r.get("sector") or ""),
+                ),
                 "exchange": raw_sym[:2].upper() if len(raw_sym) >= 2 else "",
                 "open": _safe_float(r.get("open")),
                 "high": _safe_float(r.get("high")),

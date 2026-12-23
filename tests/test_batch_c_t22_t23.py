@@ -61,8 +61,10 @@ def test_t22_warmup_boundaries_disabled_market_per_market_dd_and_future_invarian
         benchmark_bars=None, global_equity_base=300000.0, free_cash_ccy=30000.0,
     )
     assert d_us == []
+    cfg_cmdty_on = cfg.model_copy(deep=True)
+    cfg_cmdty_on.markets[Market.COMMODITY].enabled = True
     d_cmdty = decide_bar_portfolio(
-        config=cfg, market=Market.COMMODITY, visible_bars={"XAU": _synth_breakout_df(160, base=2600.0)},
+        config=cfg_cmdty_on, market=Market.COMMODITY, visible_bars={"XAU": _synth_breakout_df(160, base=2600.0)},
         benchmark_bars=None, global_equity_base=300000.0, free_cash_ccy=20000.0,
     )
     assert len(d_cmdty) == 1 and d_cmdty[0].block_reason != "WARMUP_INSUFFICIENT"
@@ -80,7 +82,14 @@ def test_t22_warmup_boundaries_disabled_market_per_market_dd_and_future_invarian
         global_dd_ratio=0.0, market_dd_ratio=0.0,
     )
     assert d_btc_normal == d_btc_zero_dd
-    assert d_btc_normal[0].exit_mode == "FIXED_2R"
+    assert d_btc_normal[0].exit_mode == "MA20_TRAILING"
+    cfg_btc_4r = cfg.model_copy(deep=True)
+    cfg_btc_4r.framework.market_exit_mode["BTC"] = "FIXED_2R"
+    d_btc_4r = decide_bar_portfolio(
+        config=cfg_btc_4r, market=Market.BTC, visible_bars={"BTC/USDT": btc_df},
+        benchmark_bars=None, global_equity_base=300000.0, free_cash_ccy=15000.0,
+    )
+    assert d_btc_4r[0].exit_mode == "FIXED_2R"
 
     # Global 25% hard halt STILL blocks BTC even if market_dd_ratio == 0%!
     d_btc_halt = decide_bar_portfolio(

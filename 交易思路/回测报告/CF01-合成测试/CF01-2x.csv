@@ -1,0 +1,2 @@
+symbol,entry_time,exit_time,side,lots,entry,initial_stop,exit_price,reason,fees,slippage,net
+SYNTH-2606,2026-04-03,2026-04-10,1,5,1069.0,1064.0,1070.0,DELIVERY,60.0,200.0,-10.0

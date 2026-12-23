@@ -133,6 +133,28 @@ def session_close_utc(market: Market, session_date: str) -> pd.Timestamp:
     return pd.Timestamp(closes.loc[day]).tz_convert("UTC")
 
 
+def is_session_open(
+    market: Market,
+    now: pd.Timestamp,
+    *,
+    pre_open_minutes: int = 15,
+    post_close_minutes: int = 15,
+) -> bool:
+    """Check whether `now` falls within an active exchange trading session (plus liquid pre/post buffer)."""
+    if market in _UTC_24X7_MARKETS:
+        return True
+    utc = now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC")
+    cal = calendar(market)
+    sched = cal.schedule
+    local_day = utc.tz_convert(str(cal.tz)).tz_localize(None).normalize()
+    if local_day not in sched.index:
+        return False
+    row = sched.loc[local_day]
+    open_utc = pd.Timestamp(row["open"]).tz_convert("UTC") - pd.Timedelta(minutes=max(0, pre_open_minutes))
+    close_utc = pd.Timestamp(row["close"]).tz_convert("UTC") + pd.Timedelta(minutes=max(0, post_close_minutes))
+    return bool(open_utc <= utc <= close_utc)
+
+
 def calendar_status(market: Market, now: pd.Timestamp, *, warn_days: int = 14) -> dict[str, Any]:
     utc = now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC")
     if market in _UTC_24X7_MARKETS:

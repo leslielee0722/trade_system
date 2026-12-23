@@ -36,7 +36,8 @@ def test_default_config_enables_commodity_and_expanded_us_stock_okx_swap_long_sh
 
     assert Market.COMMODITY in cfg.markets
     cmdty = cfg.markets[Market.COMMODITY]
-    assert cmdty.enabled is True
+    # v3.1: CM01 disabled by default after 6yr + OKX real-funding falsification; 8-symbol swap catalog preserved
+    assert cmdty.enabled is False
     assert cmdty.allow_short is True
     assert cmdty.currency == "USDT"
     assert set(cmdty.universe.all_symbols) == {"XAU", "XAG", "XPT", "XPD", "XCU", "CL", "BZ", "NG"}
@@ -44,7 +45,8 @@ def test_default_config_enables_commodity_and_expanded_us_stock_okx_swap_long_sh
 
     us = cfg.markets[Market.US_STOCK]
     assert us.enabled is True
-    assert us.allow_short is True
+    # v3.1: US symmetric shorting disabled after 60-symbol 6yr + OKX real-funding falsification
+    assert us.allow_short is False
     assert us.currency == "USDT"
     assert len(us.universe.all_symbols) == 60
     assert {"SPY", "QQQ", "SMH", "SOXX", "NVDA", "AAPL", "MSFT", "TSLA", "AVGO", "PLTR", "COIN", "BRKB"}.issubset(
@@ -258,7 +260,10 @@ def test_api_order_preview_and_reconciler_support_commodity_and_us_swap_only(
         assert r_spot.status_code == 422
 
     # PositionReconciler must reconcile BTC + US_STOCK + COMMODITY positions while ignoring A_SHARE
-    ledger = PortfolioLedger(tmp_path / "rec.db", cfg)
+    cfg_rec = cfg.model_copy(deep=True)
+    cfg_rec.markets[Market.COMMODITY].enabled = True
+    cfg_rec.markets[Market.US_STOCK].allow_short = True
+    ledger = PortfolioLedger(tmp_path / "rec.db", cfg_rec)
     for m, sym, d, entry, stop in [
         (Market.COMMODITY, "XAU", Direction.SHORT, 2650.0, 2710.0),
         (Market.US_STOCK, "NVDA", Direction.SHORT, 140.0, 148.0),
@@ -337,6 +342,11 @@ def test_backtester_executes_both_long_and_short_on_commodity_and_us_stock(tmp_p
     cfg.system.data_dir = str(tmp_path / "data")
     cfg.markets[Market.A_SHARE].enabled = False
     cfg.markets[Market.BTC].enabled = False
+    cfg.markets[Market.COMMODITY].enabled = True
+    cfg.markets[Market.COMMODITY].allow_short = True
+    cfg.framework.market_breakout_lookback["COMMODITY"] = 20
+    cfg.markets[Market.US_STOCK].enabled = True
+    cfg.markets[Market.US_STOCK].allow_short = True
     cfg.markets[Market.COMMODITY].universe.etfs = []
     cfg.markets[Market.COMMODITY].universe.watchlist = ["XAU"]
     cfg.markets[Market.COMMODITY].benchmark = "XAU"

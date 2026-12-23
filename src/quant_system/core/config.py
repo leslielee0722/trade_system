@@ -92,7 +92,9 @@ class FrameworkConfig(BaseModel):
     enable_ema21_pullback_addon_entry: bool = False
     enable_time_stop: bool = True
     enforce_idea_risk_cap: bool = True
-    breakeven_cost_buffer_mult: float = 1.0  # Add fee+slippage buffer when moving Add#1 stop to breakeven
+    breakeven_cost_buffer_mult: float = 1.0  # Add fee+slippage buffer when moving stop to breakeven
+    breakeven_include_cost_buffer: bool = False  # Apply cost+funding buffer on primary breakeven lift
+    breakeven_counts_as_loss: bool = True  # Legacy True; set False so BREAKEVEN exits do not trigger loss cooldown
 
     # Pure Daily MA60 Direction Filter
     direction_ma_period: int = 60
@@ -113,6 +115,7 @@ class FrameworkConfig(BaseModel):
     market_bb_width_quantile: dict[str, float] = Field(default_factory=dict)
     market_bb_min_squeeze_bars: dict[str, int] = Field(default_factory=dict)
     breakout_lookback: int = 20
+    market_breakout_lookback: dict[str, int] = Field(default_factory=dict)
     enable_us_volume_confirm: bool = True
     volume_confirm_mult: float = 1.2
     volume_confirm_window: int = 20
@@ -120,11 +123,19 @@ class FrameworkConfig(BaseModel):
     # A-Share Full-Market Benchmark Gate & S7 Strength Priority (RS60 + Big-Money Turnover)
     enable_a_share_benchmark_gate: bool = True
     enable_a_share_strength_ranking: bool = True
+    max_positions_per_industry: int = 0  # 0 = disabled (legacy); >0 caps simultaneous holdings per industry
+    enforce_cn_limit_locks: bool = False  # True blocks one-word limit-up entries & defers one-word limit-down exits
+
+    # Execution Microstructure Guardrails (Orderbook spread, protected limit collar, US swap liquidity window)
+    max_orderbook_spread_bps: float = 35.0
+    protected_limit_slippage_bps: float = 15.0
+    enforce_us_swap_liquidity_hours: bool = False
 
     # High-Conviction 3-Tier Sizing ("高概率大机会果断重仓，高波乱市减半防守")
     enable_conviction_sizing: bool = True
     high_conviction_score_threshold: float = 65.0
     high_conviction_risk_mult: float = 2.0
+    market_high_vol_risk_mult: dict[str, float] = Field(default_factory=dict)
 
     # Stop, Target & Exit Rules
     atr_period: int = 14
@@ -134,12 +145,26 @@ class FrameworkConfig(BaseModel):
     market_exit_mode: dict[str, str] = Field(default_factory=dict)  # Optional per-market override, e.g. {"BTC": "FIXED_2R", "A_SHARE": "MA20_TRAILING"}
     market_fixed_tp_r_mult: dict[str, float] = Field(default_factory=dict)  # Optional per-market TP R multiple, e.g. {"BTC": 4.0}
     breakeven_trigger_r: float = 1.0
+    market_breakeven_trigger_r: dict[str, float] = Field(default_factory=dict)
     time_stop_bars: int = 10
     max_entry_gap_atr: float = 0.5  # Reject entry if next-bar open slips unfavorably > 0.5 ATR
+    market_max_entry_gap_atr: dict[str, float] = Field(default_factory=dict)
 
     # Position Sizing, Master Tony 4:2:1 Positive Pyramid Rolling & Tiered Drawdown Throttle
     idea_max_risk_pct: float = 0.0200
     initial_risk_pct: float = 0.0080
+    market_initial_risk_pct: dict[str, float] = Field(default_factory=dict)
+    per_market_independent_sizing: bool = False  # When true, each market sizes strictly from its own sub-account equity
+    market_cooldown_bars: dict[str, int] = Field(default_factory=dict)
+    # Compounding (复利放大): scale risk by sub-account equity / initial capital, clipped to [1, cap]. 1.0 = off.
+    compounding_cap: float = 1.0
+    market_compounding_cap: dict[str, float] = Field(default_factory=dict)
+    # True = count add-ons over the whole idea (first entry -> fully flat). False keeps the legacy
+    # "open legs - 1" count so archived replays stay bit-exact (legacy could reuse add slots).
+    pyramid_count_full_cycle: bool = False
+    # True (legacy) = add-ons require the first leg's stop already at breakeven. False = an add itself lifts the
+    # whole position's stop to combined breakeven + costs (classic 滚仓), keeping the first-leg BE trigger independent.
+    pyramid_requires_breakeven: bool = True
     addon_risk_pct: float = 0.0040
     max_sub_account_trade_risk_pct: float = 0.04
     enable_pyramiding: bool = True
@@ -178,11 +203,47 @@ class FrameworkConfig(BaseModel):
 
     def exit_mode_for(self, market: Market | str) -> str:
         key = market.value if isinstance(market, Market) else str(market).upper()
-        return str(self.market_exit_mode.get(key, self.exit_mode))
+        raw = str(self.market_exit_mode.get(key, self.exit_mode))
+        return "MA20_TRAILING" if raw == "MA_TRAILING" else raw
+
+    def exit_mode_display_label(self, market: Market | str | None = None) -> str:
+        mode = self.exit_mode_for(market) if market is not None else ("MA20_TRAILING" if self.exit_mode == "MA_TRAILING" else self.exit_mode)
+        if mode == "FIXED_2R":
+            mult = self.fixed_tp_r_mult_for(market) if market is not None else self.fixed_tp_r_mult
+            return f"固定 {mult:g}R 止盈"
+        return f"MA{self.pullback_ma_period} 趋势跟踪"
 
     def fixed_tp_r_mult_for(self, market: Market | str) -> float:
         key = market.value if isinstance(market, Market) else str(market).upper()
         return float(self.market_fixed_tp_r_mult.get(key, self.fixed_tp_r_mult))
+
+    def initial_risk_pct_for(self, market: Market | str) -> float:
+        key = market.value if isinstance(market, Market) else str(market).upper()
+        return float(self.market_initial_risk_pct.get(key, self.initial_risk_pct))
+
+    def breakeven_trigger_r_for(self, market: Market | str) -> float:
+        key = market.value if isinstance(market, Market) else str(market).upper()
+        return float(self.market_breakeven_trigger_r.get(key, self.breakeven_trigger_r))
+
+    def breakout_lookback_for(self, market: Market | str) -> int:
+        key = market.value if isinstance(market, Market) else str(market).upper()
+        return int(self.market_breakout_lookback.get(key, self.breakout_lookback))
+
+    def max_entry_gap_atr_for(self, market: Market | str) -> float:
+        key = market.value if isinstance(market, Market) else str(market).upper()
+        return float(self.market_max_entry_gap_atr.get(key, self.max_entry_gap_atr))
+
+    def high_vol_risk_mult_for(self, market: Market | str) -> float:
+        key = market.value if isinstance(market, Market) else str(market).upper()
+        return float(self.market_high_vol_risk_mult.get(key, 0.5))
+
+    def cooldown_bars_for(self, market: Market | str, default_cooldown: int) -> int:
+        key = market.value if isinstance(market, Market) else str(market).upper()
+        return int(self.market_cooldown_bars.get(key, default_cooldown))
+
+    def compounding_cap_for(self, market: Market | str) -> float:
+        key = market.value if isinstance(market, Market) else str(market).upper()
+        return float(self.market_compounding_cap.get(key, self.compounding_cap))
 
 
 class SystemSectionConfig(BaseModel):
@@ -207,11 +268,35 @@ class AppConfig(BaseModel):
         # Preserve frozen v2.8 config_hash bit-exactly when additive v3.0/v3.1 overrides are at legacy defaults
         fw_dump = payload.get("framework")
         if isinstance(fw_dump, dict):
-            for k in ("market_exit_mode", "market_fixed_tp_r_mult"):
+            for k in (
+                "market_exit_mode",
+                "market_fixed_tp_r_mult",
+                "market_breakout_lookback",
+                "market_high_vol_risk_mult",
+                "market_breakeven_trigger_r",
+                "market_max_entry_gap_atr",
+                "market_initial_risk_pct",
+                "market_cooldown_bars",
+                "market_compounding_cap",
+            ):
                 if not fw_dump.get(k):
                     fw_dump.pop(k, None)
-            if not fw_dump.get("per_market_dd_throttle"):
-                fw_dump.pop("per_market_dd_throttle", None)
+            for k, legacy_default in (
+                ("per_market_dd_throttle", False),
+                ("per_market_independent_sizing", False),
+                ("breakeven_include_cost_buffer", False),
+                ("breakeven_counts_as_loss", True),
+                ("compounding_cap", 1.0),
+                ("pyramid_count_full_cycle", False),
+                ("pyramid_requires_breakeven", True),
+                ("max_positions_per_industry", 0),
+                ("enforce_cn_limit_locks", False),
+                ("max_orderbook_spread_bps", 35.0),
+                ("protected_limit_slippage_bps", 15.0),
+                ("enforce_us_swap_liquidity_hours", False),
+            ):
+                if fw_dump.get(k) == legacy_default:
+                    fw_dump.pop(k, None)
             etf_map = fw_dump.get("execution_timeframes")
             if (
                 isinstance(etf_map, dict)
@@ -237,10 +322,12 @@ class AppConfig(BaseModel):
                     f"环境安全拦截：实盘下单要求 system.environment == 'live'（当前为 '{env}'），已阻止发单！"
                 )
             fw = self.framework
-            if fw.initial_risk_pct > 0.015 or fw.max_portfolio_risk_pct > 0.10 or fw.drawdown_halt_pct > 0.25:
+            max_mkt_risk = max([fw.initial_risk_pct, *fw.market_initial_risk_pct.values()])
+            if max_mkt_risk > 0.015 or fw.max_portfolio_risk_pct > 0.10 or fw.drawdown_halt_pct > 0.25:
                 raise ValueError(
-                    f"实盘风控白名单拦截：当前风险参数超出实盘安全上限 (initial={fw.initial_risk_pct:.3f}, "
+                    f"实盘风控白名单拦截：当前风险参数超出实盘安全上限 (max_market_risk={max_mkt_risk:.3f}, "
                     f"portfolio={fw.max_portfolio_risk_pct:.3f}, halt={fw.drawdown_halt_pct:.2f})！"
+                    "高风险方案仅允许 paper/research，转实盘需人工单独调整白名单。"
                 )
 
 

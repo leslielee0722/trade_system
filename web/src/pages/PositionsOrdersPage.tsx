@@ -88,6 +88,7 @@ export function PositionsOrdersPage({
   const [reviewId, setReviewId] = useState("");
   const [closedPositions, setClosedPositions] = useState<any[]>([]);
   const [execSummary, setExecSummary] = useState<any | null>(null);
+  const [posAttr, setPosAttr] = useState<any | null>(null);
   const reviewing = closedPositions.find((p) => p.position_id === reviewId);
 
   // Strictly partitioned action modals (Local ledger vs OKX exchange)
@@ -122,8 +123,9 @@ export function PositionsOrdersPage({
   useEffect(() => {
     if (!isLost) {
       api.getExecutionCycles().then(setExecSummary).catch(() => {});
+      api.getPositionsAttribution(true).then(setPosAttr).catch(() => {});
     }
-  }, [isLost, data.last_reconcile?.checked_at]);
+  }, [isLost, data.last_reconcile?.checked_at, data.position_monitors?.length]);
 
   useEffect(() => {
     if (state.showClosed && !isLost) {
@@ -791,6 +793,106 @@ export function PositionsOrdersPage({
           </div>
         </div>
       </section>
+
+      {/* 2.5 Position Cost / Accrued Funding / Slippage / MA Safety Cushion Attribution */}
+      {!isLost && posAttr && (
+        <section
+          className="panel"
+          aria-label="持仓三元净损益、累计资金费与滑点安全垫归因"
+          data-testid="positions-cost-funding-attribution"
+        >
+          <div className="between" style={{ marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
+            <div>
+              <h2>持仓三元损益拆解（价差 vs 费用税费 vs 累计资金费）与 {posAttr.trailing_ma_label || "MA30"} 安全垫</h2>
+              <small>透明拆解每一笔在途/已平仓交易的价格损益、摩擦成本、OKX 8h 资金费侵蚀与理论入场滑点偏差</small>
+            </div>
+            <span className="chip blue">
+              在途 {posAttr.open_positions?.length ?? 0} 笔 · 历史 {posAttr.closed_positions?.length ?? 0} 笔
+            </span>
+          </div>
+
+          {(posAttr.open_positions?.length ?? 0) === 0 && (posAttr.closed_positions?.length ?? 0) === 0 ? (
+            <small className="muted">当前暂无在途或历史持仓记录；建仓后此处自动拆解价差损益、手续费、资金费与 {posAttr.trailing_ma_label || "MA30"} 安全垫。</small>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table className="resp-table">
+                <thead>
+                  <tr>
+                    <th>标的 / 状态</th>
+                    <th>价差毛损益</th>
+                    <th>佣金与印花税</th>
+                    <th>累计资金费</th>
+                    <th>全成本后净损益</th>
+                    <th>执行滑点偏差</th>
+                    <th>距 {posAttr.trailing_ma_label || "MA30"} 安全垫</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...(posAttr.open_positions || []), ...(state.showClosed ? posAttr.closed_positions || [] : (posAttr.closed_positions || []).slice(0, 5))].map(
+                    (row: any) => {
+                      const at = row.attribution || {};
+                      return (
+                        <tr key={row.position_id}>
+                          <td data-label="标的">
+                            <strong>{row.symbol}</strong> {row.name}{" "}
+                            <span className={`chip ${row.status === "OPEN" ? "blue" : ""}`}>{row.status}</span>
+                            <div className="muted" style={{ fontSize: 11.5 }}>
+                              {row.industry} · {row.recommended_action}
+                            </div>
+                          </td>
+                          <td
+                            data-label="价差毛损益"
+                            className={`mono ${Number(at.gross_price_pnl_ccy) >= 0 ? "green" : "red"}`}
+                          >
+                            {fmtSignedNum(Number(at.gross_price_pnl_ccy), 2)} {row.currency}
+                          </td>
+                          <td data-label="佣金税费" className="mono muted">
+                            −{fmtNum(Number(at.fees_and_tax_ccy), 2)} {row.currency}
+                          </td>
+                          <td
+                            data-label="累计资金费"
+                            className={`mono ${Number(at.accrued_funding_ccy) > 0 ? "amber" : Number(at.accrued_funding_ccy) < 0 ? "green" : "muted"}`}
+                          >
+                            {at.funding_source === "NOT_APPLICABLE"
+                              ? "0（现金无资金费）"
+                              : `${Number(at.accrued_funding_ccy) > 0 ? "−" : "+"}${fmtNum(Math.abs(Number(at.accrued_funding_ccy)), 2)} ${row.currency}`}
+                          </td>
+                          <td
+                            data-label="全成本净损益"
+                            className={`mono ${Number(at.net_after_all_costs_ccy) >= 0 ? "green" : "red"}`}
+                          >
+                            <strong>
+                              {fmtSignedNum(Number(at.net_after_all_costs_ccy), 2)} {row.currency}
+                            </strong>
+                          </td>
+                          <td data-label="执行滑点" className="mono">
+                            {fmtSignedNum(Number(at.implementation_shortfall_bps), 1)} bps (
+                            {fmtSignedNum(Number(at.implementation_shortfall_r), 2)}R)
+                          </td>
+                          <td
+                            data-label="离场线安全垫"
+                            className={`mono ${
+                              row.ma_safety_cushion_pct == null
+                                ? "muted"
+                                : Number(row.ma_safety_cushion_pct) >= 0
+                                ? "green"
+                                : "red"
+                            }`}
+                          >
+                            {row.ma_safety_cushion_pct == null
+                              ? "—"
+                              : `${fmtSignedNum(Number(row.ma_safety_cushion_pct), 2)}%`}
+                          </td>
+                        </tr>
+                      );
+                    }
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* 3. Full OKX Hosted Side-by-Side Table with Partitioned Actions */}
       {!isLost && okxRows.length > 0 && (

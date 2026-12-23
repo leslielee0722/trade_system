@@ -170,8 +170,9 @@ def prepare_execution_indicators(
         streak_vals[idx] = cur
     squeeze_streak = pd.Series(streak_vals, index=exec_df.index)
 
-    hh20 = high.rolling(fw.breakout_lookback, min_periods=fw.breakout_lookback).max().shift(1)
-    ll20 = low.rolling(fw.breakout_lookback, min_periods=fw.breakout_lookback).min().shift(1)
+    eff_brk = fw.breakout_lookback_for(market) if market is not None else fw.breakout_lookback
+    hh20 = high.rolling(eff_brk, min_periods=eff_brk).max().shift(1)
+    ll20 = low.rolling(eff_brk, min_periods=eff_brk).min().shift(1)
     hh60 = high.rolling(60, min_periods=60).max().shift(1)
     ll60 = low.rolling(60, min_periods=60).min().shift(1)
     vol_ma20 = vol.rolling(fw.volume_confirm_window, min_periods=fw.volume_confirm_window).mean().shift(1)
@@ -208,6 +209,7 @@ def _score_high_conviction(
     ind_df: pd.DataFrame,
     aligned_dir_df: pd.DataFrame,
     fw: FrameworkConfig,
+    market: Market | None = None,
 ) -> tuple[str, float, float]:
     """Empirical zero-lookahead 3-tier structural conviction model ("高概率大机会果断重仓，高波乱市自动减半防守").
 
@@ -248,9 +250,10 @@ def _score_high_conviction(
     if not fw.enable_conviction_sizing:
         return "MEDIUM", round(score, 1), 1.0
 
-    # HIGH_VOL whipsaw defense: NEVER heavy-size in erratic high-vol spikes; auto-halve to 0.5x probe!
+    # HIGH_VOL whipsaw defense: NEVER heavy-size in erratic high-vol spikes; per-market high-vol multiplier (default 0.5x)
     if v_regime == "HIGH_VOL":
-        return "LOW", round(score, 1), 0.5
+        hv_mult = fw.high_vol_risk_mult_for(market) if market is not None else 0.5
+        return ("LOW" if hv_mult < 1.0 else "MEDIUM"), round(score, 1), hv_mult
 
     # HIGH-CONVICTION heavy opportunity: LOW_VOL + (60-bar major breakout OR early MA60 launch) with score >= threshold
     if score >= fw.high_conviction_score_threshold:
@@ -363,7 +366,7 @@ def detect_framework_signals_at_bar(
             if stop_res is None:
                 return None
             stop_px, stop_dist = stop_res
-            tier, score, r_mult = _score_high_conviction(i, Direction.LONG, row, ind, ind_df, aligned_dir_df, fw)
+            tier, score, r_mult = _score_high_conviction(i, Direction.LONG, row, ind, ind_df, aligned_dir_df, fw, market=market)
             tag = "【A级重仓机会】" if tier == "HIGH" else ""
             sq_desc = "20周期趋势突破" if eff_q >= 0.999 else f"BBWidth连续收敛≥{min_sq}根+突破20周期高点"
             return FrameworkEntrySignal(
@@ -404,7 +407,7 @@ def detect_framework_signals_at_bar(
             if stop_res is None:
                 return None
             stop_px, stop_dist = stop_res
-            tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw)
+            tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw, market=market)
             tag = "【A级重仓机会】" if tier == "HIGH" else ""
             sq_desc = "20周期趋势跌破" if eff_q >= 0.999 else f"BBWidth连续收敛≥{min_sq}根+跌破20周期低点"
             return FrameworkEntrySignal(
@@ -447,7 +450,7 @@ def detect_framework_signals_at_bar(
                 if stop_res is None:
                     return None
                 stop_px, stop_dist = stop_res
-                tier, score, r_mult = _score_high_conviction(i, Direction.LONG, row, ind, ind_df, aligned_dir_df, fw)
+                tier, score, r_mult = _score_high_conviction(i, Direction.LONG, row, ind, ind_df, aligned_dir_df, fw, market=market)
                 return FrameworkEntrySignal(
                     timestamp=ts,
                     market=market,
@@ -482,7 +485,7 @@ def detect_framework_signals_at_bar(
                 if stop_res is None:
                     return None
                 stop_px, stop_dist = stop_res
-                tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw)
+                tier, score, r_mult = _score_high_conviction(i, Direction.SHORT, row, ind, ind_df, aligned_dir_df, fw, market=market)
                 return FrameworkEntrySignal(
                     timestamp=ts,
                     market=market,

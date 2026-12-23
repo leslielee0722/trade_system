@@ -101,7 +101,7 @@ export function WorkbenchPage({
   const availablePct = pr?.available_risk_pct ?? Math.max(0, maxBaseCapPct - reservedTotalPct);
 
   const approvedSignals = (data.entry_signals || []).filter((s) => s.approved);
-  const marketRows: Market[] = ["A_SHARE", "US_STOCK", "BTC"];
+  const marketRows: Market[] = ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"];
   const monitorDd = data.operations?.monitor?.drawdown_pct;
 
   const openSignalDrawer = (sig: EntrySignal) => {

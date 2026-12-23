@@ -16,8 +16,9 @@ from typing import Any
 
 import pandas as pd
 
+from quant_system.core.asset_master import classify_okx_inst_market
 from quant_system.core.config import AppConfig
-from quant_system.core.models import ConvictionTier, Direction, DirectionState, Market, Timeframe
+from quant_system.core.models import ConvictionTier, Direction, DirectionState, Market, Timeframe, is_okx_swap_market
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import OKXExecutionAdapter, resolve_okx_inst_id
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
@@ -304,19 +305,22 @@ class OKXDemoAutoTrader:
         max_leverage = min(15.0, max(1.0, float(auto_cfg.get("max_leverage", 3.0))))
         initial_risk_pct = min(0.025, max(0.001, float(auto_cfg.get("risk_per_trade_pct", self.fw.initial_risk_pct))))
         auto_pyramiding = bool(auto_cfg.get("auto_pyramiding", self.fw.enable_pyramiding))
-        allowed_markets = set(auto_cfg.get("allowed_markets", ["BTC", "US_STOCK"]))
+        allowed_markets = set(auto_cfg.get("allowed_markets", ["BTC", "US_STOCK", "COMMODITY"]))
 
         try:
             bal = self.adapter.get_account_balance()
             okx_equity = max(0.0, float(bal.get("total_eq_usd", 0.0)))
             okx_positions = self.adapter.get_open_positions()
-            inst_info = self.adapter.discover_instruments(
-                ["BTC/USDT"] + self.config.markets[Market.US_STOCK].universe.all_symbols
+            discover_targets = list(
+                dict.fromkeys(
+                    ["BTC/USDT"]
+                    + (self.config.markets[Market.US_STOCK].universe.all_symbols if Market.US_STOCK in self.config.markets else [])
+                    + (self.config.markets[Market.COMMODITY].universe.all_symbols if Market.COMMODITY in self.config.markets else [])
+                )
             )
+            inst_info = self.adapter.discover_instruments(discover_targets)
             available_inst_ids = {
                 x["swap_inst_id"] for x in inst_info["mapped_watchlist"] if x.get("swap_inst_id")
-            } | {
-                x["spot_inst_id"] for x in inst_info["mapped_watchlist"] if x.get("spot_inst_id")
             }
         except Exception as exc:
             return {
@@ -403,7 +407,8 @@ class OKXDemoAutoTrader:
 
             premise_invalid = sym_dir != expected_dir
             confirmed = float(e_df.close.iloc[-1])
-            ma20_exit = self.fw.exit_mode == "MA20_TRAILING" and (
+            eff_exit_mode = self.fw.exit_mode_for(m_guess)
+            ma20_exit = eff_exit_mode == "MA20_TRAILING" and (
                 (direction == Direction.LONG and confirmed < cur_ma20) or (direction == Direction.SHORT and confirmed > cur_ma20)
             )
             if premise_invalid or ma20_exit:
@@ -672,7 +677,7 @@ class OKXDemoAutoTrader:
                 actions.append({"action": "PAUSE_ENTRY", "reason": "存在未完成委托，暂停本轮开仓"})
                 break
             m_str = str(sig["market"])
-            if m_str not in allowed_markets or m_str == "A_SHARE":
+            if m_str not in allowed_markets or not is_okx_swap_market(m_str):
                 continue
             if not sig.get("approved"):
                 continue
@@ -839,15 +844,12 @@ class OKXDemoAutoTrader:
         }
 
     def _reverse_map_symbol(self, inst_id: str) -> tuple[str, Market | None]:
-        upper = inst_id.upper()
-        if upper.startswith("BTC-"):
+        m_guess, sym_guess = classify_okx_inst_market(inst_id, self.config)
+        if m_guess == Market.BTC:
             return "BTC/USDT", Market.BTC
-        base = upper.split("-")[0]
-        if base.startswith("X") and len(base) > 2:
-            base = base[1:]
-        if base in set(self.config.markets[Market.US_STOCK].universe.all_symbols):
-            return base, Market.US_STOCK
-        return base, None
+        if m_guess in self.config.markets and sym_guess in set(self.config.markets[m_guess].universe.all_symbols):
+            return sym_guess, m_guess
+        return sym_guess, None
 
     def _record_and_notify(
         self,

@@ -54,3 +54,12 @@ framework:
 markets:
   US_STOCK:
     enabled: true
+    currency: "USD"
+    initial_capital: 16111.111111111111
+  COMMODITY:
+    enabled: false
+    initial_capital: 0.0
+  BTC:
+    initial_capital: 15000.0
+  A_SHARE:
+    initial_capital: 300000.0

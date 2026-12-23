@@ -109,6 +109,8 @@ def test_2028_xshg_out_of_bounds_forbids_weekday_fallback_and_isolates_btc(tmp_p
     cfg.markets[Market.A_SHARE].enabled = True
     cfg.markets[Market.BTC].enabled = True
     cfg.markets[Market.US_STOCK].enabled = False
+    if Market.COMMODITY in cfg.markets:
+        cfg.markets[Market.COMMODITY].enabled = False
     cfg.markets[Market.A_SHARE].universe.dynamic_full_market = False
 
     wh = DataWarehouse(tmp_path / "data_store")

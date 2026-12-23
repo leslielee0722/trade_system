@@ -41,7 +41,7 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
       .getUniverse()
       .then((u) => {
         const syms = new Set<string>();
-        (["A_SHARE", "US_STOCK", "BTC"] as Market[]).forEach((m) => {
+        (["A_SHARE", "US_STOCK", "COMMODITY", "BTC"] as Market[]).forEach((m) => {
           const entry = u[m];
           if (!entry) return;
           if (entry.benchmark) syms.add(`${m}:${entry.benchmark}`);

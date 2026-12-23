@@ -2307,6 +2307,7 @@ def _assemble_report(
 
     a_completed = int(markets_summary.get("A_SHARE", {}).get("on_time_completed", 0)) + int(markets_summary.get("A_SHARE", {}).get("delayed_recovered", 0))
     us_completed = int(markets_summary.get("US_STOCK", {}).get("on_time_completed", 0)) + int(markets_summary.get("US_STOCK", {}).get("delayed_recovered", 0))
+    cm_completed = int(markets_summary.get("COMMODITY", {}).get("on_time_completed", 0)) + int(markets_summary.get("COMMODITY", {}).get("delayed_recovered", 0))
     btc_completed = int(markets_summary.get("BTC", {}).get("on_time_completed", 0)) + int(markets_summary.get("BTC", {}).get("delayed_recovered", 0))
 
     return {
@@ -2359,6 +2360,8 @@ def _assemble_report(
             "required_a_share_days": min_a_share_days if "A_SHARE" in enabled_markets else 0,
             "us_trading_days": us_completed,
             "required_us_days": min_us_days if "US_STOCK" in enabled_markets else 0,
+            "commodity_daily_windows": cm_completed,
+            "required_commodity_days": min_btc_days if "COMMODITY" in enabled_markets else 0,
             "btc_daily_windows": btc_completed,
             "required_btc_days": min_btc_days if "BTC" in enabled_markets else 0,
             "planned_restart_drill_passed": has_restart_drill,

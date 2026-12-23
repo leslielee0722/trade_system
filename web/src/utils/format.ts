@@ -5,21 +5,26 @@ import type { DisplayTimezone } from "../types/navigation";
 
 export const MARKET_LABELS: Record<Market, string> = {
   A_SHARE: "A 股",
-  US_STOCK: "美股科技",
-  BTC: "BTC 永续",
+  US_STOCK: "美股合约",
+  COMMODITY: "大宗商品合约",
+  BTC: "BTC 合约",
 };
 
 export const MARKET_TF_LABELS: Record<Market, string> = {
   A_SHARE: "日线 1D · 上海收盘日",
-  US_STOCK: "日线 1D · 纽约收盘日",
-  BTC: "日线 1D · UTC 收盘日",
+  US_STOCK: "日线 1D · OKX 永续 / 纽约收盘日",
+  COMMODITY: "日线 1D · OKX 24x7 UTC",
+  BTC: "日线 1D · OKX 24x7 UTC",
 };
 
 export const MARKET_CALENDAR_META: Record<Market, { tzName: string; closeLabel: string }> = {
   A_SHARE: { tzName: "上海时间", closeLabel: "上海市场日历" },
   US_STOCK: { tzName: "纽约时间", closeLabel: "纽约市场日历" },
-  BTC: { tzName: "UTC", closeLabel: "UTC 日线日历" },
+  COMMODITY: { tzName: "UTC", closeLabel: "OKX 24x7 UTC 日历" },
+  BTC: { tzName: "UTC", closeLabel: "OKX 24x7 UTC 日历" },
 };
+
+export const COMMODITY_BASES = new Set(["XAU", "XAG", "XPT", "XPD", "XCU", "CL", "BZ", "NG"]);
 
 export interface StatusMeta {
   label: string;
@@ -424,7 +429,12 @@ export function mergeAlertsByEvent(alerts: AlertItem[]): MergedAlertGroup[] {
 
 export function resolveDefaultInstId(market: Market, symbol: string): string {
   if (market === "BTC") return "BTC-USDT-SWAP";
-  if (market === "US_STOCK") return `${symbol.replace(/\..*$/, "").toUpperCase()}-USDT-SWAP`;
+  if (market === "COMMODITY") {
+    return `${symbol.replace(/\/USDT$/i, "").replace(/-USDT-SWAP$/i, "").toUpperCase()}-USDT-SWAP`;
+  }
+  if (market === "US_STOCK") {
+    return `${symbol.replace(/\..*$/, "").replace(/-USDT-SWAP$/i, "").toUpperCase()}-USDT-SWAP`;
+  }
   return symbol;
 }
 
@@ -434,7 +444,11 @@ export function instIdToMarketSymbol(instId: string): { market: Market; symbol: 
     return { market: "BTC", symbol: "BTC/USDT" };
   }
   if (upper.endsWith("-SWAP") || upper.endsWith("-USDT")) {
-    const base = upper.split("-")[0].replace(/^X(?=[A-Z]{2,})/, "");
+    const rawBase = upper.split("-")[0];
+    if (COMMODITY_BASES.has(rawBase)) {
+      return { market: "COMMODITY", symbol: rawBase };
+    }
+    const base = rawBase.replace(/^X(?=[A-Z]{2,})/, "");
     return { market: "US_STOCK", symbol: base };
   }
   return { market: "A_SHARE", symbol: upper };

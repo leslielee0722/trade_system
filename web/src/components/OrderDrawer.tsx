@@ -85,7 +85,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
   const [market, setMarket] = useState<Market>("BTC");
   const [symbol, setSymbol] = useState("BTC/USDT");
   const [instId, setInstId] = useState("BTC-USDT-SWAP");
-  const [instType, setInstType] = useState<"SWAP" | "SPOT">("SWAP");
+  const [instType, setInstType] = useState<"SWAP">("SWAP");
   const [direction, setDirection] = useState<Direction>("LONG");
   const [orderType, setOrderType] = useState<"market" | "limit">("market");
   const [limitPrice, setLimitPrice] = useState("");
@@ -196,10 +196,15 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
       setSymbol("600519.SH");
       setInstId("600519.SH");
     } else if (nextMarket === "BTC") {
+      setChannel("OKX");
       setSymbol("BTC/USDT");
       setInstId("BTC-USDT-SWAP");
+    } else if (nextMarket === "COMMODITY") {
+      setChannel("OKX");
+      setSymbol("XAU");
+      setInstId("XAU-USDT-SWAP");
     } else {
-      setDirection("LONG");
+      setChannel("OKX");
       setSymbol("NVDA");
       setInstId("NVDA-USDT-SWAP");
     }
@@ -552,6 +557,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
                 <label>市场</label>
                 <select value={market} onChange={(e) => handleMarketChange(e.target.value as Market)}>
                   <option value="BTC">{MARKET_LABELS.BTC}</option>
+                  <option value="COMMODITY">{MARKET_LABELS.COMMODITY}</option>
                   <option value="US_STOCK">{MARKET_LABELS.US_STOCK}</option>
                   <option value="A_SHARE">{MARKET_LABELS.A_SHARE}</option>
                 </select>
@@ -562,7 +568,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
               </div>
               {channel === "OKX" && (
                 <div className="field">
-                  <label>OKX 合约 / 现货 instId</label>
+                  <label>OKX 永续合约 instId</label>
                   <input value={instId} onChange={(e) => handleInstChange(e.target.value)} />
                 </div>
               )}
@@ -570,7 +576,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
                 <label>方向</label>
                 <select value={direction} onChange={(e) => setDirection(e.target.value as Direction)}>
                   <option value="LONG">做多 (LONG)</option>
-                  {market === "BTC" && <option value="SHORT">做空 (SHORT)</option>}
+                  {market !== "A_SHARE" && <option value="SHORT">做空 (SHORT)</option>}
                 </select>
               </div>
               <div className="field">
@@ -587,10 +593,9 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
               </div>
               {channel === "OKX" && (
                 <div className="field">
-                  <label>品种类型</label>
-                  <select value={instType} onChange={(e) => setInstType(e.target.value as "SWAP" | "SPOT")}>
-                    <option value="SWAP">永续合约 (SWAP · 按张)</option>
-                    <option value="SPOT">现货 (SPOT · 按资产量)</option>
+                  <label>品种类型（仅限合约）</label>
+                  <select value={instType} onChange={() => setInstType("SWAP")} disabled>
+                    <option value="SWAP">永续合约 (SWAP · 仅做合约 · 支持多空)</option>
                   </select>
                 </div>
               )}

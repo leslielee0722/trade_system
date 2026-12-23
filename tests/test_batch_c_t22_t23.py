@@ -53,12 +53,19 @@ def test_t22_warmup_boundaries_disabled_market_per_market_dd_and_future_invarian
     )
     assert len(d60) == 1 and d60[0].block_reason != "WARMUP_INSUFFICIENT"
 
-    # 2. Disabled market (US_STOCK in v3.0-shadow) MUST return empty decisions
+    # 2. Disabled market MUST return empty decisions; enabled US_STOCK / COMMODITY evaluate cleanly
+    cfg_disabled = cfg.model_copy(deep=True)
+    cfg_disabled.markets[Market.US_STOCK].enabled = False
     d_us = decide_bar_portfolio(
-        config=cfg, market=Market.US_STOCK, visible_bars={"NVDA": _synth_breakout_df(160)},
+        config=cfg_disabled, market=Market.US_STOCK, visible_bars={"NVDA": _synth_breakout_df(160)},
         benchmark_bars=None, global_equity_base=300000.0, free_cash_ccy=30000.0,
     )
     assert d_us == []
+    d_cmdty = decide_bar_portfolio(
+        config=cfg, market=Market.COMMODITY, visible_bars={"XAU": _synth_breakout_df(160, base=2600.0)},
+        benchmark_bars=None, global_equity_base=300000.0, free_cash_ccy=20000.0,
+    )
+    assert len(d_cmdty) == 1 and d_cmdty[0].block_reason != "WARMUP_INSUFFICIENT"
 
     # 3. BTC FIXED_2R @ 4.0R target_price + per_market_dd_throttle isolation (global DD=18% does NOT block BTC when market DD=0%)
     btc_df = _synth_breakout_df(160, base=90000.0)

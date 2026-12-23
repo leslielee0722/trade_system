@@ -44,7 +44,7 @@ from quant_system.api.security import (
 from quant_system.backtest.archive import compare_cache, run_directory
 from quant_system.backtest.framework_research import run_framework_research
 from quant_system.backtest.inputs import Venue, load_inputs
-from quant_system.core.asset_master import AssetMasterRegistry
+from quant_system.core.asset_master import AssetMasterRegistry, classify_okx_inst_market
 from quant_system.core.config import AppConfig, load_config
 from quant_system.core.config_audit import ConfigAuditManager
 from quant_system.core.models import (
@@ -53,6 +53,7 @@ from quant_system.core.models import (
     Market,
     PolicyStance,
     Timeframe,
+    is_okx_swap_market,
 )
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.event_ledger import ReplayableExecutionLedger
@@ -259,12 +260,12 @@ class EmergencyFlattenReq(BaseModel):
 class OKXAutoConfigReq(BaseModel):
     enabled: bool = False
     min_tier: Literal["LOW","MEDIUM","HIGH"] = "MEDIUM"
-    max_positions: int = Field(default=4, ge=1, le=10)
-    max_daily_orders: int = Field(default=4, ge=1, le=20)
+    max_positions: int = Field(default=6, ge=1, le=20)
+    max_daily_orders: int = Field(default=6, ge=1, le=30)
     max_leverage: float = Field(default=15.0, ge=1.0, le=15.0)
     risk_per_trade_pct: float = Field(default=0.0080, ge=0.001, le=0.025)
     auto_pyramiding: bool = True
-    allowed_markets: list[str] = Field(default_factory=lambda: ["BTC", "US_STOCK"])
+    allowed_markets: list[str] = Field(default_factory=lambda: ["BTC", "US_STOCK", "COMMODITY"])
 
 
 class OKXAutoRunReq(BaseModel):
@@ -584,7 +585,7 @@ def create_app(
                         # UNIVERSE_REFRESH_PENDING), complete coverage via read-only recovery backfill
                         # (zero order emission); otherwise run the normal first POST_CLOSE scan.
                         now_utc = pd.Timestamp.now(tz="UTC")
-                        expected_wins, _ = scan_coord.expected_windows_with_status(now_utc)
+                        expected_wins, _ = scan_coordinator.expected_windows_with_status(now_utc)
                         a_win = expected_wins.get(Market.A_SHARE)
                         has_pre_refresh_attempt = False
                         if a_win is not None:
@@ -594,7 +595,7 @@ def create_app(
                             if match_a is not None and not match_a.get("is_complete_coverage"):
                                 has_pre_refresh_attempt = True
                         if has_pre_refresh_attempt:
-                            scan_coord.recover_on_startup(refresh=True, push_webhooks=False)
+                            scan_coordinator.recover_on_startup(refresh=True, push_webhooks=False)
                         else:
                             _run_scheduled_scan(trigger_type="POST_CLOSE")
                     except Exception as exc:
@@ -1114,12 +1115,11 @@ def create_app(
         enriched_accounts: list[dict[str, Any]] = []
         for acct in accounts:
             m_name = acct["market"]
-            is_okx_market = m_name in {"BTC", "US_STOCK"}
+            is_okx_market = is_okx_swap_market(m_name)
             if is_okx_market and okx_funds["connected"]:
                 m_okx_pos = [
                     p for p in okx_positions
-                    if (m_name == "BTC" and str(p.get("inst_id", "")).upper().startswith("BTC-"))
-                    or (m_name == "US_STOCK" and not str(p.get("inst_id", "")).upper().startswith("BTC-"))
+                    if classify_okx_inst_market(str(p.get("inst_id", "")), cfg)[0].value == m_name
                 ]
                 m_margin = round(sum(float(p.get("margin_usd", 0.0)) for p in m_okx_pos), 2)
                 m_upl = round(sum(float(p.get("unrealized_pnl", 0.0)) for p in m_okx_pos), 2)
@@ -1240,7 +1240,7 @@ def create_app(
                 "origin": "YC_Trading v2.4 主引擎（只赚趋势、不碰震荡）",
                 "logic": f"日线 MA{fw.direction_ma_period} 确认主方向后执行日线 20 周期突破入场：A 股保持严苛蓄势收敛（BBWidth ≤ 120日 20%分位持续 ≥ 5根 + 突破20日高点 + ≥{fw.volume_confirm_mult}×放量）；美股科技龙头（{fw.execution_timeframes.get('US_STOCK', '1D')} 仅做多）与 BTC（{fw.execution_timeframes.get('BTC', '1D')} 多空双向）直接采用高效 20 周期趋势突破，下一根开盘执行。",
                 "stop_rule": f"固定 {fw.initial_stop_atr_mult:g} × ATR({fw.atr_period}) 初始硬止损 + {f'MA{fw.pullback_ma_period} 收盘破位趋势跟踪（让中长线利润奔跑）' if fw.exit_mode == 'MA20_TRAILING' else f'固定 {fw.fixed_tp_r_mult:g}R 止盈'} + 依据消失退出（{'10根时间止损已关闭，避免洗出慢趋势' if not fw.enable_time_stop else f'{fw.time_stop_bars}根时间止损'}）。",
-                "active_markets": ["A_SHARE", "US_STOCK", "BTC"],
+                "active_markets": ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"],
                 "status": "ACTIVE",
             },
             {
@@ -1249,7 +1249,7 @@ def create_app(
                 "origin": "无前视偏差客观结构评分模型（遇到大机会果断重仓）",
                 "logic": f"低波起爆(LOW_VOL) + 60周期大级别突破 / 日线MA60早期启动(≤10%) + 均线零缠绕，综合评分 ≥ {fw.high_conviction_score_threshold:.0f} 分触发 A级 {fw.high_conviction_risk_mult:g}x 重仓（单笔风险 {fw.initial_risk_pct * fw.high_conviction_risk_mult * 100:.2f}%）；B级标准 {fw.initial_risk_pct * 100:.2f}%；HIGH_VOL 高波乱市自动减半至 0.5x 试探防插针。",
                 "stop_rule": "同样严格受 2×ATR 交易所硬止损、组合总风险上限与三档阶梯回撤降仓约束。",
-                "active_markets": ["A_SHARE", "US_STOCK", "BTC"],
+                "active_markets": ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"],
                 "status": "ACTIVE",
             },
             {
@@ -1258,7 +1258,7 @@ def create_app(
                 "origin": "HH/HL 纯价格结构接力与加速 + 滚仓三大铁律",
                 "logic": f"趋势明确后，首仓浮盈达 +{fw.pyramid_trigger_r_steps[0]:g}R 在 HL/LH 顺势回调企稳接力点或 10 周期加速点开②仓（≤50%首仓），达 +{fw.pyramid_trigger_r_steps[1]:g}R 加速开③仓（≤25%首仓），三仓张数严格呈 4:2:1（57.1% / 28.6% / 14.3%）递减。",
                 "stop_rule": "每次加仓强制同步抬升全仓合并止损：②仓触发「止损上移① · 利润兜底（不伤本金）」；③仓触发「止损上移② · 锁定盈利」；OKX 端自动撤销旧止损并重挂全仓合并新止损单。",
-                "active_markets": ["A_SHARE", "US_STOCK", "BTC"] if fw.enable_pyramiding else [],
+                "active_markets": ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"] if fw.enable_pyramiding else [],
                 "status": "ACTIVE" if fw.enable_pyramiding else "TOGGLED_OFF",
             },
         ]
@@ -1299,7 +1299,12 @@ def create_app(
                     },
                     {
                         "title": "6. 交易所托管止损 · 实盘物理隔离",
-                        "detail": f"OKX 进场即托管交易所硬止损，滚仓确认全仓新止损后再撤旧保护；仅交易 BTC（最高 {cfg.markets[Market.BTC].max_leverage:.0f}x 多空）与 OKX 13 只主流美股科技龙头（最高 {cfg.markets[Market.US_STOCK].max_leverage:.0f}x 仅做多）；自动交易物理锁死在 OKX 模拟盘。",
+                        "detail": (
+                            f"大宗商品（8 个永续合约，最高 {cfg.markets.get(Market.COMMODITY, cfg.markets[Market.BTC]).max_leverage:.0f}x 双向多空）、"
+                            f"美股（{len(cfg.markets[Market.US_STOCK].universe.all_symbols)} 个永续合约，最高 {cfg.markets[Market.US_STOCK].max_leverage:.0f}x 双向多空）"
+                            f"与 BTC（最高 {cfg.markets[Market.BTC].max_leverage:.0f}x 双向多空）统一在 OKX 仅通过永续合约 (SWAP) 交易，"
+                            "进场即托管交易所硬止损；自动交易物理锁死在 OKX 模拟盘。"
+                        ),
                     },
                 ],
             },
@@ -1894,7 +1899,7 @@ def create_app(
             )
 
         active_mods = ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if fw.enable_pyramiding else ["TREND_BREAKOUT"]
-        tz_label = "UTC" if market == Market.BTC else ("Asia/Shanghai" if market == Market.A_SHARE else "America/New_York")
+        tz_label = "UTC" if market in {Market.BTC, Market.COMMODITY} else ("Asia/Shanghai" if market == Market.A_SHARE else "America/New_York")
         return {
             "market": market.value,
             "symbol": symbol,
@@ -1930,7 +1935,7 @@ def create_app(
         last_exit = ledger.last_exits().get(key)
         if last_exit and confirmed <= pd.to_datetime(last_exit, utc=True):
             raise HTTPException(status_code=400, detail="已平仓，请等待新的同向信号")
-        if market == Market.BTC:
+        if market in {Market.BTC, Market.COMMODITY}:
             duration = pd.Timedelta(hours=4 if signal["timeframe"] == "4H" else 24)
             if pd.Timestamp.now(tz="UTC") >= confirmed + duration:
                 raise HTTPException(status_code=400, detail="信号已跨执行周期，请重新扫描")
@@ -2196,14 +2201,17 @@ def create_app(
         }
 
     def validate_instrument(req):
-        inst = (req.inst_id or resolve_okx_inst_id(req.market, req.symbol, req.inst_type)).strip().upper()
-        if req.market==Market.A_SHARE or req.symbol not in cfg.markets[req.market].universe.all_symbols:
-            raise HTTPException(422,"标的不在当前 OKX 交易池")
-        base=req.symbol.split("/")[0].upper()
-        bases={base} if req.market==Market.BTC else {base,"X"+base}
-        suffix="-USDT-SWAP" if req.inst_type=="SWAP" else "-USDT"
-        if req.inst_type not in {"SWAP","SPOT"} or inst not in {b+suffix for b in bases}:
-            raise HTTPException(422,"市场、标的和合约不匹配")
+        if req.market == Market.A_SHARE or not is_okx_swap_market(req.market):
+            raise HTTPException(422, "A 股不在 OKX 交易；大宗商品、美股、BTC 统一在 OKX 进行合约交易")
+        if req.inst_type.strip().upper() != "SWAP":
+            raise HTTPException(422, "大宗商品、美股、BTC 在 OKX 仅允许进行永续合约交易 (SWAP)，已禁止现货委托")
+        if req.symbol not in cfg.markets[req.market].universe.all_symbols:
+            raise HTTPException(422, "标的不在当前 OKX 永续合约交易池")
+        inst = (req.inst_id or resolve_okx_inst_id(req.market, req.symbol, "SWAP")).strip().upper()
+        base = req.symbol.split("/")[0].upper().replace(".US", "")
+        bases = {base} if req.market in {Market.BTC, Market.COMMODITY} else {base, "X" + base}
+        if not inst.endswith("-USDT-SWAP") or inst not in {b + "-USDT-SWAP" for b in bases}:
+            raise HTTPException(422, "市场、标的和 OKX 永续合约 (SWAP) 不匹配")
         return inst
 
     @app.post("/api/okx/order-preview")
@@ -2419,7 +2427,7 @@ def create_app(
                 pos_side=req.pos_side,
             )
             ledger.record_alert(
-                market="BTC" if req.inst_id.upper().startswith("BTC-") else "US_STOCK",
+                market=classify_okx_inst_market(req.inst_id, cfg)[0].value,
                 symbol=req.inst_id.upper(),
                 alert_type="EXCHANGE_STOP_UPDATED",
                 severity="INFO",
@@ -2450,7 +2458,13 @@ def create_app(
     @app.get("/api/okx/sync")
     def sync_okx() -> dict[str, Any]:
         adapter = _okx_adapter()
-        watchlist = ["BTC/USDT"] + cfg.markets[Market.US_STOCK].universe.all_symbols
+        watchlist = list(
+            dict.fromkeys(
+                ["BTC/USDT"]
+                + (cfg.markets[Market.COMMODITY].universe.all_symbols if Market.COMMODITY in cfg.markets else [])
+                + (cfg.markets[Market.US_STOCK].universe.all_symbols if Market.US_STOCK in cfg.markets else [])
+            )
+        )
         try:
             instruments = adapter.discover_instruments(watchlist=watchlist)
             funding = adapter.get_funding_rate("BTC-USDT-SWAP")

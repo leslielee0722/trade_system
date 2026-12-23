@@ -9,9 +9,9 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from quant_system.core.asset_master import AssetMasterRegistry
+from quant_system.core.asset_master import AssetMasterRegistry, classify_okx_inst_market
 from quant_system.core.config import AppConfig
-from quant_system.core.models import ConvictionTier, Direction, Market
+from quant_system.core.models import ConvictionTier, Direction, Market, is_okx_swap_market
 from quant_system.execution.event_ledger import (
     IntentFrozenError,
     IntentPayloadConflictError,
@@ -247,7 +247,7 @@ class OrderManagementSystem:
                 mode="BLOCK_NEW_ORDERS",
             )
             self.ledger.record_alert(
-                market="BTC" if "BTC" in inst_id else "US_STOCK",
+                market=classify_okx_inst_market(inst_id, self.config)[0].value,
                 symbol=inst_id,
                 alert_type="POST_FILL_PROTECTION_GAP",
                 severity="HIGH",
@@ -712,7 +712,7 @@ class PositionReconciler:
         local_positions = [
             p
             for p in self.ledger.list_positions(status="OPEN")
-            if p["market"] in {"BTC", "US_STOCK"}
+            if is_okx_swap_market(p["market"])
         ]
 
         closures=recover_closures(self.ledger,self.adapter,local_positions,okx_positions)
@@ -720,13 +720,13 @@ class PositionReconciler:
             closed={r["position_id"] for r in closures}
             local_positions=[p for p in local_positions if p["position_id"] not in closed]
 
-        # Build comparable maps keyed by canonical symbol (BTC/USDT, NVDA, SPY, ...)
+        # Build comparable maps keyed by canonical symbol (BTC/USDT, XAU, CL, NVDA, SPY, ...)
         ex_map: dict[str, dict[str, Any]] = {}
         ambiguous = set()
         for p in okx_positions:
             inst_id = p["inst_id"]
             spec = self.assets.get_by_okx_inst_id(inst_id)
-            sym = spec.data_symbol if spec else inst_id
+            sym = spec.data_symbol if spec else classify_okx_inst_market(inst_id, self.config)[1]
             # Multiple position sides or margin modes cannot be silently netted in this ledger.
             if sym.upper() in ex_map:
                 ambiguous.add(sym.upper())

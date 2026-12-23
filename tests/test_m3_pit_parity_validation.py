@@ -257,7 +257,12 @@ def test_v3_candidate_per_market_exit_and_frozen_v28_hash() -> None:
     assert c_prod.framework.fixed_tp_r_mult_for(Market.BTC) == 4.0
     assert c_prod.markets[Market.A_SHARE].max_open_positions == 10
     assert c_prod.markets[Market.BTC].max_leverage == 3.0
-    assert c_prod.markets[Market.US_STOCK].enabled is False
+    assert c_prod.markets[Market.US_STOCK].enabled is True
+    assert c_prod.markets[Market.US_STOCK].allow_short is True
+    assert len(c_prod.markets[Market.US_STOCK].universe.all_symbols) == 60
+    assert c_prod.markets[Market.COMMODITY].enabled is True
+    assert c_prod.markets[Market.COMMODITY].allow_short is True
+    assert len(c_prod.markets[Market.COMMODITY].universe.all_symbols) == 8
 
     c30 = load_config("config/v3_candidate.yaml")
     assert c30.system.environment == "research"

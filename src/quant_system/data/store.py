@@ -15,6 +15,7 @@ import pandas as pd
 from quant_system.core.models import Market, Timeframe
 from quant_system.data.providers import (
     AShareAkShareProvider,
+    CommodityOKXSwapProvider,
     CryptoCCXTProvider,
     DataProvider,
     USStockYFinanceProvider,
@@ -39,11 +40,15 @@ class DataWarehouse:
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.providers: dict[Market, DataProvider] = providers or {
+        default_providers: dict[Market, DataProvider] = {
             Market.A_SHARE: AShareAkShareProvider(),
             Market.US_STOCK: USStockYFinanceProvider(),
+            Market.COMMODITY: CommodityOKXSwapProvider(),
             Market.BTC: CryptoCCXTProvider(),
         }
+        if providers is not None:
+            default_providers.update(providers)
+        self.providers: dict[Market, DataProvider] = default_providers
         self.lineage = DataLineageStore(self.data_dir / "lineage.json")
         self.validator = DataQualityValidator()
 

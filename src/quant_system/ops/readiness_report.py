@@ -82,7 +82,7 @@ def evaluate_readiness_report(
     reasons_map = condition_reasons or {}
     inv = evidence_inventory or {"missing": [], "corrupt": [], "expired": [], "files": {}}
 
-    all_markets = sorted(set(["A_SHARE", "BTC", "US_STOCK"]) | set(mv.keys()))
+    all_markets = sorted(set(["A_SHARE", "BTC", "US_STOCK"]) | set(mv.keys()) | set(enabled_markets or []))
     eff_enabled = list(enabled_markets) if enabled_markets is not None else [
         m for m in all_markets if mv.get(m, {}).get("enabled", True) is not False and mv.get(m, {}).get("status_override") != "NOT_APPLICABLE"
     ]

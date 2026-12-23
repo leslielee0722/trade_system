@@ -954,6 +954,9 @@ def test_f22_shadow_api_forward_review_and_readiness_agree_on_controlled_evidenc
     cfg_raw = yaml.safe_load(Path("config/default.yaml").read_text(encoding="utf-8"))
     cfg_raw["system"]["data_dir"] = str(data_dir)
     cfg_raw["system"]["reports_dir"] = str(rep_dir)
+    cfg_raw["markets"]["US_STOCK"]["enabled"] = False
+    if "COMMODITY" in cfg_raw["markets"]:
+        cfg_raw["markets"]["COMMODITY"]["enabled"] = False
     cfg_path = tmp_path / "cfg.yaml"
     cfg_path.write_text(yaml.safe_dump(cfg_raw, sort_keys=False), encoding="utf-8")
     cfg = load_config(str(cfg_path))

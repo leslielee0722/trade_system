@@ -9,7 +9,18 @@ from enum import Enum
 class Market(str, Enum):
     A_SHARE = "A_SHARE"
     US_STOCK = "US_STOCK"
+    COMMODITY = "COMMODITY"
     BTC = "BTC"
+
+
+OKX_SWAP_MARKETS: frozenset[Market] = frozenset({Market.BTC, Market.US_STOCK, Market.COMMODITY})
+OKX_SWAP_MARKET_NAMES: frozenset[str] = frozenset(m.value for m in OKX_SWAP_MARKETS)
+
+
+def is_okx_swap_market(market: Market | str) -> bool:
+    """Return True iff the market trades on OKX via perpetual SWAP contracts (BTC, US_STOCK, COMMODITY)."""
+    key = market.value if isinstance(market, Market) else str(market).strip().upper()
+    return key in OKX_SWAP_MARKET_NAMES
 
 
 class Direction(str, Enum):

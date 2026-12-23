@@ -81,8 +81,11 @@ def _extended_schedule(market: Market) -> tuple[pd.Series, pd.Timestamp, str, li
     return closes, last_sess, tz_name, sources
 
 
+_UTC_24X7_MARKETS = frozenset({Market.BTC, Market.COMMODITY})
+
+
 def last_trusted_session(market: Market) -> str | None:
-    if market == Market.BTC:
+    if market in _UTC_24X7_MARKETS:
         return None
     _, last_sess, _, _ = _extended_schedule(market)
     return str(last_sess.date())
@@ -90,7 +93,7 @@ def last_trusted_session(market: Market) -> str | None:
 
 def latest_bar(market: Market, tf: Timeframe, now: pd.Timestamp) -> pd.Timestamp:
     utc = now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC")
-    if market == Market.BTC:
+    if market in _UTC_24X7_MARKETS:
         freq = "4h" if tf == Timeframe.H4 else "24h"
         return (utc.floor(freq) - pd.Timedelta(freq)).tz_localize(None)
     closes, last_sess, tz_name, _ = _extended_schedule(market)
@@ -119,7 +122,7 @@ def try_latest_bar(
 
 def session_close_utc(market: Market, session_date: str) -> pd.Timestamp:
     """Return exact exchange close UTC timestamp for a session (captures US DST & early closes)."""
-    if market == Market.BTC:
+    if market in _UTC_24X7_MARKETS:
         return pd.Timestamp(session_date, tz="UTC") + pd.Timedelta(days=1)
     closes, last_sess, _, _ = _extended_schedule(market)
     day = pd.Timestamp(session_date).normalize()
@@ -132,7 +135,7 @@ def session_close_utc(market: Market, session_date: str) -> pd.Timestamp:
 
 def calendar_status(market: Market, now: pd.Timestamp, *, warn_days: int = 14) -> dict[str, Any]:
     utc = now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC")
-    if market == Market.BTC:
+    if market in _UTC_24X7_MARKETS:
         return {
             "market": market.value,
             "covered": True,
@@ -208,7 +211,7 @@ def expected_sessions(
         }
 
     sessions: list[dict[str, Any]] = []
-    if market == Market.BTC:
+    if market in _UTC_24X7_MARKETS:
         for d in pd.date_range(start_ts, end_ts, freq="D"):
             close_utc = pd.Timestamp(d, tz="UTC") + pd.Timedelta(days=1)
             deadline_utc = close_utc + pd.Timedelta(minutes=grace_minutes)

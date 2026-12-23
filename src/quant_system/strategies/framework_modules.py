@@ -345,7 +345,7 @@ def detect_framework_signals_at_bar(
     contracted = True if eff_q >= 0.999 else ((curr_streak >= min_sq) or (prev_streak >= min_sq))
     if contracted and pd.notna(hh20) and pd.notna(ll20):
         vol_ok = True
-        if market != Market.BTC and fw.enable_us_volume_confirm:
+        if market not in {Market.BTC, Market.COMMODITY} and fw.enable_us_volume_confirm:
             vol_ma = ind["vol_ma20"]
             if pd.notna(vol_ma) and float(vol_ma) > 0:
                 vol_ok = vol_v >= float(vol_ma) * fw.volume_confirm_mult

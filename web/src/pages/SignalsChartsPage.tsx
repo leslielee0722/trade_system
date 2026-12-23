@@ -463,7 +463,7 @@ export function SignalsChartsPage({
             </div>
 
             <div className="segment" role="group" aria-label="市场筛选">
-              {(["ALL", "BTC", "US_STOCK", "A_SHARE"] as const).map((m) => {
+              {(["ALL", "BTC", "COMMODITY", "US_STOCK", "A_SHARE"] as const).map((m) => {
                 const active =
                   state.viewMode === "scan_job"
                     ? m !== "ALL" && state.inspectMarket === m
@@ -820,11 +820,18 @@ export function SignalsChartsPage({
                       const firstSym =
                         approvedSignals.find((s) => s.market === m)?.symbol ||
                         universe[m]?.symbols?.[0] ||
-                        (m === "BTC" ? "BTC/USDT" : m === "US_STOCK" ? "NVDA" : "510300.SH");
+                        (m === "BTC"
+                          ? "BTC/USDT"
+                          : m === "COMMODITY"
+                          ? "XAU"
+                          : m === "US_STOCK"
+                          ? "NVDA"
+                          : "510300.SH");
                       switchSymbolOnly(m, firstSym);
                     }}
                   >
                     <option value="BTC">{MARKET_LABELS.BTC}</option>
+                    <option value="COMMODITY">{MARKET_LABELS.COMMODITY}</option>
                     <option value="US_STOCK">{MARKET_LABELS.US_STOCK}</option>
                     <option value="A_SHARE">{MARKET_LABELS.A_SHARE}</option>
                   </select>
@@ -1260,8 +1267,8 @@ export function SignalsChartsPage({
               (policyLoading && !policyIntel ? (
                 <div className="empty-state">正在加载三市场参考情报...</div>
               ) : policyIntel ? (
-                <div className="grid-3">
-                  {(["A_SHARE", "US_STOCK", "BTC"] as Market[]).map((m) => {
+                <div className="grid-4">
+                  {(["A_SHARE", "US_STOCK", "COMMODITY", "BTC"] as Market[]).map((m) => {
                     const a = policyIntel.assessments?.[m];
                     if (!a) return null;
                     return (

@@ -161,9 +161,9 @@ class FrameworkConfig(BaseModel):
     dd_tier2_mult: float = 0.35
     drawdown_halt_pct: float = 0.25
 
-    # Execution Timeframes: A-share & US Stock 1D, BTC 4H
+    # Execution Timeframes: A-share, US Stock & Commodity 1D, BTC 4H/1D
     execution_timeframes: dict[str, str] = Field(
-        default_factory=lambda: {"A_SHARE": "1D", "US_STOCK": "1D", "BTC": "4H"}
+        default_factory=lambda: {"A_SHARE": "1D", "US_STOCK": "1D", "COMMODITY": "1D", "BTC": "4H"}
     )
 
     def pyramiding_rules_for(self, market: Market | str) -> tuple[int, list[float]]:
@@ -204,7 +204,7 @@ class AppConfig(BaseModel):
 
     def config_hash(self) -> str:
         payload = self.model_dump(mode="json")
-        # Preserve frozen v2.8 config_hash bit-exactly when additive v3.0 overrides are at legacy defaults
+        # Preserve frozen v2.8 config_hash bit-exactly when additive v3.0/v3.1 overrides are at legacy defaults
         fw_dump = payload.get("framework")
         if isinstance(fw_dump, dict):
             for k in ("market_exit_mode", "market_fixed_tp_r_mult"):
@@ -212,6 +212,15 @@ class AppConfig(BaseModel):
                     fw_dump.pop(k, None)
             if not fw_dump.get("per_market_dd_throttle"):
                 fw_dump.pop("per_market_dd_throttle", None)
+            etf_map = fw_dump.get("execution_timeframes")
+            if (
+                isinstance(etf_map, dict)
+                and "COMMODITY" not in (payload.get("markets") or {})
+                and etf_map.get("COMMODITY") == "1D"
+            ):
+                etf_copy = dict(etf_map)
+                etf_copy.pop("COMMODITY", None)
+                fw_dump["execution_timeframes"] = etf_copy
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 

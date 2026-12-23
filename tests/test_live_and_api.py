@@ -86,7 +86,8 @@ def test_wechat_notifier_and_fastapi_health(tmp_path: Path, monkeypatch: pytest.
     logic = logic_res.json()
     assert len(logic["pipeline_layers"]) == 6
     assert len(logic["philosophy"]["constitution"]) == 6
-    assert len(logic["markets_matrix"]) == 3
+    assert len(logic["markets_matrix"]) == 4
+    assert {"A_SHARE", "US_STOCK", "COMMODITY", "BTC"} == {m["market"] for m in logic["markets_matrix"]}
     assert any(s["id"] == "TREND_BREAKOUT" and s["status"] == "ACTIVE" for s in logic["strategies_catalog"])
     assert len(logic["indicator_roles"]) == 5
 

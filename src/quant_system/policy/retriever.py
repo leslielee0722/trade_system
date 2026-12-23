@@ -224,6 +224,21 @@ class PolicyRetriever:
                 raw_items.extend(yf_btc)
                 sources_used.append("Yahoo Finance (BTC-USD)")
 
+        elif market == Market.COMMODITY:
+            cm_rss = _fetch_rss(
+                "https://news.google.com/rss/search?q=Gold+price+OR+WTI+crude+oil+OR+OPEC+OR+silver+copper+commodities&hl=en-US&gl=US&ceid=US:en",
+                default_source="Google News Commodities",
+                limit=20,
+            )
+            if cm_rss:
+                raw_items.extend(cm_rss)
+                sources_used.append("Google News Commodities")
+            for tk in ("GC=F", "CL=F"):
+                yf_cm = _fetch_yfinance_news(tk, limit=8)
+                if yf_cm:
+                    raw_items.extend(yf_cm)
+                    sources_used.append(f"Yahoo Finance ({tk})")
+
         # Deduplicate & keep only policy/market-relevant items
         seen_titles: set[str] = set()
         scored_items: list[PolicyItem] = []
@@ -247,5 +262,5 @@ class PolicyRetriever:
         return self.analyzer.aggregate(market, scored_items, sources_used)
 
     def fetch_all_markets(self, markets: list[Market] | None = None) -> dict[Market, MarketPolicyAssessment]:
-        targets = markets or [Market.A_SHARE, Market.US_STOCK, Market.BTC]
+        targets = markets or [Market.A_SHARE, Market.US_STOCK, Market.COMMODITY, Market.BTC]
         return {m: self.fetch_market_policy(m) for m in targets}

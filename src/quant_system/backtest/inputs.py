@@ -14,38 +14,50 @@ from quant_system.live.discipline import closes
 from quant_system.live.market_clock import latest_bar
 
 Venue = Literal["okx", "demo", "stock"]
-# Frozen OKX /api/v5/public/instruments SWAP listTime (UTC, sampled 2026-12-22).
+# Frozen OKX /api/v5/public/instruments SWAP listTime (UTC, sampled 2026-12-23 across live & simulated).
 # No account credentials or network requests are required to reproduce these cutoffs.
-LISTED = {
+LISTED: dict[str, dict[str, str | None]] = {
     "okx": {
-        "AAPL": "03-04",
-        "AMD": "03-11",
-        "CRWD": "05-26",
-        "GOOGL": "03-04",
-        "MSFT": "03-04",
-        "MU": "03-04",
-        "NVDA": "03-04",
-        "ORCL": "03-11",
-        "PLTR": "02-26",
-        "QQQ": "03-04",
-        "SPY": "03-04",
-        "TSLA": "02-25",
-        "TSM": "03-11",
+        # US_STOCK ETFs & Equities (60 contracts)
+        "SPY": "2026-03-04", "QQQ": "2026-03-04", "IWM": "2026-04-10", "SMH": "2026-06-18",
+        "SOXX": "2026-11-18", "XLE": "2026-05-11", "XLF": "2026-11-18", "XLV": "2026-11-06",
+        "TLT": "2026-10-14", "NVDA": "2026-03-04", "AAPL": "2026-03-04", "MSFT": "2026-03-04",
+        "GOOGL": "2026-03-04", "AMZN": "2026-02-26", "META": "2026-03-04", "TSLA": "2026-02-25",
+        "AVGO": "2026-04-29", "AMD": "2026-03-11", "TSM": "2026-03-11", "ASML": "2026-06-03",
+        "ARM": "2026-04-29", "MU": "2026-03-04", "AMAT": "2026-05-28", "LRCX": "2026-06-23",
+        "KLAC": "2026-06-23", "QCOM": "2026-05-19", "MRVL": "2026-05-12", "INTC": "2026-02-26",
+        "SNDK": "2026-03-04", "WDC": "2026-05-12", "DELL": "2026-05-28", "SMCI": "2026-06-24",
+        "VRT": "2026-05-28", "ORCL": "2026-03-11", "CRM": "2026-07-30", "ADBE": "2026-06-03",
+        "NOW": "2026-06-02", "PLTR": "2026-02-26", "CRWD": "2026-05-26", "PANW": "2026-10-22",
+        "SNOW": "2026-07-17", "DDOG": "2026-09-03", "NET": "2026-08-12", "SHOP": "2026-08-06",
+        "NFLX": "2026-03-11", "COIN": "2026-02-26", "MSTR": "2026-02-25", "HOOD": "2026-02-25",
+        "COST": "2026-04-27", "WMT": "2026-08-27", "DIS": "2026-11-30", "JPM": "2026-10-16",
+        "GS": "2026-10-16", "V": "2026-10-16", "BRKB": "2026-08-06", "LLY": "2026-04-27",
+        "UNH": "2026-07-06", "CEG": "2026-10-27", "VST": "2026-10-22", "XOM": "2026-09-10",
+        # COMMODITY SWAPs (8 contracts)
+        "XAU": "2025-04-09", "XAG": "2026-01-28", "XPT": "2026-02-02", "XPD": "2026-02-02",
+        "XCU": "2026-03-04", "CL": "2026-03-04", "BZ": "2026-03-24", "NG": "2026-03-10",
     },
     "demo": {
-        "AAPL": "11-02",
-        "AMD": "08-26",
-        "CRWD": "09-03",
-        "GOOGL": "04-08",
-        "MSFT": "04-08",
-        "MU": "08-13",
-        "NVDA": "04-08",
-        "ORCL": "07-16",
-        "PLTR": "04-08",
-        "QQQ": "08-25",
-        "SPY": "04-08",
-        "TSLA": "02-23",
-        "TSM": "08-27",
+        # US_STOCK ETFs & Equities on OKX Simulated Trading (None = not listed on Demo -> entry_eligible=False)
+        "SPY": "2026-04-08", "QQQ": "2026-08-25", "IWM": "2026-08-28", "SMH": None,
+        "SOXX": None, "XLE": None, "XLF": None, "XLV": None, "TLT": None,
+        "NVDA": "2026-04-08", "AAPL": "2026-11-02", "MSFT": "2026-04-08", "GOOGL": "2026-04-08",
+        "AMZN": None, "META": None, "TSLA": "2026-02-23", "AVGO": None,
+        "AMD": "2026-08-26", "TSM": "2026-08-27", "ASML": "2026-09-02", "ARM": None,
+        "MU": "2026-08-13", "AMAT": None, "LRCX": None, "KLAC": None,
+        "QCOM": None, "MRVL": "2026-07-13", "INTC": None, "SNDK": None,
+        "WDC": None, "DELL": "2026-08-31", "SMCI": None, "VRT": None,
+        "ORCL": "2026-07-16", "CRM": None, "ADBE": "2026-06-03", "NOW": "2026-06-18",
+        "PLTR": "2026-04-08", "CRWD": "2026-09-03", "PANW": None, "SNOW": None,
+        "DDOG": None, "NET": None, "SHOP": None, "NFLX": None,
+        "COIN": None, "MSTR": None, "HOOD": "2026-04-20", "COST": "2026-09-21",
+        "WMT": None, "DIS": None, "JPM": None, "GS": None,
+        "V": None, "BRKB": None, "LLY": "2026-08-31", "UNH": None,
+        "CEG": None, "VST": None, "XOM": None,
+        # COMMODITY SWAPs on OKX Simulated Trading
+        "XAU": "2025-12-31", "XAG": "2026-01-30", "XPT": None, "XPD": None,
+        "XCU": "2026-07-02", "CL": "2026-05-14", "BZ": "2026-06-03", "NG": "2026-07-15",
     },
 }
 
@@ -128,11 +140,15 @@ def load_inputs(
                 continue
             e = day if tf == Timeframe.D1 else bars(sym, tf)
             cutoff = None
-            if market == Market.US_STOCK and venue != "stock":
+            if market in {Market.US_STOCK, Market.COMMODITY} and venue != "stock":
                 if sym not in LISTED[venue]:
                     raise ValueError(f"{sym} 缺少合约上市日期，不能纳入该次研究")
-                cutoff = "2026-" + LISTED[venue][sym]
-                e = e.assign(entry_eligible=e.index >= pd.Timestamp(cutoff))
+                raw_cut = LISTED[venue][sym]
+                if raw_cut is None:
+                    e = e.assign(entry_eligible=False)
+                else:
+                    cutoff = raw_cut if len(raw_cut) >= 10 else f"2026-{raw_cut}"
+                    e = e.assign(entry_eligible=e.index >= pd.Timestamp(cutoff))
             daily[market][sym] = day
             execution[market][sym] = e
             manifest["symbols"][sym] = {

@@ -29,7 +29,8 @@ try:
 except ImportError:  # pragma: no cover
     http_client = requests  # type: ignore[assignment]
 
-from quant_system.core.models import Direction, Market
+from quant_system.core.asset_master import classify_okx_inst_market
+from quant_system.core.models import Direction, Market, is_okx_swap_market
 from quant_system.core.registry import execution_registry
 from quant_system.execution.base import ExecutionAdapter, OrderAck, OrderIntent
 
@@ -150,28 +151,28 @@ def resolve_okx_inst_id(
     inst_type: str = "SWAP",
     available_ids: set[str] | None = None,
 ) -> str:
-    """Map internal symbol ('BTC/USDT', 'NVDA', 'SPY') to OKX v5 instId.
+    """Map internal symbol ('BTC/USDT', 'XAU', 'CL', 'NVDA', 'SPY') strictly to OKX v5 SWAP instId.
 
-    Handles:
-    - BTC: 'BTC/USDT' -> 'BTC-USDT-SWAP' (SWAP) or 'BTC-USDT' (SPOT)
-    - US Stocks: tries exact discovered OKX instruments first (e.g. 'NVDA-USDT-SWAP', 'XNVDA-USDT-SWAP',
-      'XNVDA-USDT', 'NVDA-USDT') so it adapts automatically to user's region/instrument catalog.
+    Enforces SWAP-only contract trading across BTC, COMMODITY, and US_STOCK (rejects SPOT).
     """
+    if market == Market.A_SHARE or not is_okx_swap_market(market):
+        raise ValueError(f"OKX 通道不支持市场 {market.value}")
+    if inst_type.strip().upper() != "SWAP":
+        raise ValueError("大宗商品、美股、BTC 在 OKX 仅允许进行永续合约交易 (SWAP)，禁止现货映射")
+
     sym = symbol.strip().upper()
-    if sym.endswith("-SWAP") or sym.endswith("-USDT"):
+    if sym.endswith("-SWAP"):
         return sym
+    if sym.endswith("-USDT") and not sym.endswith("-SWAP"):
+        sym = sym[:-5]
 
-    if market == Market.BTC or "/" in sym:
+    if market in {Market.BTC, Market.COMMODITY} or "/" in sym:
         base = sym.replace("/USDT", "").replace("-USDT", "").replace("/USD", "")
-        return f"{base}-USDT-SWAP" if inst_type.upper() == "SWAP" else f"{base}-USDT"
+        return f"{base}-USDT-SWAP"
 
-    # US Stock candidates on OKX (tokenized X-prefixed spot or equity perpetual swaps)
+    # US Stock perpetual swaps on OKX (e.g. 'NVDA-USDT-SWAP' or 'XNVDA-USDT-SWAP')
     base = sym.replace(".US", "")
-    candidates = (
-        [f"{base}-USDT-SWAP", f"X{base}-USDT-SWAP", f"X{base}-USDT", f"{base}-USDT"]
-        if inst_type.upper() == "SWAP"
-        else [f"X{base}-USDT", f"{base}-USDT", f"{base}-USDT-SWAP", f"X{base}-USDT-SWAP"]
-    )
+    candidates = [f"{base}-USDT-SWAP", f"X{base}-USDT-SWAP"]
     if available_ids:
         for cand in candidates:
             if cand in available_ids:
@@ -285,30 +286,40 @@ class OKXExecutionAdapter(ExecutionAdapter):
         }
 
     def discover_instruments(self, watchlist: list[str] | None = None) -> dict[str, Any]:
-        """Query OKX SPOT & SWAP instruments and map BTC + US stock symbols available to this account."""
-        spot = self._request("GET", "/api/v5/public/instruments", params={"instType": "SPOT"}).get("data", [])
+        """Query OKX SWAP perpetual contracts and map BTC + Commodity + US Stock symbols available to this account."""
         swap = self._request("GET", "/api/v5/public/instruments", params={"instType": "SWAP"}).get("data", [])
-
-        all_ids = {str(x["instId"]) for x in spot + swap}
-        targets = watchlist or ["BTC/USDT", "SPY", "QQQ", "NVDA", "AAPL", "MSFT", "AMZN", "META", "SMH", "GLD"]
+        live_swaps = [x for x in swap if str(x.get("state", "live")).lower() == "live"]
+        swap_ids = {str(x["instId"]) for x in live_swaps if x.get("instId")}
+        commodity_catalog = sorted(
+            str(x["instId"]) for x in live_swaps if str(x.get("instCategory", "")) == "4"
+        )
+        equity_catalog = sorted(
+            str(x["instId"]) for x in live_swaps if str(x.get("instCategory", "")) == "3"
+        )
+        targets = watchlist or [
+            "BTC/USDT", "XAU", "XAG", "CL", "BZ", "NG", "XCU", "XPT", "XPD",
+            "SPY", "QQQ", "NVDA", "AAPL", "MSFT", "AMZN", "META", "TSLA", "GOOGL", "AMD",
+        ]
         mapped: list[dict[str, Any]] = []
 
         for sym in targets:
-            m = Market.BTC if "BTC" in sym.upper() else Market.US_STOCK
-            swap_id = resolve_okx_inst_id(m, sym, "SWAP", all_ids)
-            spot_id = resolve_okx_inst_id(m, sym, "SPOT", all_ids)
+            m, _ = classify_okx_inst_market(sym)
+            swap_id = resolve_okx_inst_id(m, sym, "SWAP", swap_ids)
             mapped.append(
                 {
                     "symbol": sym,
                     "market": m.value,
-                    "swap_inst_id": swap_id if swap_id in all_ids else None,
-                    "spot_inst_id": spot_id if spot_id in all_ids else None,
-                    "tradable_on_okx": (swap_id in all_ids) or (spot_id in all_ids),
+                    "swap_inst_id": swap_id if swap_id in swap_ids else None,
+                    "spot_inst_id": None,
+                    "tradable_on_okx": swap_id in swap_ids,
                 }
             )
         return {
-            "spot_count": len(spot),
-            "swap_count": len(swap),
+            "spot_count": 0,
+            "swap_count": len(live_swaps),
+            "commodity_swap_count": len(commodity_catalog),
+            "equity_swap_count": len(equity_catalog),
+            "commodity_swaps": commodity_catalog,
             "mapped_watchlist": mapped,
         }
 
@@ -501,7 +512,9 @@ class OKXExecutionAdapter(ExecutionAdapter):
             raise ValueError("下单数量与止损价必须为正数（严禁无止损裸奔下单）")
 
         is_swap = inst_id.upper().endswith("-SWAP")
-        mode = td_mode or (self.creds.td_mode if is_swap else "cash")
+        if not is_swap:
+            raise ValueError(f"风控宪法拦截：大宗商品、美股与 BTC 在 OKX 仅允许进行永续合约交易 (SWAP)，已拒绝现货委托 ({inst_id})")
+        mode = td_mode or self.creds.td_mode
 
         spec = self.get_instrument_spec(inst_id)
         tick_sz_str, lot_sz_str = spec["tick_sz_str"], spec["lot_sz_str"]

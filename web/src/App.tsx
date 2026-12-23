@@ -52,7 +52,7 @@ const VALID_PAGES = new Set<PrimaryPage>([
   "research",
   "settings",
 ]);
-const VALID_MARKETS = new Set<Market>(["A_SHARE", "US_STOCK", "BTC"]);
+const VALID_MARKETS = new Set<Market>(["A_SHARE", "US_STOCK", "COMMODITY", "BTC"]);
 
 function readSafeUrlState(): {
   page: PrimaryPage;
@@ -136,6 +136,8 @@ export default function App() {
     selectedSymbol:
       initialUrl.marketFilter === "US_STOCK"
         ? "NVDA"
+        : initialUrl.marketFilter === "COMMODITY"
+        ? "XAU"
         : initialUrl.marketFilter === "A_SHARE"
         ? "510300.SH"
         : "BTC/USDT",

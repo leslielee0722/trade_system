@@ -1,6 +1,6 @@
 /* Strongly-typed REST API client for the Quant System FastAPI backend */
 
-export type Market = "A_SHARE" | "US_STOCK" | "BTC";
+export type Market = "A_SHARE" | "US_STOCK" | "COMMODITY" | "BTC";
 export type Direction = "LONG" | "SHORT";
 export type PolicyStance = "TAILWIND" | "NEUTRAL" | "HEADWIND";
 export type ConvictionTier = "LOW" | "MEDIUM" | "HIGH";

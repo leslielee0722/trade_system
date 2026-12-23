@@ -76,7 +76,7 @@ export interface OperationalEventsSummary {
   effectiveOkxAllowed: boolean;
 }
 
-const MARKETS_ORDER: Market[] = ["A_SHARE", "US_STOCK", "BTC"];
+const MARKETS_ORDER: Market[] = ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"];
 
 export function deriveOperationalEvents(
   data: DashboardPayload | null,

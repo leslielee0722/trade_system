@@ -12,9 +12,9 @@ from quant_system.core.models import Market, Timeframe
 
 
 def closes(index, market, tf):
-    """UTC completion times for daily exchange dates or UTC crypto bar opens."""
+    """UTC completion times for daily exchange dates or UTC 24x7 swap bar opens."""
     dates = pd.DatetimeIndex(index)
-    if market == Market.BTC or tf == Timeframe.H4:
+    if market in {Market.BTC, Market.COMMODITY} or tf == Timeframe.H4:
         utc = dates.tz_localize("UTC") if dates.tz is None else dates.tz_convert("UTC")
         return utc + pd.Timedelta(hours=4 if tf == Timeframe.H4 else 24)
     zone, hour = (

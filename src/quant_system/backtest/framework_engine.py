@@ -726,9 +726,9 @@ class FrameworkPortfolioBacktester:
 
                 surviving_b: list[_OpenLeg] = []
                 for lg in list(open_legs[key]):
-                    # Accrue holding cost (US margin/borrow daily, BTC 4H = 0.5 * 8h funding)
+                    # Accrue holding cost (OKX SWAP 8h funding for BTC/COMMODITY/US_STOCK swaps, or margin/borrow daily)
                     notional_now = close_px * lg.quantity * lg.contract_multiplier
-                    if m == Market.BTC and mc.funding_rate_8h > 0:
+                    if mc.funding_rate_8h > 0:
                         step_fund = mc.funding_rate_8h * (0.5 if lg.timeframe == Timeframe.H4 else 3.0)
                         lg.funding_or_borrow_cost += notional_now * step_fund
                     elif m == Market.US_STOCK and mc.margin_annual_rate > 0:
@@ -1225,10 +1225,14 @@ class FrameworkPortfolioBacktester:
     def _build_grouped_stats(self, trades: list[StandardTradeLog]) -> list[dict[str, Any]]:
         """Grouped performance attribution across markets, directions, pyramid legs, regimes, and volatility."""
         btc_tf = self.fw.execution_timeframes.get("BTC", "1D")
+        cm_tf = self.fw.execution_timeframes.get("COMMODITY", "1D")
         groups: list[tuple[str, list[StandardTradeLog]]] = [
-            ("美股 · 多头 (US LONG)", [t for t in trades if t.asset_class == "US_STOCK" and t.direction == "LONG"]),
-            (f"BTC · 多头 ({btc_tf} LONG)", [t for t in trades if t.asset_class == "BTC" and t.direction == "LONG"]),
-            (f"BTC · 空头 ({btc_tf} SHORT)", [t for t in trades if t.asset_class == "BTC" and t.direction == "SHORT"]),
+            ("美股合约 · 多头 (US LONG)", [t for t in trades if t.asset_class == "US_STOCK" and t.direction == "LONG"]),
+            ("美股合约 · 空头 (US SHORT)", [t for t in trades if t.asset_class == "US_STOCK" and t.direction == "SHORT"]),
+            (f"大宗商品合约 · 多头 ({cm_tf} LONG)", [t for t in trades if t.asset_class == "COMMODITY" and t.direction == "LONG"]),
+            (f"大宗商品合约 · 空头 ({cm_tf} SHORT)", [t for t in trades if t.asset_class == "COMMODITY" and t.direction == "SHORT"]),
+            (f"BTC合约 · 多头 ({btc_tf} LONG)", [t for t in trades if t.asset_class == "BTC" and t.direction == "LONG"]),
+            (f"BTC合约 · 空头 ({btc_tf} SHORT)", [t for t in trades if t.asset_class == "BTC" and t.direction == "SHORT"]),
             ("A股 · 多头 (CN LONG)", [t for t in trades if t.asset_class == "A_SHARE" and t.direction == "LONG"]),
             (f"阶段 · ①首仓突破 ({self.fw.initial_risk_pct * 100:.2f}%)", [t for t in trades if not t.add_on_flag]),
             (f"阶段 · ②③Tony 4:2:1滚仓 ({self.fw.addon_risk_pct * 100:.2f}%)", [t for t in trades if t.add_on_flag]),

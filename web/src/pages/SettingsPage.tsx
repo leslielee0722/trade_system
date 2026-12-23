@@ -119,7 +119,7 @@ export function SettingsPage({
     max_leverage: data.okx_auto?.max_leverage ?? 15,
     risk_per_trade_pct: data.okx_auto?.risk_per_trade_pct ?? 0.008,
     auto_pyramiding: data.okx_auto?.auto_pyramiding ?? true,
-    allowed_markets: data.okx_auto?.allowed_markets ?? ["BTC", "US_STOCK"],
+    allowed_markets: data.okx_auto?.allowed_markets ?? ["BTC", "US_STOCK", "COMMODITY"],
   });
   const [confirmAutoReenable, setConfirmAutoReenable] = useState(false);
   const [autoFeedback, setAutoFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
@@ -913,9 +913,10 @@ export function SettingsPage({
                 <div className="metric-row">
                   <span>分市场加仓上限</span>
                   <span className="mono">
-                    A股 {data.framework_config?.market_pyramiding?.A_SHARE?.max_adds ?? 1} · 美股{" "}
-                    {data.framework_config?.market_pyramiding?.US_STOCK?.max_adds ?? 1} · BTC{" "}
-                    {data.framework_config?.market_pyramiding?.BTC?.max_adds ?? 2}
+                    A股 {data.framework_config?.market_pyramiding?.A_SHARE?.max_adds ?? 0} · 美股{" "}
+                    {data.framework_config?.market_pyramiding?.US_STOCK?.max_adds ?? 0} · 大宗{" "}
+                    {data.framework_config?.market_pyramiding?.COMMODITY?.max_adds ?? 0} · BTC{" "}
+                    {data.framework_config?.market_pyramiding?.BTC?.max_adds ?? 0}
                   </span>
                 </div>
               </>
@@ -924,7 +925,7 @@ export function SettingsPage({
             <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
               <small style={{ display: "block", marginBottom: 8 }}>市场连亏冷静期手动重置（持久写入账本）：</small>
               <div className="row" style={{ gap: 6 }}>
-                {(["A_SHARE", "US_STOCK", "BTC"] as Market[]).map((m) => (
+                {(["A_SHARE", "US_STOCK", "COMMODITY", "BTC"] as Market[]).map((m) => (
                   <button
                     key={m}
                     type="button"

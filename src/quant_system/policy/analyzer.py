@@ -30,6 +30,11 @@ RELEVANCE_TERMS: dict[Market, tuple[str, ...]] = {
         "binance", "coinbase", "blackrock", "ibit", "fed", "liquidity", "rate cut", "rate hike",
         "halving", "treasury", "cftc", "lawsuit", "approval", "ban", "crackdown", "adoption", "比特币", "加密",
     ),
+    Market.COMMODITY: (
+        "gold", "silver", "platinum", "palladium", "copper", "crude oil", "wti", "brent", "natural gas",
+        "opec", "commodity", "bullion", "central bank gold", "safe haven", "inflation", "fed", "dollar",
+        "geopolitical", "tariff", "sanction", "supply cut", "黄金", "白银", "原油", "天然气", "铜", "大宗商品",
+    ),
 }
 
 # Market-specific weighted financial policy lexicons: (keyword, weight)
@@ -63,6 +68,12 @@ POSITIVE_LEXICON: dict[Market, list[tuple[str, float]]] = {
         ("rate cut", 1.2), ("dovish", 1.1), ("liquidity", 0.7), ("bullish", 0.7), ("accumulation", 0.8),
         ("treasury buys", 1.1), ("legal tender", 1.2), ("support crypto", 1.1), ("friendly regulation", 1.2),
     ],
+    Market.COMMODITY: [
+        ("opec cut", 1.4), ("production cut", 1.3), ("supply shortage", 1.3), ("supply disruption", 1.2),
+        ("central bank gold", 1.4), ("gold buying", 1.2), ("safe haven", 1.1), ("rate cut", 1.2),
+        ("dovish", 1.1), ("weaker dollar", 1.1), ("stimulus", 1.1), ("inventory draw", 1.1),
+        ("央行增持黄金", 1.4), ("减产", 1.3), ("避险买盘", 1.1), ("库存下降", 1.0),
+    ],
 }
 
 NEGATIVE_LEXICON: dict[Market, list[tuple[str, float]]] = {
@@ -92,6 +103,11 @@ NEGATIVE_LEXICON: dict[Market, list[tuple[str, float]]] = {
         ("hawkish", 1.1), ("rate hike", 1.3), ("higher for longer", 1.0), ("depeg", 1.3),
         ("liquidation cascade", 1.1), ("sell-off", 0.8), ("tariff", 0.8), ("tax hike", 1.1),
         ("sanction", 1.1), ("mt. gox", 0.9), ("warning", 0.6), ("delay etf", 1.0),
+    ],
+    Market.COMMODITY: [
+        ("opec hike", 1.3), ("output increase", 1.3), ("oversupply", 1.3), ("demand slump", 1.3),
+        ("recession fear", 1.2), ("strong dollar", 1.1), ("rate hike", 1.2), ("hawkish", 1.1),
+        ("inventory build", 1.1), ("ceasefire", 0.9), ("增产", 1.3), ("需求疲软", 1.2), ("库存大增", 1.1),
     ],
 }
 

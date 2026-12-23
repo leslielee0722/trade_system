@@ -12,9 +12,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
+import logging
 from typing import Any
 
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 SCAN_STATUS_SIGNAL_APPROVED = "SIGNAL_APPROVED"
 SCAN_STATUS_SIGNAL_BLOCKED = "SIGNAL_BLOCKED"

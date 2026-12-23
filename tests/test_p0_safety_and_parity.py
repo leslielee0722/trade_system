@@ -239,16 +239,16 @@ def test_p0_6_manual_api_uses_unified_pre_trade_gate_and_ashare_t_plus_1(tmp_pat
     app = create_app(config_path=cfg_path, enable_scheduler=False, env_path=tmp_path / ".env")
     client = TestClient(app)
 
-    # US SHORT rejected by unified PreTradeRiskGate on manual POST /api/positions
+    # Long-only market (A_SHARE) SHORT rejected by unified PreTradeRiskGate on manual POST /api/positions
     r_short = client.post(
         "/api/positions",
         json={
-            "market": "US_STOCK",
-            "symbol": "NVDA",
+            "market": "A_SHARE",
+            "symbol": "600519.SH",
             "direction": "SHORT",
-            "entry_price": 120.0,
-            "quantity": 10.0,
-            "stop_price": 130.0,
+            "entry_price": 1500.0,
+            "quantity": 100.0,
+            "stop_price": 1600.0,
             "leverage": 1.0,
         },
     )

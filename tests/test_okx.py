@@ -41,13 +41,16 @@ def test_okx_signature_and_demo_headers() -> None:
     assert adapter._proxies() == {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
 
 
-def test_okx_symbol_resolution_btc_and_us_stocks() -> None:
-    avail = {"BTC-USDT-SWAP", "BTC-USDT", "XNVDA-USDT", "NVDA-USDT-SWAP", "XAAPL-USDT"}
+def test_okx_symbol_resolution_btc_commodity_and_us_stocks_swap_only() -> None:
+    avail = {"BTC-USDT-SWAP", "XAU-USDT-SWAP", "CL-USDT-SWAP", "NVDA-USDT-SWAP", "XAAPL-USDT-SWAP"}
     assert resolve_okx_inst_id(Market.BTC, "BTC/USDT", "SWAP", avail) == "BTC-USDT-SWAP"
-    assert resolve_okx_inst_id(Market.BTC, "BTC/USDT", "SPOT", avail) == "BTC-USDT"
+    assert resolve_okx_inst_id(Market.COMMODITY, "XAU", "SWAP", avail) == "XAU-USDT-SWAP"
+    assert resolve_okx_inst_id(Market.COMMODITY, "CL", "SWAP", avail) == "CL-USDT-SWAP"
     assert resolve_okx_inst_id(Market.US_STOCK, "NVDA", "SWAP", avail) == "NVDA-USDT-SWAP"
-    assert resolve_okx_inst_id(Market.US_STOCK, "NVDA", "SPOT", avail) == "XNVDA-USDT"
-    assert resolve_okx_inst_id(Market.US_STOCK, "AAPL", "SWAP", avail) == "XAAPL-USDT"
+    assert resolve_okx_inst_id(Market.US_STOCK, "AAPL", "SWAP", avail) == "XAAPL-USDT-SWAP"
+    for m, sym in [(Market.BTC, "BTC/USDT"), (Market.COMMODITY, "XAU"), (Market.US_STOCK, "NVDA")]:
+        with pytest.raises(ValueError, match="SWAP"):
+            resolve_okx_inst_id(m, sym, "SPOT", avail)
 
 
 def test_okx_enforces_15x_leverage_ceiling_and_mandatory_stop() -> None:

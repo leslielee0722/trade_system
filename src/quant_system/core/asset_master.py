@@ -10,6 +10,47 @@ from quant_system.core.config import AppConfig
 from quant_system.core.models import Market
 
 
+# Authoritative OKX Commodity SWAP metadata (verified live against OKX v5 instType=SWAP, instCategory=4)
+COMMODITY_SPECS: dict[str, dict[str, Any]] = {
+    "XAU": {"name_zh": "黄金永续", "yfinance_ticker": "GC=F", "ct_val": 0.001, "lot_size": 0.001, "tick_size": 0.1},
+    "XAG": {"name_zh": "白银永续", "yfinance_ticker": "SI=F", "ct_val": 0.01, "lot_size": 0.01, "tick_size": 0.01},
+    "XPT": {"name_zh": "铂金永续", "yfinance_ticker": "PL=F", "ct_val": 0.001, "lot_size": 0.001, "tick_size": 0.1},
+    "XPD": {"name_zh": "钯金永续", "yfinance_ticker": "PA=F", "ct_val": 0.001, "lot_size": 0.001, "tick_size": 0.1},
+    "XCU": {"name_zh": "铜永续", "yfinance_ticker": "HG=F", "ct_val": 1.0, "lot_size": 1.0, "tick_size": 0.0001},
+    "CL": {"name_zh": "WTI原油永续", "yfinance_ticker": "CL=F", "ct_val": 0.1, "lot_size": 0.1, "tick_size": 0.01},
+    "BZ": {"name_zh": "布伦特原油永续", "yfinance_ticker": "BZ=F", "ct_val": 0.01, "lot_size": 0.01, "tick_size": 0.01},
+    "NG": {"name_zh": "天然气永续", "yfinance_ticker": "NG=F", "ct_val": 1.0, "lot_size": 1.0, "tick_size": 0.001},
+}
+
+KNOWN_COMMODITY_BASES: frozenset[str] = frozenset(COMMODITY_SPECS.keys())
+
+
+def classify_okx_inst_market(inst_id: str, config: AppConfig | None = None) -> tuple[Market, str]:
+    """Deterministically classify an OKX SWAP `inst_id` into `(Market, canonical_data_symbol)`.
+
+    - `BTC-USDT-SWAP` -> `(Market.BTC, "BTC/USDT")`
+    - `XAU-USDT-SWAP` / `CL-USDT-SWAP` / configured COMMODITY symbols -> `(Market.COMMODITY, "XAU")`
+    - `NVDA-USDT-SWAP` / `XNVDA-USDT-SWAP` / other equity swaps -> `(Market.US_STOCK, "NVDA")`
+    """
+    upper = str(inst_id or "").strip().upper()
+    if upper.startswith("BTC-") or upper == "BTC/USDT":
+        return Market.BTC, "BTC/USDT"
+    base = upper.split("-")[0].split("/")[0]
+    cmdty_syms: set[str] = set(KNOWN_COMMODITY_BASES)
+    if config is not None and Market.COMMODITY in config.markets:
+        cmdty_syms |= {s.strip().upper().replace("-USDT-SWAP", "") for s in config.markets[Market.COMMODITY].universe.all_symbols}
+        if config.markets[Market.COMMODITY].benchmark:
+            cmdty_syms.add(config.markets[Market.COMMODITY].benchmark.strip().upper())
+    if base in cmdty_syms:
+        return Market.COMMODITY, base
+    us_syms: set[str] = set()
+    if config is not None and Market.US_STOCK in config.markets:
+        us_syms = {s.strip().upper() for s in config.markets[Market.US_STOCK].universe.all_symbols}
+    if base not in us_syms and base.startswith("X") and len(base) > 2 and base[1:] in us_syms:
+        base = base[1:]
+    return Market.US_STOCK, base
+
+
 def validate_a_share_symbol_exchange(symbol: str, *, asset_type: str = "EQUITY") -> tuple[bool, str]:
     """Validate A-share symbol prefix vs exchange suffix (T34).
 
@@ -85,9 +126,11 @@ class AssetMasterRegistry:
             all_syms = list(dict.fromkeys(([mc.benchmark] if mc.benchmark else []) + mc.universe.all_symbols))
             for sym in all_syms:
                 if sym == mc.benchmark and sym not in mc.universe.all_symbols:
-                    atype = "INDEX"
+                    atype = "COMMODITY" if m == Market.COMMODITY else "INDEX"
                 elif m == Market.BTC:
                     atype = "CRYPTO"
+                elif m == Market.COMMODITY:
+                    atype = "COMMODITY"
                 elif sym in etf_set:
                     atype = "ETF"
                 else:
@@ -133,7 +176,7 @@ class AssetMasterRegistry:
                 trading_hours="09:30-11:30, 13:00-15:00 CST (T+1)",
             )
         if market == Market.US_STOCK:
-            base = sym_u.replace(".US", "")
+            base = sym_u.replace(".US", "").replace("-USDT-SWAP", "")
             aid = f"US:{asset_type}:{base}"
             return AssetSpec(
                 asset_id=aid,
@@ -142,15 +185,32 @@ class AssetMasterRegistry:
                 currency=currency,
                 data_symbol=base,
                 okx_swap_id=f"{base}-USDT-SWAP",
-                okx_spot_id=f"X{base}-USDT",
+                okx_spot_id=None,  # SWAP-only contract trading on OKX
                 lot_size=0.01,
                 tick_size=0.01,
                 timezone="America/New_York",
                 price_limit_pct=None,
-                trading_hours="09:30-16:00 EST / OKX 24x7",
+                trading_hours="OKX 24x7 SWAP / NYSE 09:30-16:00 EST",
             )
-        # BTC / Crypto
-        base = sym_u.replace("/USDT", "").replace("-USDT", "")
+        if market == Market.COMMODITY:
+            base = sym_u.replace("/USDT", "").replace("-USDT-SWAP", "").replace("-USDT", "")
+            meta_c = COMMODITY_SPECS.get(base, {})
+            return AssetSpec(
+                asset_id=f"CMDTY:PERP:{base}",
+                market=market,
+                asset_type="COMMODITY",
+                currency=currency,
+                data_symbol=base,
+                okx_swap_id=f"{base}-USDT-SWAP",
+                okx_spot_id=None,  # SWAP-only contract trading on OKX
+                lot_size=float(meta_c.get("lot_size", 0.01)),
+                tick_size=float(meta_c.get("tick_size", 0.01)),
+                timezone="UTC",
+                price_limit_pct=None,
+                trading_hours="OKX 24x7 UTC (SWAP)",
+            )
+        # BTC / Crypto (SWAP-only contract trading on OKX)
+        base = sym_u.replace("/USDT", "").replace("-USDT-SWAP", "").replace("-USDT", "")
         return AssetSpec(
             asset_id=f"CRYPTO:PERP:{base}",
             market=market,
@@ -158,12 +218,12 @@ class AssetMasterRegistry:
             currency=currency,
             data_symbol=f"{base}/USDT",
             okx_swap_id=f"{base}-USDT-SWAP",
-            okx_spot_id=f"{base}-USDT",
+            okx_spot_id=None,
             lot_size=0.01,
             tick_size=0.1,
             timezone="UTC",
             price_limit_pct=None,
-            trading_hours="24x7 UTC",
+            trading_hours="24x7 UTC (SWAP)",
         )
 
     def get_by_id(self, asset_id: str) -> AssetSpec | None:

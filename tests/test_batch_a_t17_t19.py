@@ -26,13 +26,22 @@ from quant_system.live.shadow_runner import ShadowObservationStore, make_batch_i
 from quant_system.ops.readiness_report import GateStatus, build_readiness_report_from_disk
 
 
-def _write_cfg(tmp_path: Path, *, us_enabled: bool = False, a_enabled: bool = True, btc_enabled: bool = True) -> tuple[Path, object]:
+def _write_cfg(
+    tmp_path: Path,
+    *,
+    us_enabled: bool = False,
+    commodity_enabled: bool = False,
+    a_enabled: bool = True,
+    btc_enabled: bool = True,
+) -> tuple[Path, object]:
     cfg = load_config("config/default.yaml")
     cfg.system.data_dir = str(tmp_path / "data_store")
     cfg.system.reports_dir = str(tmp_path / "reports")
     cfg.markets[Market.A_SHARE].enabled = a_enabled
     cfg.markets[Market.BTC].enabled = btc_enabled
     cfg.markets[Market.US_STOCK].enabled = us_enabled
+    if Market.COMMODITY in cfg.markets:
+        cfg.markets[Market.COMMODITY].enabled = commodity_enabled
     cfg_path = tmp_path / "cfg.yaml"
     cfg_path.write_text(yaml.safe_dump(cfg.model_dump(mode="json")), encoding="utf-8")
     return cfg_path, cfg

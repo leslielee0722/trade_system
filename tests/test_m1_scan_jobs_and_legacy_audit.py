@@ -89,12 +89,22 @@ def _bars(n: int = 260, end: str = "2026-12-22", base: float = 100.0, breakout: 
     return df
 
 
-def _make_cfg(tmp_path: Path, *, a_share: bool = True, us_stock: bool = True, btc: bool = False, dynamic_a: bool = False):
+def _make_cfg(
+    tmp_path: Path,
+    *,
+    a_share: bool = True,
+    us_stock: bool = True,
+    commodity: bool = False,
+    btc: bool = False,
+    dynamic_a: bool = False,
+):
     cfg = load_config("config/default.yaml")
     cfg.system.data_dir = str(tmp_path / "data_store")
     cfg.system.reports_dir = str(tmp_path / "reports")
     cfg.markets[Market.A_SHARE].enabled = a_share
     cfg.markets[Market.US_STOCK].enabled = us_stock
+    if Market.COMMODITY in cfg.markets:
+        cfg.markets[Market.COMMODITY].enabled = commodity
     cfg.markets[Market.BTC].enabled = btc
     cfg.markets[Market.A_SHARE].universe.dynamic_full_market = dynamic_a
     cfg.markets[Market.A_SHARE].universe.etfs = ["510300.SH"]

@@ -605,3 +605,153 @@ def render_legacy_audit_markdown(audit_report: dict[str, Any]) -> str:
                 lines.append(f"- {act}")
             lines.append("")
     return "\n".join(lines)
+
+
+def reconcile_legacy_ledger_readonly(
+    ledger_db_path: str | Path,
+    *,
+    output_dir: str | Path | None = None,
+    expected_exchange_net_by_pos: dict[str, str | float | Decimal] | None = None,
+    unmatched_notices: list[dict[str, Any]] | None = None,
+    rounding_tolerance: Decimal = Decimal("0.0001"),
+) -> dict[str, Any]:
+    """T33: Strictly read-only original-currency reconciliation of legacy positions & adjustments.
+
+    Deduplicates `ledger_adjustments` by `adjustment_id` so replaying events N times counts every
+    adjustment exactly once (F05). Preserves unmatched user/UI notices as `PENDING_VERIFICATION`
+    and writes `ledger_diff.csv` and `legacy_issues.json`.
+    """
+    import csv
+    import json
+    from pathlib import Path as _Path
+    import sqlite3
+
+    p = _Path(ledger_db_path)
+    if not p.exists():
+        raise FileNotFoundError(f"账本不存在: {p}")
+
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        positions = [dict(r) for r in conn.execute("SELECT * FROM positions ORDER BY entry_time ASC").fetchall()] if "positions" in tables else []
+        adjustments = [dict(r) for r in conn.execute("SELECT * FROM ledger_adjustments ORDER BY created_at ASC").fetchall()] if "ledger_adjustments" in tables else []
+    finally:
+        conn.close()
+
+    # Deduplicate adjustments strictly by adjustment_id (F05: never double-deduct!)
+    adj_by_pos: dict[str, dict[str, dict[str, Any]]] = {}
+    for a in adjustments:
+        pid = str(a.get("position_id") or "")
+        aid = str(a.get("adjustment_id") or "")
+        if pid and aid and aid not in adj_by_pos.get(pid, {}):
+            adj_by_pos.setdefault(pid, {})[aid] = a
+
+    exp_map = expected_exchange_net_by_pos or {}
+    diff_rows: list[dict[str, Any]] = []
+    issue_items: list[dict[str, Any]] = []
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for pos in positions:
+        pid = str(pos["position_id"])
+        mkt = str(pos["market"])
+        sym = str(pos["symbol"])
+        status = str(pos["status"])
+        ledger_pnl = Decimal(str(pos.get("realized_pnl") or "0"))
+        unique_adjs = list(adj_by_pos.get(pid, {}).values())
+        adj_sum = sum((Decimal(str(a.get("delta_amount") or "0")) for a in unique_adjs), Decimal("0"))
+        reconciled_pnl = ledger_pnl + adj_sum
+        currency = str(unique_adjs[0].get("currency")) if unique_adjs else ("CNY" if mkt == "A_SHARE" else "USDT")
+
+        # Extract exchange net PnL either from explicit parameter or verified adjustment detail_json
+        ex_net: Decimal | None = None
+        if pid in exp_map:
+            ex_net = Decimal(str(exp_map[pid]))
+        else:
+            for a in unique_adjs:
+                try:
+                    dj = json.loads(str(a.get("detail_json") or "{}"))
+                    if dj.get("exchange_net_pnl_usdt") is not None:
+                        ex_net = Decimal(str(dj["exchange_net_pnl_usdt"]))
+                        break
+                except Exception:
+                    pass
+
+        residual: Decimal | None = (reconciled_pnl - ex_net) if ex_net is not None else None
+        within_tol = (abs(residual) <= rounding_tolerance) if residual is not None else (status == "CLOSED" and bool(unique_adjs))
+        adj_ids = [str(a["adjustment_id"]) for a in unique_adjs]
+        ev_refs = [str(a.get("evidence_ref") or "") for a in unique_adjs if a.get("evidence_ref")]
+
+        diff_rows.append({
+            "position_id": pid,
+            "market": mkt,
+            "symbol": sym,
+            "direction": str(pos.get("direction") or ""),
+            "status": status,
+            "currency": currency,
+            "ledger_realized_pnl": f"{ledger_pnl:.8f}",
+            "adjustments_count": len(unique_adjs),
+            "adjustment_ids": "|".join(adj_ids),
+            "adjustments_sum": f"{adj_sum:.8f}",
+            "reconciled_net_pnl": f"{reconciled_pnl:.8f}",
+            "exchange_net_pnl": f"{ex_net:.8f}" if ex_net is not None else "",
+            "residual_diff": f"{residual:.8f}" if residual is not None else "",
+            "within_rounding_tolerance": bool(within_tol),
+            "evidence_refs": "|".join(ev_refs),
+        })
+
+        item_status = "RESOLVED" if (status == "CLOSED" and within_tol and len(unique_adjs) > 0) else "PENDING_VERIFICATION"
+        issue_items.append({
+            "id": f"LEGACY-{pid}",
+            "title": f"{sym} ({pid}) 历史持仓与交易所净损益对账",
+            "status": item_status,
+            "market": mkt,
+            "symbol": sym,
+            "currency": currency,
+            "reconciled_net_pnl": f"{reconciled_pnl:.8f}",
+            "residual_diff": f"{residual:.8f}" if residual is not None else None,
+            "adjustment_ids": adj_ids,
+            "evidence_refs": ev_refs,
+            "verified_at_utc": now_iso,
+        })
+
+    # Explicitly preserve any unmatched notices (e.g. BTC user-observed liquidation UI notice)
+    for notice in unmatched_notices or []:
+        issue_items.append({
+            "id": str(notice.get("id") or "UNMATCHED-NOTICE"),
+            "title": str(notice.get("title") or "未匹配异常疑点"),
+            "status": str(notice.get("status") or "PENDING_VERIFICATION").upper(),
+            "detail": str(notice.get("detail") or ""),
+            "scope_checked": str(notice.get("scope_checked") or ""),
+            "evidence_refs": list(notice.get("evidence_refs") or []),
+            "verified_at_utc": now_iso,
+        })
+
+    unresolved = [i for i in issue_items if i["status"] not in {"RESOLVED", "CLOSED_VERIFIED"}]
+    issues_payload = {
+        "verified_at_utc": now_iso,
+        "ledger_source": str(p),
+        "rounding_tolerance": str(rounding_tolerance),
+        "positions_reconciled": len(diff_rows),
+        "unresolved_count": len(unresolved),
+        "all_resolved": (len(issue_items) > 0 and len(unresolved) == 0),
+        "items": issue_items,
+    }
+
+    if output_dir is not None:
+        out_p = _Path(output_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        cols = [
+            "position_id", "market", "symbol", "direction", "status", "currency",
+            "ledger_realized_pnl", "adjustments_count", "adjustment_ids", "adjustments_sum",
+            "reconciled_net_pnl", "exchange_net_pnl", "residual_diff",
+            "within_rounding_tolerance", "evidence_refs",
+        ]
+        with (out_p / "ledger_diff.csv").open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            for r in diff_rows:
+                w.writerow(r)
+        (out_p / "legacy_issues.json").write_text(json.dumps(issues_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return {"diff_rows": diff_rows, "legacy_issues": issues_payload}

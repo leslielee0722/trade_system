@@ -25,7 +25,11 @@ from quant_system.backtest.extended_archive import (
     write_extended_bundle,
 )
 from quant_system.backtest.framework_engine import FrameworkPortfolioBacktester
-from quant_system.backtest.market_validation import evaluate_market_verdict, merge_trades_into_cycles
+from quant_system.backtest.market_validation import (
+    evaluate_leave_one_market_out,
+    evaluate_market_verdict,
+    merge_trades_into_cycles,
+)
 from quant_system.core.asset_master import validate_a_share_symbol_exchange
 from quant_system.core.config import AppConfig, load_config
 from quant_system.core.models import Market
@@ -188,8 +192,10 @@ def run_controlled_v3_comparison(
     bms = {Market.A_SHARE: bm_a, Market.BTC: btc_1d}
 
     runs: dict[str, dict[str, Any]] = {}
+    equity_curves: dict[str, pd.Series] = {}
     deployed_trades_dicts: list[dict[str, Any]] = []
     deployed_verdicts: dict[str, Any] = {}
+    deployed_lomo: dict[str, Any] = {}
     deployed_final_eq = 0.0
     deployed_margin: list[dict[str, Any]] = []
 
@@ -200,6 +206,8 @@ def run_controlled_v3_comparison(
         c2 = _scale_costs(cfg, 2.0)
         r1 = FrameworkPortfolioBacktester(cfg).run(daily, eval_start=eval_start, eval_end=eval_end, benchmark_data=bms, margin_stress=True)
         r2 = FrameworkPortfolioBacktester(c2).run(daily, eval_start=eval_start, eval_end=eval_end, benchmark_data=bms)
+        if getattr(r1, "global_equity_curve", None) is not None and not r1.global_equity_curve.empty:
+            equity_curves[label] = r1.global_equity_curve
         t1 = _trades_to_dicts(r1.trades, cfg)
         t2 = _trades_to_dicts(r2.trades, c2)
         cyc1 = merge_trades_into_cycles(t1)
@@ -217,6 +225,7 @@ def run_controlled_v3_comparison(
             "verdict": "NOT_APPLICABLE",
             "reason": "美股 OKX 永续合约在本版本已停用，不计入新增交易",
         }
+        lomo = evaluate_leave_one_market_out(cyc1)
         runs[label] = {
             "rule_version": cfg.framework.rule_version,
             "config_hash": cfg.config_hash(),
@@ -228,6 +237,7 @@ def run_controlled_v3_comparison(
             "global_2x_return_pct": round(r2.global_summary.total_return_pct, 2),
             "trades_count": len(t1),
             "cycles_count": len(cyc1),
+            "leave_one_market_out": lomo,
             "margin_stress_worst": (
                 min(r1.margin_stress, key=lambda x: float(x.get("minimum_buffer_pct", 9999.0)))
                 if r1.margin_stress
@@ -239,8 +249,37 @@ def run_controlled_v3_comparison(
         if label == "deployed_v3_shadow":
             deployed_trades_dicts = t1
             deployed_verdicts = mv
+            deployed_lomo = lomo
             deployed_final_eq = round(r1.global_summary.final_equity, 2)
             deployed_margin = r1.margin_stress
+
+    # T36: Write `first_divergence.csv` comparing control vs deployed daily equity curve!
+    first_div_date: str | None = None
+    div_rows: list[dict[str, Any]] = []
+    if "control_global_dd" in equity_curves and "deployed_v3_shadow" in equity_curves:
+        s_ctl = equity_curves["control_global_dd"]
+        s_dep = equity_curves["deployed_v3_shadow"]
+        all_idx = sorted(set(s_ctl.index) | set(s_dep.index))
+        for ts in all_idx:
+            vc = float(s_ctl.get(ts, float("nan")))
+            vd = float(s_dep.get(ts, float("nan")))
+            diff = (vd - vc) if (pd.notna(vc) and pd.notna(vd)) else float("nan")
+            is_diff = pd.isna(diff) or abs(diff) > 0.01
+            if is_diff and first_div_date is None:
+                first_div_date = str(pd.Timestamp(ts).date())
+            if is_diff:
+                div_rows.append({
+                    "date": str(pd.Timestamp(ts).date()),
+                    "control_equity": round(vc, 2) if pd.notna(vc) else "",
+                    "deployed_equity": round(vd, 2) if pd.notna(vd) else "",
+                    "diff_base": round(diff, 2) if pd.notna(diff) else "",
+                })
+    runs["deployed_v3_shadow"]["equity_index_first_diff"] = first_div_date
+    with (output_dir / "first_divergence.csv").open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["date", "control_equity", "deployed_equity", "diff_base"])
+        w.writeheader()
+        for row in div_rows:
+            w.writerow(row)
 
     # Build fully offline-recomputable extended bundle with embedded config + frozen input CSVs!
     input_bars_map: dict[str, bytes] = {}
@@ -306,6 +345,8 @@ def run_controlled_v3_comparison(
         "config_hash": deployed_cfg.config_hash(),
         "window": f"{eval_start} ~ {eval_end}",
         "markets": deployed_verdicts,
+        "leave_one_market_out": deployed_lomo,
+        "first_divergence_date": first_div_date,
         "bundle_verification": verify_res,
     }
     (output_dir / "market_verdicts.json").write_text(json.dumps(verdicts_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -316,7 +357,8 @@ def run_controlled_v3_comparison(
         f"# T23 受控配对比较与部署版重算报告 (`{git_sha}`)",
         "",
         f"- 生成时间 (UTC): `{now_iso}` | 固定区间: `{eval_start} ~ {eval_end}` | 种子: `{seed}`",
-        f"- 离线归档校验: `file_integrity_verified={verify_res['file_integrity_verified']}` | `recomputation_verified={verify_res['recomputation_verified']}` (`replay_v3.zip`)",
+        f"- 离线归档五轴校验: `file_integrity={verify_res['file_integrity_verified']}` | `trades={verify_res.get('trades_recomputation_verified')}` | `decisions={verify_res.get('decisions_recomputation_verified')}` | `risk={verify_res.get('risk_recomputation_verified')}` | `verdicts={verify_res.get('verdicts_recomputation_verified')}` (`replay_v3.zip`)",
+        f"- 首次净值分歧日: `{first_div_date or '无差异 (完全一致)'}` (`first_divergence.csv`)",
         "",
         "## 配对比较（严格相同输入，仅变量为 `per_market_dd_throttle`）",
         "",

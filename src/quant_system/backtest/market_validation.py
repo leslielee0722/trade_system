@@ -175,6 +175,48 @@ def block_bootstrap_expectancy_ci(
     }
 
 
+def evaluate_directional_breakdown(cycles: list[MergedCycle]) -> dict[str, dict[str, Any]]:
+    """T37: Separate LONG vs SHORT cycle performance (especially critical for BTC attribution)."""
+    out: dict[str, dict[str, Any]] = {}
+    for direction in ("LONG", "SHORT"):
+        sub = [c for c in cycles if str(c.direction).upper() == direction]
+        n = len(sub)
+        wins = [c for c in sub if c.net_pnl_base > 0]
+        net = sum(c.net_pnl_base for c in sub)
+        avg_r = float(np.mean([c.r_multiple for c in sub])) if n > 0 else 0.0
+        out[direction] = {
+            "cycles_count": n,
+            "win_rate_pct": round(len(wins) / n * 100.0, 2) if n > 0 else 0.0,
+            "net_pnl_base": round(net, 2),
+            "avg_r": round(avg_r, 4),
+        }
+    return out
+
+
+def evaluate_leave_one_market_out(cycles: list[MergedCycle]) -> dict[str, Any]:
+    """T37: Quantify standalone market net PnL and leave-one-market-out portfolio net PnL."""
+    total_pnl = round(sum(c.net_pnl_base for c in cycles), 2)
+    markets = sorted({c.market for c in cycles})
+    per_market: dict[str, dict[str, Any]] = {}
+    for m in markets:
+        m_sub = [c for c in cycles if c.market == m]
+        ex_sub = [c for c in cycles if c.market != m]
+        m_pnl = round(sum(c.net_pnl_base for c in m_sub), 2)
+        ex_pnl = round(sum(c.net_pnl_base for c in ex_sub), 2)
+        per_market[m] = {
+            "standalone_cycles": len(m_sub),
+            "standalone_net_pnl_base": m_pnl,
+            "portfolio_without_market_cycles": len(ex_sub),
+            "portfolio_without_market_net_pnl_base": ex_pnl,
+            "marginal_contribution_base": round(total_pnl - ex_pnl, 2),
+        }
+    return {
+        "portfolio_total_cycles": len(cycles),
+        "portfolio_total_net_pnl_base": total_pnl,
+        "by_market": per_market,
+    }
+
+
 def evaluate_market_verdict(
     *,
     market: str,
@@ -186,6 +228,7 @@ def evaluate_market_verdict(
     """Produce per-market validation verdict: CONTINUE_SHADOW | PAUSE | INSUFFICIENT_EVIDENCE."""
     e1 = evaluate_e1_concentration(cycles, min_cycles=min_cycles)
     ci = block_bootstrap_expectancy_ci([c.r_multiple for c in cycles], seed=seed)
+    dir_split = evaluate_directional_breakdown(cycles)
     n = len(cycles)
     wins = [c.net_pnl_base for c in cycles if c.net_pnl_base > 0]
     losses = [c.net_pnl_base for c in cycles if c.net_pnl_base < 0]
@@ -217,5 +260,6 @@ def evaluate_market_verdict(
         "avg_loss_base": round(float(np.mean(losses)), 2) if losses else 0.0,
         "concentration_e1": e1,
         "expectancy_ci": ci,
+        "directional_breakdown": dir_split,
         "stress_2x_net_pnl": round(stress_2x_net_pnl, 2),
     }

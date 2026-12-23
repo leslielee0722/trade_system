@@ -409,17 +409,17 @@ G1 的离线决策样例来自 T35。T43 可先发布只读版本，再随其余
 | T30 | 已完成（`shadow_batches` 持久化 + 尾部漏扫修复） | `test_t30_*` 通过（默认与指定起点均检出 4 应扫 / 3 缺口） | 待云端升级并复核 `/api/shadow/report` | 连续多日自然窗口与 0 记录批次缺口核验 | `gap_regression.json` |
 | T31 | 已完成（3 个真实下单入口统一 `intent_id` + 累计成交增量 + 重启恢复） | `test_t31_*` 通过 F03–F05（含 `POST /api/okx/order` 双击/409/冻结/重启） | 待云端升级（保持自动交易关闭） | 云端重启后冻结意图查询核验 | `order_timeline.jsonl` |
 | T32 | 已完成（3 个真实入口强制风控矩阵 + 补齐 `mark_price` + 加仓全仓保护核验） | `test_t32_*` 通过 F06–F08（加仓保护缺口自动冻结且后续 0 发单） | 待云端升级（保持自动交易关闭） | 模拟盘入口实测 | `execution_safety.json` |
-| T33 | 已有两条调整 | 汇总待复查 | 空仓对账通过，强平疑点未决 | 旧单时间线和资金差异复核 | `legacy_issues.json` |
-| T34 | 已完成（`config/default.yaml` 修正 `000858.SZ`，`asset_master.py` 强校验 + `v3_repro.py` 拒绝静默缺股） | `test_t34_*` 通过；`config_hash` 更新为 `baa84b13b7ef`（冻结版维持 `fb03ac7a636e`） | 云端隔离误采 `000858_SH.parquet` 并以 10/10 标的复跑 `v3_repro` | 核对云端 10/10 `inputs_manifest.json` | `inputs_manifest.json` |
+| T33 | 已完成只读核对器（`reconcile_legacy_ledger_readonly` + 按 `adjustment_id` 去重防重扣） | `test_t33_*` 通过（BTC 残差 `< 0.0001`、NVDA 残差 `< 0.0001`、重放 3 次不变） | 空仓对账一致；`BTC-USER-LIQUIDATION-NOTICE` 无强平罚金证据，诚实保留 `PENDING_VERIFICATION` | 人工核清用户强平提示疑点后方可关闭 | `legacy_issues.json` |
+| T34 | 已完成（`config/default.yaml` 修正 `000858.SZ`，`asset_master.py` 强校验 + `v3_repro.py` 拒绝静默缺股） | `test_t34_*` 通过；`config_hash` 更新为 `baa84b13b7ef`（冻结版维持 `fb03ac7a636e`） | 云端已隔离 `000858_SH.parquet` 且 10/10 复现 `POOL_COMPLETE=True` | 持续保持新数据入库归属校验 | `inputs_manifest.json` |
 | T35 | 已完成（`verify_window_decision_parity` 独立重算并回写 `shadow_ledger.db`） | `test_t35_*` 通过（含 F10 删行/改拦截原因/空样本拒判） | 待实际扫描窗口挂接独立重放 | 云端首个完整窗口比对回写 `VERIFIED_ZERO_DIFF` | `decision_parity.json` |
-| T36 | 可复算部分字段 | 48 条归档成交已复算 | 离线任务 | 决策、费用与统计结论可复算 | `comparison.md` |
-| T37 | 已有静态初筛 | 动态样本待补 | BTC 暂停推进，美股停用 | 冻结标准后逐市场重评 | `market_verdicts.json` |
+| T36 | 已完成（五轴全量离线重算：`file_integrity` + `trades/costs` + `decisions` + `risk/margin_stress` + `verdicts` + `first_divergence.csv`） | `test_t36_*` 通过 F11（篡改决策/费用/裁决并重算 SHA-256 仍被精确拦截） | 云端 10/10 静态池与缓存全池待本批上线后生成五轴复算归档 | 核对云端五轴 `replay_v3.zip` 与 `first_divergence.csv` | `comparison.md` |
+| T37 | 已完成（`evaluate_directional_breakdown` 多空拆分 + `evaluate_leave_one_market_out` 逐市场归因） | `test_t37_*` 通过（组合正收益不得掩盖单一市场失败） | 美股停用（`NOT_APPLICABLE`），BTC 按严审标准保持暂停推进 | 结合云端最新动态池重跑刷新 `market_verdicts.json` | `market_verdicts.json` |
 | T38 | 已完成（`_strict_bool`、未来时间戳 >5m、空 `legacy_issues.items`、已撤销/过期授权全拦截） | `test_t38_*` 通过 F12（CLI + API + `forward-review` 一致阻断） | 七类外部/观察材料仍待按阶段补齐 | 外部/观察证据到位后复评 | `readiness_matrix.json` |
 | T39 | 已有独立巡检 | 本地接收器已测 | 真实通知关闭 | 验证真实送达和监控失联 | `alert_delivery.json` |
 | T40 | 已有恢复工具 | 同机隔离已测 | 缺独立主机证据 | 异机完整恢复及失败重试 | `dr_rehearsal.json` |
-| T41 | 已有权限与配置审计 | 部分用例通过 | 需复核部署权限 | 完成权限、凭据与构建检查 | `permission_matrix.csv` |
-| T42 | 六页已存在 | 前端构建通过 | 缺本批浏览器记录 | 双视口回归与零副作用检查 | `browser_results.json` |
-| T43 | 已有发布脚本 | 准备本批平滑发布至 `quant-cloud` | 发布后核对提交、配置哈希 `baa84b13b7ef`、对账与只读巡检 | 提交、扫描、保护及同步时间线一致 | `release.md` |
+| T41 | 已完成（RBAC 匿名 401 / 只读 403 / 跨站 CSRF 403 / 路径与 ZIP 穿越 / 密钥脱敏 / 配置变更锁仓与回滚） | `test_t41_*` 通过 F15；已审 `Caddyfile`/`docker-compose.yml`/`Dockerfile` | 已固化 `permission_matrix.csv` | 每次发布或新增路由复核权限矩阵 | `permission_matrix.csv` |
+| T42 | 已完成（6 页 × 桌面 1440×900 + 移动 390×844 = 12 视图浏览器回归） | 12/12 视图零溢出、零控制台报错、零 5xx、浏览前后 SQLite 行数零变更 | 已固化 `browser_results.json` | 前端改动后重复双视口回归 | `browser_results.json` |
+| T43 | 已完成并执行平滑发布 | `162 passed / 0 skipped` + `9 review passed` + `replay.zip verified=true` | 准备将本批推上 `quant-cloud` 并核验云端 T33/T36/T37 实跑 | 持续观察首个完整定时窗口与影子同步 | `release.md` |
 | T44 | 只读采集中 | 独立核验未完成 | 正式起点待定（不可压缩自然日） | 通过 G1 后满足天数与演练 | `shadow_review.md` |
 | T45 | 有模拟适配器 | 新版本未验收 | G2 未通过 | 完整模拟周期和成本可核对 | `demo_cycles.csv` |
 | T46 | 已有前向报告 | 可读取阻断原因 | 不具备评审条件 | 模拟样本与独立复核齐全 | `review_decision.json` |

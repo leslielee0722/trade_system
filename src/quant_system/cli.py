@@ -1,4 +1,4 @@
-"""CLI entry point for fetching multi-market data, running YC_Trading v2.8 backtests & research, and serving the API."""
+"""CLI entry point for fetching multi-market data, running YC_Trading v2.9 backtests & research, and serving the API."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from quant_system.backtest.archive import replay as replay_bundle
+from quant_system.backtest.archive import run_directory
 from quant_system.backtest.framework_engine import FrameworkPortfolioBacktester
 from quant_system.backtest.framework_research import run_framework_research
 from quant_system.backtest.inputs import load_inputs
@@ -16,7 +18,7 @@ from quant_system.core.config import load_config
 from quant_system.data.store import DataWarehouse
 
 app = typer.Typer(
-    help="YC_Trading v2.8 Multi-Market (A-share / US Stock / BTC) Quantitative Trading System"
+    help="YC_Trading v2.9 Multi-Market (A-share / US Stock / BTC) Quantitative Trading System"
 )
 console = Console()
 
@@ -43,7 +45,7 @@ def backtest(
     venue: str = typer.Option("okx", help="okx / demo / stock"),
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
 ) -> None:
-    """Run YC_Trading v2.8 multi-timeframe backtest and print summary table."""
+    """Run YC_Trading v2.9 multi-timeframe backtest and print summary table."""
     cfg = load_config(config_path)
     inputs = load_inputs(
         cfg, DataWarehouse(cfg.system.data_dir), start, end, refresh, venue
@@ -54,9 +56,10 @@ def backtest(
         eval_start=start,
         eval_end=end,
         benchmark_data=inputs.benchmarks,
+        margin_stress=True,
     )
 
-    tbl = Table(title=f"YC_Trading v2.8 Backtest Summary ({start} ~ {end})")
+    tbl = Table(title=f"YC_Trading v2.9 Backtest Summary ({start} ~ {end})")
     for col in [
         "Market",
         "Currency",
@@ -103,6 +106,22 @@ def backtest(
         f"[bold]{gs.payoff_ratio:.2f}:1[/bold]",
     )
     console.print(tbl)
+    console.print("Data SHA256", inputs.manifest["data_hash"])
+    for risk in res.margin_stress:
+        console.print(
+            risk["mode"],
+            risk["leverage"] or "allocated",
+            "samples",
+            risk["samples"],
+            "open",
+            risk["gap"],
+            "stop path",
+            risk["before_stop"],
+            "missed stop",
+            risk["failed_stop"],
+            "incomplete",
+            risk["incomplete"],
+        )
 
 
 @app.command()
@@ -113,13 +132,13 @@ def research(
     venue: str = typer.Option("okx", help="okx / demo / stock"),
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
 ) -> None:
-    """Run full v2.8 research suite (Ablation + Walk-Forward + Parameter Plateau + Cost Stress + Monte Carlo)."""
+    """Run full v2.9 research suite (Ablation + Walk-Forward + Parameter Plateau + Cost Stress + Monte Carlo)."""
     cfg = load_config(config_path)
     inputs = load_inputs(
         cfg, DataWarehouse(cfg.system.data_dir), start, end, refresh, venue
     )
     console.print(
-        "[cyan]Running YC_Trading v2.8 full research & anti-overfitting validation suite...[/cyan]"
+        "[cyan]Running YC_Trading v2.9 full research & anti-overfitting validation suite...[/cyan]"
     )
     report = run_framework_research(
         cfg,
@@ -128,14 +147,18 @@ def research(
         eval_start=start,
         eval_end=end,
         benchmark_data=inputs.benchmarks,
+        inputs=inputs,
     )
 
+    run = run_directory(cfg.system.reports_dir, report.experiment_record["run_id"])
+    console.print("Replay bundle", str(run / "replay.zip"))
     out_path = Path(cfg.system.reports_dir) / "research_summary.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
         json.dumps(
             {
                 "inputs": inputs.manifest,
+                "margin_stress": report.baseline.margin_stress,
                 "experiment": report.experiment_record,
                 "variant_comparison": report.variant_comparison,
                 "walk_forward": report.walk_forward,
@@ -149,6 +172,15 @@ def research(
         encoding="utf-8",
     )
     console.print(f"[bold green]Research summary saved to {out_path}[/bold green]")
+
+
+@app.command()
+def replay(bundle: Path = typer.Argument(..., exists=True, dir_okay=False)):
+    """Verify a downloaded research bundle offline, including trades, NAV and margin tests."""
+    try:
+        console.print_json(data=replay_bundle(bundle))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command()

@@ -60,7 +60,11 @@ def normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
             out["close"] * out["volume"]
         )
 
-    out = out[STANDARD_OHLCV_COLS].dropna(subset=["open", "high", "low", "close"])
+    columns = STANDARD_OHLCV_COLS
+    if "bar_source" in out:
+        out["bar_source"] = out["bar_source"].fillna("unknown")
+        columns = [*columns, "bar_source"]
+    out = out[columns].dropna(subset=["open", "high", "low", "close"])
     out = out[~out.index.duplicated(keep="last")].sort_index()
     # Guard against corrupt zero/negative prices
     out = out[(out["close"] > 0) & (out["high"] >= out["low"])]

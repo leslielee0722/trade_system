@@ -4,7 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
+if [[ -x "$ROOT_DIR/.venv/bin/node" ]]; then
+  export PATH="$ROOT_DIR/.venv/bin:$PATH"
+fi
 
 if [ ! -d "web/dist" ]; then
   echo "[quant-system] Building frontend bundle..."

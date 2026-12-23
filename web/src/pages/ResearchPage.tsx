@@ -1,3 +1,4 @@
+import { ResearchAudit } from "../components/ResearchAudit";
 import { ExposureHistory } from "../components/RiskMetrics";
 import { useEffect, useState } from "react";
 import { AlertTriangle, Download, FlaskConical, Play } from "lucide-react";
@@ -16,8 +17,8 @@ export function ResearchPage({ data, onToast }: Props) {
   const [running, setRunning] = useState(false);
   const [venue, setVenue] = useState<Venue>("demo");
   const venues = {demo: "模拟合约上市后", okx: "正式合约上市后", stock: "股票全历史"};
-  const [start, setStart] = useState("2021-01-01");
-  const [end, setEnd] = useState("2026-12-16");
+  const [start, setStart] = useState("2022-01-01");
+  const [end, setEnd] = useState("2026-12-10");
   const [exitMode, setExitMode] = useState<"MA20_TRAILING" | "FIXED_2R">("MA20_TRAILING");
   const [subTab, setSubTab] = useState<"overview" | "stress" | "experiments">("overview");
 
@@ -25,7 +26,13 @@ export function ResearchPage({ data, onToast }: Props) {
     setLoading(true);
     api
       .getLatestResearch()
-      .then((res) => setResearch(res))
+      .then((res) => {
+        setResearch(res);
+        setStart(res.start);
+        setEnd(res.end);
+        if (res.inputs) setVenue(res.inputs.venue);
+        if (res.exit_mode === "FIXED_2R") setExitMode(res.exit_mode);
+      })
       .catch(() => setResearch(null))
       .finally(() => setLoading(false));
   }, []);
@@ -49,7 +56,9 @@ export function ResearchPage({ data, onToast }: Props) {
   const tradesCount = research?.trades_count ?? Number(gs.trade_count || 0);
   const insufficient = Boolean(research?.insufficient_data || tradesCount === 0);
   const liveVersion = data.runtime_meta?.rule_version || data.framework_config?.rule_version;
+  const runId = research?.experiment_record?.replay ? research.experiment_record.run_id : null;
   const comparable = Boolean(hasExposure && research && liveVersion && research.rule_version === liveVersion &&
+    research.start === start && research.end === end && research.exit_mode === exitMode &&
     research.inputs?.venue === venue && research.config_hash === data.runtime_meta?.config_hash &&
     research.deployment_commit === data.runtime_meta?.deployment_commit);
 
@@ -87,15 +96,15 @@ export function ResearchPage({ data, onToast }: Props) {
               <option value="MA20_TRAILING">MA{data.framework_config?.pullback_ma_period ?? 30} 跟踪（主方案）</option>
               <option value="FIXED_2R">固定 2R 对照组</option>
             </select>
-            <button className="btn btn-primary" disabled={running} onClick={() => void handleRun()}>
-              <Play size={13} /> {running ? "回测运行中..." : "运行研究回测"}
+            <button className="btn btn-primary" disabled={loading || running || data.operations?.research_running} onClick={() => void handleRun()}>
+              <Play size={13} /> {running || data.operations?.research_running ? "回测运行中..." : "运行研究回测"}
             </button>
-            <a className="btn" href="/api/research/trades.csv" target="_blank" rel="noreferrer">
-              <Download size={13} /> 导出 30 字段 CSV
-            </a>
+            {research && <a className="btn" href={runId ? `/api/research/trades.csv?run_id=${runId}` : "/api/research/trades.csv"}>
+              <Download size={13} /> 导出本次成交
+            </a>}
           </div>
         </div>
-        <div className="card-subtitle">美股按所选上市日限制开仓，价格仍取股票行情。A 股使用静态研究池。结果未模拟合约强平与实际成交深度，不能直接推算实盘收益。</div>
+        <div className="card-subtitle">美股按所选上市日限制开仓，价格仍取股票行情。A 股使用静态研究池。收益曲线未计入假设强平及真实成交深度，不能直接推算实盘收益。</div>
       </div>
 
       {loading ? (
@@ -188,6 +197,8 @@ export function ResearchPage({ data, onToast }: Props) {
             </div>
           </div>
 
+          <ResearchAudit key={runId || "legacy"} report={research} />
+
           {/* 2b. Sec. 7.2 Tony + BitFatty 6-Category Trend Diagnostics */}
           {!insufficient && (
             <div className="grid-4">
@@ -221,7 +232,7 @@ export function ResearchPage({ data, onToast }: Props) {
                 <div className="kpi-value mono">{hasExposure ? Number(gs.max_effective_leverage).toFixed(2) + "×" : "需重新回测"}</div>
                 <div className="kpi-sub">
                   {hasExposure && <>单笔峰值 {Number(gs.max_single_leg_leverage).toFixed(2)}× · </>}
-                  {!hasExposure || gs.liquidation_count == null ? "强平未模拟" : `强平 ${gs.liquidation_count} 次`}
+                  {research.margin_stress?.length ? "另见保证金压力测试" : "未进行保证金压力测试"}
                 </div>
               </div>
             </div>
@@ -424,7 +435,7 @@ export function ResearchPage({ data, onToast }: Props) {
                       <thead>
                         <tr>
                           <th>时间 / 版本</th>
-                          <th>区间</th>
+                          <th>区间与行情批次</th>
                           <th className="num">收益</th>
                           <th className="num">回撤</th>
                         </tr>
@@ -432,8 +443,9 @@ export function ResearchPage({ data, onToast }: Props) {
                       <tbody>
                         {(research.experiments_history || []).slice(0, 15).map((e: any, i: number) => (
                           <tr key={i}>
-                            <td style={{ fontSize: 11.5 }}>{e.rule_version || "—"}<div className="muted">{e.recorded_at || e.timestamp || ""}</div></td>
-                            <td className="mono" style={{ fontSize: 11 }}>{e.start} ~ {e.end}</td>
+                            <td style={{ fontSize: 11.5 }}>{e.rule_version || "—"}<div className="muted">{e.timestamp_utc || e.recorded_at || e.timestamp || ""}</div></td>
+                            <td className="mono" style={{ fontSize: 11 }}>{e.window || [e.start, e.end].filter(Boolean).join(" ~ ")}
+                            {e.replay && <div><a href={`/api/research/replay.zip?run_id=${e.run_id}`}>{e.venue} · {e.data_hash?.slice(0,12)} · 下载复现包</a></div>}</td>
                             <td className="num">{fmtPct(Number(e.total_return_pct ?? e.return_pct ?? 0))}</td>
                             <td className="num neg">{Number(e.max_drawdown_pct ?? e.max_dd_pct ?? 0).toFixed(2)}%</td>
                           </tr>

@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import copy
-import os
 import json
+import os
 import subprocess
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 
-from quant_system.backtest.framework_engine import FrameworkBacktestResult, FrameworkPortfolioBacktester
+from quant_system.backtest.archive import publish
+from quant_system.backtest.framework_engine import (
+    FrameworkBacktestResult,
+    FrameworkPortfolioBacktester,
+)
 from quant_system.core.config import AppConfig
 from quant_system.core.models import Market
 
@@ -410,6 +415,7 @@ def record_framework_experiment(
     start: str,
     end: str,
     log_path: str | Path | None = None,
+    *, inputs=None,
 ) -> dict[str, Any]:
     cfg_hash = config.config_hash()
     gs = baseline.global_summary
@@ -432,6 +438,9 @@ def record_framework_experiment(
         "mc_p95_worst_dd_pct": monte_carlo.get("p95_worst_dd_pct"),
         "mc_prob_profit_pct": monte_carlo.get("prob_profitable_pct"),
     }
+    if inputs is not None:
+        rec["run_id"]=uuid4().hex
+        publish(config,inputs,baseline,rec)
     path = Path(log_path) if log_path else Path(config.system.reports_dir) / "experiments_log.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     history: list[dict[str, Any]] = []
@@ -441,7 +450,12 @@ def record_framework_experiment(
         except Exception:
             history = []
     history.insert(0, rec)
-    path.write_text(json.dumps(history[:50], ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp=path.with_suffix(f".{uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(history[:50], ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return rec
 
 
@@ -452,9 +466,10 @@ def run_framework_research(
     eval_start: str = "2021-01-01",
     eval_end: str = "2026-12-01",
     benchmark_data: dict[Market, pd.DataFrame] | None = None,
+    *, inputs=None,
 ) -> FrameworkResearchReport:
     baseline = FrameworkPortfolioBacktester(config).run(
-        daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data
+        daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data, margin_stress=True
     )
     variants = run_variant_comparison(
         config, daily_data, exec_data, eval_start=eval_start, eval_end=eval_end, benchmark_data=benchmark_data
@@ -470,8 +485,9 @@ def run_framework_research(
     )
     mc = run_framework_monte_carlo(config, baseline, n_sims=1000)
     checklist = evaluate_pass_criteria(config, baseline, wfa, plateau, stress_tests=stress)
-    export_trades_csv(baseline.trades, Path(config.system.reports_dir) / "framework_trades.csv")
-    exp_rec = record_framework_experiment(config, baseline, stress, mc, eval_start, eval_end)
+    if inputs is None:
+        export_trades_csv(baseline.trades, Path(config.system.reports_dir) / "framework_trades.csv")
+    exp_rec = record_framework_experiment(config, baseline, stress, mc, eval_start, eval_end, inputs=inputs)
     return FrameworkResearchReport(
         baseline=baseline,
         variant_comparison=variants,

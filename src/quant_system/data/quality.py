@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 from typing import Any
+from uuid import uuid4
 
-import numpy as np
 import pandas as pd
 
 from quant_system.core.models import Market
+from quant_system.data.provenance import digest, encode
 
 
 @dataclass
@@ -131,6 +132,9 @@ class DataQualityValidator:
         )
 
 
+_lineage_lock = RLock()
+
+
 class DataLineageStore:
     """Lightweight JSON lineage log recording source, fetch timestamp, row count, and content checksum."""
 
@@ -147,12 +151,10 @@ class DataLineageStore:
             return {}
 
     def record(self, market: Market, symbol: str, source: str, df: pd.DataFrame) -> dict[str, Any]:
-        data = self._load()
         key = f"{market.value}:{symbol}"
         checksum = ""
         if not df.empty:
-            sample = f"{len(df)}|{df.index.min()}|{df.index.max()}|{float(df['close'].iloc[-1]):.4f}"
-            checksum = hashlib.sha256(sample.encode("utf-8")).hexdigest()[:12]
+            checksum = digest(encode(df))
         entry = {
             "market": market.value,
             "symbol": symbol,
@@ -163,8 +165,15 @@ class DataLineageStore:
             "date_max": str(df.index.max().date()) if not df.empty else "-",
             "version_hash": checksum,
         }
-        data[key] = entry
-        self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        with _lineage_lock:
+            data = self._load()
+            data[key] = entry
+            temp = self.path.with_suffix(f".{uuid4().hex}.tmp")
+            try:
+                temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                temp.replace(self.path)
+            finally:
+                temp.unlink(missing_ok=True)
         return entry
 
     def list_all(self) -> list[dict[str, Any]]:

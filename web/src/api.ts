@@ -758,7 +758,16 @@ export type Venue = "okx" | "demo" | "stock";
 export interface ResearchPayload {
   config_hash?: string;
   deployment_commit?: string;
-  inputs?: { venue: Venue; scope: string; listings_as_of: string };
+  inputs?: {
+    venue: Venue; scope: string; listings_as_of: string;
+    data_hash?: string;
+    series?: Record<string, { bars: number; last: string; sha256: string; sources: Record<string,number> }>;
+  };
+  margin_stress?: Array<{
+    mode: "cross" | "isolated"; leverage: number | null; samples: number; gap: number;
+    before_stop: number; failed_stop: number; incomplete: number; minimum_buffer_pct: number | null;
+    worst: null | { market: string; symbols: string[]; time: string; phase: string; buffer: number; currency: string };
+  }>;
   big_winners?: Array<{ threshold: number; count: number; sample: number; profit_share_pct: number | null }>;
   start: string;
   end: string;
@@ -908,6 +917,8 @@ export const api = {
   resolveAlert: (id: string) => request<any>(`/api/alerts/${id}/resolve`, { method: "POST" }),
   saveWebhooks: (body: WebhookConfig) => request<WebhookConfig>("/api/webhooks", { method: "PUT", body: JSON.stringify(body) }),
   testWebhooks: () => request<{ delivered_channels: string[]; success: boolean }>("/api/webhooks/test", { method: "POST" }),
+  checkInputs: (id: string) => request<{ data_hash: string; checked: number; changed: {key: string; reason: string}[] }>(
+    `/api/research/check-inputs?run_id=${encodeURIComponent(id)}`),
   getLatestResearch: () => request<ResearchPayload>("/api/research/latest"),
   runResearch: (start: string, end: string, refresh = false, exit_mode?: string, venue: Venue = "okx") =>
     request<ResearchPayload>("/api/research/run", {

@@ -8,6 +8,7 @@ import pandas as pd
 
 from quant_system.core.config import AppConfig
 from quant_system.core.models import Market, Timeframe
+from quant_system.data.provenance import capture, fingerprint, prices
 from quant_system.data.store import DataWarehouse
 from quant_system.live.discipline import closes
 from quant_system.live.market_clock import latest_bar
@@ -55,6 +56,7 @@ class ResearchInputs:
     execution: dict
     benchmarks: dict
     manifest: dict
+    frames: dict[str, bytes]
 
 
 def load_inputs(
@@ -64,25 +66,34 @@ def load_inputs(
     end: str,
     refresh: bool = False,
     venue: Venue = "okx",
+    *,
+    as_of: str | None = None,
 ) -> ResearchInputs:
     if venue not in (*LISTED, "stock") or date.fromisoformat(end) < date.fromisoformat(
         start
     ):
         raise ValueError("请检查研究时间范围及市场口径")
     since = (pd.Timestamp(start) - pd.Timedelta(days=270)).date().isoformat()
-    now = pd.Timestamp.now(tz="UTC")
+    now = pd.Timestamp(as_of).tz_convert("UTC") if as_of else pd.Timestamp.now(tz="UTC")
     until = pd.Timestamp(end, tz="UTC") + pd.Timedelta(days=1)
     if until.normalize() > now.normalize() + pd.Timedelta(days=1):
         raise ValueError("研究结束日不可晚于今天")
     now = min(now, until)
     daily, execution, benchmarks = {}, {}, {}
+    frames = {}
+    series = {}
     manifest = {
+        "start": start,
+        "end": end,
+        "since": since,
+        "as_of": now.isoformat(),
+        "series": series,
         "venue": venue,
         "scope": "静态研究池",
         "symbols": {},
         "listings_as_of": "2026-12-22",
     }
-    for market, mc in cfg.markets.items():
+    for market, mc in sorted(cfg.markets.items(), key=lambda item: item[0].value):
         if not mc.enabled:
             continue
         daily[market], execution[market] = {}, {}
@@ -104,7 +115,10 @@ def load_inputs(
                 df.index < pd.Timestamp(start)
             ).sum() < cfg.framework.direction_ma_period:
                 raise ValueError(f"{symbol} 缺少足够的预热行情，请先补充数据")
-            return df
+            key = f"{market.value}/{symbol}/{period.value}"
+            info, frames[key] = capture(df, market, symbol, period)
+            series[key] = {**info, "file": f"bars/{len(series):04d}.csv"}
+            return prices(df)
 
         for sym in dict.fromkeys([mc.benchmark, *mc.universe.all_symbols]):
             day = bars(sym, Timeframe.D1)
@@ -146,4 +160,5 @@ def load_inputs(
                 < cfg.framework.direction_ma_period
             ):
                 raise ValueError("沪深 300 基准不完整或预热不足，无法核实大盘过滤")
-    return ResearchInputs(daily, execution, benchmarks, manifest)
+    manifest["data_hash"] = fingerprint(series)
+    return ResearchInputs(daily, execution, benchmarks, manifest, frames)

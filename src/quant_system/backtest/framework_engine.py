@@ -14,12 +14,13 @@ Implements:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from quant_system.backtest.margin import MarginProbe
 from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig, FrameworkConfig
 from quant_system.core.models import (
@@ -30,8 +31,15 @@ from quant_system.core.models import (
     StandardTradeLog,
     Timeframe,
 )
-from quant_system.risk.allocator import allocation_priority, excessive_gap, strategy_leverage_cap
-from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
+from quant_system.regime.ma60_filter import (
+    align_daily_direction_to_execution,
+    compute_daily_direction_series,
+)
+from quant_system.risk.allocator import (
+    allocation_priority,
+    excessive_gap,
+    strategy_leverage_cap,
+)
 from quant_system.strategies.framework_modules import (
     FrameworkEntrySignal,
     compute_a_share_strength,
@@ -163,6 +171,7 @@ class FrameworkBacktestResult:
     rejected_gap_entries: int
     risk_halt_triggered: bool
     risk_halt_time: str | None
+    margin_stress: list[dict] = field(default_factory=list)
 
 
 class FrameworkPortfolioBacktester:
@@ -184,6 +193,7 @@ class FrameworkPortfolioBacktester:
         eval_start: str | pd.Timestamp | None = None,
         eval_end: str | pd.Timestamp | None = None,
         benchmark_data: dict[Market, pd.DataFrame] | None = None,
+        *, margin_stress: bool = False,
     ) -> FrameworkBacktestResult:
         """Run unified multi-market, multi-timeframe simulation.
 
@@ -245,7 +255,14 @@ class FrameworkPortfolioBacktester:
                 aligned = align_daily_direction_to_execution(d_dir, e_df.index, tf)
                 ts_to_idx = {ts: idx for idx, ts in enumerate(e_df.index)}
 
+                # Standard breakout entries require a new high or low. Never prefilter
+                # Tony or EMA pullback variants, which can enter inside the range.
+                possible = None
+                if not fw.tony_canonical_mode and not fw.enable_ema21_pullback_addon_entry:
+                    possible = ((e_df.close > ind_df.hh20) | (e_df.close < ind_df.ll20)).to_numpy()
                 prepared[(m, sym)] = {
+                    "possible": possible,
+                    "ohlc": e_df[["open", "low", "high", "close"]].to_numpy(dtype=float),
                     "market": m,
                     "symbol": sym,
                     "timeframe": tf,
@@ -433,6 +450,8 @@ class FrameworkPortfolioBacktester:
                 )
             )
 
+        probe = MarginProbe(self.config) if margin_stress else None
+
         # 3. Main chronological simulation loop
         for ts in timeline:
             # Find which symbols have a bar at `ts`
@@ -440,12 +459,17 @@ class FrameworkPortfolioBacktester:
             if not step_keys:
                 continue
 
+            if probe:
+                stress_bars = {k: tuple(prepared[k]["ohlc"][prepared[k]["ts_to_idx"][ts], :3]) for k in step_keys}
+                probe.check(ts, open_legs, stress_bars, market_cash, opening=True)
+
             # --- PHASE A: Bar Open (Pending Exits first, then Pending Entries) ---
             for key in step_keys:
+                if not open_legs[key]:
+                    continue
                 p = prepared[key]
                 i = p["ts_to_idx"][ts]
-                bar = p["exec_df"].iloc[i]
-                open_px = float(bar["open"])
+                open_px = float(p["ohlc"][i, 0])
                 m, sym = key
                 mc = self.config.markets[m]
 
@@ -681,16 +705,17 @@ class FrameworkPortfolioBacktester:
                                     x.current_stop = unified_stop
                                     x.breakeven_activated = True
 
+            if probe:
+                probe.check(ts, open_legs, stress_bars, market_cash, opening=False)
+
             # --- PHASE B: Intrabar Exchange-Hosted Stop Loss & Fixed 2R Take Profit ---
             for key in step_keys:
                 p = prepared[key]
                 i = p["ts_to_idx"][ts]
-                bar = p["exec_df"].iloc[i]
-                open_px = float(bar["open"])
-                high_px = float(bar["high"])
-                low_px = float(bar["low"])
-                close_px = float(bar["close"])
+                open_px, low_px, high_px, close_px = map(float, p["ohlc"][i])
                 last_close_price[key] = close_px
+                if not open_legs[key]:
+                    continue
                 m, sym = key
                 mc = self.config.markets[m]
 
@@ -762,6 +787,8 @@ class FrameworkPortfolioBacktester:
                 for key in step_keys:
                     p = prepared[key]
                     i = p["ts_to_idx"][ts]
+                    if not open_legs[key] and p["possible"] is not None and not p["possible"][i]:
+                        continue
                     bar = p["exec_df"].iloc[i]
                     ind = p["ind_df"].iloc[i]
                     high_px = float(bar["high"])
@@ -1059,6 +1086,7 @@ class FrameworkPortfolioBacktester:
             rejected_gap_entries=rejected_gap_entries,
             risk_halt_triggered=risk_halted,
             risk_halt_time=risk_halt_time,
+            margin_stress=[asdict(s) for s in probe.scenarios] if probe else [],
         )
 
     def _compute_summary(

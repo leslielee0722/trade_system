@@ -523,6 +523,7 @@ class AShareUniverseManager:
                                 "close": snap_close,
                                 "volume": snap_vol,
                                 "turnover": snap_amt,
+                                "bar_source": "sina:snapshot" if snapshot_fetcher is None else "custom:snapshot",
                             }
                         ],
                         index=pd.DatetimeIndex([ref_trade_ts], name="timestamp"),
@@ -551,6 +552,8 @@ class AShareUniverseManager:
                     df = kline_fn(sym, bars=bars_req)
                     if df is None or df.empty:
                         return False
+                    if "bar_source" not in df:
+                        df = df.assign(bar_source="tencent:history" if kline_fetcher is None else "custom:history")
                     self.warehouse.save_ohlcv(Market.A_SHARE, sym, df, Timeframe.D1)
                     return True
 

@@ -52,6 +52,10 @@ class DataWarehouse:
         folder.mkdir(parents=True, exist_ok=True)
         return folder / f"{_safe_symbol(symbol)}.parquet"
 
+    def cached_ohlcv(self,market,symbol,timeframe):
+        path=self.data_dir/market.value.lower()/timeframe.value.lower()/f"{_safe_symbol(symbol)}.parquet"
+        return normalize_ohlcv(pd.read_parquet(path))
+
     def _atomic_write_parquet(self, df: pd.DataFrame, path: Path) -> None:
         """P1-10: Write Parquet atomically via per-write unique tmp file + os.replace (thread-safe)."""
         tmp_path = path.with_suffix(f".tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}.parquet")

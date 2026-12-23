@@ -207,6 +207,8 @@ class CryptoCCXTProvider(DataProvider):
         # 1) Primary: Direct OKX v5 public candles (authentic BTC-USDT-SWAP 4H/1D multi-year data)
         try:
             okx_df = self._fetch_via_okx_direct(symbol, start_dt, end_dt, timeframe)
+            if not okx_df.empty:
+                okx_df = okx_df.assign(bar_source="okx:swap")
             if not okx_df.empty and okx_df.index.min() <= start_dt + pd.Timedelta(days=30):
                 return okx_df
         except Exception as exc:
@@ -220,7 +222,7 @@ class CryptoCCXTProvider(DataProvider):
                 try:
                     df = self._fetch_via_exchange(ex_id, symbol, start_ms, end_ms, tf_str)
                     if not df.empty:
-                        ccxt_df = df
+                        ccxt_df = df.assign(bar_source=f"ccxt:{ex_id}:spot")
                         break
                 except Exception as exc:
                     logger.warning("CCXT %s failed for %s: %s", ex_id, symbol, exc)
@@ -233,8 +235,10 @@ class CryptoCCXTProvider(DataProvider):
             try:
                 yf_df = self._fetch_yfinance(symbol, start_dt, end_dt, timeframe)
                 if not yf_df.empty:
+                    yf_df = yf_df.assign(bar_source="yfinance:spot-usd")
                     if not ccxt_df.empty:
-                        merged = normalize_ohlcv(pd.concat([yf_df, ccxt_df]))
+                        supplementary = yf_df.loc[~yf_df.index.isin(ccxt_df.index)]
+                        merged = normalize_ohlcv(pd.concat([supplementary, ccxt_df]))
                         return merged.loc[(merged.index >= start_dt) & (merged.index <= end_dt)]
                     return yf_df.loc[(yf_df.index >= start_dt) & (yf_df.index <= end_dt)]
             except Exception as exc:

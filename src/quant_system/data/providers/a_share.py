@@ -67,62 +67,102 @@ class AShareAkShareProvider(DataProvider):
             if timeframe == Timeframe.D1:
                 # 1. Index
                 if code in A_SHARE_INDEX_PREFIXES:
-                    for fn in [
-                        lambda: ak.index_zh_daily_sina(symbol=prefixed),
-                        lambda: ak.index_zh_daily_tx(symbol=prefixed),
-                        lambda: ak.index_zh_daily_em(symbol=prefixed, start_date=start_str, end_date=end_str),
-                    ]:
+                    for source, fn in zip(
+                        ("index:sina", "index:tencent", "index:eastmoney"),
+                        [
+                            lambda: ak.index_zh_daily_sina(symbol=prefixed),
+                            lambda: ak.index_zh_daily_tx(symbol=prefixed),
+                            lambda: ak.index_zh_daily_em(
+                                symbol=prefixed, start_date=start_str, end_date=end_str
+                            ),
+                        ],
+                        strict=True,
+                    ):
                         try:
                             raw = fn()
                             norm = normalize_ohlcv(_clean_cn_turnover(raw))
                             if not norm.empty:
-                                return norm.loc[(norm.index >= start_dt) & (norm.index <= end_dt)]
+                                return norm.assign(bar_source=source).loc[
+                                    (norm.index >= start_dt) & (norm.index <= end_dt)
+                                ]
                         except Exception as exc:
                             logger.debug("Index source failed for %s: %s", symbol, exc)
 
                 # 2. ETF
                 elif code.startswith(A_SHARE_ETF_PREFIXES):
-                    for fn in [
-                        lambda: ak.fund_etf_hist_sina(symbol=prefixed),
-                        lambda: ak.fund_etf_hist_em(
-                            symbol=code, period="daily", start_date=start_str, end_date=end_str, adjust="qfq"
-                        ),
-                    ]:
+                    for source, fn in zip(
+                        ("etf:sina", "etf:eastmoney:qfq"),
+                        [
+                            lambda: ak.fund_etf_hist_sina(symbol=prefixed),
+                            lambda: ak.fund_etf_hist_em(
+                                symbol=code,
+                                period="daily",
+                                start_date=start_str,
+                                end_date=end_str,
+                                adjust="qfq",
+                            ),
+                        ],
+                        strict=True,
+                    ):
                         try:
                             raw = fn()
                             norm = normalize_ohlcv(_clean_cn_turnover(raw))
                             if not norm.empty:
-                                return norm.loc[(norm.index >= start_dt) & (norm.index <= end_dt)]
+                                return norm.assign(bar_source=source).loc[
+                                    (norm.index >= start_dt) & (norm.index <= end_dt)
+                                ]
                         except Exception as exc:
                             logger.debug("ETF source failed for %s: %s", symbol, exc)
 
                 # 3. Individual A-share stock (qfq forward adjusted)
                 else:
-                    for fn in [
-                        lambda: ak.stock_zh_a_hist_tx(
-                            symbol=prefixed, start_date=start_str, end_date=end_str, adjust="qfq"
-                        ),
-                        lambda: ak.stock_zh_a_hist_sina(
-                            symbol=prefixed, start_date=start_str, end_date=end_str, adjust="qfq"
-                        ),
-                        lambda: ak.stock_zh_a_hist_em(
-                            symbol=code, period="daily", start_date=start_str, end_date=end_str, adjust="qfq"
-                        ),
-                    ]:
+                    for source, fn in zip(
+                        ("stock:tencent:qfq", "stock:sina:qfq", "stock:eastmoney:qfq"),
+                        [
+                            lambda: ak.stock_zh_a_hist_tx(
+                                symbol=prefixed,
+                                start_date=start_str,
+                                end_date=end_str,
+                                adjust="qfq",
+                            ),
+                            lambda: ak.stock_zh_a_hist_sina(
+                                symbol=prefixed,
+                                start_date=start_str,
+                                end_date=end_str,
+                                adjust="qfq",
+                            ),
+                            lambda: ak.stock_zh_a_hist_em(
+                                symbol=code,
+                                period="daily",
+                                start_date=start_str,
+                                end_date=end_str,
+                                adjust="qfq",
+                            ),
+                        ],
+                        strict=True,
+                    ):
                         try:
                             raw = fn()
                             norm = normalize_ohlcv(_clean_cn_turnover(raw))
                             if not norm.empty:
-                                return norm.loc[(norm.index >= start_dt) & (norm.index <= end_dt)]
+                                return norm.assign(bar_source=source).loc[
+                                    (norm.index >= start_dt) & (norm.index <= end_dt)
+                                ]
                         except Exception as exc:
                             logger.debug("Stock source failed for %s: %s", symbol, exc)
 
             elif timeframe == Timeframe.H1:
-                raw = ak.stock_zh_a_hist_min_sina(symbol=prefixed, period="60", adjust="qfq")
+                raw = ak.stock_zh_a_hist_min_sina(
+                    symbol=prefixed, period="60", adjust="qfq"
+                )
                 norm = normalize_ohlcv(_clean_cn_turnover(raw))
-                return norm.loc[(norm.index >= start_dt) & (norm.index <= end_dt)]
+                return norm.assign(bar_source="stock:sina:qfq").loc[
+                    (norm.index >= start_dt) & (norm.index <= end_dt)
+                ]
         except Exception as exc:
-            logger.warning("AkShare failed for %s (%s); falling back to yfinance.", symbol, exc)
+            logger.warning(
+                "AkShare failed for %s (%s); falling back to yfinance.", symbol, exc
+            )
 
         # Fallback: yfinance
         try:
@@ -138,14 +178,18 @@ class AShareAkShareProvider(DataProvider):
                 auto_adjust=True,
                 progress=False,
             )
-            return normalize_ohlcv(df)
+            return normalize_ohlcv(df).assign(bar_source="yfinance:adjusted")
         except Exception as exc:
-            logger.error("Fallback yfinance also failed for A-share %s: %s", symbol, exc)
+            logger.error(
+                "Fallback yfinance also failed for A-share %s: %s", symbol, exc
+            )
             return normalize_ohlcv(pd.DataFrame())
 
     def fetch_security_meta(self, symbol: str) -> dict[str, object]:
         code, _ = _split_cn_symbol(symbol)
-        is_etf_or_index = code in A_SHARE_INDEX_PREFIXES or code.startswith(A_SHARE_ETF_PREFIXES)
+        is_etf_or_index = code in A_SHARE_INDEX_PREFIXES or code.startswith(
+            A_SHARE_ETF_PREFIXES
+        )
         meta: dict[str, object] = {
             "symbol": symbol,
             "market": Market.A_SHARE.value,

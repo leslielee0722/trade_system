@@ -35,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from quant_system import __version__
+from quant_system.backtest.archive import compare_cache, run_directory
 from quant_system.backtest.framework_research import run_framework_research
 from quant_system.backtest.inputs import Venue, load_inputs
 from quant_system.core.asset_master import AssetMasterRegistry
@@ -1262,7 +1263,7 @@ def create_app(
                     "max_dd": "按报告区间计算",
                     "sharpe": "按报告区间计算",
                     "pf": "按报告区间计算",
-                    "takeaway": "核对报告版本、配置及市场范围。历史回放未模拟交易所强平。",
+                    "takeaway": "核对报告版本、配置及市场范围。保证金压力测试单独展示，不计入回放净值。",
                 },
             ],
         }
@@ -2452,6 +2453,7 @@ def create_app(
             "variant_comparison": report.variant_comparison,
             "parameter_plateau": report.parameter_plateau,
             "pass_checklist": report.pass_checklist,
+            "margin_stress": bl.margin_stress,
             "strategy_leaderboard": report.variant_comparison,
             "tier_validation": bl.grouped_stats,
             "ablation_table": report.variant_comparison,
@@ -2470,9 +2472,34 @@ def create_app(
             "trades_sample": trades_dicts[-60:][::-1],
         }
 
+    def research_file(run_id,filename):
+        try:
+            path=run_directory(cfg.system.reports_dir,run_id)/filename
+        except ValueError as exc:
+            raise HTTPException(404,"研究编号无效") from exc
+        if not path.is_file():
+            raise HTTPException(404,"研究文件不存在")
+        return path
+
+    @app.get("/api/research/replay.zip")
+    def download_replay(run_id:str)->FileResponse:
+        return FileResponse(research_file(run_id,"replay.zip"),filename=f"replay-{run_id}.zip",media_type="application/zip")
+
+    @app.get("/api/research/check-inputs")
+    @exclusive(ops.research)
+    def check_inputs(run_id:str):
+        report=get_latest_research()
+        if report.get("experiment_record",{}).get("run_id")!=run_id or "series" not in report.get("inputs",{}):
+            raise HTTPException(409,"报告已更新或缺少行情摘要，请刷新页面")
+        return compare_cache(warehouse,report["inputs"])
+
     @app.get("/api/research/trades.csv")
-    def download_trades_csv() -> FileResponse:
-        csv_path = Path(cfg.system.reports_dir) / "framework_trades.csv"
+    def download_trades_csv(run_id:str|None=None) -> FileResponse:
+        if run_id is None and research_cache_path.exists():
+            rec=get_latest_research().get("experiment_record",{})
+            if rec.get("replay"):
+                run_id=rec["run_id"]
+        csv_path = research_file(run_id,"trades.csv") if run_id is not None else Path(cfg.system.reports_dir) / "framework_trades.csv"
         if not csv_path.exists():
             raise HTTPException(status_code=404, detail="尚未生成交易日志 CSV，请先运行一次研究回测。")
         return FileResponse(path=str(csv_path), filename="framework_trades_30fields.csv", media_type="text/csv")
@@ -2499,7 +2526,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         report = run_framework_research(
-            run_cfg, inputs.daily, inputs.execution, eval_start=req.start, eval_end=req.end, benchmark_data=inputs.benchmarks
+            run_cfg, inputs.daily, inputs.execution, eval_start=req.start, eval_end=req.end, benchmark_data=inputs.benchmarks, inputs=inputs
         )
         payload = _serialize_framework_research(report, req.start, req.end)
         payload.update(inputs=inputs.manifest, config_hash=run_cfg.config_hash(), deployment_commit=deploy_commit)

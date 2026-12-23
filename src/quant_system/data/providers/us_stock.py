@@ -39,7 +39,7 @@ class USStockYFinanceProvider(DataProvider):
                 auto_adjust=True,
                 progress=False,
             )
-            return normalize_ohlcv(df)
+            return normalize_ohlcv(df).assign(bar_source="yfinance:adjusted")
         except Exception as exc:
             logger.error("yfinance failed for US symbol %s: %s", symbol, exc)
             return normalize_ohlcv(pd.DataFrame())

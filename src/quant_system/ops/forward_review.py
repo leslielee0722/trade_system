@@ -1,0 +1,102 @@
+"""Forward Observation & Per-Market Review Report Generator (T28).
+
+Strictly read-only: NEVER mutates config, DBs, or trading switches.
+Forbids masking an individual market failure with consolidated portfolio profitability.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from quant_system.core.config import AppConfig
+from quant_system.live.shadow_runner import ShadowObservationStore
+from quant_system.ops.readiness_report import build_readiness_report_from_disk
+
+
+def render_forward_review_markdown(
+    cfg: AppConfig,
+    *,
+    data_dir: str | Path | None = None,
+    reports_dir: str | Path | None = None,
+    evidence_dir: str | Path | None = None,
+    deployment_commit: str | None = None,
+    as_of_utc: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build T28 `forward_review.md` and structured JSON payload strictly read-only."""
+    d_dir = Path(data_dir) if data_dir is not None else Path(cfg.system.data_dir)
+    r_dir = Path(reports_dir) if reports_dir is not None else Path(cfg.system.reports_dir)
+    now_iso = as_of_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    readiness = build_readiness_report_from_disk(
+        cfg,
+        data_dir=d_dir,
+        reports_dir=r_dir,
+        evidence_dir=evidence_dir,
+        deployment_commit=deployment_commit,
+        as_of_utc=now_iso,
+    )
+    en_m = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
+    dis_m = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
+    shadow = ShadowObservationStore.inspect_readonly(
+        d_dir / "shadow_ledger.db",
+        enabled_markets=en_m,
+        disabled_markets=dis_m,
+        environment=cfg.system.environment,
+        rule_version=cfg.framework.rule_version,
+        config_hash=cfg.config_hash(),
+        as_of_utc=now_iso,
+    )
+
+    prog = shadow["observation_progress"]
+    integ = shadow["integrity"]
+    lines = [
+        "# T28 分市场前向观察与模拟准入评审报告",
+        "",
+        f"- 评审时间 (UTC): `{now_iso}` | 环境: `{cfg.system.environment}` | 提交: `{deployment_commit or 'local'}`",
+        f"- 生效规则: `{cfg.framework.rule_version}` | 配置摘要: `{cfg.config_hash()}`",
+        f"- 总体建议: **`{readiness['overall_recommendation']}`**（`auto_modifies_config=False`, `auto_enables_trading=False`）",
+        "",
+        "## 一、阶段门禁状态",
+        "",
+        "| 阶段 | 状态 | 证据引用 | 阻断或缺失项 |",
+        "|---|---|---|---|",
+    ]
+    for g in readiness["gates"]:
+        lines.append(f"| `{g['gate']}` | `{g['status']}` | `{g['evidence_ref']}` | {g['failure_reason'] or '无'} |")
+
+    lines.extend([
+        "",
+        "## 二、影子观察窗口进度（严格按当前版本批次隔离）",
+        "",
+        f"- 批次 ID: `{shadow['batch_id']}` | 旧版未归属/历史窗口（不计入本批）: `{shadow['legacy_unattributed_windows_count']}`",
+        f"- 连续自然日跨度: `{prog['calendar_span_days']} / {prog['required_calendar_days']}`（有效覆盖天数 `{prog['calendar_days']}`）",
+        f"- A 股有效交易日: `{prog['a_share_trading_days']} / {prog['required_a_share_days']}` | BTC 日线窗口: `{prog['btc_daily_windows']} / {prog['required_btc_days']}` | 美股: `{'已停用 (NOT_APPLICABLE)' if 'US_STOCK' in dis_m else str(prog['us_trading_days'])}`",
+        f"- 演练核验: 计划重启=`{prog['planned_restart_drill_passed']}` | 隔离断网=`{prog['isolated_disconnect_drill_passed']}`",
+        f"- 完整性: 未解释缺失=`{integ['unexplained_missing']}` | 日历未知=`{integ['calendar_unknown_windows']}` | 重复意图=`{integ['duplicate_intents']}` | 决策比对状态=`{integ['decision_diff_status']}`",
+        "",
+        "## 三、逐市场独立评审结论（严禁用组合总盈利抵消单市场失败）",
+        "",
+        "| 市场 | 影子覆盖状态 | 准入判定 | 依据与下一次复核条件 |",
+        "|---|---|---|---|",
+    ])
+    for m_key in sorted(readiness["markets"].keys()):
+        mr = readiness["markets"][m_key]
+        ms = shadow["markets"].get(m_key, {})
+        cov_str = (
+            "NOT_APPLICABLE"
+            if ms.get("status") == "NOT_APPLICABLE"
+            else f"按时={ms.get('on_time_rate_pct')}% / 最终={ms.get('final_coverage_rate_pct')}% (缺={ms.get('still_missing', 0)})"
+        )
+        lines.append(f"| `{m_key}` | {cov_str} | `{mr['status']}` | {mr['failure_reason'] or '满足复核条件'} |")
+
+    lines.extend([
+        "",
+        "## 四、未决证据清单",
+        "",
+        f"- 缺失文件: `{readiness['evidence_inventory'].get('missing', [])}`",
+        f"- 损坏文件: `{readiness['evidence_inventory'].get('corrupt', [])}`",
+        f"- 过期文件: `{readiness['evidence_inventory'].get('expired', [])}`",
+    ])
+    return "\n".join(lines) + "\n", {"readiness": readiness, "shadow": shadow}

@@ -321,6 +321,30 @@ def readiness_report_cmd(
     console.print_json(data=report)
 
 
+@app.command("forward-review")
+def forward_review_cmd(
+    output_md: Path | None = typer.Option(None, help="Optional path to write forward_review.md"),
+    evidence_dir: Path | None = typer.Option(None, help="Optional evidence directory override"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Generate strictly read-only T28 per-market forward observation review report."""
+    import os
+    from quant_system.ops.forward_review import render_forward_review_markdown
+
+    cfg = load_config(config_path)
+    md, payload = render_forward_review_markdown(
+        cfg,
+        data_dir=Path(cfg.system.data_dir),
+        reports_dir=Path(cfg.system.reports_dir),
+        evidence_dir=evidence_dir,
+        deployment_commit=os.environ.get("DEPLOYMENT_COMMIT", "local"),
+    )
+    if output_md is not None:
+        output_md.parent.mkdir(parents=True, exist_ok=True)
+        output_md.write_text(md, encoding="utf-8")
+    console.print(md)
+
+
 @app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),

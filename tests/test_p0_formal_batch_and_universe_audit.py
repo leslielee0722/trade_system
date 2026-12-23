@@ -468,6 +468,37 @@ def test_isolated_drills_three_entry_safety_and_legacy_audit(tmp_path: Path) -> 
         g1_evidence_sha256="f" * 64,
         g1_evidence_verified_at_utc="2026-12-23T10:46:21Z",
     )
+    # P0-3 & P1: Real isolated recovery jobs in ledger.db corroborate both drills (F18)
+    ledger_drill = PortfolioLedger(tmp_path / "ledger.db", cfg)
+    cl_r = ledger_drill.claim_scan_job(
+        market="BTC", target_close_date="2026-12-23", scheduled_at="2026-12-24T00:06:00Z",
+        rule_version=cfg.framework.rule_version, config_hash=cfg.config_hash(),
+        trigger_type="RECOVERY", lease_owner="drill:r", now_iso="2026-12-24T00:06:00Z",
+        recovery_only=True, universe_known=True, universe_symbols=["BTC/USDT"],
+    )
+    assert cl_r is not None
+    ledger_drill.commit_scan_attempt(
+        job_id=cl_r["job_id"], attempt_id=cl_r["attempt_id"], lease_token=cl_r["lease_token"],
+        now_iso="2026-12-24T00:07:30Z", status="COMPLETED", end_reason="OK_RECOVERY",
+        universe_known=True, universe_symbols=["BTC/USDT"],
+        symbol_results=[{"symbol": "BTC/USDT", "status": "NO_SIGNAL", "bar_count": 100, "last_bar_date": "2026-12-23", "detail": ""}],
+        is_complete_coverage=True, summary={"signals_approved": 0},
+    )
+    cl_d = ledger_drill.claim_scan_job(
+        market="A_SHARE", target_close_date="2026-12-24", scheduled_at="2026-12-24T07:07:00Z",
+        rule_version=cfg.framework.rule_version, config_hash=cfg.config_hash(),
+        trigger_type="RECOVERY", lease_owner="drill:d", now_iso="2026-12-24T07:07:00Z",
+        recovery_only=True, universe_known=True, universe_symbols=["600519.SH"],
+    )
+    assert cl_d is not None
+    ledger_drill.commit_scan_attempt(
+        job_id=cl_d["job_id"], attempt_id=cl_d["attempt_id"], lease_token=cl_d["lease_token"],
+        now_iso="2026-12-24T07:11:00Z", status="COMPLETED", end_reason="OK_RECOVERY",
+        universe_known=True, universe_symbols=["600519.SH"],
+        symbol_results=[{"symbol": "600519.SH", "status": "NO_SIGNAL", "bar_count": 100, "last_bar_date": "2026-12-24", "detail": ""}],
+        is_complete_coverage=True, summary={"signals_approved": 0},
+    )
+
     d1 = shadow.record_drill(
         "PLANNED_RESTART",
         passed=True,
@@ -475,9 +506,10 @@ def test_isolated_drills_three_entry_safety_and_legacy_audit(tmp_path: Path) -> 
         fault_started_at="2026-12-24T00:05:00Z",
         detected_at="2026-12-24T00:06:00Z",
         recovered_at="2026-12-24T00:08:00Z",
-        backfill_job_id="scan_BTC_2026-12-23_drill1",
+        backfill_job_id=cl_r["job_id"],
         orders_emitted=0,
         notes="Isolated restart drill",
+        ledger_db_path=ledger_drill.db_path,
     )
     d2 = shadow.record_drill(
         "ISOLATED_DISCONNECT",
@@ -486,9 +518,10 @@ def test_isolated_drills_three_entry_safety_and_legacy_audit(tmp_path: Path) -> 
         fault_started_at="2026-12-24T07:05:00Z",
         detected_at="2026-12-24T07:07:00Z",
         recovered_at="2026-12-24T07:12:00Z",
-        backfill_job_id="scan_A_SHARE_2026-12-24_drill2",
+        backfill_job_id=cl_d["job_id"],
         orders_emitted=0,
         notes="Isolated disconnect drill",
+        ledger_db_path=ledger_drill.db_path,
     )
     assert d1["evidence_verified"] is True
     assert d2["evidence_verified"] is True
@@ -502,8 +535,259 @@ def test_isolated_drills_three_entry_safety_and_legacy_audit(tmp_path: Path) -> 
     assert (tmp_path / "p1_es" / "risk_matrix.csv").exists()
 
     # P1 legacy issues audit preserves uncorroborated liquidation notice as PENDING_VERIFICATION
-    ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
-    leg = build_legacy_issues_audit_report(ledger_db_path=ledger.db_path, output_dir=tmp_path / "p1_leg")
+    leg = build_legacy_issues_audit_report(ledger_db_path=ledger_drill.db_path, output_dir=tmp_path / "p1_leg")
     assert leg["blocks_g2_release"] is True
     liq_item = next(i for i in leg["items"] if i["id"] == "LEGACY-BTC-LIQUIDATION-NOTICE")
     assert liq_item["status"] == "PENDING_VERIFICATION"
+
+
+def _seed_recovery_job(ledger: PortfolioLedger, *, market: str, close_date: str, started: str, finished: str, rv: str, ch: str, complete: bool = True) -> str:
+    sym = "BTC/USDT" if market == "BTC" else "600519.SH"
+    cl = ledger.claim_scan_job(
+        market=market, target_close_date=close_date, scheduled_at=started,
+        rule_version=rv, config_hash=ch, trigger_type="RECOVERY", lease_owner="drill",
+        now_iso=started, recovery_only=True, universe_known=True, universe_symbols=[sym],
+        allow_rerun_completed=True,
+    )
+    assert cl is not None
+    ledger.commit_scan_attempt(
+        job_id=cl["job_id"], attempt_id=cl["attempt_id"], lease_token=cl["lease_token"],
+        now_iso=finished,
+        status="COMPLETED" if complete else "DEGRADED",
+        end_reason="OK_RECOVERY" if complete else "DATA_GAPS:1",
+        universe_known=True, universe_symbols=[sym],
+        symbol_results=[{"symbol": sym, "status": "NO_SIGNAL" if complete else "STALE_DATA", "bar_count": 100, "last_bar_date": close_date, "detail": ""}],
+        is_complete_coverage=complete, summary={"signals_approved": 0},
+    )
+    return str(cl["job_id"])
+
+
+def test_f17_diagnostic_inactive_and_digest_mismatched_batches_blocked_for_g2(tmp_path: Path) -> None:
+    """F17: Diagnostic batch (even with 21 A-share + 30 BTC + 2 drills), inactive old formal batch,
+    and G1 digest mismatch MUST all return shadow_acceptance_met=False and surface explicit blocking reasons!"""
+    from quant_system.live.market_clock import expected_sessions
+
+    cfg = load_config("config/default.yaml")
+    cfg.system.data_dir = str(tmp_path)
+    cfg.system.reports_dir = str(tmp_path / "reports")
+    rv, ch = cfg.framework.rule_version, cfg.config_hash()
+    ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
+    ledger.save_okx_auto_config({"enabled": False})
+    shadow = ShadowObservationStore(tmp_path / "shadow_ledger.db")
+    diag_batch = make_batch_id("paper", rv, ch)
+
+    now_ts = pd.Timestamp("2026-12-22T12:00:00Z")
+    for m in (Market.A_SHARE, Market.BTC):
+        for s in expected_sessions(m, "2026-11-22", "2026-12-21", now_ts)["sessions"]:
+            if s["due"]:
+                shadow.record_window(
+                    observed_date=s["target_close_date"], market=m.value, target_close_date=s["target_close_date"],
+                    on_time=True, decision_diff_verified=True, batch_id=diag_batch,
+                    environment="paper", rule_version=rv, config_hash=ch,
+                )
+    j1 = _seed_recovery_job(ledger, market="BTC", close_date="2026-12-04", started="2026-12-05T00:01:00Z", finished="2026-12-05T00:02:00Z", rv=rv, ch=ch)
+    j2 = _seed_recovery_job(ledger, market="A_SHARE", close_date="2026-12-10", started="2026-12-10T07:05:00Z", finished="2026-12-10T07:06:00Z", rv=rv, ch=ch)
+    shadow.record_drill("PLANNED_RESTART", passed=True, batch_id=diag_batch, fault_started_at="2026-12-05T00:00:00Z", detected_at="2026-12-05T00:01:00Z", recovered_at="2026-12-05T00:03:00Z", backfill_job_id=j1, orders_emitted=0, ledger_db_path=ledger.db_path)
+    shadow.record_drill("ISOLATED_DISCONNECT", passed=True, batch_id=diag_batch, fault_started_at="2026-12-10T07:04:00Z", detected_at="2026-12-10T07:05:00Z", recovered_at="2026-12-10T07:07:00Z", backfill_job_id=j2, orders_emitted=0, ledger_db_path=ledger.db_path)
+
+    ev_dir = tmp_path / "reports" / "evidence"
+    _ev_p, ev_sha = _write_valid_g1_evidence(ev_dir, cfg=cfg, verified_at_utc="2026-12-22T06:00:00Z", batch_id=diag_batch)
+
+    # Diagnostic batch preserves diagnostic metrics, yet MUST NOT pass shadow_acceptance_met or G2!
+    rep_diag = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch, as_of_utc="2026-12-22T06:00:00Z",
+        ledger_db_path=ledger.db_path, expected_g1_evidence_sha256=ev_sha,
+    )
+    assert rep_diag["batch_kind"] == "DIAGNOSTIC"
+    assert rep_diag["diagnostic_window_criteria_met"] is True
+    assert rep_diag["shadow_acceptance_met"] is False
+    assert any("DIAGNOSTIC" in r for r in rep_diag["acceptance_blocking_reasons"])
+
+    ev_loaded = load_readiness_evidence(
+        cfg, data_dir=tmp_path, reports_dir=tmp_path / "reports", evidence_dir=ev_dir, as_of_utc="2026-12-22T12:00:00Z"
+    )
+    assert ev_loaded["shadow_acceptance_met"] is False
+    rd = build_readiness_report_from_disk(
+        cfg, data_dir=tmp_path, reports_dir=tmp_path / "reports", evidence_dir=ev_dir, as_of_utc="2026-12-22T12:00:00Z"
+    )
+    g2 = next(g for g in rd["gates"] if g["gate"] == "ENTER_DEMO_EXECUTION")
+    assert g2["status"] != "PASSED"
+    assert "DIAGNOSTIC" in g2["failure_reason"]
+
+    # Formal batch with mismatched G1 evidence SHA-256 MUST also be blocked!
+    fb1 = shadow.start_formal_batch(
+        environment="paper", rule_version=rv, config_hash=ch, enabled_markets=["A_SHARE", "BTC"],
+        g1_approved_at_utc="2026-11-22T00:00:00Z", g1_evidence_sha256="9" * 64,
+        g1_evidence_verified_at_utc="2026-11-22T00:00:00Z",
+    )
+    rep_mismatch = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch, as_of_utc="2026-12-22T12:00:00Z",
+        ledger_db_path=ledger.db_path, expected_g1_evidence_sha256=ev_sha,
+    )
+    assert rep_mismatch["shadow_acceptance_met"] is False
+    assert any("摘要" in r for r in rep_mismatch["acceptance_blocking_reasons"])
+
+    # Superseding fb1 with fb2 marks fb1 inactive -> querying fb1 explicitly MUST block!
+    shadow.start_formal_batch(
+        environment="paper", rule_version=rv, config_hash=ch, enabled_markets=["A_SHARE", "BTC"],
+        g1_approved_at_utc="2026-12-22T07:00:00Z", g1_evidence_sha256=ev_sha,
+        g1_evidence_verified_at_utc="2026-12-22T06:00:00Z",
+    )
+    rep_old = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch, batch_id=fb1["batch_id"],
+        as_of_utc="2026-12-22T12:00:00Z", ledger_db_path=ledger.db_path,
+    )
+    assert rep_old["shadow_acceptance_met"] is False
+    assert any("非活跃" in r for r in rep_old["acceptance_blocking_reasons"])
+
+
+def test_f18_uncorroborated_pre_g1_fake_failed_and_nonzero_order_drills_rejected(tmp_path: Path) -> None:
+    """F18: Pre-G1 drills, fabricated job_ids, failed jobs, and non-zero order windows MUST ALL fail runtime verification,
+    even if DB `evidence_verified` is tampered to 1! Only real post-G1 completed recovery jobs with 0 orders pass."""
+    from quant_system.live.market_clock import expected_sessions
+
+    cfg = load_config("config/default.yaml")
+    rv, ch = cfg.framework.rule_version, cfg.config_hash()
+    ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
+    shadow = ShadowObservationStore(tmp_path / "shadow_ledger.db")
+
+    ev_sha = "7" * 64
+    fb = shadow.start_formal_batch(
+        environment="paper", rule_version=rv, config_hash=ch, enabled_markets=["A_SHARE", "BTC"],
+        g1_approved_at_utc="2026-11-22T00:01:00Z", g1_evidence_sha256=ev_sha,
+        g1_evidence_verified_at_utc="2026-11-22T00:01:00Z",
+    )
+    now_ts = pd.Timestamp("2026-12-22T12:00:00Z")
+    for m in (Market.A_SHARE, Market.BTC):
+        for s in expected_sessions(m, "2026-11-22", "2026-12-21", now_ts)["sessions"]:
+            if s["due"]:
+                shadow.record_window(
+                    observed_date=s["target_close_date"], market=m.value, target_close_date=s["target_close_date"],
+                    on_time=True, decision_diff_verified=True, batch_id=fb["batch_id"],
+                    environment="paper", rule_version=rv, config_hash=ch,
+                )
+
+    # 1. Pre-G1 drill (Nov 10 < Nov 22) + fabricated job_id -> REJECTED even if tampered in SQLite!
+    d_pre = shadow.record_drill(
+        "PLANNED_RESTART", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-11-10T00:00:00Z", detected_at="2026-11-10T00:01:00Z", recovered_at="2026-11-10T00:02:00Z",
+        backfill_job_id="fake_job_pre_g1", orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    assert d_pre["evidence_verified"] is False
+    # Tamper DB flag to 1 directly -> inspect_readonly MUST still re-verify and REJECT!
+    with sqlite3.connect(tmp_path / "shadow_ledger.db") as conn:
+        conn.execute("UPDATE shadow_drills SET evidence_verified = 1 WHERE drill_id = ?", (d_pre["drill_id"],))
+
+    # 2. Failed/DEGRADED recovery job -> REJECTED!
+    j_fail = _seed_recovery_job(ledger, market="BTC", close_date="2026-12-03", started="2026-12-04T00:02:00Z", finished="2026-12-04T00:03:00Z", rv=rv, ch=ch, complete=False)
+    d_fail = shadow.record_drill(
+        "ISOLATED_DISCONNECT", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-12-04T00:01:00Z", detected_at="2026-12-04T00:02:00Z", recovered_at="2026-12-04T00:04:00Z",
+        backfill_job_id=j_fail, orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    assert d_fail["evidence_verified"] is False
+
+    rep_bad = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch, as_of_utc="2026-12-22T06:00:00Z",
+        ledger_db_path=ledger.db_path, expected_g1_evidence_sha256=ev_sha,
+    )
+    assert rep_bad["observation_progress"]["planned_restart_drill_passed"] is False
+    assert rep_bad["observation_progress"]["isolated_disconnect_drill_passed"] is False
+    assert rep_bad["shadow_acceptance_met"] is False
+
+    # 3. Real completed recovery job WITH an order created during drill window -> REJECTED!
+    j_ord = _seed_recovery_job(ledger, market="BTC", close_date="2026-12-06", started="2026-12-07T00:02:00Z", finished="2026-12-07T00:03:00Z", rv=rv, ch=ch, complete=True)
+    with sqlite3.connect(ledger.db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO oms_orders (
+                cl_ord_id, exchange_ord_id, created_at, updated_at, market, symbol, inst_id,
+                direction, order_type, requested_sz, leverage, state, source
+            ) VALUES ('cl_bad_1', 'ord_bad_1', '2026-12-07T00:02:30Z', '2026-12-07T00:02:30Z',
+                      'BTC', 'BTC/USDT', 'BTC-USDT-SWAP', 'LONG', 'market', 1.0, 1.0, 'SUBMITTED', 'AUTO')
+            """
+        )
+    d_ord = shadow.record_drill(
+        "PLANNED_RESTART", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-12-07T00:01:00Z", detected_at="2026-12-07T00:02:00Z", recovered_at="2026-12-07T00:04:00Z",
+        backfill_job_id=j_ord, orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    assert d_ord["evidence_verified"] is False
+    assert "oms_orders" in d_ord["verification_reason"]
+
+    # 4. Real post-G1 completed recovery jobs with 0 orders -> PASSES!
+    j_ok1 = _seed_recovery_job(ledger, market="BTC", close_date="2026-12-09", started="2026-12-10T00:02:00Z", finished="2026-12-10T00:03:00Z", rv=rv, ch=ch, complete=True)
+    j_ok2 = _seed_recovery_job(ledger, market="A_SHARE", close_date="2026-12-11", started="2026-12-11T07:05:00Z", finished="2026-12-11T07:06:00Z", rv=rv, ch=ch, complete=True)
+    d_ok1 = shadow.record_drill(
+        "PLANNED_RESTART", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-12-10T00:01:00Z", detected_at="2026-12-10T00:02:00Z", recovered_at="2026-12-10T00:04:00Z",
+        backfill_job_id=j_ok1, orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    d_ok2 = shadow.record_drill(
+        "ISOLATED_DISCONNECT", passed=True, batch_id=fb["batch_id"],
+        fault_started_at="2026-12-11T07:04:00Z", detected_at="2026-12-11T07:05:00Z", recovered_at="2026-12-11T07:07:00Z",
+        backfill_job_id=j_ok2, orders_emitted=0, ledger_db_path=ledger.db_path,
+    )
+    assert d_ok1["evidence_verified"] is True
+    assert d_ok2["evidence_verified"] is True
+
+    # Renew G1 evidence BEFORE 30-day expiry (Day 20) as required by T38/T44
+    ev_sha_renewed = "e" * 64
+    shadow.renew_formal_batch_evidence(
+        batch_id=fb["batch_id"],
+        new_evidence_sha256=ev_sha_renewed,
+        new_evidence_verified_at_utc="2026-12-12T06:00:00Z",
+        as_of_utc="2026-12-12T07:00:00Z",
+    )
+    rep_ok = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch, as_of_utc="2026-12-22T06:00:00Z",
+        ledger_db_path=ledger.db_path, expected_g1_evidence_sha256=ev_sha_renewed,
+    )
+    assert rep_ok["observation_progress"]["planned_restart_drill_passed"] is True
+    assert rep_ok["observation_progress"]["isolated_disconnect_drill_passed"] is True
+    assert rep_ok["shadow_acceptance_met"] is True
+
+
+def test_f19_natural_calendar_days_separated_from_cross_market_target_dates(tmp_path: Path) -> None:
+    """F19: At 2026-12-24 15:00:01 CST (07:00:01Z) after G1 at 2026-12-23 18:54 CST (10:54Z),
+    BTC target 12-23 (closes 12-24 08:00 CST) + A-share target 12-24 (closes 12-24 15:00 CST)
+    occur on ONLY 1 natural calendar day (2026-12-24), NOT 2!"""
+    cfg = load_config("config/default.yaml")
+    rv, ch = cfg.framework.rule_version, cfg.config_hash()
+    shadow = ShadowObservationStore(tmp_path / "shadow_ledger.db")
+    fb = shadow.start_formal_batch(
+        environment="paper", rule_version=rv, config_hash=ch, enabled_markets=["A_SHARE", "BTC"],
+        g1_approved_at_utc="2026-12-23T10:54:00Z", g1_evidence_sha256="8" * 64,
+        g1_evidence_verified_at_utc="2026-12-23T10:46:21Z",
+    )
+    shadow.record_window(
+        observed_date="2026-12-23", market="BTC", target_close_date="2026-12-23",
+        on_time=True, decision_diff_verified=True, batch_id=fb["batch_id"],
+        environment="paper", rule_version=rv, config_hash=ch, event_time_utc="2026-12-24T00:05:00Z",
+    )
+    shadow.record_window(
+        observed_date="2026-12-24", market="A_SHARE", target_close_date="2026-12-24",
+        on_time=True, decision_diff_verified=True, batch_id=fb["batch_id"],
+        environment="paper", rule_version=rv, config_hash=ch, event_time_utc="2026-12-24T07:05:00Z",
+    )
+
+    rep = ShadowObservationStore.inspect_readonly(
+        tmp_path / "shadow_ledger.db", enabled_markets=["A_SHARE", "BTC"], disabled_markets=["US_STOCK"],
+        environment="paper", rule_version=rv, config_hash=ch,
+        as_of_utc="2026-12-24T07:00:01Z",  # 2026-12-24 15:00:01 CST
+    )
+    prog = rep["observation_progress"]
+    assert prog["natural_calendar_span_days"] == 1
+    assert prog["natural_calendar_days_covered"] == 1
+    assert prog["calendar_span_days"] == 1
+    assert prog["target_date_span_days"] == 2
+    assert prog["a_share_trading_days"] == 1
+    assert prog["btc_daily_windows"] == 1
+    assert rep["markets"]["A_SHARE"]["expected_windows"] == 1
+    assert rep["markets"]["BTC"]["expected_windows"] == 1
+

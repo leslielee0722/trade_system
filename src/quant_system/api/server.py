@@ -1510,8 +1510,12 @@ def create_app(
 
     @app.get("/api/shadow/report")
     def get_shadow_report() -> dict[str, Any]:
+        import hashlib
+
         enabled_m = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
         disabled_m = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
+        ev_p = Path(cfg.system.reports_dir) / "evidence" / "decision_parity.json"
+        ev_sha = hashlib.sha256(ev_p.read_bytes()).hexdigest() if ev_p.is_file() else None
         return ShadowObservationStore.inspect_readonly(
             Path(cfg.system.data_dir) / "shadow_ledger.db",
             enabled_markets=enabled_m,
@@ -1519,6 +1523,8 @@ def create_app(
             environment=cfg.system.environment,
             rule_version=cfg.framework.rule_version,
             config_hash=cfg.config_hash(),
+            ledger_db_path=Path(cfg.system.data_dir) / "ledger.db",
+            expected_g1_evidence_sha256=ev_sha,
         )
 
     @app.get("/api/readiness/report")

@@ -12,6 +12,7 @@ Guarantees:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -197,6 +198,16 @@ def load_readiness_evidence(
                 conn.close()
 
     # 2. Strictly read-only inspection of shadow_ledger.db (NEVER creates or migrates!)
+    # F17 + F18: Pass actual controlled decision_parity.json SHA-256 and ledger.db path so
+    # formal-batch evidence binding and drill ledger cross-checks are enforced strictly!
+    dec_ev_file = e_dir / "decision_parity.json"
+    actual_g1_sha256: str | None = None
+    if dec_ev_file.exists() and dec_ev_file.is_file():
+        try:
+            actual_g1_sha256 = hashlib.sha256(dec_ev_file.read_bytes()).hexdigest()
+        except Exception:
+            actual_g1_sha256 = None
+
     shadow_db_independent = shadow_path.resolve() != ledger_path.resolve()
     shadow_report = ShadowObservationStore.inspect_readonly(
         shadow_path,
@@ -206,6 +217,8 @@ def load_readiness_evidence(
         rule_version=rule_version,
         config_hash=config_hash,
         as_of_utc=now_iso,
+        ledger_db_path=ledger_path,
+        expected_g1_evidence_sha256=actual_g1_sha256,
     )
     if not shadow_report.get("db_exists"):
         missing_evidence.append(str(shadow_path))
@@ -537,7 +550,8 @@ def load_readiness_evidence(
         "dr_rehearsal_recorded": dr_rehearsal_verified,
         "dr_reason": dr_reason,
         "shadow_report": shadow_report,
-        "shadow_acceptance_met": bool(shadow_report.get("shadow_acceptance_met", False)),
+        "shadow_acceptance_met": bool(shadow_report.get("shadow_acceptance_met", False)) and decision_reproducible,
+        "shadow_blocking_reasons": list(shadow_report.get("acceptance_blocking_reasons") or []),
         "decision_evidence_expiry": dec_expiry_info,
         "demo_execution_authorized": demo_authorized,
         "real_funds_authorized": real_funds_authorized,

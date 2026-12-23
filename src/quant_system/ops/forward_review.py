@@ -7,6 +7,7 @@ Forbids masking an individual market failure with consolidated portfolio profita
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,9 @@ def render_forward_review_markdown(
     )
     en_m = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
     dis_m = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
+    e_dir = Path(evidence_dir) if evidence_dir is not None else (r_dir / "evidence")
+    dec_ev_p = e_dir / "decision_parity.json"
+    actual_g1_sha = hashlib.sha256(dec_ev_p.read_bytes()).hexdigest() if dec_ev_p.is_file() else None
     shadow = ShadowObservationStore.inspect_readonly(
         d_dir / "shadow_ledger.db",
         enabled_markets=en_m,
@@ -47,6 +51,8 @@ def render_forward_review_markdown(
         rule_version=cfg.framework.rule_version,
         config_hash=cfg.config_hash(),
         as_of_utc=now_iso,
+        ledger_db_path=d_dir / "ledger.db",
+        expected_g1_evidence_sha256=actual_g1_sha,
     )
 
     prog = shadow["observation_progress"]
@@ -74,9 +80,10 @@ def render_forward_review_markdown(
         f"- 批次 ID: `{shadow['batch_id']}` | 批次类型: `{bmeta.get('batch_kind', 'DIAGNOSTIC')}` | G1 获准时间(UTC): `{bmeta.get('g1_approved_at_utc') or '未固化'}`",
         f"- G1 证据摘要: `{(bmeta.get('g1_evidence_sha256') or '无')[:16]}` | 证据有效期至: `{bmeta.get('g1_evidence_expires_at_utc') or '默认30天'}`（剩余 `{bmeta.get('g1_evidence_days_remaining')}` 天，过期=`{bmeta.get('g1_evidence_expired', False)}`，禁止自动续期）",
         f"- 准入前诊断窗口（不计入本批、不阻断本批）: `{shadow.get('pre_g1_diagnostic_windows_count', 0)}` | 旧版未归属窗口: `{shadow['legacy_unattributed_windows_count']}`",
-        f"- 连续自然日跨度: `{prog['calendar_span_days']} / {prog['required_calendar_days']}`（有效覆盖天数 `{prog['calendar_days']}`）",
+        f"- 连续自然日跨度(按实际收盘日): `{prog.get('natural_calendar_span_days', prog['calendar_span_days'])} / {prog['required_calendar_days']}`（自然日覆盖 `{prog.get('natural_calendar_days_covered', prog['calendar_days'])}` 天 | 目标交易日跨度 `{prog.get('target_date_span_days', 0)}` 天）",
         f"- A 股有效交易日: `{prog['a_share_trading_days']} / {prog['required_a_share_days']}` | BTC 日线窗口: `{prog['btc_daily_windows']} / {prog['required_btc_days']}` | 美股: `{'已停用 (NOT_APPLICABLE)' if 'US_STOCK' in dis_m else str(prog['us_trading_days'])}`",
-        f"- 演练核验: 计划重启=`{prog['planned_restart_drill_passed']}` | 隔离断网=`{prog['isolated_disconnect_drill_passed']}`",
+        f"- 演练核验(主账本联动复核): 计划重启=`{prog['planned_restart_drill_passed']}` | 隔离断网=`{prog['isolated_disconnect_drill_passed']}`",
+        f"- 正式验收结论: `shadow_acceptance_met={shadow['shadow_acceptance_met']}` | 阻断原因: `{'; '.join(shadow.get('acceptance_blocking_reasons') or []) or '无'}`",
         f"- 完整性: 未解释缺失=`{integ['unexplained_missing']}` | 日历未知=`{integ['calendar_unknown_windows']}` | 重复意图=`{integ['duplicate_intents']}` | 决策比对状态=`{integ['decision_diff_status']}`",
         "",
         "## 三、逐市场独立评审结论（严禁用组合总盈利抵消单市场失败）",

@@ -170,14 +170,45 @@ def _seed_full_valid_evidence(
     return ev_dir
 
 
-def _seed_valid_30d_shadow(tmp_path: Path, cfg, *, start_date: str | None = None, end_date: str | None = None) -> ShadowObservationStore:
+def _seed_valid_30d_shadow(
+    tmp_path: Path,
+    cfg,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    ev_dir: Path | None = None,
+) -> ShadowObservationStore:
+    import hashlib
     from quant_system.live.market_clock import expected_sessions
 
     now_ts = pd.Timestamp.now(tz="UTC")
     eff_end = end_date or now_ts.normalize().strftime("%Y-%m-%d")
     eff_start = start_date or (pd.Timestamp(eff_end) - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
     shadow = ShadowObservationStore(tmp_path / "data_store" / "shadow_ledger.db")
-    batch_id = make_batch_id(cfg.system.environment, cfg.framework.rule_version, cfg.config_hash())
+    ledger = PortfolioLedger(tmp_path / "data_store" / "ledger.db", cfg)
+
+    ev_sha = "a" * 64
+    ev_ver_at = (now_ts - pd.Timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if ev_dir is not None and (ev_dir / "decision_parity.json").exists():
+        ev_file = ev_dir / "decision_parity.json"
+        ev_sha = hashlib.sha256(ev_file.read_bytes()).hexdigest()
+        ev_ver_at = json.loads(ev_file.read_text(encoding="utf-8")).get("verified_at_utc") or ev_ver_at
+
+    # Anchor formal batch 1 minute after eff_start 00:00Z so eff_start is the first due BTC window
+    g1_anchor_ts = pd.Timestamp(eff_start, tz="UTC") + pd.Timedelta(minutes=1)
+    g1_anchor_iso = g1_anchor_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+    en_markets = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
+    fb = shadow.start_formal_batch(
+        environment=cfg.system.environment,
+        rule_version=cfg.framework.rule_version,
+        config_hash=cfg.config_hash(),
+        enabled_markets=en_markets,
+        g1_approved_at_utc=g1_anchor_iso,
+        g1_evidence_sha256=ev_sha,
+        g1_evidence_verified_at_utc=ev_ver_at,
+        evidence_ttl_days=60,
+    )
+    batch_id = fb["batch_id"]
     for m in (Market.A_SHARE, Market.BTC):
         if not cfg.markets[m].enabled:
             continue
@@ -196,27 +227,71 @@ def _seed_valid_30d_shadow(tmp_path: Path, cfg, *, start_date: str | None = None
                     config_hash=cfg.config_hash(),
                     event_time_utc=s["expected_close_utc"],
                 )
+
+    # Seed real completed recovery jobs in ledger.db after g1_anchor for F18 drill cross-verification
+    d1_base = g1_anchor_ts + pd.Timedelta(days=5)
+    d2_base = g1_anchor_ts + pd.Timedelta(days=10)
+    d1_s, d1_m, d1_e = (
+        d1_base.strftime("%Y-%m-%dT01:00:00Z"),
+        d1_base.strftime("%Y-%m-%dT01:00:10Z"),
+        d1_base.strftime("%Y-%m-%dT01:01:30Z"),
+    )
+    d2_s, d2_m, d2_e = (
+        d2_base.strftime("%Y-%m-%dT01:00:00Z"),
+        d2_base.strftime("%Y-%m-%dT01:02:00Z"),
+        d2_base.strftime("%Y-%m-%dT01:06:00Z"),
+    )
+    cl1 = ledger.claim_scan_job(
+        market="BTC", target_close_date=d1_base.strftime("%Y-%m-%d"), scheduled_at=d1_m,
+        rule_version=cfg.framework.rule_version, config_hash=cfg.config_hash(),
+        trigger_type="RECOVERY", lease_owner="t18:1", now_iso=d1_m,
+        recovery_only=True, universe_known=True, universe_symbols=["BTC/USDT"], allow_rerun_completed=True,
+    )
+    assert cl1 is not None
+    ledger.commit_scan_attempt(
+        job_id=cl1["job_id"], attempt_id=cl1["attempt_id"], lease_token=cl1["lease_token"],
+        now_iso=d1_base.strftime("%Y-%m-%dT01:01:00Z"), status="COMPLETED", end_reason="OK_RECOVERY",
+        universe_known=True, universe_symbols=["BTC/USDT"],
+        symbol_results=[{"symbol": "BTC/USDT", "status": "NO_SIGNAL", "bar_count": 100, "last_bar_date": d1_base.strftime("%Y-%m-%d"), "detail": ""}],
+        is_complete_coverage=True, summary={"signals_approved": 0},
+    )
+    cl2 = ledger.claim_scan_job(
+        market="A_SHARE", target_close_date=d2_base.strftime("%Y-%m-%d"), scheduled_at=d2_m,
+        rule_version=cfg.framework.rule_version, config_hash=cfg.config_hash(),
+        trigger_type="RECOVERY", lease_owner="t18:2", now_iso=d2_m,
+        recovery_only=True, universe_known=True, universe_symbols=["600519.SH"], allow_rerun_completed=True,
+    )
+    assert cl2 is not None
+    ledger.commit_scan_attempt(
+        job_id=cl2["job_id"], attempt_id=cl2["attempt_id"], lease_token=cl2["lease_token"],
+        now_iso=d2_base.strftime("%Y-%m-%dT01:05:00Z"), status="COMPLETED", end_reason="OK_RECOVERY",
+        universe_known=True, universe_symbols=["600519.SH"],
+        symbol_results=[{"symbol": "600519.SH", "status": "NO_SIGNAL", "bar_count": 100, "last_bar_date": d2_base.strftime("%Y-%m-%d"), "detail": ""}],
+        is_complete_coverage=True, summary={"signals_approved": 0},
+    )
     shadow.record_drill(
         "PLANNED_RESTART",
         passed=True,
         notes="verified drain restart",
         batch_id=batch_id,
-        fault_started_at="2026-12-10T01:00:00Z",
-        detected_at="2026-12-10T01:00:10Z",
-        recovered_at="2026-12-10T01:01:30Z",
-        backfill_job_id="scan_BTC_2026-12-10_abc",
+        fault_started_at=d1_s,
+        detected_at=d1_m,
+        recovered_at=d1_e,
+        backfill_job_id=cl1["job_id"],
         orders_emitted=0,
+        ledger_db_path=ledger.db_path,
     )
     shadow.record_drill(
         "ISOLATED_DISCONNECT",
         passed=True,
         notes="verified disconnect recovery",
         batch_id=batch_id,
-        fault_started_at="2026-12-15T01:00:00Z",
-        detected_at="2026-12-15T01:02:00Z",
-        recovered_at="2026-12-15T01:06:00Z",
-        backfill_job_id="scan_A_SHARE_2026-12-15_def",
+        fault_started_at=d2_s,
+        detected_at=d2_m,
+        recovered_at=d2_e,
+        backfill_job_id=cl2["job_id"],
         orders_emitted=0,
+        ledger_db_path=ledger.db_path,
     )
     return shadow
 
@@ -258,8 +333,8 @@ def test_t18_api_cli_parity_corruption_expiry_version_mismatch_and_empty_markets
     monkeypatch.setenv("DEPLOYMENT_COMMIT", "54982df395ce")
     cfg_path, cfg = _write_cfg(tmp_path)
     PortfolioLedger(tmp_path / "data_store" / "ledger.db", cfg)
-    _seed_valid_30d_shadow(tmp_path, cfg)
     ev_dir = _seed_full_valid_evidence(tmp_path, cfg)
+    _seed_valid_30d_shadow(tmp_path, cfg, ev_dir=ev_dir)
 
     # 1. Exact API vs CLI parity on identical full evidence
     runner = CliRunner()

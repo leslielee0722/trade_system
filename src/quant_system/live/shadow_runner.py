@@ -123,6 +123,151 @@ def _verify_drill_evidence(
     return True, "OK"
 
 
+def _reverify_drill_against_ledger_and_batch(
+    drill: dict[str, Any],
+    *,
+    batch_meta: dict[str, Any] | None,
+    ledger_db_path: str | Path | None,
+    rule_version: str = "",
+    config_hash: str = "",
+) -> tuple[bool, str]:
+    """F18 (P0-2): Re-verify a stored or incoming drill against formal batch anchor, real scan_jobs, and order ledger.
+
+    Rejects:
+    - Pre-G1 events (`fault_started_at < g1_approved_at_utc`)
+    - Missing/unreadable `ledger.db` or missing `scan_jobs`/`oms_orders` tables
+    - Fabricated or non-existent `backfill_job_id`
+    - Failed/DEGRADED/INTERRUPTED/incomplete recovery job or version mismatch
+    - Non-recovery job or job outside the drill timeline
+    - Non-zero orders/intents recorded during `[fault_started_at, recovered_at]`
+    """
+    ok_basic, reason_basic = _verify_drill_evidence(
+        passed=bool(int(drill.get("passed") or 0)),
+        fault_started_at=drill.get("fault_started_at"),
+        detected_at=drill.get("detected_at"),
+        recovered_at=drill.get("recovered_at"),
+        backfill_job_id=drill.get("backfill_job_id"),
+        orders_emitted=drill.get("orders_emitted"),
+    )
+    if not ok_basic:
+        return False, reason_basic
+
+    t0 = pd.Timestamp(str(drill["fault_started_at"]))
+    t0_utc = t0.tz_convert("UTC") if t0.tzinfo else t0.tz_localize("UTC")
+    t2 = pd.Timestamp(str(drill["recovered_at"]))
+    t2_utc = t2.tz_convert("UTC") if t2.tzinfo else t2.tz_localize("UTC")
+    job_id = str(drill["backfill_job_id"]).strip()
+
+    bmeta = batch_meta or {}
+    g1_anchor_str = str(bmeta.get("g1_approved_at_utc") or "")
+    g1_anchor_utc: pd.Timestamp | None = None
+    if g1_anchor_str:
+        try:
+            _a = pd.Timestamp(g1_anchor_str)
+            g1_anchor_utc = _a.tz_convert("UTC") if _a.tzinfo else _a.tz_localize("UTC")
+            if t0_utc < g1_anchor_utc:
+                return False, f"演练时间早于 G1 正式批次准入时间 ({t0_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} < {g1_anchor_str})"
+        except Exception:
+            return False, "正式批次 G1 准入时间无法解析，无法核验演练"
+
+    if ledger_db_path is None:
+        return False, "缺少主账本 ledger.db 路径，无法核对演练恢复任务与订单数"
+    lp = Path(ledger_db_path)
+    if not lp.exists() or not lp.is_file():
+        return False, f"主账本 {lp.name} 不存在，无法核对演练恢复任务与订单数"
+
+    try:
+        conn = sqlite3.connect(f"file:{lp.resolve()}?mode=ro", uri=True, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error as exc:
+        return False, f"主账本无法只读打开 ({type(exc).__name__})"
+
+    try:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "scan_jobs" not in tables:
+            return False, "主账本缺少 scan_jobs 表，无法核对演练恢复任务"
+        if "oms_orders" not in tables:
+            return False, "主账本缺少 oms_orders 表，无法核对演练期间委托数"
+
+        jrow = conn.execute("SELECT * FROM scan_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if jrow is None:
+            return False, f"演练关联任务 {job_id} 在主账本 scan_jobs 中不存在（禁止虚构任务号）"
+        if str(jrow["status"]) != "COMPLETED" or int(jrow["is_complete_coverage"] or 0) != 1:
+            return False, f"演练关联任务 {job_id} 未完整成功 (status={jrow['status']}, complete={jrow['is_complete_coverage']})"
+        eff_rv = rule_version or str(bmeta.get("rule_version") or "")
+        eff_ch = config_hash or str(bmeta.get("config_hash") or "")
+        if eff_rv and str(jrow["rule_version"] or "") != eff_rv:
+            return False, f"演练关联任务规则版本不匹配 ({jrow['rule_version']} != {eff_rv})"
+        if eff_ch and str(jrow["config_hash"] or "") != eff_ch:
+            return False, f"演练关联任务配置摘要不匹配 ({jrow['config_hash']} != {eff_ch})"
+
+        # Verify at least one completed recovery attempt coherent with [t0, t2] and >= g1_anchor
+        att_ok = False
+        if "scan_attempts" in tables:
+            arows = conn.execute(
+                "SELECT * FROM scan_attempts WHERE job_id = ? ORDER BY attempt_no DESC",
+                (job_id,),
+            ).fetchall()
+            for ar in arows:
+                if str(ar["status"]) != "COMPLETED":
+                    continue
+                is_rec = int(ar["recovery_only"] or 0) == 1 or str(ar["trigger_type"] or "").upper() == "RECOVERY"
+                if not is_rec:
+                    continue
+                fin_s = str(ar["finished_at"] or "")
+                st_s = str(ar["started_at"] or "")
+                if not fin_s:
+                    continue
+                try:
+                    fin_dt = pd.Timestamp(fin_s)
+                    fin_utc = fin_dt.tz_convert("UTC") if fin_dt.tzinfo else fin_dt.tz_localize("UTC")
+                    st_dt = pd.Timestamp(st_s) if st_s else fin_utc
+                    st_utc = st_dt.tz_convert("UTC") if st_dt.tzinfo else st_dt.tz_localize("UTC")
+                except Exception:
+                    continue
+                if g1_anchor_utc is not None and st_utc < g1_anchor_utc:
+                    continue
+                if not (t0_utc - pd.Timedelta(seconds=60) <= fin_utc <= t2_utc + pd.Timedelta(seconds=60)):
+                    continue
+                try:
+                    summ = json.loads(str(ar["summary_json"] or "{}"))
+                    if int(summ.get("signals_approved") or 0) != 0:
+                        return False, f"演练恢复任务 {job_id} 存在非零获批信号 ({summ.get('signals_approved')})"
+                except Exception:
+                    pass
+                att_ok = True
+                break
+        if not att_ok:
+            return False, f"演练任务 {job_id} 缺少与故障时间线匹配且 recovery_only=1 的已完成恢复记录"
+
+        # Verify zero orders/intents emitted in ledger.db during [t0, t2]
+        t0_iso = t0_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        t2_iso = t2_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        oms_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM oms_orders WHERE created_at >= ? AND created_at <= ?",
+                (t0_iso, t2_iso),
+            ).fetchone()[0]
+        )
+        if oms_cnt > 0:
+            return False, f"演练窗口 [{t0_iso}, {t2_iso}] 内主账本 oms_orders 存在 {oms_cnt} 笔委托"
+        if "execution_intents" in tables:
+            ei_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM execution_intents WHERE created_at >= ? AND created_at <= ?",
+                    (t0_iso, t2_iso),
+                ).fetchone()[0]
+            )
+            if ei_cnt > 0:
+                return False, f"演练窗口 [{t0_iso}, {t2_iso}] 内 execution_intents 存在 {ei_cnt} 条意图"
+    except sqlite3.Error as exc:
+        return False, f"复核演练主账本查询失败 ({type(exc).__name__})"
+    finally:
+        conn.close()
+
+    return True, "OK"
+
+
 class ShadowObservationStore:
     """Strictly isolated read-only-execution shadow observation database."""
 
@@ -748,17 +893,28 @@ class ShadowObservationStore:
         recovered_at: str | None = None,
         backfill_job_id: str | None = None,
         orders_emitted: int | None = None,
+        ledger_db_path: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Record a drill; T19 requires linked chronological evidence + backfill_job_id + 0 orders to verify."""
+        """Record a drill; F18 verifies timeline, formal batch anchor, real ledger recovery job & 0 orders."""
         did = f"drl_{uuid.uuid4().hex[:10]}"
         now = _utc_now()
-        ev_ok, ev_reason = _verify_drill_evidence(
-            passed=passed,
-            fault_started_at=fault_started_at,
-            detected_at=detected_at,
-            recovered_at=recovered_at,
-            backfill_job_id=backfill_job_id,
-            orders_emitted=orders_emitted,
+        with self._connect() as conn:
+            b_row = conn.execute("SELECT * FROM shadow_batches WHERE batch_id = ?", (batch_id,)).fetchone()
+            b_meta = dict(b_row) if b_row is not None else None
+        eff_ledger = ledger_db_path if ledger_db_path is not None else (self.db_path.parent / "ledger.db")
+        ev_ok, ev_reason = _reverify_drill_against_ledger_and_batch(
+            {
+                "passed": int(passed),
+                "fault_started_at": fault_started_at,
+                "detected_at": detected_at,
+                "recovered_at": recovered_at,
+                "backfill_job_id": backfill_job_id,
+                "orders_emitted": orders_emitted,
+            },
+            batch_meta=b_meta,
+            ledger_db_path=eff_ledger,
+            rule_version=str((b_meta or {}).get("rule_version") or ""),
+            config_hash=str((b_meta or {}).get("config_hash") or ""),
         )
         with self._connect() as conn:
             conn.execute(
@@ -974,6 +1130,8 @@ class ShadowObservationStore:
         min_a_share_days: int = 20,
         min_us_days: int = 20,
         min_btc_days: int = 30,
+        ledger_db_path: str | Path | None = None,
+        expected_g1_evidence_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Strictly read-only shadow report inspection (NEVER creates or migrates missing DB)."""
         p = Path(db_path)
@@ -982,6 +1140,7 @@ class ShadowObservationStore:
         eff_batch = batch_id or make_batch_id(environment, rule_version, config_hash)
         en = list(enabled_markets) if enabled_markets is not None else ["A_SHARE", "BTC", "US_STOCK"]
         dis = list(disabled_markets) if disabled_markets is not None else []
+        eff_ledger = ledger_db_path if ledger_db_path is not None else (p.parent / "ledger.db")
 
         if not p.exists() or not p.is_file():
             return _assemble_report(
@@ -1110,11 +1269,26 @@ class ShadowObservationStore:
             active_drills = [d for d in all_drills if str(d.get("batch_id") or "") == eff_batch]
             active_intents = [i for i in all_intents if str(i.get("batch_id") or "LEGACY_UNATTRIBUTED") == eff_batch]
 
+        # F18: ALWAYS re-verify stored drills dynamically against real ledger.db and batch anchor!
+        reverified_drills: list[dict[str, Any]] = []
+        for d in active_drills:
+            d_copy = dict(d)
+            rt_ok, rt_reason = _reverify_drill_against_ledger_and_batch(
+                d_copy,
+                batch_meta=batch_meta,
+                ledger_db_path=eff_ledger,
+                rule_version=rule_version,
+                config_hash=config_hash,
+            )
+            d_copy["runtime_verified"] = rt_ok
+            d_copy["runtime_verification_reason"] = rt_reason
+            reverified_drills.append(d_copy)
+
         return _assemble_report(
             rows=active_rows,
             legacy_rows=legacy_rows,
             pre_g1_rows=pre_g1_rows,
-            drills=active_drills,
+            drills=reverified_drills,
             intents_rows=active_intents,
             db_exists=True,
             db_corrupt=False,
@@ -1127,6 +1301,7 @@ class ShadowObservationStore:
             config_hash=config_hash,
             observation_start_date=observation_start_date,
             persisted_start_date=persisted_start_date,
+            expected_g1_evidence_sha256=expected_g1_evidence_sha256,
             as_of_utc=now_iso,
             min_calendar_days=min_calendar_days,
             min_a_share_days=min_a_share_days,
@@ -1149,6 +1324,8 @@ class ShadowObservationStore:
         min_a_share_days: int = 20,
         min_us_days: int = 20,
         min_btc_days: int = 30,
+        ledger_db_path: str | Path | None = None,
+        expected_g1_evidence_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Build per-market shadow report with independent calendar denominator & batch isolation."""
         return self.inspect_readonly(
@@ -1165,6 +1342,8 @@ class ShadowObservationStore:
             min_a_share_days=min_a_share_days,
             min_us_days=min_us_days,
             min_btc_days=min_btc_days,
+            ledger_db_path=ledger_db_path,
+            expected_g1_evidence_sha256=expected_g1_evidence_sha256,
         )
 
     def verify_window_decision_parity(
@@ -1548,6 +1727,7 @@ def _assemble_report(
     persisted_start_date: str | None = None,
     pre_g1_rows: list[dict[str, Any]] | None = None,
     batch_meta: dict[str, Any] | None = None,
+    expected_g1_evidence_sha256: str | None = None,
 ) -> dict[str, Any]:
     now_ts = pd.Timestamp(as_of_utc)
     now_ts = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
@@ -1561,6 +1741,13 @@ def _assemble_report(
     batch_timezone = str(bmeta.get("timezone") or "UTC")
     batch_commit = str(bmeta.get("deployment_commit") or "")
     batch_is_active = bool(int(bmeta.get("is_active") or 0)) if bmeta else False
+    batch_env = str(bmeta.get("environment") or "")
+    batch_rv = str(bmeta.get("rule_version") or "")
+    batch_ch = str(bmeta.get("config_hash") or "")
+    try:
+        batch_enabled_markets = sorted(json.loads(str(bmeta.get("enabled_markets_json") or "[]")))
+    except Exception:
+        batch_enabled_markets = []
     is_formal = batch_kind == "FORMAL_SHADOW" and bool(g1_approved_at_utc)
 
     g1_anchor_ts: pd.Timestamp | None = None
@@ -1629,6 +1816,8 @@ def _assemble_report(
     calendar_unknown_windows = 0
     covered_calendar_dates: set[str] = set()
     all_due_target_dates: list[str] = []
+    all_due_natural_dates: list[str] = []
+    covered_natural_dates: set[str] = set()
 
     for m in sorted(set(enabled_markets) | set(disabled_markets)):
         if m in disabled_markets and m not in enabled_markets:
@@ -1752,6 +1941,13 @@ def _assemble_report(
 
             due_cnt += 1
             all_due_target_dates.append(d_str)
+            due_natural_cst = d_str
+            if exp_close_s:
+                try:
+                    due_natural_cst = pd.Timestamp(exp_close_s).tz_convert("Asia/Shanghai").strftime("%Y-%m-%d")
+                except Exception:
+                    due_natural_cst = d_str
+            all_due_natural_dates.append(due_natural_cst)
             if rec is None:
                 # Expected window NEVER created a job -> MUST count as STILL_MISSING!
                 missing_cnt += 1
@@ -1761,6 +1957,7 @@ def _assemble_report(
                         "batch_id": batch_id,
                         "market": m,
                         "target_close_date": d_str,
+                        "due_natural_date_cst": due_natural_cst,
                         "expected_close_utc": exp_close_s,
                         "status": "STILL_MISSING",
                         "on_time": 0,
@@ -1792,10 +1989,12 @@ def _assemble_report(
                 elif is_ot:
                     on_time_cnt += 1
                     covered_calendar_dates.add(d_str)
+                    covered_natural_dates.add(due_natural_cst)
                     st_lbl = "ON_TIME"
                 else:
                     delayed_cnt += 1
                     covered_calendar_dates.add(d_str)
+                    covered_natural_dates.add(due_natural_cst)
                     st_lbl = "DELAYED_RECOVERED"
                 if not is_miss:
                     if is_dv:
@@ -1810,6 +2009,7 @@ def _assemble_report(
                         "batch_id": batch_id,
                         "market": m,
                         "target_close_date": d_str,
+                        "due_natural_date_cst": due_natural_cst,
                         "expected_close_utc": exp_close_s or str(det.get("expected_close_utc") or ""),
                         "status": st_lbl,
                         "on_time": int(is_ot),
@@ -1853,35 +2053,66 @@ def _assemble_report(
             "replay_diffs": sum(int(x.get("replay_diffs_count", 0)) for x in m_rows),
         }
 
-    # Contiguous calendar span check (30 non-contiguous days with missing gaps MUST NOT pass!)
-    calendar_days = len(covered_calendar_dates)
+    # F19: Strictly separate natural calendar days (from actual due close timestamps in Asia/Shanghai)
+    # from target_close_date span (which mixes BTC T-1 target dates with A-share T target dates!).
+    target_date_start = min(all_due_target_dates) if all_due_target_dates else None
+    target_date_end = max(all_due_target_dates) if all_due_target_dates else None
+    target_date_span_days = (
+        int((pd.Timestamp(target_date_end) - pd.Timestamp(target_date_start)).days) + 1
+        if (target_date_start and target_date_end)
+        else 0
+    )
+    natural_start_date = min(all_due_natural_dates) if all_due_natural_dates else None
+    natural_end_date = max(all_due_natural_dates) if all_due_natural_dates else None
+    natural_calendar_span_days = (
+        int((pd.Timestamp(natural_end_date) - pd.Timestamp(natural_start_date)).days) + 1
+        if (natural_start_date and natural_end_date)
+        else 0
+    )
+    natural_calendar_days_covered = len(covered_natural_dates)
+    elapsed_natural_days_since_g1 = (
+        round(max(0.0, (now_ts - g1_anchor_ts).total_seconds()) / 86400.0, 2)
+        if (is_formal and g1_anchor_ts is not None)
+        else None
+    )
+
     if is_formal:
-        eff_obs_start = min(all_due_target_dates) if all_due_target_dates else None
-        eff_obs_end = max(all_due_target_dates) if all_due_target_dates else None
-        span_days = int((pd.Timestamp(eff_obs_end) - pd.Timestamp(eff_obs_start)).days) + 1 if (eff_obs_start and eff_obs_end) else 0
+        eff_obs_start = natural_start_date
+        eff_obs_end = natural_end_date
+        span_days = natural_calendar_span_days
+        calendar_days = natural_calendar_days_covered
     else:
         eff_obs_start = start_d
         eff_obs_end = end_d
-        span_days = int((pd.Timestamp(end_d) - pd.Timestamp(start_d)).days) + 1 if (start_d and end_d) else 0
+        span_days = natural_calendar_span_days if all_due_natural_dates else (
+            int((pd.Timestamp(end_d) - pd.Timestamp(start_d)).days) + 1 if (start_d and end_d) else 0
+        )
+        calendar_days = natural_calendar_days_covered if covered_natural_dates else len(covered_calendar_dates)
     contiguous_ok = (span_days >= min_calendar_days) and (unexplained_missing == 0) and (calendar_unknown_windows == 0)
 
-    # Drills MUST have `evidence_verified == 1` (bare name/notes NEVER pass!)
+    # F18: Drills MUST pass runtime re-verification against real ledger.db scan_jobs, orders & formal G1 anchor!
     has_restart_drill = any(
-        str(d.get("drill_type")).upper() == "PLANNED_RESTART" and int(d.get("passed", 0)) == 1 and int(d.get("evidence_verified", 0)) == 1
+        str(d.get("drill_type")).upper() == "PLANNED_RESTART"
+        and int(d.get("passed", 0)) == 1
+        and bool(d.get("runtime_verified", False))
         for d in drills
     )
     has_disconnect_drill = any(
-        str(d.get("drill_type")).upper() == "ISOLATED_DISCONNECT" and int(d.get("passed", 0)) == 1 and int(d.get("evidence_verified", 0)) == 1
+        str(d.get("drill_type")).upper() == "ISOLATED_DISCONNECT"
+        and int(d.get("passed", 0)) == 1
+        and bool(d.get("runtime_verified", False))
         for d in drills
     )
 
     enabled_requirements_met = bool(enabled_markets)
+    shortfall_markets: list[str] = []
     for m in enabled_markets:
         ms = markets_summary.get(m, {})
         req = int(ms.get("required_windows", 20))
         completed_m = int(ms.get("on_time_completed", 0)) + int(ms.get("delayed_recovered", 0))
         if not ms.get("denominator_known") or completed_m < req:
             enabled_requirements_met = False
+            shortfall_markets.append(f"{m}({completed_m}/{req})")
 
     completed_active_rows = [
         r for m_d in by_mkt_date.values() for r in m_d.values()
@@ -1897,21 +2128,86 @@ def _assemble_report(
         )
     )
 
-    window_met = (
+    diagnostic_window_criteria_met = (
         db_exists
         and not db_corrupt
         and bool(enabled_markets)
-        and (not g1_evidence_expired)
         and contiguous_ok
         and enabled_requirements_met
-        and has_restart_drill
-        and has_disconnect_drill
         and unexplained_missing == 0
         and calendar_unknown_windows == 0
         and duplicate_intents == 0
         and replay_diffs == 0
         and decision_diff_status == "VERIFIED_ZERO_DIFF"
     )
+
+    # F17 + F18 + F19: Formal acceptance for G2 requires active FORMAL_SHADOW batch, valid matching G1 evidence,
+    # matching markets/config, full natural-day span, per-market minimums, zero gaps/diffs, AND ledger-verified drills!
+    acceptance_blocking_reasons: list[str] = []
+    if not db_exists:
+        acceptance_blocking_reasons.append("影子记录库 shadow_ledger.db 缺失")
+    if db_corrupt:
+        acceptance_blocking_reasons.append("影子记录库 shadow_ledger.db 损坏")
+    if not enabled_markets:
+        acceptance_blocking_reasons.append("启用市场列表为空")
+    if batch_kind != "FORMAL_SHADOW":
+        acceptance_blocking_reasons.append(
+            "当前仅为诊断批次(DIAGNOSTIC)，未固化 G1 独立正式观察批次，禁止向 G2 提交验收通过"
+        )
+    else:
+        if not batch_is_active:
+            acceptance_blocking_reasons.append(
+                "当前查看的是历史非活跃正式批次(is_active=false)，仅当前启用的正式批次可提交 G2 验收"
+            )
+        if not g1_approved_at_utc or len(g1_evidence_sha256) < 16 or not g1_evidence_expires_at_utc:
+            acceptance_blocking_reasons.append("正式批次缺少 G1 准入时间、证据摘要或有效期元数据")
+        if g1_evidence_expired:
+            acceptance_blocking_reasons.append(
+                f"正式批次 G1 证据已于 {g1_evidence_expires_at_utc} 过期（禁止自动续期）"
+            )
+        if expected_g1_evidence_sha256 is not None and g1_evidence_sha256 != expected_g1_evidence_sha256:
+            acceptance_blocking_reasons.append(
+                "正式批次绑定的 G1 证据摘要与当前受控 decision_parity.json 不一致"
+            )
+        if batch_enabled_markets and batch_enabled_markets != sorted(enabled_markets):
+            acceptance_blocking_reasons.append(
+                f"正式批次启用市场 {batch_enabled_markets} 与当前配置 {sorted(enabled_markets)} 不一致"
+            )
+        if (batch_env and batch_env != environment) or (batch_rv and batch_rv != rule_version) or (batch_ch and batch_ch != config_hash):
+            acceptance_blocking_reasons.append(
+                f"正式批次环境/版本/配置 ({batch_env}/{batch_rv}/{batch_ch}) 与当前运行态不一致"
+            )
+
+    if unexplained_missing > 0:
+        acceptance_blocking_reasons.append(f"存在 {unexplained_missing} 个未解释漏扫窗口")
+    if calendar_unknown_windows > 0:
+        acceptance_blocking_reasons.append(f"存在 {calendar_unknown_windows} 个交易日历未知窗口")
+    if span_days < min_calendar_days:
+        acceptance_blocking_reasons.append(f"连续自然日跨度不足 ({span_days}/{min_calendar_days})")
+    if shortfall_markets:
+        acceptance_blocking_reasons.append(f"市场有效窗口不足: {', '.join(shortfall_markets)}")
+    if duplicate_intents > 0:
+        acceptance_blocking_reasons.append(f"存在 {duplicate_intents} 条重复影子意图")
+    if replay_diffs > 0 or decision_diff_status != "VERIFIED_ZERO_DIFF":
+        acceptance_blocking_reasons.append(f"决策一致性比对状态为 {decision_diff_status}（要求 VERIFIED_ZERO_DIFF）")
+    if not has_restart_drill:
+        rs_reasons = [
+            str(d.get("runtime_verification_reason") or "")
+            for d in drills
+            if str(d.get("drill_type")).upper() == "PLANNED_RESTART"
+        ]
+        suffix = f"（最近记录未通过复核: {rs_reasons[0]}）" if rs_reasons else ""
+        acceptance_blocking_reasons.append(f"缺少经主账本与正式批次复核通过的计划重启演练(PLANNED_RESTART){suffix}")
+    if not has_disconnect_drill:
+        dc_reasons = [
+            str(d.get("runtime_verification_reason") or "")
+            for d in drills
+            if str(d.get("drill_type")).upper() == "ISOLATED_DISCONNECT"
+        ]
+        suffix = f"（最近记录未通过复核: {dc_reasons[0]}）" if dc_reasons else ""
+        acceptance_blocking_reasons.append(f"缺少经主账本与正式批次复核通过的隔离断网演练(ISOLATED_DISCONNECT){suffix}")
+
+    window_met = len(acceptance_blocking_reasons) == 0
 
     a_completed = int(markets_summary.get("A_SHARE", {}).get("on_time_completed", 0)) + int(markets_summary.get("A_SHARE", {}).get("delayed_recovered", 0))
     us_completed = int(markets_summary.get("US_STOCK", {}).get("on_time_completed", 0)) + int(markets_summary.get("US_STOCK", {}).get("delayed_recovered", 0))
@@ -1935,6 +2231,7 @@ def _assemble_report(
             "auto_renewal_forbidden": True,
             "deployment_commit": batch_commit or None,
             "timezone": batch_timezone,
+            "enabled_markets": batch_enabled_markets,
             "is_active": batch_is_active,
         },
         "environment": environment,
@@ -1952,6 +2249,14 @@ def _assemble_report(
             "formal_anchor_utc": g1_approved_at_utc or None,
             "calendar_days": calendar_days,
             "calendar_span_days": span_days,
+            "natural_calendar_start_date": natural_start_date,
+            "natural_calendar_end_date": natural_end_date,
+            "natural_calendar_days_covered": natural_calendar_days_covered,
+            "natural_calendar_span_days": natural_calendar_span_days,
+            "elapsed_natural_days_since_g1": elapsed_natural_days_since_g1,
+            "target_date_start": target_date_start,
+            "target_date_end": target_date_end,
+            "target_date_span_days": target_date_span_days,
             "contiguous_window_met": contiguous_ok,
             "required_calendar_days": min_calendar_days,
             "a_share_trading_days": a_completed,
@@ -1971,6 +2276,8 @@ def _assemble_report(
             "unverified_decision_diff_windows": unverified_diff_windows,
             "decision_diff_status": decision_diff_status,
         },
+        "diagnostic_window_criteria_met": diagnostic_window_criteria_met,
+        "acceptance_blocking_reasons": acceptance_blocking_reasons,
         "shadow_acceptance_met": window_met,
         "markets": markets_summary,
         "window_timeline": window_timeline,

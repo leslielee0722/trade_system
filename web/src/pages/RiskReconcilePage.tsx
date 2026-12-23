@@ -23,6 +23,21 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
   const [quality, setQuality] = useState<DataQualityAuditPayload | null>(null);
   const [qualityLoading, setQualityLoading] = useState(false);
   const [showResolved, setShowResolved] = useState(false);
+  const [shadowRep, setShadowRep] = useState<any | null>(null);
+  const [readinessRep, setReadinessRep] = useState<any | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      api.getShadowReport().catch(() => null),
+      api.getReadinessReport().catch(() => null),
+    ]).then(([sh, rd]) => {
+      if (!active) return;
+      if (sh) setShadowRep(sh);
+      if (rd) setReadinessRep(rd);
+    });
+    return () => { active = false; };
+  }, [data.updated_at]);
 
   const perm = data.execution_permission;
   const rec = data.last_reconcile;
@@ -399,7 +414,92 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
         )}
       </div>
 
-      {/* 4. Data Quality & Lineage Audit */}
+      {/* 4. Formal Shadow Observation & G1/G2 Gate Status (Read-Only, F17-F19) */}
+      {(shadowRep || readinessRep) && (
+        <div className="card">
+          <div className="card-header" style={{ marginBottom: 10 }}>
+            <div className="card-title"><ShieldCheck size={15} /> 正式影子观察与准入门禁（G1 / G2）</div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {shadowRep && (
+                <span className={`badge ${shadowRep.batch_kind === "FORMAL_SHADOW" ? "badge-accent" : "badge-warn"}`}>
+                  {shadowRep.batch_kind === "FORMAL_SHADOW" ? "正式批次 FORMAL_SHADOW" : "仅诊断批次 DIAGNOSTIC"}
+                </span>
+              )}
+              {readinessRep?.overall_recommendation && (
+                <span className="badge badge-neutral">{readinessRep.overall_recommendation}</span>
+              )}
+            </div>
+          </div>
+          {shadowRep && (
+            <div style={{ display: "grid", gap: 8, fontSize: 12.5 }}>
+              <div className="muted" style={{ wordBreak: "break-all" }}>
+                批次：<span className="mono">{shadowRep.batch_id}</span>
+                {shadowRep.batch_metadata?.g1_approved_at_utc && (
+                  <> · G1 获准：<span className="mono">{shadowRep.batch_metadata.g1_approved_at_utc}</span></>
+                )}
+                {shadowRep.batch_metadata?.g1_evidence_expires_at_utc && (
+                  <> · 证据有效期至：<span className="mono">{shadowRep.batch_metadata.g1_evidence_expires_at_utc}</span>（剩余 {shadowRep.batch_metadata.g1_evidence_days_remaining ?? "?"} 天，禁自动续期）</>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <span className="badge badge-neutral">
+                  自然日跨度：{shadowRep.observation_progress?.natural_calendar_span_days ?? shadowRep.observation_progress?.calendar_span_days ?? 0} / {shadowRep.observation_progress?.required_calendar_days ?? 30}
+                </span>
+                <span className="badge badge-neutral">
+                  目标交易日跨度：{shadowRep.observation_progress?.target_date_span_days ?? 0}
+                </span>
+                <span className="badge badge-neutral">
+                  A 股：{shadowRep.observation_progress?.a_share_trading_days ?? 0} / {shadowRep.observation_progress?.required_a_share_days ?? 20}
+                </span>
+                <span className="badge badge-neutral">
+                  BTC：{shadowRep.observation_progress?.btc_daily_windows ?? 0} / {shadowRep.observation_progress?.required_btc_days ?? 30}
+                </span>
+                <span className={`badge ${shadowRep.shadow_acceptance_met ? "badge-ok" : "badge-warn"}`}>
+                  T44 正式验收：{shadowRep.shadow_acceptance_met ? "通过" : "未通过"}
+                </span>
+              </div>
+              {Array.isArray(shadowRep.acceptance_blocking_reasons) && shadowRep.acceptance_blocking_reasons.length > 0 && (
+                <div style={{ padding: "8px 10px", borderRadius: 6, background: "rgba(245, 158, 11, 0.08)", border: "1px solid rgba(245, 158, 11, 0.25)", fontSize: 12 }}>
+                  <strong>T44 / G2 阻断原因：</strong>
+                  <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
+                    {shadowRep.acceptance_blocking_reasons.map((r: string, i: number) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+          {Array.isArray(readinessRep?.gates) && readinessRep.gates.length > 0 && (
+            <div className="table-wrap" style={{ marginTop: 10 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>门禁阶段</th>
+                    <th>状态</th>
+                    <th>阻断或缺失说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {readinessRep.gates.map((g: any) => (
+                    <tr key={g.gate}>
+                      <td className="mono">{g.gate}</td>
+                      <td>
+                        <span className={`badge ${g.status === "PASSED" ? "badge-ok" : g.status === "FAILED" ? "badge-danger" : "badge-warn"}`}>
+                          {g.status}
+                        </span>
+                      </td>
+                      <td style={{ fontSize: 12 }}>{g.failure_reason || "无"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 5. Data Quality & Lineage Audit */}
       <div className="card">
         <div className="card-header" style={{ marginBottom: quality ? 12 : 0 }}>
           <div className="card-title"><Database size={15} /> 行情数据质量与血缘巡检</div>

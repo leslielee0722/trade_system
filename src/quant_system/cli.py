@@ -476,7 +476,12 @@ def shadow_sync_cmd(
             recovered_at=recovered_at,
             backfill_job_id=backfill_job_id,
             orders_emitted=orders_emitted,
+            ledger_db_path=data_dir / "ledger.db",
         )
+    import hashlib as _hl
+
+    ev_p = Path(cfg.system.reports_dir) / "evidence" / "decision_parity.json"
+    ev_sha = _hl.sha256(ev_p.read_bytes()).hexdigest() if ev_p.is_file() else None
     report = shadow.build_daily_report(
         enabled_markets=enabled_m,
         disabled_markets=disabled_m,
@@ -484,6 +489,8 @@ def shadow_sync_cmd(
         rule_version=cfg.framework.rule_version,
         config_hash=cfg.config_hash(),
         batch_id=active_batch,
+        ledger_db_path=data_dir / "ledger.db",
+        expected_g1_evidence_sha256=ev_sha,
     )
     console.print_json(data={"sync": sync_res, "parity_verification": parity_verify, "drill": drill_res, "report": report})
 

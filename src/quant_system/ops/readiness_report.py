@@ -160,7 +160,7 @@ def evaluate_readiness_report(
     if not dr_rehearsal_recorded:
         g2_insufficient.append(reasons_map.get("dr") or "缺少异机恢复演练记录")
     if not shadow_acceptance_met:
-        g2_insufficient.append("30 个自然日影子观察窗口或演练证据尚未达标")
+        g2_insufficient.append(reasons_map.get("shadow") or "30 个自然日影子观察窗口或演练证据尚未达标")
     if not demo_execution_authorized:
         g2_insufficient.append("尚未取得模拟执行明确授权")
 
@@ -356,6 +356,7 @@ def build_readiness_report_from_disk(
             "exec_safety": ev["exec_safety_reason"],
             "alert": ev["alert_reason"],
             "dr": ev["dr_reason"],
+            "shadow": "; ".join(ev.get("shadow_blocking_reasons") or []),
         },
         reviewer=reviewer,
         as_of_utc=ev["loaded_at_utc"],

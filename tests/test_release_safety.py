@@ -49,7 +49,7 @@ def test_stale_signal_rejected():
 
 
 def test_research_listing_and_benchmark():
-    cfg = load_config()
+    cfg = load_config("config/v2.8_frozen.yaml")
     wh = Mock()
 
     def bars(m, symbol, **kwargs):

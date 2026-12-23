@@ -83,6 +83,7 @@ framework:
       ratios: []
   max_portfolio_risk_pct: 0.08
   enable_tiered_dd_throttle: true
+  per_market_dd_throttle: true
   dd_tier1_pct: 0.10
   dd_tier1_mult: 0.60
   dd_tier2_pct: 0.15

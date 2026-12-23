@@ -308,6 +308,8 @@ class FrameworkPortfolioBacktester:
         init_global_base = sum(market_init[m] * self.config.fx_to_base(self.config.markets[m].currency) for m in active_markets)
         high_water_mark = init_global_base
         cur_dd_ratio = 0.0
+        market_hwm: dict[Market, float] = {m: market_init[m] for m in active_markets}
+        market_dd_ratio: dict[Market, float] = {m: 0.0 for m in active_markets}
         risk_halted = False
         risk_halt_time: str | None = None
         rejected_gap_entries = 0
@@ -533,16 +535,17 @@ class FrameworkPortfolioBacktester:
                         target_px = entry_px + eff_tp_r * r_dist if sig.direction == Direction.LONG else entry_px - eff_tp_r * r_dist
 
                     # Tiered drawdown anti-blowup throttle + High-conviction heavy sizing ("高概率大机会果断重仓")
+                    eff_dd_ratio = market_dd_ratio.get(m, cur_dd_ratio) if fw.per_market_dd_throttle else cur_dd_ratio
                     dd_mult = 1.0
                     allow_heavy = True
                     if fw.enable_tiered_dd_throttle:
-                        if cur_dd_ratio >= fw.dd_tier2_pct:
+                        if eff_dd_ratio >= fw.dd_tier2_pct:
                             # Tier 2 defense: require HIGH conviction ONLY when conviction sizing is enabled (prevents Tony permanent deadlock!)
                             if fw.enable_conviction_sizing and sig.conviction_tier != "HIGH" and not pend.is_addon:
                                 continue
                             dd_mult = fw.dd_tier2_mult
                             allow_heavy = False
-                        elif cur_dd_ratio >= fw.dd_tier1_pct:
+                        elif eff_dd_ratio >= fw.dd_tier1_pct:
                             # Tier 1 caution (10%~15% DD): cut risk to 0.60x and pause heavy sizing
                             dd_mult = fw.dd_tier1_mult
                             allow_heavy = False
@@ -762,6 +765,11 @@ class FrameworkPortfolioBacktester:
                 high_water_mark = global_eq_now
             dd_now = 1.0 - (global_eq_now / max(high_water_mark, 1e-9))
             cur_dd_ratio = dd_now
+            for m_dd in active_markets:
+                m_eq_now = _market_equity_ccy(m_dd)
+                if m_eq_now > market_hwm[m_dd]:
+                    market_hwm[m_dd] = m_eq_now
+                market_dd_ratio[m_dd] = max(0.0, 1.0 - (m_eq_now / max(market_hwm[m_dd], 1e-9)))
 
             halt_drawdown = fw.tony_account_halt_drawdown_pct if fw.tony_canonical_mode else fw.drawdown_halt_pct
             if not risk_halted and dd_now >= halt_drawdown:

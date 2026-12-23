@@ -103,7 +103,7 @@ def test_canonical_trial_sizing_and_multi_condition_can_add_on() -> None:
 
 
 def test_ledger_enforces_strict_4_2_1_pyramid_ratios_across_all_adds(tmp_path: Path) -> None:
-    cfg = load_config("config/default.yaml")
+    cfg = load_config("config/v2.8_frozen.yaml")
     ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
 
     pos = ledger.open_manual_position(
@@ -186,7 +186,7 @@ class _FailingSLOKXAdapter(OKXExecutionAdapter):
 
 
 def test_okx_sl_replace_failure_freezes_auto_trading_and_triggers_kill_switch(tmp_path: Path) -> None:
-    cfg = load_config("config/default.yaml")
+    cfg = load_config("config/v2.8_frozen.yaml")
     cfg.framework.execution_timeframes["BTC"] = "1D"
     wh = DataWarehouse(tmp_path / "data")
     # Build 300-day cache covering the full 260-day lookback so DataWarehouse never hits the network

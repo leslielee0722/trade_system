@@ -160,6 +160,7 @@ class LiveSignalScanner:
         # Precompute consolidated global equity & open portfolio risk across ALL markets (Sec. 11.3)
         global_init_base = 0.0
         global_eq_base = 0.0
+        market_dd_pct_map: dict[Market, float] = {}
         global_hwm_base = 0.0
         current_open_risk_base = 0.0
         us_long_risk_base = 0.0
@@ -184,6 +185,19 @@ class LiveSignalScanner:
 
         for m, m_cfg in self.config.markets.items():
             if not m_cfg.enabled:
+                # Disabled markets do not scan for new entries, but their existing sub-account cash/positions
+                # remain part of total portfolio equity so pausing a market never creates a phantom drawdown.
+                acct = accounts.get(m.value, {})
+                fx = self.config.fx_to_base(m_cfg.currency)
+                init_cap = float(acct.get("initial_capital", m_cfg.initial_capital))
+                m_eq = float(acct.get("active_cash", init_cap)) + float(acct.get("vault_locked", 0.0))
+                for p in open_positions:
+                    if p["market"] == m.value:
+                        m_eq += float(p.get("margin_used", 0.0))
+                global_init_base += init_cap * fx
+                global_eq_base += m_eq * fx
+                m_hwm_rec = self.ledger.update_market_equity_hwm(m, m_eq)
+                market_dd_pct_map[m] = float(m_hwm_rec.get("drawdown_pct", 0.0))
                 continue
             tf = self._exec_tf(m)
             m_open = [p for p in open_positions if p["market"] == m.value]
@@ -291,8 +305,9 @@ class LiveSignalScanner:
 
             global_init_base += init_cap * fx
             global_eq_base += m_eq * fx
-            # Track per-market HWM strictly for per-market diagnostics (NEVER summed into portfolio HWM!)
-            self.ledger.update_market_equity_hwm(m, m_eq)
+            # Track per-market HWM strictly for per-market diagnostics & optional v3.0 per-market DD throttling (NEVER summed into portfolio HWM!)
+            m_hwm_rec = self.ledger.update_market_equity_hwm(m, m_eq)
+            market_dd_pct_map[m] = float(m_hwm_rec.get("drawdown_pct", 0.0))
 
         # P0-7 FIXED: Portfolio HWM MUST ONLY track max(previous_portfolio_hwm, contemporaneous_total_equity)!
         global_hwm_rec = self.ledger.update_global_hwm(global_eq_base)
@@ -937,7 +952,8 @@ class LiveSignalScanner:
                 )
 
                 # Tiered drawdown anti-blowup throttle + High-Conviction heavy sizing
-                dd_ratio = current_dd_pct / 100.0
+                eff_dd_pct = market_dd_pct_map.get(m, current_dd_pct) if fw.per_market_dd_throttle else current_dd_pct
+                dd_ratio = eff_dd_pct / 100.0
                 dd_mult = 1.0
                 allow_heavy = True
                 dd_block = ""
@@ -945,7 +961,7 @@ class LiveSignalScanner:
                     if dd_ratio >= fw.dd_tier2_pct:
                         # Only require HIGH-conviction filter when conviction sizing is enabled (prevents Tony permanent deadlock!)
                         if fw.enable_conviction_sizing and sig.conviction_tier != "HIGH":
-                            dd_block = f"DD_TIER2_DEFENSE (-{current_dd_pct:.1f}% 仅允许A级重仓信号修复)"
+                            dd_block = f"DD_TIER2_DEFENSE (-{eff_dd_pct:.1f}% 仅允许A级重仓信号修复)"
                         dd_mult = fw.dd_tier2_mult
                         allow_heavy = False
                     elif dd_ratio >= fw.dd_tier1_pct:

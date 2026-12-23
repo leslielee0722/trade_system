@@ -19,12 +19,31 @@ framework:
   addon_risk_pct: 0.025
   idea_max_risk_pct: 0.0875
   max_sub_account_trade_risk_pct: 0.05
+  enable_pyramiding: true
   max_adds: 2
+  market_pyramiding:
+    A_SHARE:
+      max_adds: 2
+      ratios: [0.50, 0.25]
+    US_STOCK:
+      max_adds: 2
+      ratios: [0.50, 0.25]
+    BTC:
+      max_adds: 2
+      ratios: [0.50, 0.25]
   pyramid_qty_ratios: [0.50, 0.25]
   pyramid_trigger_r_steps: [1.0, 2.0]
   exit_mode: "MA20_TRAILING"
+  market_exit_mode:
+    A_SHARE: "MA20_TRAILING"
+    US_STOCK: "MA20_TRAILING"
+    BTC: "MA20_TRAILING"
   enable_time_stop: false
   enable_conviction_sizing: false
   enable_tiered_dd_throttle: false
+  per_market_dd_throttle: false
   max_portfolio_risk_pct: 0.15
   drawdown_halt_pct: 0.30
+markets:
+  US_STOCK:
+    enabled: true

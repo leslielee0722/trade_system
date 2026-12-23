@@ -154,6 +154,7 @@ class FrameworkConfig(BaseModel):
     enable_correlated_us_cap: bool = True
     max_correlated_us_risk_pct: float = 0.045
     enable_tiered_dd_throttle: bool = True
+    per_market_dd_throttle: bool = False  # When true (v3.0), tier1/tier2 throttling uses each market's own sub-account drawdown; global hard halt stays portfolio-wide
     dd_tier1_pct: float = 0.10
     dd_tier1_mult: float = 0.60
     dd_tier2_pct: float = 0.15
@@ -203,12 +204,14 @@ class AppConfig(BaseModel):
 
     def config_hash(self) -> str:
         payload = self.model_dump(mode="json")
-        # Preserve frozen v2.8 config_hash bit-exactly when additive per-market exit overrides are empty
+        # Preserve frozen v2.8 config_hash bit-exactly when additive v3.0 overrides are at legacy defaults
         fw_dump = payload.get("framework")
         if isinstance(fw_dump, dict):
             for k in ("market_exit_mode", "market_fixed_tp_r_mult"):
                 if not fw_dump.get(k):
                     fw_dump.pop(k, None)
+            if not fw_dump.get("per_market_dd_throttle"):
+                fw_dump.pop("per_market_dd_throttle", None)
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
@@ -245,7 +248,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     # a market, fee, or risk guardrail.
     root = Path(__file__).resolve().parents[3]
     default_path = root / "config" / "default.yaml"
-    if path.resolve() != default_path.resolve() and default_path.exists():
+    is_full_standalone = (
+        {"system", "framework", "markets", "risk"} <= set(raw.keys())
+        and isinstance(raw.get("markets"), dict)
+        and {"A_SHARE", "US_STOCK", "BTC"} <= set(raw["markets"].keys())
+    )
+    if not is_full_standalone and path.resolve() != default_path.resolve() and default_path.exists():
         with default_path.open("r", encoding="utf-8") as f:
             base: dict[str, Any] = yaml.safe_load(f) or {}
 

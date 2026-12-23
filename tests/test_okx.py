@@ -382,7 +382,7 @@ def test_v25_15x_leverage_ceiling_across_config_and_pre_trade_gate(tmp_path) -> 
     from quant_system.live.ledger import PortfolioLedger
     from quant_system.risk.pre_trade import PreTradeRiskGate
 
-    cfg = load_config("config/default.yaml")
+    cfg = load_config("config/v2.8_frozen.yaml")
     assert cfg.markets[Market.BTC].max_leverage == 15.0
     assert cfg.markets[Market.US_STOCK].max_leverage == 15.0
     assert cfg.markets[Market.A_SHARE].max_leverage == 1.0

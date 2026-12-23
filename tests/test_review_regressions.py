@@ -321,7 +321,7 @@ def test_v23_limit_order_requires_real_ticker_ref_price_and_rejects_fat_finger(
 
 
 def test_v23_market_pyramiding_config_overrides_max_adds(tmp_path: Path) -> None:
-    cfg = load_config("config/default.yaml")
+    cfg = load_config("config/v2.8_frozen.yaml")
     # Production default is A1 / US1 / BTC2
     assert cfg.framework.pyramiding_rules_for(Market.A_SHARE) == (1, [0.50])
     assert cfg.framework.pyramiding_rules_for(Market.US_STOCK) == (1, [0.50])

@@ -15,7 +15,7 @@ from quant_system.live.notifiers import ServerChanNotifier
 
 
 def test_ledger_enforces_constitutional_guardrails(tmp_path: Path) -> None:
-    cfg = load_config()
+    cfg = load_config("config/v2.8_frozen.yaml")
     ledger = PortfolioLedger(tmp_path / "ledger.db", cfg)
 
     # 1. A-share SHORT strictly forbidden

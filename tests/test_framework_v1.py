@@ -113,7 +113,7 @@ def test_framework_engine_gap_rejection_30_fields_and_exit_enums(tmp_path: Path)
 
 
 def test_tony_pyramid_decreasing_quantities_and_synced_stop_lift() -> None:
-    cfg = load_config()
+    cfg = load_config("config/v2.8_frozen.yaml")
     cfg.framework.enable_tony_pyramid = True
     cfg.framework.pyramid_sync_stop_lift = True
     cfg.framework.max_adds = 2

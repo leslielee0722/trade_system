@@ -155,6 +155,9 @@ class _UnconfirmedSubmitAdapter(OKXExecutionAdapter):
     def __init__(self) -> None:
         super().__init__(OKXCredentials("key123456", "sec", "pass", simulated=True))
 
+    def get_instrument_spec(self, inst_id: str) -> dict:
+        return {"ct_val": 0.01, "lot_sz": 0.01, "min_sz": 0.01, "tick_sz": 0.1}
+
     def place_confirmed_order(self, **kwargs) -> OrderAck:
         return OrderAck(order_id="OKX-UNCONF-1", status="SUBMITTED", message="submitted")
 

@@ -1,5 +1,9 @@
-# YC_Trading v2.8 全局核心配置文件
-# 核心架构：纯日线 MA60 方向过滤 + 三市场统一日线 1D 20日突破找买点 + MA30 长持跟踪离场 + A股沪深300大盘闸门与RS60大资金S7强度主排序 + A级高确定性2x重仓 + 分市场 A1/US1/BTC2 正金字塔滚仓 + BTC/美股 15x 杠杆上限 + 三档阶梯降仓防爆
+# YC_Trading v3.0 全局核心配置文件（原 v2.8 冻结基线归档于 config/v2.8_frozen.yaml）
+# 核心架构（经 M3 E1–E5 全市场高原检验与扩展归档验证）：
+#   - A股：日线 MA60 + 沪深300大盘闸门 + 全市场 S7 强度主排序 + 蓄势 q30/3根 + 10 席分散 + MA30 长持跟踪 + A级高确信 2x 重仓
+#   - BTC：日线 1D 双向 + 20日突破 + A级高确信 2x 重仓 + 仅首仓 + 4R 固定止盈 + 3x 低杠杆硬封顶
+#   - 美股：暂停 OKX 永续合约载体（策略逻辑有效，留待未来接入正规美股 1x 现货券商后启用）
+#   - 风控：分市场子账户独立回撤降档（10%->0.60x / 15%->0.35x）+ 组合级 25% 极限强平熔断
 
 system:
   environment: "paper"
@@ -12,29 +16,29 @@ system:
   reports_dir: "reports"
 
 framework:
-  rule_version: "v2.8-execution"
+  rule_version: "v3.0-shadow"
   # 1. 日线 MA60 纯净方向过滤器
   direction_ma_period: 60
   direction_confirm_bars: 2
   direction_cross_lookback: 20
   direction_max_crosses: 3
 
-  # 2. 趋势跟踪长持均线（经 MA25~MA35 四维高原实证：MA30 在 1x/2x 成本与 IS/OOS 全面占优）
+  # 2. 趋势跟踪长持均线（A股主离场规则）
   pullback_ma_period: 30
   use_daily_exit_for_intraday: false
 
-  # 3. 核心入场规则：分市场趋势突破（A股保持严苛蓄势收敛 q20/5根防震荡，美股科技与 BTC 采用高效 20 周期突破）
+  # 3. 核心入场规则：分市场趋势突破（A股 q30/3根高原中心点，BTC 20日趋势突破）
   bb_period: 20
   bb_std: 2.0
   bb_width_window: 120
-  bb_width_quantile: 0.20
-  bb_min_squeeze_bars: 5
+  bb_width_quantile: 0.30
+  bb_min_squeeze_bars: 3
   market_bb_width_quantile:
-    A_SHARE: 0.20
+    A_SHARE: 0.30
     US_STOCK: 1.00
     BTC: 1.00
   market_bb_min_squeeze_bars:
-    A_SHARE: 5
+    A_SHARE: 3
     US_STOCK: 1
     BTC: 1
   breakout_lookback: 20
@@ -42,60 +46,66 @@ framework:
   volume_confirm_mult: 1.2
   volume_confirm_window: 20
 
-  # 3.5 A股全市场总闸门与 S7 相对强度主排序（3016只A股 3年 1x +78.05% / 2x +75.61%，唯一去Top5正收益）
-  enable_a_share_benchmark_gate: true     # 仅在沪深300 (000300.SH) 日线 MA60 为 LONG_ONLY 时允许 A 股新开仓（已有持仓照常跟踪离场）
-  enable_a_share_strength_ranking: true   # A 股多标的竞争名额时，按 3.0*clip(RS60,-0.3,1.5)+0.5*log10(成交额亿元) 主排序
+  # 3.5 A股全市场总闸门与 S7 相对强度主排序
+  enable_a_share_benchmark_gate: true
+  enable_a_share_strength_ranking: true
 
-  # 4. 高确定性三档仓位模型（LOW_VOL + 60周期大突破/MA60早期起爆 >=65分 -> 2.0x重仓；HIGH_VOL高波自动减半0.5x防插针）
+  # 4. 高确定性三档仓位模型（A股与BTC反向消融一致证实为核心正期望来源）
   enable_conviction_sizing: true
   high_conviction_score_threshold: 65.0
   high_conviction_risk_mult: 2.0
 
-  # 5. 止损、止盈、保本与依据消失（经双标的池实证：关闭 10 根时间止损让慢趋势奔跑，2 倍成本抗压收益 +31%）
+  # 5. 止损、分市场止盈/跟踪与保本规则
   atr_period: 14
   initial_stop_atr_mult: 2.0
-  exit_mode: "MA20_TRAILING"       # "MA20_TRAILING"（让利润奔跑，主方案）或 "FIXED_2R"
-  fixed_tp_r_mult: 2.0
+  exit_mode: "MA20_TRAILING"
+  fixed_tp_r_mult: 4.0
+  market_exit_mode:
+    A_SHARE: "MA20_TRAILING"
+    BTC: "FIXED_2R"
+  market_fixed_tp_r_mult:
+    BTC: 4.0
   breakeven_trigger_r: 1.0
-  enable_time_stop: false          # 关闭短周期时间止损，避免提前洗出慢趋势主升浪
+  enable_time_stop: false
   time_stop_bars: 10
-  max_entry_gap_atr: 0.5           # 下一根开盘不利跳空 > 0.5 ATR 自动拒单
-  enforce_idea_risk_cap: true      # 交易想法累计风险硬上限（推保本不误释放想法预算）
-  breakeven_cost_buffer_mult: 1.0  # 加仓①保本止损同步覆盖双边手续费与滑点缓冲
+  max_entry_gap_atr: 0.5
+  enforce_idea_risk_cap: true
+  breakeven_cost_buffer_mult: 1.0
 
-  # 6. 资金管理、法师 Tony 正金字塔 4:2:1 滚仓（同步上移全仓止损）与三档阶梯降仓防爆
-  idea_max_risk_pct: 0.0200        # 单交易想法最大风险
-  initial_risk_pct: 0.0080         # ①首仓(57.1%): 标准 0.80%（A级重仓自动 2.0x -> 1.60%，高波防守 0.5x -> 0.40%）
-  addon_risk_pct: 0.0040           # ②浮盈加仓(28.6%): 0.40% | ③加速再加(14.3%): 0.20%
-  max_sub_account_trade_risk_pct: 0.04
-  enable_pyramiding: true
-  max_adds: 2                      # 全局上限 2 次；下方按市场精细化配置（A1 / US1 / BTC2）
-  market_pyramiding:               # 分市场正金字塔配置，研究页提供仅首仓对照
+  # 6. 资金管理、仅首仓高稳健配置与分市场独立回撤降档 + 组合级 25% 防爆兜底
+  idea_max_risk_pct: 0.0150
+  initial_risk_pct: 0.0055
+  addon_risk_pct: 0.0030
+  max_sub_account_trade_risk_pct: 0.03
+  enable_pyramiding: false
+  max_adds: 0
+  market_pyramiding:
     A_SHARE:
-      max_adds: 1                  # A股：最多加仓 1 次（首仓 + 50% 浮盈加仓）
-      ratios: [0.50]
+      max_adds: 0
+      ratios: []
     US_STOCK:
-      max_adds: 1                  # 美股：最多加仓 1 次（首仓 + 50% 浮盈加仓，规避高位二次加仓摩擦回吐）
-      ratios: [0.50]
+      max_adds: 0
+      ratios: []
     BTC:
-      max_adds: 2                  # BTC：保留完整 2 次正金字塔（严格 4:2:1 递减）
-      ratios: [0.50, 0.25]
-  enable_tony_pyramid: true        # 纯价格结构 HH/HL 回调接力 + 10 周期趋势加速滚仓
-  pyramid_qty_ratios: [0.50, 0.25]       # 默认张数硬递减锁：②仓 ≤ 50%首仓，③仓 ≤ 25%首仓
-  pyramid_trigger_r_steps: [1.25, 2.50]  # 利润垫硬前提：+1.25R开②仓，+2.50R趋势加速开③仓
-  pyramid_allow_pullback_relay: true     # 允许回调企稳(HL/LH)顺势接力与加速突破
-  pyramid_sync_stop_lift: true           # 每次加仓同步上移全仓止损（①利润兜底不伤本金 / ②锁定正盈利）
-  max_portfolio_risk_pct: 0.08     # 全组合同时在途风险上限 8.0%（A级重仓可上浮至 10%）
+      max_adds: 0
+      ratios: []
+  enable_tony_pyramid: false
+  pyramid_qty_ratios: [0.50, 0.25]
+  pyramid_trigger_r_steps: [1.25, 2.50]
+  pyramid_allow_pullback_relay: true
+  pyramid_sync_stop_lift: true
+  max_portfolio_risk_pct: 0.08
   enable_correlated_us_cap: true
-  max_correlated_us_risk_pct: 0.045 # 同向高相关美股风险上限 4.5%
+  max_correlated_us_risk_pct: 0.045
   enable_tiered_dd_throttle: true
-  dd_tier1_pct: 0.10               # 回撤 10%~15%：自动降至 0.60x 且暂停重仓加倍
+  per_market_dd_throttle: true           # 分市场子账户独立回撤降档，防止A股回撤误伤BTC仓位
+  dd_tier1_pct: 0.10
   dd_tier1_mult: 0.60
-  dd_tier2_pct: 0.15               # 回撤 15%~25%：自动降至 0.35x 仅允许A级高确定性修复净值
+  dd_tier2_pct: 0.15
   dd_tier2_mult: 0.35
-  drawdown_halt_pct: 0.25          # 极限回撤 >= 25% 全平并停机复核 (RISK_HALT 防爆兜底)
+  drawdown_halt_pct: 0.25                # 组合级极限回撤 >= 25% 强平熔断
 
-  # 7. 执行周期：三市场统一日线 1D（中长线 MA30 持股 + 日线 20 日突破精准找买点）
+  # 7. 执行周期：三市场统一日线 1D
   execution_timeframes:
     A_SHARE: "1D"
     US_STOCK: "1D"
@@ -106,39 +116,39 @@ markets:
     enabled: true
     currency: "CNY"
     initial_capital: 200000.0
-    allow_short: false             # A股严格只做多，熊市空仓防守
-    max_leverage: 1.0              # A股无杠杆
+    allow_short: false
+    max_leverage: 1.0
     normal_leverage_cap: 1.0
-    t_plus_one: true               # T+1 限制
-    price_limit_pct: 0.10          # 主板 10% 涨跌停
-    commission_rate: 0.00025       # 万2.5 佣金
-    stamp_duty_sell_rate: 0.0005   # 卖出万5 印花税
+    t_plus_one: true
+    price_limit_pct: 0.10
+    commission_rate: 0.00025
+    stamp_duty_sell_rate: 0.0005
     slippage_bps: 5.0
     margin_annual_rate: 0.0
     funding_rate_8h: 0.0
     maintenance_margin_rate: 0.0
     benchmark: "000300.SH"
     policy_switch: "NEUTRAL"
-    max_open_positions: 4
+    max_open_positions: 10
     universe:
       etfs: ["510300.SH", "510500.SH", "159915.SZ", "512010.SH", "512480.SH"]
-      watchlist: ["600519.SH", "300750.SZ", "601318.SH", "000858.SZ", "600036.SH"]
-      dynamic_full_market: true      # 实盘扫描纳入全市场 A 股海选池（回测研究页仍用上方核心代表池防 OOM）
-      exclude_st: true               # 绝不染指 ST / *ST / 退市垃圾股
-      exclude_bse: true              # 排除北交所标的
-      min_float_mktcap_yi: 30.0      # 最低流通市值 30 亿元
-      min_daily_amount_wan: 5000.0   # 最低当日成交额 5000 万元
-      history_bars: 360              # 拉取约 1.5 年前复权日线（满足 MA60 + 120 日蓄势所需）
-      max_watchlist_observations: 60 # 扫描展示的 A 股等待观察池 Top 上限
-      max_entry_signals: 50          # 扫描展示的 A 股候选信号 Top 上限（已按评分降序）
+      watchlist: ["600519.SH", "300750.SZ", "601318.SH", "000858.SH", "600036.SH"]
+      dynamic_full_market: true
+      exclude_st: true
+      exclude_bse: true
+      min_float_mktcap_yi: 30.0
+      min_daily_amount_wan: 5000.0
+      history_bars: 360
+      max_watchlist_observations: 60
+      max_entry_signals: 50
 
   US_STOCK:
-    enabled: true
+    enabled: false                       # 暂停 OKX 美股永续合约；保留标的池待未来接入正规美股 1x 现货券商
     currency: "USD"
     initial_capital: 30000.0
-    allow_short: false             # 6年回测实证美股做空长期负期望，聚焦顺势做多
-    max_leverage: 15.0             # 系统硬上限 15x（OKX 实盘自动按单合约 inst_max_lever 动态限幅）
-    normal_leverage_cap: 5.0       # 自动策略常态保证金上限 5x，防止低波指数窄止损叠加高额融资利息
+    allow_short: false
+    max_leverage: 1.0
+    normal_leverage_cap: 1.0
     t_plus_one: false
     price_limit_pct: null
     commission_rate: 0.0005
@@ -151,7 +161,6 @@ markets:
     policy_switch: "NEUTRAL"
     max_open_positions: 4
     universe:
-      # 100% 为 OKX 真实上线 `-USDT-SWAP` 永续合约的主流指数与美股科技龙头
       etfs: ["SPY", "QQQ"]
       watchlist: ["NVDA", "AAPL", "MSFT", "GOOGL", "TSLA", "AMD", "TSM", "MU", "PLTR", "ORCL", "CRWD"]
 
@@ -159,9 +168,9 @@ markets:
     enabled: true
     currency: "USDT"
     initial_capital: 15000.0
-    allow_short: true              # BTC 多空双向，仅交易 BTC/USDT
-    max_leverage: 15.0             # 系统硬上限 15x（A级高确定性机会放行至 15x，实盘按 OKX inst_max_lever 限幅）
-    normal_leverage_cap: 3.0       # 常态低杠杆复利 1~3x
+    allow_short: true
+    max_leverage: 3.0                    # v3.0 严控低杠杆复利上限 3x
+    normal_leverage_cap: 3.0
     t_plus_one: false
     price_limit_pct: null
     commission_rate: 0.0005
@@ -178,8 +187,8 @@ markets:
       watchlist: ["BTC/USDT"]
 
 risk:
-  pyramiding_max_add_ratio: 0.50   # 正金字塔单次加仓不超过底仓 50%
-  max_consecutive_losses: 3        # 账户连亏 3 次自动冷静期
+  pyramiding_max_add_ratio: 0.50
+  max_consecutive_losses: 3
   cooldown_bars: 5
-  vault_trigger_gain_pct: 0.50     # 盈利锁仓金库参考阈值
+  vault_trigger_gain_pct: 0.50
   vault_skim_ratio: 0.50

@@ -109,7 +109,7 @@ def test_exit_flag_survives_partial_close_and_blocks_add_only(ledger):
 def test_plan_survives_add_and_review_rejects_open_trade(tmp_path, monkeypatch):
     monkeypatch.delenv("DASHBOARD_USER", raising=False)
     monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
-    cfg = load_config("config/default.yaml")
+    cfg = load_config("config/v2.8_frozen.yaml")
     cfg.system.data_dir = str(tmp_path)
     config = tmp_path / "test.yaml"
     config.write_text(yaml.safe_dump(cfg.model_dump(mode="json")))

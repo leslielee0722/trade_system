@@ -740,6 +740,20 @@ class LiveSignalScanner:
                 is_dynamic_extra = m == Market.A_SHARE and sym not in core_sym_set
                 if is_dynamic_extra:
                     p_path = self.warehouse._parquet_path(Market.A_SHARE, sym, Timeframe.D1)
+                    if not p_path.exists() and refresh:
+                        try:
+                            self.warehouse.load_ohlcv(
+                                Market.A_SHARE,
+                                sym,
+                                start=start_dt,
+                                end=end_dt,
+                                timeframe=Timeframe.D1,
+                                refresh=True,
+                            )
+                            if heartbeat_cb is not None:
+                                heartbeat_cb()
+                        except Exception as miss_exc:
+                            logger.debug("Dynamic missing-file fetch failed for %s: %s", sym, miss_exc)
                     if not p_path.exists():
                         skipped_dynamic += 1
                         outcomes[sym] = {

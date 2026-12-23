@@ -321,8 +321,9 @@ class ExternalWatchdog:
                     now_dt=now,
                 )
 
-        # 7. P0-3 Shadow snapshot & parity writeback monitoring (missing snapshots or replay diffs)
+        # 7. P0-3 Shadow snapshot & parity writeback monitoring (supports active FORMAL_SHADOW batch)
         shadow_parity_mon: dict[str, Any] = {
+            "active_batch_id": None,
             "missing_snapshot_windows": [],
             "failed_verify_windows": [],
             "unverified_windows": [],
@@ -330,17 +331,22 @@ class ExternalWatchdog:
         }
         try:
             import sqlite3 as _sq
-            from quant_system.live.shadow_runner import make_batch_id
+            from quant_system.live.shadow_runner import ShadowObservationStore, make_batch_id
 
             s_db = self.ledger.db_path.parent / "shadow_ledger.db"
             s_root = self.ledger.db_path.parent / "shadow_snapshots"
             if s_db.exists():
-                b_id = make_batch_id(
-                    self.ledger.config.system.environment,
-                    self.ledger.config.framework.rule_version,
-                    self.ledger.config.config_hash(),
+                env_s = self.ledger.config.system.environment
+                rv_s = self.ledger.config.framework.rule_version
+                ch_s = self.ledger.config.config_hash()
+                formal_b = ShadowObservationStore.get_active_formal_batch_readonly(
+                    s_db, environment=env_s, rule_version=rv_s, config_hash=ch_s
                 )
+                ver_b_id = make_batch_id(env_s, rv_s, ch_s)
+                b_id = str(formal_b["batch_id"]) if formal_b is not None else ver_b_id
+                shadow_parity_mon["active_batch_id"] = b_id
                 safe_b = b_id.replace(":", "_")
+                safe_ver = ver_b_id.replace(":", "_")
                 en_m = {m.value for m, mc in self.ledger.config.markets.items() if mc.enabled}
                 sconn = _sq.connect(f"file:{s_db.resolve()}?mode=ro", uri=True)
                 sconn.row_factory = _sq.Row
@@ -360,10 +366,14 @@ class ExternalWatchdog:
                     if mk not in en_m:
                         continue
                     dt_s = str(wr["target_close_date"])
-                    wdir = s_root / safe_b / mk / dt_s
-                    has_snap = (wdir / "snapshot_meta.json").exists() or (
-                        wdir.exists() and any((p / "snapshot_meta.json").exists() for p in wdir.iterdir() if p.is_dir())
-                    )
+                    has_snap = False
+                    for sb in {safe_b, safe_ver}:
+                        wdir = s_root / sb / mk / dt_s
+                        if (wdir / "snapshot_meta.json").exists() or (
+                            wdir.exists() and any((p / "snapshot_meta.json").exists() for p in wdir.iterdir() if p.is_dir())
+                        ):
+                            has_snap = True
+                            break
                     if not has_snap:
                         shadow_parity_mon["missing_snapshot_windows"].append(f"{mk}:{dt_s}")
                     if int(wr["replay_diffs_count"] or 0) > 0:
@@ -389,6 +399,55 @@ class ExternalWatchdog:
         except Exception:
             pass
 
+        # 8. P0-1 G1 decision_parity.json 30-day expiry warning (<= 5 days remaining or expired, NEVER auto-renews)
+        evidence_expiry: dict[str, Any] = {
+            "exists": False,
+            "verified_at_utc": None,
+            "expires_at_utc": None,
+            "days_remaining": None,
+            "expiring_soon": False,
+            "expired": False,
+            "auto_renewal_forbidden": True,
+        }
+        try:
+            ev_path = Path(self.ledger.config.system.reports_dir) / "evidence" / "decision_parity.json"
+            if ev_path.exists():
+                evidence_expiry["exists"] = True
+                ev_obj = json.loads(ev_path.read_text(encoding="utf-8"))
+                v_ts = ev_obj.get("verified_at_utc") or ev_obj.get("generated_at_utc")
+                if v_ts:
+                    v_dt = _parse_iso(str(v_ts))
+                    if v_dt is not None:
+                        exp_dt = v_dt + timedelta(days=30)
+                        if ev_obj.get("expires_at_utc"):
+                            ex2 = _parse_iso(str(ev_obj["expires_at_utc"]))
+                            if ex2 is not None:
+                                exp_dt = min(exp_dt, ex2)
+                        rem_d = round((exp_dt - now).total_seconds() / 86400.0, 2)
+                        evidence_expiry.update(
+                            {
+                                "verified_at_utc": _iso(v_dt),
+                                "expires_at_utc": _iso(exp_dt),
+                                "days_remaining": rem_d,
+                                "expiring_soon": rem_d <= 5.0,
+                                "expired": rem_d < 0.0,
+                            }
+                        )
+                        if rem_d <= 5.0:
+                            self.alerts.report_fault(
+                                fault_key="WATCHDOG:EVIDENCE_EXPIRING",
+                                market="GLOBAL",
+                                symbol="G1_EVIDENCE",
+                                alert_type="WATCHDOG_EVIDENCE_EXPIRING",
+                                severity="WARNING" if rem_d >= 0.0 else "CRITICAL",
+                                title="G1 决策一致性证据即将到期或已过期（禁止自动续期）",
+                                message=f"decision_parity.json 有效期至 `{_iso(exp_dt)}`（剩余 `{rem_d}` 天），请在新窗口复核并人工续期。",
+                                webhook_url=webhook_url,
+                                now_dt=now,
+                            )
+        except Exception:
+            pass
+
         return {
             "checked_at": now_s,
             "axes": {
@@ -407,6 +466,8 @@ class ExternalWatchdog:
             "calendar_coverage": cal_statuses,
             "calendar_warning": cal_warning,
             "shadow_parity": shadow_parity_mon,
+            "evidence_expiry": evidence_expiry,
+            "evidence_expiry_warning": bool(evidence_expiry["expiring_soon"] or evidence_expiry["expired"]),
             "disk_used_pct": disk_pct,
             "disk_warning": disk_pct >= self.disk_warn_pct,
             "backup_age_hours": backup_age_hours,

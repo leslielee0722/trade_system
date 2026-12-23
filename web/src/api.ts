@@ -878,12 +878,13 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     throw new Error("未登录或会话已失效，正在跳转登录页...");
   }
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
+    const raw = await res.text();
+    let msg = raw || `HTTP ${res.status}`;
     try {
-      const err = await res.json();
+      const err = JSON.parse(raw);
       msg = err.detail || JSON.stringify(err);
     } catch {
-      msg = await res.text();
+      // Keep raw plain-text body without reading stream twice
     }
     throw new Error(msg);
   }

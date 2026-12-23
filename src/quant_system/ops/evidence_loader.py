@@ -240,7 +240,19 @@ def load_readiness_evidence(
                 corrupt_evidence.append(f"future_ts:{p}")
                 return {"status": "FUTURE_TIMESTAMP", "path": str(p), "reason": f"证据时间戳晚于当前时间 (>5分钟): {p.name}", "data": data}
             stale_evidence.append(str(p))
-            return {"status": "EXPIRED", "path": str(p), "reason": f"证据时间戳缺失或已过期 (> {max_evidence_age_days} 天): {p.name}", "data": data}
+            return {"status": "EXPIRED", "path": str(p), "reason": f"证据时间戳缺失或已过期 (> {max_evidence_age_days} 天，禁止自动续期): {p.name}", "data": data}
+        # P0-1: Also enforce explicit `expires_at_utc` if present (strictest of verified_at + 30d and expires_at_utc)
+        exp_explicit = data.get("expires_at_utc")
+        if exp_explicit:
+            try:
+                exp_dt = pd.Timestamp(str(exp_explicit))
+                exp_utc = exp_dt.tz_convert("UTC") if exp_dt.tzinfo else exp_dt.tz_localize("UTC")
+                if pd.Timestamp(now) > exp_utc:
+                    stale_evidence.append(str(p))
+                    return {"status": "EXPIRED", "path": str(p), "reason": f"证据已超过显式有效期 {exp_explicit}（禁止自动续期）: {p.name}", "data": data}
+            except Exception:
+                stale_evidence.append(str(p))
+                return {"status": "EXPIRED", "path": str(p), "reason": f"证据 expires_at_utc 格式非法: {p.name}", "data": data}
         if require_config_match:
             ev_rv = str(data.get("rule_version", ""))
             ev_ch = str(data.get("config_hash", ""))
@@ -323,6 +335,40 @@ def load_readiness_evidence(
                         )
     decision_reproducible = (ev_decision["status"] == "OK") and (len(enabled_markets) > 0) and (len(dec_err_parts) == 0)
     decision_reason = "; ".join(dec_err_parts) if not decision_reproducible else ""
+
+    # P0-1: Compute explicit 30-day G1 evidence expiry telemetry (NEVER auto-renewed!)
+    dec_expiry_info: dict[str, Any] = {
+        "verified_at_utc": None,
+        "expires_at_utc": None,
+        "days_remaining": None,
+        "expiring_soon": False,
+        "expired": ev_decision["status"] == "EXPIRED",
+        "ttl_days": int(max_evidence_age_days),
+        "auto_renewal_forbidden": True,
+    }
+    if ev_decision["data"]:
+        _v_ts = ev_decision["data"].get("verified_at_utc") or ev_decision["data"].get("generated_at_utc")
+        if _v_ts:
+            try:
+                _v_dt = pd.Timestamp(str(_v_ts))
+                _v_utc = _v_dt.tz_convert("UTC") if _v_dt.tzinfo else _v_dt.tz_localize("UTC")
+                _exp_utc = _v_utc + pd.Timedelta(days=int(max_evidence_age_days))
+                if ev_decision["data"].get("expires_at_utc"):
+                    _ex_dt = pd.Timestamp(str(ev_decision["data"]["expires_at_utc"]))
+                    _ex_utc = _ex_dt.tz_convert("UTC") if _ex_dt.tzinfo else _ex_dt.tz_localize("UTC")
+                    _exp_utc = min(_exp_utc, _ex_utc)
+                _rem_days = round((_exp_utc - pd.Timestamp(now)).total_seconds() / 86400.0, 2)
+                dec_expiry_info.update(
+                    {
+                        "verified_at_utc": _v_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "expires_at_utc": _exp_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "days_remaining": _rem_days,
+                        "expiring_soon": _rem_days <= 5.0,
+                        "expired": _rem_days < 0.0,
+                    }
+                )
+            except Exception:
+                pass
 
     execution_write_isolated = (
         shadow_db_independent
@@ -492,6 +538,7 @@ def load_readiness_evidence(
         "dr_reason": dr_reason,
         "shadow_report": shadow_report,
         "shadow_acceptance_met": bool(shadow_report.get("shadow_acceptance_met", False)),
+        "decision_evidence_expiry": dec_expiry_info,
         "demo_execution_authorized": demo_authorized,
         "real_funds_authorized": real_funds_authorized,
         "market_validations": market_validations,

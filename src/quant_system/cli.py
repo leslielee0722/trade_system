@@ -215,6 +215,28 @@ def release_drain(
     console.print_json(data=res)
 
 
+@app.command("audit-universe-diff")
+def audit_universe_diff_cmd(
+    attempt_a: str = typer.Option(..., help="Earlier scan attempt_id"),
+    attempt_b: str = typer.Option(..., help="Later scan attempt_id"),
+    output_dir: Path | None = typer.Option(None, help="Output directory for universe_diff.csv & inputs_manifest.json"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """P0-2 / T34: Strictly read-only forensic diff of candidate pools between two scan attempts."""
+    from quant_system.data.a_share_universe import audit_scan_attempt_universe_diff
+
+    cfg = load_config(config_path)
+    data_dir = Path(cfg.system.data_dir)
+    res = audit_scan_attempt_universe_diff(
+        ledger_db_path=data_dir / "ledger.db",
+        attempt_a_id=attempt_a,
+        attempt_b_id=attempt_b,
+        data_dir=data_dir,
+        output_dir=output_dir,
+    )
+    console.print_json(data=res)
+
+
 @app.command("shadow-verify")
 def shadow_verify_cmd(
     snapshot_dir: Path = typer.Option(..., exists=True, file_okay=False, help="Frozen scan snapshot directory"),
@@ -276,6 +298,127 @@ def dr_verify_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command("shadow-batch-start")
+def shadow_batch_start_cmd(
+    approved_at_utc: str | None = typer.Option(None, help="Explicit G1 approval UTC ISO timestamp (default: now UTC)"),
+    evidence_dir: Path | None = typer.Option(None, help="Override controlled evidence directory"),
+    batch_id: str | None = typer.Option(None, help="Optional custom formal batch ID"),
+    notes: str = typer.Option("", help="Audit notes for formal batch initiation"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """P0-1 / T38 / T44: Anchor an independent FORMAL_SHADOW observation batch to verified G1 evidence."""
+    import hashlib
+    import os
+    from datetime import datetime, timezone
+    from quant_system.live.shadow_runner import ShadowObservationStore
+    from quant_system.ops.evidence_loader import load_readiness_evidence
+    from quant_system.ops.readiness_report import build_readiness_report_from_disk
+
+    cfg = load_config(config_path)
+    data_dir = Path(cfg.system.data_dir)
+    reports_dir = Path(cfg.system.reports_dir)
+    e_dir = evidence_dir if evidence_dir is not None else (reports_dir / "evidence")
+    app_iso = approved_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    deploy_commit = os.environ.get("DEPLOYMENT_COMMIT", "local")
+
+    # Verify G1 passes BEFORE creating formal batch!
+    readiness = build_readiness_report_from_disk(
+        cfg, data_dir=data_dir, reports_dir=reports_dir, evidence_dir=e_dir,
+        deployment_commit=deploy_commit, as_of_utc=app_iso,
+    )
+    g1 = next((g for g in readiness["gates"] if g["gate"] == "ENTER_SHADOW"), None)
+    if not g1 or g1["status"] != "PASSED":
+        console.print_json(data={"error": "G1_NOT_PASSED", "gate1": g1})
+        raise typer.Exit(code=1)
+
+    ev_file = e_dir / "decision_parity.json"
+    ev_sha = hashlib.sha256(ev_file.read_bytes()).hexdigest()
+    ev_loaded = load_readiness_evidence(
+        cfg, data_dir=data_dir, reports_dir=reports_dir, evidence_dir=e_dir,
+        deployment_commit=deploy_commit, as_of_utc=app_iso,
+    )
+    ver_at = (ev_loaded.get("decision_evidence_expiry") or {}).get("verified_at_utc") or app_iso
+
+    enabled_m = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
+    disabled_m = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
+    shadow = ShadowObservationStore(data_dir / "shadow_ledger.db")
+    batch = shadow.start_formal_batch(
+        environment=cfg.system.environment,
+        rule_version=cfg.framework.rule_version,
+        config_hash=cfg.config_hash(),
+        enabled_markets=enabled_m,
+        g1_approved_at_utc=app_iso,
+        g1_evidence_sha256=ev_sha,
+        g1_evidence_verified_at_utc=ver_at,
+        deployment_commit=deploy_commit,
+        timezone_name="UTC",
+        batch_id=batch_id,
+        notes=notes,
+    )
+    report = shadow.build_daily_report(
+        enabled_markets=enabled_m,
+        disabled_markets=disabled_m,
+        environment=cfg.system.environment,
+        rule_version=cfg.framework.rule_version,
+        config_hash=cfg.config_hash(),
+        batch_id=batch["batch_id"],
+        as_of_utc=app_iso,
+    )
+    console.print_json(data={"formal_batch": batch, "report": report})
+
+
+@app.command("shadow-batch-renew")
+def shadow_batch_renew_cmd(
+    evidence_dir: Path | None = typer.Option(None, help="Override controlled evidence directory"),
+    batch_id: str | None = typer.Option(None, help="Target formal batch ID (defaults to active formal batch)"),
+    notes: str = typer.Option("", help="Renewal audit notes"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Explicit human-invoked renewal of G1 evidence BEFORE 30-day expiry (never auto-renews)."""
+    import hashlib
+    import os
+    from datetime import datetime, timezone
+    from quant_system.live.shadow_runner import ShadowObservationStore
+    from quant_system.ops.evidence_loader import load_readiness_evidence
+
+    cfg = load_config(config_path)
+    data_dir = Path(cfg.system.data_dir)
+    reports_dir = Path(cfg.system.reports_dir)
+    e_dir = evidence_dir if evidence_dir is not None else (reports_dir / "evidence")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ev_loaded = load_readiness_evidence(
+        cfg, data_dir=data_dir, reports_dir=reports_dir, evidence_dir=e_dir,
+        deployment_commit=os.environ.get("DEPLOYMENT_COMMIT", "local"), as_of_utc=now_iso,
+    )
+    if not ev_loaded.get("decision_reproducible"):
+        console.print_json(data={"error": "EVIDENCE_INVALID_OR_EXPIRED", "reason": ev_loaded.get("decision_reason")})
+        raise typer.Exit(code=1)
+    ev_file = e_dir / "decision_parity.json"
+    ev_sha = hashlib.sha256(ev_file.read_bytes()).hexdigest()
+    ver_at = (ev_loaded.get("decision_evidence_expiry") or {}).get("verified_at_utc") or now_iso
+    shadow = ShadowObservationStore(data_dir / "shadow_ledger.db")
+    target_bid = batch_id
+    if not target_bid:
+        fb = ShadowObservationStore.get_active_formal_batch_readonly(
+            data_dir / "shadow_ledger.db",
+            environment=cfg.system.environment,
+            rule_version=cfg.framework.rule_version,
+            config_hash=cfg.config_hash(),
+        )
+        if fb is None:
+            console.print_json(data={"error": "NO_ACTIVE_FORMAL_BATCH"})
+            raise typer.Exit(code=1)
+        target_bid = str(fb["batch_id"])
+    res = shadow.renew_formal_batch_evidence(
+        batch_id=target_bid,
+        new_evidence_sha256=ev_sha,
+        new_evidence_verified_at_utc=ver_at,
+        as_of_utc=now_iso,
+        notes=notes,
+    )
+    console.print_json(data=res)
+
+
 @app.command("shadow-sync")
 def shadow_sync_cmd(
     record_drill: str | None = typer.Option(
@@ -287,17 +430,25 @@ def shadow_sync_cmd(
     recovered_at: str | None = typer.Option(None, help="UTC ISO timestamp when recovery completed"),
     backfill_job_id: str | None = typer.Option(None, help="Linked scan/backfill job_id"),
     orders_emitted: int | None = typer.Option(None, help="Order count emitted during drill (must be 0)"),
+    batch_id: str | None = typer.Option(None, help="Optional explicit batch_id override"),
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
 ) -> None:
-    """Strictly read-only sync of completed scan_jobs into isolated shadow_ledger.db (T15 + T19)."""
+    """Strictly read-only sync of completed scan_jobs into isolated shadow_ledger.db (T15 + T19 + P0-1)."""
     from quant_system.live.shadow_runner import ShadowObservationStore, make_batch_id
 
     cfg = load_config(config_path)
     data_dir = Path(cfg.system.data_dir)
     enabled_m = sorted(m.value for m, mc in cfg.markets.items() if mc.enabled)
     disabled_m = sorted(m.value for m, mc in cfg.markets.items() if not mc.enabled)
-    batch_id = make_batch_id(cfg.system.environment, cfg.framework.rule_version, cfg.config_hash())
+    ver_batch = make_batch_id(cfg.system.environment, cfg.framework.rule_version, cfg.config_hash())
     shadow = ShadowObservationStore(data_dir / "shadow_ledger.db")
+    formal_b = ShadowObservationStore.get_active_formal_batch_readonly(
+        data_dir / "shadow_ledger.db",
+        environment=cfg.system.environment,
+        rule_version=cfg.framework.rule_version,
+        config_hash=cfg.config_hash(),
+    )
+    active_batch = batch_id or (str(formal_b["batch_id"]) if formal_b is not None else ver_batch)
     sync_res = shadow.sync_from_ledger_readonly(
         data_dir / "ledger.db",
         environment=cfg.system.environment,
@@ -307,7 +458,8 @@ def shadow_sync_cmd(
     # P0-3: Auto-verify frozen snapshots for completed active-batch windows right after sync
     parity_verify = shadow.verify_pending_snapshots(
         snapshot_root=data_dir / "shadow_snapshots",
-        batch_id=batch_id,
+        batch_id=active_batch,
+        fallback_batch_id=ver_batch,
         enabled_markets=enabled_m,
         ledger_db_path=data_dir / "ledger.db",
         output_root=Path(cfg.system.reports_dir) / "integration" / "shadow_parity",
@@ -318,7 +470,7 @@ def shadow_sync_cmd(
             record_drill,
             passed=True,
             notes=drill_notes,
-            batch_id=batch_id,
+            batch_id=active_batch,
             fault_started_at=fault_started_at,
             detected_at=detected_at,
             recovered_at=recovered_at,
@@ -331,7 +483,7 @@ def shadow_sync_cmd(
         environment=cfg.system.environment,
         rule_version=cfg.framework.rule_version,
         config_hash=cfg.config_hash(),
-        batch_id=batch_id,
+        batch_id=active_batch,
     )
     console.print_json(data={"sync": sync_res, "parity_verification": parity_verify, "drill": drill_res, "report": report})
 

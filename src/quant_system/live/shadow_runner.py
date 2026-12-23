@@ -32,7 +32,7 @@ import uuid
 import pandas as pd
 
 from quant_system.core.models import Market
-from quant_system.live.market_clock import expected_sessions
+from quant_system.live.market_clock import expected_sessions, session_close_utc
 
 
 def _utc_now() -> str:
@@ -43,6 +43,53 @@ def make_batch_id(environment: str = "paper", rule_version: str = "", config_has
     if not rule_version and not config_hash:
         return "default"
     return f"{environment}:{rule_version}:{config_hash}"
+
+
+def make_formal_batch_id(
+    environment: str,
+    rule_version: str,
+    config_hash: str,
+    g1_approved_at_utc: str,
+    evidence_sha256: str,
+    seq: int = 1,
+) -> str:
+    """Create a deterministic, independent formal observation batch ID anchored to G1 approval."""
+    ts = pd.Timestamp(g1_approved_at_utc)
+    ts_utc = ts.tz_convert("UTC") if ts.tzinfo else ts.tz_localize("UTC")
+    stamp = ts_utc.strftime("%Y%m%dT%H%M%SZ")
+    short_sha = str(evidence_sha256).strip()[:8] or "nohash"
+    base = f"formal:{environment}:{rule_version}:{config_hash}:{stamp}_{short_sha}"
+    return base if seq <= 1 else f"{base}_r{seq}"
+
+
+def window_expected_close_utc(market: Market, target_close_date: str) -> pd.Timestamp | None:
+    """Resolve the authoritative exchange close UTC timestamp for `(market, target_close_date)`."""
+    try:
+        return session_close_utc(market, target_close_date)
+    except Exception:
+        try:
+            exp = expected_sessions(market, target_close_date, target_close_date)
+            if exp["sessions"] and exp["sessions"][0].get("expected_close_utc"):
+                return pd.Timestamp(exp["sessions"][0]["expected_close_utc"]).tz_convert("UTC")
+        except Exception:
+            pass
+    return None
+
+
+def window_belongs_to_formal_batch(
+    market: Market,
+    target_close_date: str,
+    g1_approved_at_utc: str,
+) -> bool:
+    """A window belongs to a G1-anchored formal batch iff its actual due close is at/after G1 approval."""
+    if not g1_approved_at_utc:
+        return False
+    close_utc = window_expected_close_utc(market, target_close_date)
+    if close_utc is None:
+        return False
+    anchor = pd.Timestamp(g1_approved_at_utc)
+    anchor_utc = anchor.tz_convert("UTC") if anchor.tzinfo else anchor.tz_localize("UTC")
+    return bool(close_utc >= anchor_utc)
 
 
 def _verify_drill_evidence(
@@ -118,6 +165,15 @@ class ShadowObservationStore:
                     config_hash TEXT NOT NULL DEFAULT '',
                     start_date TEXT NOT NULL,
                     enabled_markets_json TEXT NOT NULL DEFAULT '[]',
+                    batch_kind TEXT NOT NULL DEFAULT 'DIAGNOSTIC',
+                    g1_approved_at_utc TEXT NOT NULL DEFAULT '',
+                    g1_evidence_sha256 TEXT NOT NULL DEFAULT '',
+                    g1_evidence_verified_at_utc TEXT NOT NULL DEFAULT '',
+                    g1_evidence_expires_at_utc TEXT NOT NULL DEFAULT '',
+                    deployment_commit TEXT NOT NULL DEFAULT '',
+                    timezone TEXT NOT NULL DEFAULT 'UTC',
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -189,7 +245,22 @@ class ShadowObservationStore:
                 );
                 """
             )
-            # Additive column migration for pre-T19 DBs (preserves all legacy rows under LEGACY_UNATTRIBUTED!)
+            # Additive column migration for pre-T19 & pre-P0-1 DBs (preserves all legacy rows!)
+            self._ensure_columns(
+                conn,
+                "shadow_batches",
+                {
+                    "batch_kind": "TEXT NOT NULL DEFAULT 'DIAGNOSTIC'",
+                    "g1_approved_at_utc": "TEXT NOT NULL DEFAULT ''",
+                    "g1_evidence_sha256": "TEXT NOT NULL DEFAULT ''",
+                    "g1_evidence_verified_at_utc": "TEXT NOT NULL DEFAULT ''",
+                    "g1_evidence_expires_at_utc": "TEXT NOT NULL DEFAULT ''",
+                    "deployment_commit": "TEXT NOT NULL DEFAULT ''",
+                    "timezone": "TEXT NOT NULL DEFAULT 'UTC'",
+                    "is_active": "INTEGER NOT NULL DEFAULT 0",
+                    "notes": "TEXT NOT NULL DEFAULT ''",
+                },
+            )
             self._ensure_columns(
                 conn,
                 "shadow_windows",
@@ -281,6 +352,241 @@ class ShadowObservationStore:
             "enabled_markets": json.loads(en_json),
         }
 
+    def start_formal_batch(
+        self,
+        *,
+        environment: str,
+        rule_version: str,
+        config_hash: str,
+        enabled_markets: list[str],
+        g1_approved_at_utc: str,
+        g1_evidence_sha256: str,
+        g1_evidence_verified_at_utc: str,
+        evidence_ttl_days: int = 30,
+        deployment_commit: str = "",
+        timezone_name: str = "UTC",
+        batch_id: str | None = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """P0-1 / T38 / T44: Anchor an independent FORMAL_SHADOW batch to G1 approval time & evidence digest.
+
+        Supports re-initiating a fresh formal batch under the SAME `(environment, rule_version, config_hash)`
+        while preserving all historical diagnostic & superseded batches intact.
+        """
+        if not enabled_markets:
+            raise ValueError("启用市场列表不能为空，无法建立正式观察批次")
+        sha_clean = str(g1_evidence_sha256 or "").strip()
+        if len(sha_clean) < 16:
+            raise ValueError("缺少合法的 G1 证据 SHA-256 摘要")
+        app_ts = pd.Timestamp(g1_approved_at_utc)
+        app_utc = app_ts.tz_convert("UTC") if app_ts.tzinfo else app_ts.tz_localize("UTC")
+        ver_ts = pd.Timestamp(g1_evidence_verified_at_utc)
+        ver_utc = ver_ts.tz_convert("UTC") if ver_ts.tzinfo else ver_ts.tz_localize("UTC")
+        exp_utc = ver_utc + pd.Timedelta(days=int(evidence_ttl_days))
+        if app_utc > exp_utc:
+            raise ValueError(
+                f"G1 证据已过期 (verified={ver_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}, "
+                f"expires={exp_utc.strftime('%Y-%m-%dT%H:%M:%SZ')})，禁止自动续期或立项"
+            )
+        app_iso = app_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ver_iso = ver_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        exp_iso = exp_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        start_date = app_utc.strftime("%Y-%m-%d")
+        en_sorted = sorted(set(str(m) for m in enabled_markets))
+        en_json = json.dumps(en_sorted, ensure_ascii=False)
+        now = _utc_now()
+
+        with self._connect() as conn:
+            if batch_id:
+                eff_batch = str(batch_id).strip()
+                if conn.execute("SELECT 1 FROM shadow_batches WHERE batch_id = ?", (eff_batch,)).fetchone() is not None:
+                    raise ValueError(f"正式批次 {eff_batch} 已存在，请使用新批次编号避免覆盖历史批次")
+            else:
+                seq = 1
+                while True:
+                    cand = make_formal_batch_id(environment, rule_version, config_hash, app_iso, sha_clean, seq=seq)
+                    if conn.execute("SELECT 1 FROM shadow_batches WHERE batch_id = ?", (cand,)).fetchone() is None:
+                        eff_batch = cand
+                        break
+                    seq += 1
+
+            # Deactivate any prior active formal batch for the same (env, rule_version, config_hash) without deleting it
+            conn.execute(
+                """
+                UPDATE shadow_batches
+                SET is_active = 0, updated_at = ?
+                WHERE environment = ? AND rule_version = ? AND config_hash = ?
+                  AND batch_kind = 'FORMAL_SHADOW' AND is_active = 1
+                """,
+                (now, environment, rule_version, config_hash),
+            )
+            conn.execute(
+                """
+                INSERT INTO shadow_batches (
+                    batch_id, environment, rule_version, config_hash,
+                    start_date, enabled_markets_json, batch_kind,
+                    g1_approved_at_utc, g1_evidence_sha256, g1_evidence_verified_at_utc,
+                    g1_evidence_expires_at_utc, deployment_commit, timezone,
+                    is_active, notes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'FORMAL_SHADOW', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                """,
+                (
+                    eff_batch, environment, rule_version, config_hash,
+                    start_date, en_json,
+                    app_iso, sha_clean, ver_iso, exp_iso,
+                    str(deployment_commit or ""), str(timezone_name or "UTC"),
+                    str(notes or ""), now, now,
+                ),
+            )
+
+        return {
+            "batch_id": eff_batch,
+            "batch_kind": "FORMAL_SHADOW",
+            "environment": environment,
+            "rule_version": rule_version,
+            "config_hash": config_hash,
+            "start_date": start_date,
+            "g1_approved_at_utc": app_iso,
+            "g1_evidence_sha256": sha_clean,
+            "g1_evidence_verified_at_utc": ver_iso,
+            "g1_evidence_expires_at_utc": exp_iso,
+            "deployment_commit": str(deployment_commit or ""),
+            "timezone": str(timezone_name or "UTC"),
+            "enabled_markets": en_sorted,
+            "is_active": True,
+            "notes": str(notes or ""),
+        }
+
+    def renew_formal_batch_evidence(
+        self,
+        *,
+        batch_id: str,
+        new_evidence_sha256: str,
+        new_evidence_verified_at_utc: str,
+        as_of_utc: str | None = None,
+        evidence_ttl_days: int = 30,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Explicit human-invoked renewal BEFORE expiry using a newly verified decision_parity.json.
+
+        Strictly forbids auto-renewal after expiry or reusing the same expired evidence digest.
+        """
+        now_ts = pd.Timestamp(as_of_utc) if as_of_utc else pd.Timestamp.now(tz="UTC")
+        now_utc = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
+        new_ver = pd.Timestamp(new_evidence_verified_at_utc)
+        new_ver_utc = new_ver.tz_convert("UTC") if new_ver.tzinfo else new_ver.tz_localize("UTC")
+        new_exp_utc = new_ver_utc + pd.Timedelta(days=int(evidence_ttl_days))
+        sha_clean = str(new_evidence_sha256 or "").strip()
+        if len(sha_clean) < 16:
+            raise ValueError("新证据 SHA-256 摘要非法")
+        if now_utc > new_exp_utc:
+            raise ValueError("新证据本身已过期，拒绝续期")
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM shadow_batches WHERE batch_id = ? AND batch_kind = 'FORMAL_SHADOW'",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"未找到正式观察批次: {batch_id}")
+            old_exp_str = str(row["g1_evidence_expires_at_utc"] or "")
+            if old_exp_str:
+                old_exp_ts = pd.Timestamp(old_exp_str)
+                old_exp_utc = old_exp_ts.tz_convert("UTC") if old_exp_ts.tzinfo else old_exp_ts.tz_localize("UTC")
+                if now_utc > old_exp_utc:
+                    raise ValueError(
+                        f"原批次证据已于 {old_exp_str} 过期，禁止自动或原地续期；请重新复核并立项新批次"
+                    )
+            old_ver_str = str(row["g1_evidence_verified_at_utc"] or "")
+            if old_ver_str:
+                old_ver_ts = pd.Timestamp(old_ver_str)
+                old_ver_utc = old_ver_ts.tz_convert("UTC") if old_ver_ts.tzinfo else old_ver_ts.tz_localize("UTC")
+                if new_ver_utc <= old_ver_utc:
+                    raise ValueError("续期必须使用更新窗口的复核证据 (new verified_at_utc 必须晚于原证据)")
+
+            new_ver_iso = new_ver_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+            new_exp_iso = new_exp_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+            merged_notes = f"{row['notes']}; renewed:{now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} {notes}".strip("; ")
+            conn.execute(
+                """
+                UPDATE shadow_batches
+                SET g1_evidence_sha256 = ?, g1_evidence_verified_at_utc = ?,
+                    g1_evidence_expires_at_utc = ?, notes = ?, updated_at = ?
+                WHERE batch_id = ?
+                """,
+                (sha_clean, new_ver_iso, new_exp_iso, merged_notes, _utc_now(), batch_id),
+            )
+        return {
+            "batch_id": batch_id,
+            "g1_evidence_sha256": sha_clean,
+            "g1_evidence_verified_at_utc": new_ver_iso,
+            "g1_evidence_expires_at_utc": new_exp_iso,
+            "renewed_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+    @classmethod
+    def get_active_formal_batch_readonly(
+        cls,
+        db_path: str | Path,
+        *,
+        environment: str,
+        rule_version: str,
+        config_hash: str,
+    ) -> dict[str, Any] | None:
+        """Strictly read-only lookup of the active G1-anchored FORMAL_SHADOW batch (if any)."""
+        p = Path(db_path)
+        if not p.exists() or not p.is_file():
+            return None
+        try:
+            conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=3.0)
+            conn.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            return None
+        try:
+            tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "shadow_batches" not in tables:
+                return None
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(shadow_batches)").fetchall()}
+            if "batch_kind" not in cols or "is_active" not in cols:
+                return None
+            row = conn.execute(
+                """
+                SELECT * FROM shadow_batches
+                WHERE environment = ? AND rule_version = ? AND config_hash = ?
+                  AND batch_kind = 'FORMAL_SHADOW' AND is_active = 1
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (environment, rule_version, config_hash),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    @classmethod
+    def resolve_target_batch_for_window_readonly(
+        cls,
+        db_path: str | Path,
+        *,
+        environment: str,
+        rule_version: str,
+        config_hash: str,
+        market: Market,
+        target_close_date: str,
+    ) -> str:
+        """Route a window to the active FORMAL_SHADOW batch iff its due close is >= G1 approval time."""
+        formal = cls.get_active_formal_batch_readonly(
+            db_path,
+            environment=environment,
+            rule_version=rule_version,
+            config_hash=config_hash,
+        )
+        if formal is not None and formal.get("g1_approved_at_utc"):
+            if window_belongs_to_formal_batch(market, target_close_date, str(formal["g1_approved_at_utc"])):
+                return str(formal["batch_id"])
+        return make_batch_id(environment, rule_version, config_hash)
+
     def record_window(
         self,
         *,
@@ -341,8 +647,11 @@ class ShadowObservationStore:
                     now, json.dumps(detail or {}, ensure_ascii=False),
                 ),
             )
-            # Ensure batch start_date is persisted monotonically (earliest target_close_date)
-            prev_b = conn.execute("SELECT start_date FROM shadow_batches WHERE batch_id = ?", (eff_batch,)).fetchone()
+            # Ensure diagnostic batch start_date is persisted monotonically; NEVER backdate a FORMAL_SHADOW batch!
+            prev_b = conn.execute(
+                "SELECT start_date, batch_kind FROM shadow_batches WHERE batch_id = ?",
+                (eff_batch,),
+            ).fetchone()
             if prev_b is None:
                 conn.execute(
                     """
@@ -353,7 +662,7 @@ class ShadowObservationStore:
                     """,
                     (eff_batch, environment, rule_version, config_hash, target_close_date, now, now),
                 )
-            elif str(target_close_date) < str(prev_b["start_date"]):
+            elif str(prev_b["batch_kind"] or "DIAGNOSTIC") != "FORMAL_SHADOW" and str(target_close_date) < str(prev_b["start_date"]):
                 conn.execute(
                     "UPDATE shadow_batches SET start_date = ?, updated_at = ? WHERE batch_id = ?",
                     (target_close_date, now, eff_batch),
@@ -521,26 +830,44 @@ class ShadowObservationStore:
                 target_close = str(j["target_close_date"])
                 job_rv = str(j.get("rule_version") or "")
                 job_ch = str(j.get("config_hash") or "")
-                job_batch = make_batch_id(environment, job_rv, job_ch) if (job_rv or job_ch) else "LEGACY_UNATTRIBUTED"
+                if job_rv or job_ch:
+                    job_batch = self.resolve_target_batch_for_window_readonly(
+                        self.db_path,
+                        environment=environment,
+                        rule_version=job_rv,
+                        config_hash=job_ch,
+                        market=Market(market),
+                        target_close_date=target_close,
+                    )
+                else:
+                    job_batch = "LEGACY_UNATTRIBUTED"
                 if active_rule_version and active_config_hash and (job_rv != active_rule_version or job_ch != active_config_hash):
                     skipped_other += 1
                 event_ts = str(j.get("completed_at") or j.get("updated_at") or _utc_now())
+                started_ts = str(j.get("started_at") or "")
                 observed_date = target_close
                 trigger = str(j.get("trigger_type", "SCHEDULED")).upper()
                 is_recovery = trigger == "RECOVERY" or bool(j.get("recovery_only"))
                 completed = status == "COMPLETED" and bool(j.get("is_complete_coverage"))
 
-                # Judge timeliness against scheduled calendar close + grace window when available
+                # Judge timeliness & exact delay seconds against scheduled calendar close + grace window
                 past_deadline = is_recovery
-                if completed and not is_recovery:
-                    try:
-                        exp = expected_sessions(Market(market), target_close, target_close, pd.Timestamp(event_ts), grace_minutes=grace_minutes)
-                        if exp["sessions"]:
-                            dl = exp["sessions"][0].get("deadline_utc")
-                            if dl and pd.Timestamp(event_ts) > pd.Timestamp(dl):
-                                past_deadline = True
-                    except Exception:
-                        pass
+                expected_close_iso = ""
+                delay_seconds: float | None = None
+                try:
+                    exp = expected_sessions(Market(market), target_close, target_close, pd.Timestamp(event_ts), grace_minutes=grace_minutes)
+                    if exp["sessions"]:
+                        exp_c = exp["sessions"][0].get("expected_close_utc")
+                        dl = exp["sessions"][0].get("deadline_utc")
+                        if exp_c:
+                            expected_close_iso = str(exp_c)
+                            ev_dt = pd.Timestamp(event_ts)
+                            ev_utc = ev_dt.tz_convert("UTC") if ev_dt.tzinfo else ev_dt.tz_localize("UTC")
+                            delay_seconds = round((ev_utc - pd.Timestamp(exp_c)).total_seconds(), 1)
+                        if completed and not is_recovery and dl and pd.Timestamp(event_ts) > pd.Timestamp(dl):
+                            past_deadline = True
+                except Exception:
+                    pass
 
                 summary = json.loads(str(j.get("summary_json") or "{}"))
                 counts = summary.get("status_counts") or {}
@@ -563,10 +890,17 @@ class ShadowObservationStore:
                     event_time_utc=event_ts,
                     detail={
                         "job_id": j.get("job_id"),
+                        "attempt_id": j.get("latest_attempt_id"),
                         "trigger_type": trigger,
+                        "recovery_only": bool(is_recovery),
                         "status": status,
+                        "started_at": started_ts,
+                        "completed_at": event_ts,
+                        "expected_close_utc": expected_close_iso,
+                        "delay_seconds": delay_seconds,
                         "universe_count": j.get("universe_count"),
                         "universe_known": bool(j.get("universe_known")),
+                        "universe_snapshot_hash": j.get("universe_snapshot_hash"),
                         "rule_version": job_rv,
                         "config_hash": job_ch,
                     },
@@ -644,6 +978,7 @@ class ShadowObservationStore:
         """Strictly read-only shadow report inspection (NEVER creates or migrates missing DB)."""
         p = Path(db_path)
         now_iso = as_of_utc or _utc_now()
+        explicit_batch_id = batch_id
         eff_batch = batch_id or make_batch_id(environment, rule_version, config_hash)
         en = list(enabled_markets) if enabled_markets is not None else ["A_SHARE", "BTC", "US_STOCK"]
         dis = list(disabled_markets) if disabled_markets is not None else []
@@ -701,10 +1036,28 @@ class ShadowObservationStore:
             all_drills = [dict(r) for r in conn.execute("SELECT * FROM shadow_drills ORDER BY executed_at DESC").fetchall()] if "shadow_drills" in tables else []
             all_intents = [dict(r) for r in conn.execute("SELECT * FROM shadow_intents ORDER BY observed_date ASC").fetchall()] if "shadow_intents" in tables else []
             persisted_start_date: str | None = None
+            batch_meta: dict[str, Any] | None = None
             if "shadow_batches" in tables:
-                b_row = conn.execute("SELECT start_date FROM shadow_batches WHERE batch_id = ?", (eff_batch,)).fetchone()
-                if b_row is not None and b_row["start_date"]:
-                    persisted_start_date = str(b_row["start_date"])
+                b_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(shadow_batches)").fetchall()}
+                if explicit_batch_id is None and (rule_version or config_hash) and "batch_kind" in b_cols and "is_active" in b_cols:
+                    f_row = conn.execute(
+                        """
+                        SELECT * FROM shadow_batches
+                        WHERE environment = ? AND rule_version = ? AND config_hash = ?
+                          AND batch_kind = 'FORMAL_SHADOW' AND is_active = 1
+                        ORDER BY created_at DESC LIMIT 1
+                        """,
+                        (environment, rule_version, config_hash),
+                    ).fetchone()
+                    if f_row is not None:
+                        batch_meta = dict(f_row)
+                        eff_batch = str(batch_meta["batch_id"])
+                if batch_meta is None:
+                    b_row = conn.execute("SELECT * FROM shadow_batches WHERE batch_id = ?", (eff_batch,)).fetchone()
+                    if b_row is not None:
+                        batch_meta = dict(b_row)
+                if batch_meta is not None and batch_meta.get("start_date"):
+                    persisted_start_date = str(batch_meta["start_date"])
         except sqlite3.Error:
             return _assemble_report(
                 rows=[],
@@ -729,21 +1082,38 @@ class ShadowObservationStore:
         finally:
             conn.close()
 
-        # Separate active-batch rows from legacy/other-version rows (NEVER mix versions!)
+        # Separate active-batch rows from pre-G1 diagnostic & other-version legacy rows (NEVER mix!)
+        diag_batch_id = make_batch_id(environment, rule_version, config_hash)
         if eff_batch == "default" and not rule_version and not config_hash:
             active_rows = all_rows
             legacy_rows: list[dict[str, Any]] = []
+            pre_g1_rows: list[dict[str, Any]] = []
             active_drills = all_drills
             active_intents = all_intents
         else:
             active_rows = [r for r in all_rows if str(r.get("batch_id") or "LEGACY_UNATTRIBUTED") == eff_batch]
-            legacy_rows = [r for r in all_rows if str(r.get("batch_id") or "LEGACY_UNATTRIBUTED") != eff_batch]
-            active_drills = [d for d in all_drills if str(d.get("batch_id") or "LEGACY_UNATTRIBUTED") in {eff_batch, "default"} and str(d.get("batch_id") or "") == eff_batch]
+            other_rows = [r for r in all_rows if str(r.get("batch_id") or "LEGACY_UNATTRIBUTED") != eff_batch]
+            if batch_meta and str(batch_meta.get("batch_kind") or "DIAGNOSTIC") == "FORMAL_SHADOW":
+                pre_g1_rows = [
+                    r for r in other_rows
+                    if str(r.get("batch_id") or "") == diag_batch_id
+                    or (
+                        str(r.get("environment") or "") == environment
+                        and str(r.get("rule_version") or "") == rule_version
+                        and str(r.get("config_hash") or "") == config_hash
+                    )
+                ]
+                legacy_rows = [r for r in other_rows if r not in pre_g1_rows]
+            else:
+                pre_g1_rows = []
+                legacy_rows = other_rows
+            active_drills = [d for d in all_drills if str(d.get("batch_id") or "") == eff_batch]
             active_intents = [i for i in all_intents if str(i.get("batch_id") or "LEGACY_UNATTRIBUTED") == eff_batch]
 
         return _assemble_report(
             rows=active_rows,
             legacy_rows=legacy_rows,
+            pre_g1_rows=pre_g1_rows,
             drills=active_drills,
             intents_rows=active_intents,
             db_exists=True,
@@ -751,6 +1121,7 @@ class ShadowObservationStore:
             enabled_markets=en,
             disabled_markets=dis,
             batch_id=eff_batch,
+            batch_meta=batch_meta,
             environment=environment,
             rule_version=rule_version,
             config_hash=config_hash,
@@ -955,11 +1326,13 @@ class ShadowObservationStore:
         enabled_markets: list[str],
         ledger_db_path: str | Path | None = None,
         output_root: str | Path | None = None,
+        fallback_batch_id: str | None = None,
     ) -> dict[str, Any]:
         """P0-3: Auto-verify all unverified completed windows in the active batch against frozen snapshots,
         tracking missing snapshots and failed verifications explicitly."""
         safe_batch = batch_id.replace(":", "_")
         sroot = Path(snapshot_root) / safe_batch
+        fb_root = (Path(snapshot_root) / fallback_batch_id.replace(":", "_")) if fallback_batch_id and fallback_batch_id != batch_id else None
         with self._connect() as conn:
             win_rows = conn.execute(
                 """
@@ -984,16 +1357,19 @@ class ShadowObservationStore:
             win_dir = sroot / m_str / d_str
             # Prefer immutable per-attempt v2.0 snapshot subdirectories over legacy flat diagnostic snapshots
             snap_dir: Path | None = None
-            if win_dir.exists():
-                cand = sorted(
-                    (p for p in win_dir.iterdir() if p.is_dir() and (p / "snapshot_meta.json").exists()),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-                if cand:
-                    snap_dir = cand[0]
-                elif (win_dir / "snapshot_meta.json").exists():
-                    snap_dir = win_dir
+            for base_wdir in [win_dir] + ([fb_root / m_str / d_str] if fb_root is not None else []):
+                if base_wdir.exists():
+                    cand = sorted(
+                        (p for p in base_wdir.iterdir() if p.is_dir() and (p / "snapshot_meta.json").exists()),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if cand:
+                        snap_dir = cand[0]
+                        break
+                    if (base_wdir / "snapshot_meta.json").exists():
+                        snap_dir = base_wdir
+                        break
             if snap_dir is None:
                 missing_snapshots.append({"market": m_str, "target_close_date": d_str, "expected_dir": str(win_dir)})
                 continue
@@ -1005,6 +1381,7 @@ class ShadowObservationStore:
                     shadow_db_path=self.db_path,
                     ledger_db_path=ledger_db_path,
                     output_dir=out_dir,
+                    target_batch_id=batch_id,
                 )
             except Exception as exc:
                 failed_verifications.append(
@@ -1169,21 +1546,64 @@ def _assemble_report(
     min_us_days: int,
     min_btc_days: int,
     persisted_start_date: str | None = None,
+    pre_g1_rows: list[dict[str, Any]] | None = None,
+    batch_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now_ts = pd.Timestamp(as_of_utc)
     now_ts = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
 
+    bmeta = batch_meta or {}
+    batch_kind = str(bmeta.get("batch_kind") or "DIAGNOSTIC")
+    g1_approved_at_utc = str(bmeta.get("g1_approved_at_utc") or "")
+    g1_evidence_sha256 = str(bmeta.get("g1_evidence_sha256") or "")
+    g1_evidence_verified_at_utc = str(bmeta.get("g1_evidence_verified_at_utc") or "")
+    g1_evidence_expires_at_utc = str(bmeta.get("g1_evidence_expires_at_utc") or "")
+    batch_timezone = str(bmeta.get("timezone") or "UTC")
+    batch_commit = str(bmeta.get("deployment_commit") or "")
+    batch_is_active = bool(int(bmeta.get("is_active") or 0)) if bmeta else False
+    is_formal = batch_kind == "FORMAL_SHADOW" and bool(g1_approved_at_utc)
+
+    g1_anchor_ts: pd.Timestamp | None = None
+    if is_formal:
+        _a = pd.Timestamp(g1_approved_at_utc)
+        g1_anchor_ts = _a.tz_convert("UTC") if _a.tzinfo else _a.tz_localize("UTC")
+
+    g1_evidence_expired = False
+    g1_evidence_days_remaining: float | None = None
+    if g1_evidence_expires_at_utc:
+        try:
+            _e = pd.Timestamp(g1_evidence_expires_at_utc)
+            _e_utc = _e.tz_convert("UTC") if _e.tzinfo else _e.tz_localize("UTC")
+            g1_evidence_days_remaining = round((_e_utc - now_ts).total_seconds() / 86400.0, 2)
+            g1_evidence_expired = bool(now_ts > _e_utc)
+        except Exception:
+            g1_evidence_expired = True
+
+    pre_g1_extra = list(pre_g1_rows or [])
     by_mkt_date: dict[str, dict[str, dict[str, Any]]] = {}
     all_target_dates: list[str] = []
     for r in rows:
         m = str(r["market"])
         d = str(r["target_close_date"])
+        # Defense-in-depth for FORMAL_SHADOW: any window closing before G1 approval is NEVER counted!
+        if is_formal and g1_anchor_ts is not None:
+            try:
+                if not window_belongs_to_formal_batch(Market(m), d, g1_approved_at_utc):
+                    pre_g1_extra.append(r)
+                    continue
+            except Exception:
+                pass
         by_mkt_date.setdefault(m, {})[d] = r
         if m in enabled_markets:
             all_target_dates.append(d)
 
     if observation_start_date:
         start_d: str | None = observation_start_date
+    elif is_formal and g1_anchor_ts is not None:
+        # Enumerate from 1 day prior to G1 UTC date so BTC/A-share sessions closing after g1_anchor_ts
+        # (e.g. BTC target_close_date=12-23 whose close is 12-24T00:00Z) are always captured, then
+        # filtered strictly by `expected_close_utc >= g1_anchor_ts`!
+        start_d = (g1_anchor_ts - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     elif persisted_start_date and all_target_dates:
         start_d = min(persisted_start_date, min(all_target_dates))
     elif persisted_start_date:
@@ -1208,6 +1628,7 @@ def _assemble_report(
     unverified_diff_windows = 0
     calendar_unknown_windows = 0
     covered_calendar_dates: set[str] = set()
+    all_due_target_dates: list[str] = []
 
     for m in sorted(set(enabled_markets) | set(disabled_markets)):
         if m in disabled_markets and m not in enabled_markets:
@@ -1275,8 +1696,13 @@ def _assemble_report(
         seen_dates: set[str] = set()
         for s in exp["sessions"]:
             d_str = str(s["target_close_date"])
-            seen_dates.add(d_str)
             cal_st = str(s["calendar_status"])
+            exp_close_s = str(s.get("expected_close_utc") or "")
+            # P0-1: In FORMAL_SHADOW batches, strictly exclude sessions whose actual close is BEFORE g1_approved_at_utc!
+            if is_formal and g1_anchor_ts is not None and exp_close_s:
+                if pd.Timestamp(exp_close_s).tz_convert("UTC") < g1_anchor_ts:
+                    continue
+            seen_dates.add(d_str)
             rec = m_rec.get(d_str)
             if cal_st == "CALENDAR_UNKNOWN":
                 unknown_cnt += 1
@@ -1295,6 +1721,9 @@ def _assemble_report(
                         "replay_diffs_count": 0,
                         "first_seen_at": "",
                         "recovered_at": "",
+                        "trigger_type": "",
+                        "universe_count": None,
+                        "delay_seconds": None,
                     }
                 )
                 continue
@@ -1305,7 +1734,7 @@ def _assemble_report(
                         "batch_id": batch_id,
                         "market": m,
                         "target_close_date": d_str,
-                        "expected_close_utc": s.get("expected_close_utc", ""),
+                        "expected_close_utc": exp_close_s,
                         "status": "NOT_DUE",
                         "on_time": 0,
                         "delayed_recovered": 0,
@@ -1314,11 +1743,15 @@ def _assemble_report(
                         "replay_diffs_count": 0,
                         "first_seen_at": "",
                         "recovered_at": "",
+                        "trigger_type": "",
+                        "universe_count": None,
+                        "delay_seconds": None,
                     }
                 )
                 continue
 
             due_cnt += 1
+            all_due_target_dates.append(d_str)
             if rec is None:
                 # Expected window NEVER created a job -> MUST count as STILL_MISSING!
                 missing_cnt += 1
@@ -1328,7 +1761,7 @@ def _assemble_report(
                         "batch_id": batch_id,
                         "market": m,
                         "target_close_date": d_str,
-                        "expected_close_utc": s.get("expected_close_utc", ""),
+                        "expected_close_utc": exp_close_s,
                         "status": "STILL_MISSING",
                         "on_time": 0,
                         "delayed_recovered": 0,
@@ -1337,6 +1770,9 @@ def _assemble_report(
                         "replay_diffs_count": 0,
                         "first_seen_at": "",
                         "recovered_at": "",
+                        "trigger_type": "",
+                        "universe_count": None,
+                        "delay_seconds": None,
                     }
                 )
             else:
@@ -1344,6 +1780,11 @@ def _assemble_report(
                 is_ot = int(rec.get("on_time", 0)) == 1
                 is_del = int(rec.get("delayed_recovered", 0)) == 1
                 is_dv = int(rec.get("decision_diff_verified", 0)) == 1
+                det = {}
+                try:
+                    det = json.loads(str(rec.get("detail_json") or "{}"))
+                except Exception:
+                    det = {}
                 if is_miss:
                     missing_cnt += 1
                     unexplained_missing += 1
@@ -1369,7 +1810,7 @@ def _assemble_report(
                         "batch_id": batch_id,
                         "market": m,
                         "target_close_date": d_str,
-                        "expected_close_utc": s.get("expected_close_utc", ""),
+                        "expected_close_utc": exp_close_s or str(det.get("expected_close_utc") or ""),
                         "status": st_lbl,
                         "on_time": int(is_ot),
                         "delayed_recovered": int(is_del),
@@ -1378,11 +1819,16 @@ def _assemble_report(
                         "replay_diffs_count": int(rec.get("replay_diffs_count", 0)),
                         "first_seen_at": str(rec.get("first_seen_at") or ""),
                         "recovered_at": str(rec.get("recovered_at") or ""),
+                        "trigger_type": str(det.get("trigger_type") or ""),
+                        "started_at": str(det.get("started_at") or ""),
+                        "completed_at": str(det.get("completed_at") or rec.get("event_time_utc") or ""),
+                        "universe_count": det.get("universe_count"),
+                        "delay_seconds": det.get("delay_seconds"),
                     }
                 )
 
         m_rows = list(m_rec.values())
-        denom_known = cal_covered and due_cnt > 0
+        denom_known = cal_covered and (due_cnt > 0 or is_formal)
         covered_cnt = on_time_cnt + delayed_cnt
         markets_summary[m] = {
             "status": "ACTIVE",
@@ -1395,8 +1841,8 @@ def _assemble_report(
             "calendar_unknown": unknown_cnt,
             "not_due": not_due_cnt,
             "denominator_known": denom_known,
-            "on_time_rate_pct": round(on_time_cnt / due_cnt * 100.0, 2) if denom_known else None,
-            "final_coverage_rate_pct": round(covered_cnt / due_cnt * 100.0, 2) if denom_known else None,
+            "on_time_rate_pct": round(on_time_cnt / due_cnt * 100.0, 2) if (cal_covered and due_cnt > 0) else None,
+            "final_coverage_rate_pct": round(covered_cnt / due_cnt * 100.0, 2) if (cal_covered and due_cnt > 0) else None,
             "decision_diff_verified_windows": diff_verified_cnt,
             "decision_diff_unverified_windows": diff_unverified_cnt,
             "warmup_insufficient_total": sum(int(x.get("warmup_insufficient_count", 0)) for x in m_rows),
@@ -1409,10 +1855,14 @@ def _assemble_report(
 
     # Contiguous calendar span check (30 non-contiguous days with missing gaps MUST NOT pass!)
     calendar_days = len(covered_calendar_dates)
-    if start_d and end_d:
-        span_days = int((pd.Timestamp(end_d) - pd.Timestamp(start_d)).days) + 1
+    if is_formal:
+        eff_obs_start = min(all_due_target_dates) if all_due_target_dates else None
+        eff_obs_end = max(all_due_target_dates) if all_due_target_dates else None
+        span_days = int((pd.Timestamp(eff_obs_end) - pd.Timestamp(eff_obs_start)).days) + 1 if (eff_obs_start and eff_obs_end) else 0
     else:
-        span_days = 0
+        eff_obs_start = start_d
+        eff_obs_end = end_d
+        span_days = int((pd.Timestamp(end_d) - pd.Timestamp(start_d)).days) + 1 if (start_d and end_d) else 0
     contiguous_ok = (span_days >= min_calendar_days) and (unexplained_missing == 0) and (calendar_unknown_windows == 0)
 
     # Drills MUST have `evidence_verified == 1` (bare name/notes NEVER pass!)
@@ -1433,16 +1883,25 @@ def _assemble_report(
         if not ms.get("denominator_known") or completed_m < req:
             enabled_requirements_met = False
 
+    completed_active_rows = [
+        r for m_d in by_mkt_date.values() for r in m_d.values()
+        if int(r.get("still_missing", 0)) == 0
+    ]
     decision_diff_status = (
-        "UNVERIFIED"
-        if (not rows or unverified_diff_windows > 0)
-        else ("MISMATCH" if replay_diffs > 0 else "VERIFIED_ZERO_DIFF")
+        "PENDING_FIRST_WINDOW"
+        if (is_formal and not all_due_target_dates and not completed_active_rows)
+        else (
+            "UNVERIFIED"
+            if (not completed_active_rows or unverified_diff_windows > 0)
+            else ("MISMATCH" if replay_diffs > 0 else "VERIFIED_ZERO_DIFF")
+        )
     )
 
     window_met = (
         db_exists
         and not db_corrupt
         and bool(enabled_markets)
+        and (not g1_evidence_expired)
         and contiguous_ok
         and enabled_requirements_met
         and has_restart_drill
@@ -1463,6 +1922,21 @@ def _assemble_report(
         "db_exists": db_exists,
         "db_corrupt": db_corrupt,
         "batch_id": batch_id,
+        "batch_kind": batch_kind,
+        "batch_metadata": {
+            "batch_id": batch_id,
+            "batch_kind": batch_kind,
+            "g1_approved_at_utc": g1_approved_at_utc or None,
+            "g1_evidence_sha256": g1_evidence_sha256 or None,
+            "g1_evidence_verified_at_utc": g1_evidence_verified_at_utc or None,
+            "g1_evidence_expires_at_utc": g1_evidence_expires_at_utc or None,
+            "g1_evidence_days_remaining": g1_evidence_days_remaining,
+            "g1_evidence_expired": g1_evidence_expired,
+            "auto_renewal_forbidden": True,
+            "deployment_commit": batch_commit or None,
+            "timezone": batch_timezone,
+            "is_active": batch_is_active,
+        },
         "environment": environment,
         "rule_version": rule_version,
         "config_hash": config_hash,
@@ -1470,10 +1944,12 @@ def _assemble_report(
         "disabled_markets": disabled_markets,
         "execution_write_isolated": True,
         "shadow_intents_recorded": len(intents_rows),
+        "pre_g1_diagnostic_windows_count": len(pre_g1_extra),
         "legacy_unattributed_windows_count": len(legacy_rows),
         "observation_progress": {
-            "observation_start_date": start_d,
-            "observation_end_date": end_d,
+            "observation_start_date": eff_obs_start,
+            "observation_end_date": eff_obs_end,
+            "formal_anchor_utc": g1_approved_at_utc or None,
             "calendar_days": calendar_days,
             "calendar_span_days": span_days,
             "contiguous_window_met": contiguous_ok,
@@ -1563,6 +2039,9 @@ def save_frozen_window_snapshot(
     universe_snapshot_hash: str = "",
     expected_symbol_count: int | None = None,
     observed_source: str = "LIVE_SCANNER_COMMITTED",
+    batch_id: str | None = None,
+    universe_manifest: dict[str, Any] | None = None,
+    universe_diff: dict[str, Any] | None = None,
 ) -> Path:
     """P0-1 / P0-3: Immutably freeze FULL scan inputs + REAL committed scanner decisions to disk."""
     from dataclasses import asdict
@@ -1570,13 +2049,13 @@ def save_frozen_window_snapshot(
     env = config.system.environment
     rv = config.framework.rule_version
     ch = config.config_hash()
-    batch_id = make_batch_id(env, rv, ch)
-    safe_batch = batch_id.replace(":", "_")
+    eff_batch = batch_id or make_batch_id(env, rv, ch)
+    safe_batch = eff_batch.replace(":", "_")
     eff_attempt = attempt_id.strip() or f"att_{uuid.uuid4().hex[:12]}"
     snap_dir = Path(snapshot_root) / safe_batch / market.value / target_close_date / eff_attempt
     if (snap_dir / "snapshot_meta.json").exists():
         existing_meta = json.loads((snap_dir / "snapshot_meta.json").read_text(encoding="utf-8"))
-        if existing_meta.get("batch_id") != batch_id or existing_meta.get("attempt_id") != eff_attempt:
+        if existing_meta.get("batch_id") != eff_batch or existing_meta.get("attempt_id") != eff_attempt:
             raise ValueError(f"禁止覆盖已有快照目录: {snap_dir}")
     snap_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1624,7 +2103,7 @@ def save_frozen_window_snapshot(
     }
     input_sha256 = _compute_snapshot_input_sha256(
         config_hash=ch,
-        batch_id=batch_id,
+        batch_id=eff_batch,
         market=market.value,
         target_close_date=target_close_date,
         universe_snapshot_hash=universe_snapshot_hash,
@@ -1633,6 +2112,16 @@ def save_frozen_window_snapshot(
         bars_dir=None,
         benchmark_file=bm_file if has_bm else None,
     )
+    if universe_manifest is not None:
+        (snap_dir / "universe_manifest.json").write_text(
+            json.dumps(universe_manifest, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8",
+        )
+    if universe_diff is not None:
+        (snap_dir / "universe_diff.json").write_text(
+            json.dumps(universe_diff, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8",
+        )
     meta = {
         "snapshot_version": "2.0",
         "captured_at_utc": _utc_now(),
@@ -1640,7 +2129,7 @@ def save_frozen_window_snapshot(
         "environment": env,
         "rule_version": rv,
         "config_hash": ch,
-        "batch_id": batch_id,
+        "batch_id": eff_batch,
         "market": market.value,
         "target_close_date": target_close_date,
         "job_id": job_id,
@@ -1651,6 +2140,8 @@ def save_frozen_window_snapshot(
         "input_sha256": input_sha256,
         "symbols": saved_syms,
         "has_benchmark": has_bm,
+        "has_universe_manifest": universe_manifest is not None,
+        "has_universe_diff": universe_diff is not None,
         **parity_ctx,
         "config_payload": config.model_dump(mode="json"),
     }
@@ -1664,6 +2155,7 @@ def replay_frozen_window_snapshot(
     shadow_db_path: str | Path,
     ledger_db_path: str | Path | None = None,
     output_dir: str | Path | None = None,
+    target_batch_id: str | None = None,
 ) -> dict[str, Any]:
     """P0-1 / P0-3: Independent-process replay of a frozen scan snapshot -> integrity & ledger check -> diff -> write back."""
     from quant_system.core.config import AppConfig
@@ -1677,7 +2169,8 @@ def replay_frozen_window_snapshot(
 
     market = Market(meta["market"])
     target_close_date = str(meta["target_close_date"])
-    eff_batch = str(meta["batch_id"])
+    snap_batch = str(meta["batch_id"])
+    eff_batch = str(target_batch_id or snap_batch)
     attempt_id = str(meta.get("attempt_id", ""))
     job_id = str(meta.get("job_id", ""))
     obs_source = str(meta.get("observed_source", ""))
@@ -1743,7 +2236,7 @@ def replay_frozen_window_snapshot(
     }
     actual_sha = _compute_snapshot_input_sha256(
         config_hash=str(meta["config_hash"]),
-        batch_id=eff_batch,
+        batch_id=snap_batch,
         market=market.value,
         target_close_date=target_close_date,
         universe_snapshot_hash=str(meta.get("universe_snapshot_hash", "")),

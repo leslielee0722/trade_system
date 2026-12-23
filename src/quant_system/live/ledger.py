@@ -1695,6 +1695,7 @@ class PortfolioLedger:
                 (market, target_close_date),
             ).fetchone()
 
+            universe_repair_diff: dict[str, Any] | None = None
             if row is None:
                 job_id = f"scan_{market}_{target_close_date}_{uuid.uuid4().hex[:8]}"
                 attempt_no = 1
@@ -1776,30 +1777,36 @@ class PortfolioLedger:
                     return None
 
                 attempt_no = attempt_cnt + 1
-                # Preserve original frozen candidate snapshot for same-version retries;
-                # refresh snapshot when config_hash/rule_version changes or if legacy invalid A-share symbol (e.g. 000858.SH) is present.
-                def _has_invalid_cn_exchange(syms: list[str]) -> bool:
-                    for s in syms:
-                        if "." not in s:
-                            continue
-                        c_part, e_part = s.split(".", 1)
-                        e_up = e_part.upper()
-                        if e_up == "SH" and c_part.startswith(("000", "001", "002", "003", "300", "301")) and c_part not in ("000300", "000001", "000905"):
-                            return True
-                        if e_up == "SZ" and c_part.startswith(("600", "601", "603", "605", "688", "689")):
-                            return True
-                    return False
+                # P0-2 / T34: ALWAYS preserve original frozen candidate snapshot on same-version retries!
+                # If a legacy invalid CN exchange suffix (e.g. 000858.SH) is present, repair ONLY that
+                # symbol in-place instead of reloading the entire pool (forbids silent pool swap!).
+                from quant_system.data.a_share_universe import repair_invalid_cn_symbols_in_place
 
                 prev_frozen = json.loads(row["universe_snapshot_json"] or "[]") if int(row["universe_known"] or 0) else []
-                keep_known = bool(int(row["universe_known"] or 0)) and not version_changed and not (
-                    market == "A_SHARE" and _has_invalid_cn_exchange(prev_frozen)
-                )
+                keep_known = bool(int(row["universe_known"] or 0)) and not version_changed
+                universe_repair_diff: dict[str, Any] | None = None
                 if keep_known:
-                    frozen = prev_frozen
-                    upd_known = 1
-                    upd_count = row["universe_count"]
-                    upd_hash = row["universe_snapshot_hash"]
-                    upd_json = row["universe_snapshot_json"]
+                    if market == "A_SHARE" and prev_frozen:
+                        repaired_frozen, repair_diff = repair_invalid_cn_symbols_in_place(prev_frozen)
+                        if repair_diff.get("changed"):
+                            frozen = repaired_frozen
+                            upd_known = 1
+                            upd_count = len(repaired_frozen)
+                            upd_json = json.dumps(repaired_frozen, ensure_ascii=False)
+                            upd_hash = hashlib.sha256(upd_json.encode("utf-8")).hexdigest()[:16]
+                            universe_repair_diff = repair_diff
+                        else:
+                            frozen = prev_frozen
+                            upd_known = 1
+                            upd_count = row["universe_count"]
+                            upd_hash = row["universe_snapshot_hash"]
+                            upd_json = row["universe_snapshot_json"]
+                    else:
+                        frozen = prev_frozen
+                        upd_known = 1
+                        upd_count = row["universe_count"]
+                        upd_hash = row["universe_snapshot_hash"]
+                        upd_json = row["universe_snapshot_json"]
                 else:
                     frozen = snap_syms if universe_known else None
                     upd_known = int(universe_known)
@@ -1825,18 +1832,22 @@ class PortfolioLedger:
                     ),
                 )
 
+            init_summary = json.dumps(
+                {"universe_repair_diff": universe_repair_diff} if universe_repair_diff else {},
+                ensure_ascii=False,
+            )
             conn.execute(
                 """
                 INSERT INTO scan_attempts (
                     attempt_id, job_id, attempt_no, trigger_type, recovery_only,
                     rule_version, config_hash, version_superseded,
                     lease_owner, lease_token, started_at, heartbeat_at, status, end_reason, summary_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', '', '{}')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', '', ?)
                 """,
                 (
                     attempt_id, job_id, attempt_no, trigger_type, int(recovery_only),
                     rule_version, config_hash, int(version_changed),
-                    lease_owner, lease_token, now_iso, now_iso,
+                    lease_owner, lease_token, now_iso, now_iso, init_summary,
                 ),
             )
             conn.commit()
@@ -1851,6 +1862,7 @@ class PortfolioLedger:
                 "lease_expires_at": expires_iso,
                 "recovery_only": recovery_only,
                 "frozen_symbols": frozen,
+                "universe_repair_diff": universe_repair_diff,
             }
         except Exception:
             if conn.in_transaction:
@@ -1939,8 +1951,16 @@ class PortfolioLedger:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT market, status, lease_token, lease_expires_at FROM scan_jobs WHERE job_id = ?",
+                """
+                SELECT market, status, lease_token, lease_expires_at,
+                       universe_known, universe_snapshot_json, universe_snapshot_hash, universe_count
+                FROM scan_jobs WHERE job_id = ?
+                """,
                 (job_id,),
+            ).fetchone()
+            att_row = conn.execute(
+                "SELECT version_superseded FROM scan_attempts WHERE attempt_id = ?",
+                (attempt_id,),
             ).fetchone()
             if (
                 row is None
@@ -1964,8 +1984,39 @@ class PortfolioLedger:
                 if len(symbol_results) != len(result_syms) or result_syms != set(snap_syms):
                     conn.rollback()
                     raise ValueError(
-                        f"覆盖明细与冻结候选池不一致: expected={len(snap_syms)}, got={len(symbol_results)} (unique={len(result_syms)})"
+                        f"覆盖明细与冻结候选池不一致: expected={len(snap_syms)}, got={len(result_syms)} (unique={len(result_syms)})"
                     )
+
+            # P0-2 / T34: Forbid treating an unexpected same-version universe pool swap as filling gaps!
+            eff_summary = dict(summary or {})
+            eff_status = status
+            eff_end_reason = end_reason
+            eff_complete = is_complete_coverage
+            keep_job_uni_json = snap_json
+            keep_job_uni_hash = snap_hash
+            keep_job_uni_count = uni_count
+            keep_job_uni_known = int(universe_known)
+            ver_sup = bool(int(att_row["version_superseded"] or 0)) if att_row is not None else False
+            if int(row["universe_known"] or 0) == 1 and universe_known and not ver_sup:
+                prev_frozen_syms = json.loads(row["universe_snapshot_json"] or "[]")
+                unexp_rem = sorted(set(prev_frozen_syms) - set(snap_syms))
+                unexp_add = sorted(set(snap_syms) - set(prev_frozen_syms))
+                if unexp_rem or unexp_add:
+                    eff_complete = False
+                    eff_status = "DEGRADED"
+                    eff_end_reason = f"UNEXPECTED_UNIVERSE_SWAP:rem={len(unexp_rem)},add={len(unexp_add)}"
+                    eff_summary["universe_diff"] = {
+                        "pool_swap_detected": True,
+                        "pool_swap_blocks_completion": True,
+                        "common_count": len(set(prev_frozen_syms) & set(snap_syms)),
+                        "unexpected_removals": unexp_rem,
+                        "unexpected_additions": unexp_add,
+                    }
+                    # Preserve original frozen universe snapshot on scan_jobs (never let swap overwrite it!)
+                    keep_job_uni_json = str(row["universe_snapshot_json"] or "[]")
+                    keep_job_uni_hash = str(row["universe_snapshot_hash"] or "")
+                    keep_job_uni_count = row["universe_count"]
+                    keep_job_uni_known = 1
 
             market = str(row["market"])
             if symbol_results:
@@ -1993,15 +2044,15 @@ class PortfolioLedger:
                     ],
                 )
 
-            summary_str = json.dumps(summary, ensure_ascii=False, default=str)
-            completed_at = now_iso if status in {"COMPLETED", "DEGRADED"} else None
+            summary_str = json.dumps(eff_summary, ensure_ascii=False, default=str)
+            completed_at = now_iso if eff_status in {"COMPLETED", "DEGRADED"} else None
             conn.execute(
                 """
                 UPDATE scan_attempts
                 SET status = ?, finished_at = ?, heartbeat_at = ?, end_reason = ?, summary_json = ?
                 WHERE attempt_id = ?
                 """,
-                (status, now_iso, now_iso, end_reason, summary_str, attempt_id),
+                (eff_status, now_iso, now_iso, eff_end_reason, summary_str, attempt_id),
             )
             conn.execute(
                 """
@@ -2014,8 +2065,8 @@ class PortfolioLedger:
                 WHERE job_id = ?
                 """,
                 (
-                    status, int(universe_known), uni_count, snap_hash, snap_json, now_iso,
-                    completed_at, end_reason, int(is_complete_coverage), attempt_id,
+                    eff_status, keep_job_uni_known, keep_job_uni_count, keep_job_uni_hash, keep_job_uni_json, now_iso,
+                    completed_at, eff_end_reason, int(eff_complete), attempt_id,
                     summary_str, now_iso, job_id,
                 ),
             )

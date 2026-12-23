@@ -12,10 +12,13 @@ Architecture:
 
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
 import logging
 import math
 import os
+import sqlite3
 import threading
 import time
 import uuid
@@ -201,54 +204,272 @@ def fetch_sina_full_snapshot(page_size: int = 80, max_workers: int = 4, timeout:
     return df
 
 
-def filter_a_share_universe(
+_CN_INDEX_CODES = frozenset({"000300", "000001", "000905", "000016", "000852"})
+
+
+def normalize_cn_exchange_symbol(symbol: str) -> tuple[str, str | None]:
+    """Detect & correct obvious CN exchange suffix mismatches (e.g. 000858.SH -> 000858.SZ).
+
+    Returns `(normalized_symbol, repair_reason_or_None)`.
+    """
+    s = str(symbol or "").strip().upper()
+    if "." not in s:
+        return s, None
+    c_part, e_part = s.split(".", 1)
+    if e_part == "SH" and c_part.startswith(("000", "001", "002", "003", "300", "301")) and c_part not in _CN_INDEX_CODES:
+        return f"{c_part}.SZ", "INVALID_CN_EXCHANGE_SUFFIX"
+    if e_part == "SZ" and c_part.startswith(("600", "601", "603", "605", "688", "689")):
+        return f"{c_part}.SH", "INVALID_CN_EXCHANGE_SUFFIX"
+    return s, None
+
+
+def repair_invalid_cn_symbols_in_place(symbols: list[str]) -> tuple[list[str], dict[str, Any]]:
+    """Repair invalid CN exchange suffixes IN PLACE without reloading or swapping any other symbols.
+
+    Preserves the exact original universe order and explicitly records every repair mapping,
+    deduplication, and zero unexpected changes.
+    """
+    orig = list(dict.fromkeys(str(s) for s in symbols))
+    orig_set = set(orig)
+    repaired_list: list[str] = []
+    seen: set[str] = set()
+    mappings: list[dict[str, Any]] = []
+    removed: list[str] = []
+    added: list[str] = []
+
+    for s in orig:
+        norm, reason = normalize_cn_exchange_symbol(s)
+        if reason is not None and norm != s:
+            already_present = norm in orig_set
+            mappings.append(
+                {
+                    "from": s,
+                    "to": norm,
+                    "reason": reason,
+                    "deduplicated": already_present,
+                }
+            )
+            removed.append(s)
+            if not already_present:
+                added.append(norm)
+            if norm not in seen:
+                repaired_list.append(norm)
+                seen.add(norm)
+        else:
+            if s not in seen:
+                repaired_list.append(s)
+                seen.add(s)
+
+    common = sorted(orig_set & set(repaired_list))
+    diff = {
+        "changed": bool(mappings),
+        "change_reason": "IN_PLACE_INVALID_CN_SUFFIX_REPAIR" if mappings else "UNCHANGED",
+        "prev_count": len(orig),
+        "next_count": len(repaired_list),
+        "common_count": len(common),
+        "removed_count": len(removed),
+        "added_count": len(added),
+        "removed_symbols": sorted(removed),
+        "added_symbols": sorted(added),
+        "repaired_mappings": mappings,
+        "unexpected_removals": [],
+        "unexpected_additions": [],
+        "unexpected_change_count": 0,
+        "pool_swap_detected": False,
+    }
+    return repaired_list, diff
+
+
+def filter_a_share_universe_detailed(
     raw_df: pd.DataFrame,
     u_cfg: UniverseConfig,
-) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Apply garbage-stock and liquidity exclusions aligned with user's '绝不染指垃圾股' discipline."""
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, int]]:
+    """Apply garbage-stock and liquidity exclusions and classify EVERY raw symbol with mutually exclusive reasons."""
     if raw_df is None or raw_df.empty:
-        return pd.DataFrame(), {"total_raw": 0, "eligible": 0}
+        empty_dec = pd.DataFrame(
+            columns=["symbol", "name", "trade_date", "filter_status", "filter_reason", "close", "volume", "amount", "float_mktcap_yi"]
+        )
+        return pd.DataFrame(), empty_dec, {"total_raw": 0, "eligible": 0}
 
     df = raw_df.copy()
     stats: dict[str, int] = {"total_raw": len(df)}
 
+    status = pd.Series("ELIGIBLE", index=df.index, dtype="object")
+    reason = pd.Series("通过全部筛选规则", index=df.index, dtype="object")
+
     if u_cfg.exclude_bse:
-        bse_mask = df["symbol"].str.endswith(".BJ") | df["exchange"].eq("BJ") | df["code"].str.startswith(("4", "8", "9"))
+        bse_mask = (status == "ELIGIBLE") & (
+            df["symbol"].str.endswith(".BJ") | df["exchange"].eq("BJ") | df["code"].str.startswith(("4", "8", "9"))
+        )
         stats["excluded_bse"] = int(bse_mask.sum())
-        df = df.loc[~bse_mask]
+        status.loc[bse_mask] = "EXCLUDED_BSE"
+        reason.loc[bse_mask] = "北交所标的（exclude_bse=true）"
     else:
         stats["excluded_bse"] = 0
 
     if u_cfg.exclude_st:
         name_u = df["name"].astype(str).str.upper()
-        st_mask = name_u.str.contains("ST", na=False) | name_u.str.contains("退", na=False) | name_u.str.contains("PT", na=False)
+        st_mask = (status == "ELIGIBLE") & (
+            name_u.str.contains("ST", na=False) | name_u.str.contains("退", na=False) | name_u.str.contains("PT", na=False)
+        )
         stats["excluded_st_delist"] = int(st_mask.sum())
-        df = df.loc[~st_mask]
+        status.loc[st_mask] = "EXCLUDED_ST_DELIST"
+        reason.loc[st_mask] = "ST/*ST/退市风险警示标的（exclude_st=true）"
     else:
         stats["excluded_st_delist"] = 0
 
-    susp_mask = (df["close"] <= 0) | (df["open"] <= 0) | (df["volume"] <= 0)
+    susp_mask = (status == "ELIGIBLE") & ((df["close"] <= 0) | (df["open"] <= 0) | (df["volume"] <= 0))
     stats["excluded_suspended"] = int(susp_mask.sum())
-    df = df.loc[~susp_mask]
+    status.loc[susp_mask] = "EXCLUDED_SUSPENDED"
+    reason.loc[susp_mask] = "当日停牌或零成交（close/open/volume <= 0）"
 
     if u_cfg.min_float_mktcap_yi > 0:
-        cap_mask = df["float_mktcap_yi"] < u_cfg.min_float_mktcap_yi
+        cap_mask = (status == "ELIGIBLE") & (df["float_mktcap_yi"] < u_cfg.min_float_mktcap_yi)
         stats["excluded_low_mktcap"] = int(cap_mask.sum())
-        df = df.loc[~cap_mask]
+        status.loc[cap_mask] = "EXCLUDED_LOW_MKTCAP"
+        reason.loc[cap_mask] = f"流通市值低于门槛 {u_cfg.min_float_mktcap_yi} 亿元"
     else:
         stats["excluded_low_mktcap"] = 0
 
     if u_cfg.min_daily_amount_wan > 0:
         min_amt_cny = u_cfg.min_daily_amount_wan * 10000.0
-        amt_mask = df["amount"] < min_amt_cny
+        amt_mask = (status == "ELIGIBLE") & (df["amount"] < min_amt_cny)
         stats["excluded_low_liquidity"] = int(amt_mask.sum())
-        df = df.loc[~amt_mask]
+        status.loc[amt_mask] = "EXCLUDED_LOW_LIQUIDITY"
+        reason.loc[amt_mask] = f"日成交额低于门槛 {u_cfg.min_daily_amount_wan} 万元"
     else:
         stats["excluded_low_liquidity"] = 0
 
-    df = df.sort_values("float_mktcap_yi", ascending=False).reset_index(drop=True)
-    stats["eligible"] = len(df)
-    return df, stats
+    decisions_df = df[
+        [c for c in ["symbol", "code", "name", "exchange", "trade_date", "open", "close", "volume", "amount", "float_mktcap_yi"] if c in df.columns]
+    ].copy()
+    decisions_df["filter_status"] = status.values
+    decisions_df["filter_reason"] = reason.values
+    decisions_df = decisions_df.sort_values("symbol").reset_index(drop=True)
+
+    elig_df = df.loc[status == "ELIGIBLE"].sort_values("float_mktcap_yi", ascending=False).reset_index(drop=True)
+    stats["eligible"] = len(elig_df)
+    return elig_df, decisions_df, stats
+
+
+def filter_a_share_universe(
+    raw_df: pd.DataFrame,
+    u_cfg: UniverseConfig,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Apply garbage-stock and liquidity exclusions aligned with user's '绝不染指垃圾股' discipline."""
+    elig_df, _decisions_df, stats = filter_a_share_universe_detailed(raw_df, u_cfg)
+    return elig_df, stats
+
+
+def compute_universe_diff(
+    prev_symbols: list[str],
+    next_symbols: list[str],
+    *,
+    decisions_df: pd.DataFrame | None = None,
+    change_reason: str = "UNIVERSE_REFRESH",
+) -> dict[str, Any]:
+    """Compare two candidate pools, explain each removal/addition from raw filter decisions, and isolate unexpected changes."""
+    prev_set = set(str(s) for s in prev_symbols)
+    next_set = set(str(s) for s in next_symbols)
+    common = sorted(prev_set & next_set)
+    removed = sorted(prev_set - next_set)
+    added = sorted(next_set - prev_set)
+
+    dec_map: dict[str, dict[str, Any]] = {}
+    if decisions_df is not None and not decisions_df.empty and "symbol" in decisions_df.columns:
+        for _, r in decisions_df.iterrows():
+            dec_map[str(r["symbol"])] = {
+                "filter_status": str(r.get("filter_status") or ""),
+                "filter_reason": str(r.get("filter_reason") or ""),
+                "close": _safe_float(r.get("close")),
+                "volume": _safe_float(r.get("volume")),
+                "amount": _safe_float(r.get("amount")),
+                "float_mktcap_yi": _safe_float(r.get("float_mktcap_yi")),
+            }
+
+    removed_details: list[dict[str, Any]] = []
+    removed_reason_counts: dict[str, int] = {}
+    unexpected_removals: list[str] = []
+    for s in removed:
+        norm, norm_reason = normalize_cn_exchange_symbol(s)
+        if norm_reason is not None and norm != s:
+            cat = "INVALID_CN_EXCHANGE_SUFFIX"
+            dtl = f"错误交易所后缀 {s} -> {norm}"
+            verifiable = True
+            unexpected = False
+        elif s in dec_map and dec_map[s]["filter_status"] != "ELIGIBLE":
+            cat = dec_map[s]["filter_status"]
+            dtl = dec_map[s]["filter_reason"]
+            verifiable = True
+            unexpected = False
+        elif decisions_df is not None and not decisions_df.empty:
+            cat = "MISSING_FROM_RAW_SNAPSHOT"
+            dtl = "未出现在当日全市场原始行情截面（可能退市或数据源遗漏）"
+            verifiable = False
+            unexpected = True
+        else:
+            cat = "UNVERIFIABLE_MISSING_RAW_SNAPSHOT"
+            dtl = "缺少当日原始行情截面与筛选决策表，无法核实移出原因"
+            verifiable = False
+            unexpected = True
+        removed_reason_counts[cat] = removed_reason_counts.get(cat, 0) + 1
+        if unexpected:
+            unexpected_removals.append(s)
+        removed_details.append(
+            {
+                "symbol": s,
+                "reason_category": cat,
+                "reason_detail": dtl,
+                "verifiable": verifiable,
+                "unexpected": unexpected,
+            }
+        )
+
+    added_details: list[dict[str, Any]] = []
+    added_reason_counts: dict[str, int] = {}
+    unexpected_additions: list[str] = []
+    for s in added:
+        if s in dec_map and dec_map[s]["filter_status"] == "ELIGIBLE":
+            cat = "NEWLY_ELIGIBLE_IN_SNAPSHOT"
+            dtl = (
+                f"当日通过筛选（流通市值={dec_map[s]['float_mktcap_yi']:.2f}亿，"
+                f"成交额={dec_map[s]['amount'] / 1e4:.1f}万）"
+            )
+            verifiable = True
+            unexpected = False
+        else:
+            cat = "UNVERIFIABLE_ADDITION"
+            dtl = "未在当日原始筛选表确认入选依据"
+            verifiable = False
+            unexpected = True
+        added_reason_counts[cat] = added_reason_counts.get(cat, 0) + 1
+        if unexpected:
+            unexpected_additions.append(s)
+        added_details.append(
+            {
+                "symbol": s,
+                "reason_category": cat,
+                "reason_detail": dtl,
+                "verifiable": verifiable,
+                "unexpected": unexpected,
+            }
+        )
+
+    return {
+        "change_reason": change_reason,
+        "prev_count": len(prev_set),
+        "next_count": len(next_set),
+        "common_count": len(common),
+        "removed_count": len(removed),
+        "added_count": len(added),
+        "removed_reason_counts": removed_reason_counts,
+        "added_reason_counts": added_reason_counts,
+        "unexpected_removals": unexpected_removals,
+        "unexpected_additions": unexpected_additions,
+        "unexpected_change_count": len(unexpected_removals) + len(unexpected_additions),
+        "removed_details": removed_details,
+        "added_details": added_details,
+    }
 
 
 def fetch_tencent_fqkline(symbol: str, bars: int = 360, timeout: float = 10.0) -> pd.DataFrame:
@@ -438,16 +659,13 @@ class AShareUniverseManager:
                     "error": "",
                 }
             )
+            prev_eligible_syms = self.load_eligible_symbols()
             raw_df = snap_fn()
-            eligible_df, filter_stats = filter_a_share_universe(raw_df, self.u_cfg)
+            eligible_df, decisions_df, filter_stats = filter_a_share_universe_detailed(raw_df, self.u_cfg)
             if not eligible_df.empty and "trade_date" in eligible_df.columns:
                 trade_date = str(eligible_df["trade_date"].iloc[0])
-
-            _atomic_write_parquet(self.universe_path, eligible_df)
-            _SYNC_STATE["total_raw"] = int(filter_stats.get("total_raw", 0))
-            _SYNC_STATE["eligible_count"] = len(eligible_df)
-            _SYNC_STATE["phase"] = "CLASSIFYING_INCREMENTAL"
-            self._save_meta({"filter_stats": filter_stats, "trade_date": trade_date})
+            elif not raw_df.empty and "trade_date" in raw_df.columns:
+                trade_date = str(raw_df["trade_date"].iloc[0])
 
             # Determine authoritative latest trading date from A-share benchmark via Tencent
             ref_trade_ts: pd.Timestamp | None = None
@@ -458,6 +676,61 @@ class AShareUniverseManager:
                     trade_date = ref_trade_ts.strftime("%Y-%m-%d")
             except Exception:
                 ref_trade_ts = pd.Timestamp(trade_date).normalize() if trade_date else None
+
+            # P0-2 / T34: Persist immutable raw cross-section, filter decisions, rules & diff manifest per trade_date
+            snap_trade_date = trade_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            snap_dir = self.base_dir / "universe_snapshots" / snap_trade_date
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            raw_snap_path = snap_dir / "raw_snapshot.parquet"
+            dec_snap_path = snap_dir / "filter_decisions.parquet"
+            elig_snap_path = snap_dir / "eligible_universe.parquet"
+            _atomic_write_parquet(raw_snap_path, raw_df)
+            _atomic_write_parquet(dec_snap_path, decisions_df)
+            _atomic_write_parquet(elig_snap_path, eligible_df)
+
+            next_eligible_syms = [str(s) for s in eligible_df["symbol"].tolist()] if not eligible_df.empty else []
+            diff_vs_prev = compute_universe_diff(
+                prev_eligible_syms,
+                next_eligible_syms,
+                decisions_df=decisions_df,
+                change_reason="DAILY_UNIVERSE_REFRESH" if prev_eligible_syms else "INITIAL_UNIVERSE_BUILD",
+            )
+            raw_sha = hashlib.sha256(raw_snap_path.read_bytes()).hexdigest()
+            elig_sha = hashlib.sha256(elig_snap_path.read_bytes()).hexdigest()
+            manifest_payload = {
+                "captured_at_utc": _utc_now_iso(),
+                "trade_date": snap_trade_date,
+                "source": "sina:hs_a" if snapshot_fetcher is None else "custom:snapshot",
+                "rules": {
+                    "exclude_st": self.u_cfg.exclude_st,
+                    "exclude_bse": self.u_cfg.exclude_bse,
+                    "min_float_mktcap_yi": self.u_cfg.min_float_mktcap_yi,
+                    "min_daily_amount_wan": self.u_cfg.min_daily_amount_wan,
+                    "history_bars": self.u_cfg.history_bars,
+                },
+                "filter_stats": filter_stats,
+                "raw_sha256": raw_sha,
+                "eligible_sha256": elig_sha,
+                "diff_vs_previous": {
+                    k: v for k, v in diff_vs_prev.items() if k not in {"removed_details", "added_details"}
+                },
+                "removed_details": diff_vs_prev["removed_details"],
+                "added_details": diff_vs_prev["added_details"],
+            }
+            _atomic_write_json(snap_dir / "universe_manifest.json", manifest_payload)
+
+            _atomic_write_parquet(self.universe_path, eligible_df)
+            _SYNC_STATE["total_raw"] = int(filter_stats.get("total_raw", 0))
+            _SYNC_STATE["eligible_count"] = len(eligible_df)
+            _SYNC_STATE["phase"] = "CLASSIFYING_INCREMENTAL"
+            self._save_meta(
+                {
+                    "filter_stats": filter_stats,
+                    "trade_date": trade_date,
+                    "latest_snapshot_dir": str(snap_dir),
+                    "diff_vs_previous": manifest_payload["diff_vs_previous"],
+                }
+            )
 
             backfill_queue: list[str] = []
             already_ready = 0
@@ -612,3 +885,293 @@ class AShareUniverseManager:
         )
         t.start()
         return {"status": "STARTED", **self.get_status()}
+
+
+def audit_scan_attempt_universe_diff(
+    *,
+    ledger_db_path: str | Path,
+    attempt_a_id: str,
+    attempt_b_id: str,
+    data_dir: str | Path,
+    output_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """P0-2 / T34: Forensically audit universe changes between two scan attempts (strictly read-only).
+
+    Explains every removed and added symbol using archived raw cross-section/filter_decisions (when available),
+    invalid CN exchange rules, current universe parquet, and local 1d bar files. Marks symbols as
+    `UNVERIFIABLE_MISSING_RAW_SNAPSHOT` whenever historical raw data is insufficient and NEVER treats
+    a same-version pool swap as filling stale data gaps.
+    """
+    db_p = Path(ledger_db_path)
+    d_dir = Path(data_dir)
+    a_dir = d_dir / "a_share"
+
+    conn = sqlite3.connect(f"file:{db_p.resolve()}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        att_a = conn.execute("SELECT * FROM scan_attempts WHERE attempt_id = ?", (attempt_a_id,)).fetchone()
+        att_b = conn.execute("SELECT * FROM scan_attempts WHERE attempt_id = ?", (attempt_b_id,)).fetchone()
+        if att_a is None or att_b is None:
+            raise ValueError(f"未找到指定尝试记录: attempt_a={attempt_a_id}, attempt_b={attempt_b_id}")
+        att_a_d = dict(att_a)
+        att_b_d = dict(att_b)
+        job_row = conn.execute("SELECT * FROM scan_jobs WHERE job_id = ?", (att_a_d["job_id"],)).fetchone()
+        target_close = str(job_row["target_close_date"]) if job_row is not None else ""
+
+        s1 = {
+            str(r["symbol"]): {
+                "status": str(r["status"]),
+                "last_bar_date": str(r["last_bar_date"] or ""),
+                "detail": str(r["detail"] or ""),
+            }
+            for r in conn.execute(
+                "SELECT symbol, status, last_bar_date, detail FROM scan_symbol_results WHERE attempt_id = ?",
+                (attempt_a_id,),
+            ).fetchall()
+        }
+        s2 = {
+            str(r["symbol"]): {
+                "status": str(r["status"]),
+                "last_bar_date": str(r["last_bar_date"] or ""),
+                "detail": str(r["detail"] or ""),
+            }
+            for r in conn.execute(
+                "SELECT symbol, status, last_bar_date, detail FROM scan_symbol_results WHERE attempt_id = ?",
+                (attempt_b_id,),
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+
+    common = sorted(set(s1) & set(s2))
+    removed = sorted(set(s1) - set(s2))
+    added = sorted(set(s2) - set(s1))
+
+    # Load archived raw filter_decisions for target_close if available
+    dec_map: dict[str, dict[str, Any]] = {}
+    raw_snap_available = False
+    snap_dec_path = a_dir / "universe_snapshots" / target_close / "filter_decisions.parquet"
+    if target_close and snap_dec_path.exists():
+        try:
+            ddf = pd.read_parquet(snap_dec_path)
+            raw_snap_available = not ddf.empty
+            for _, r in ddf.iterrows():
+                dec_map[str(r["symbol"])] = {
+                    "filter_status": str(r.get("filter_status") or ""),
+                    "filter_reason": str(r.get("filter_reason") or ""),
+                    "close": _safe_float(r.get("close")),
+                    "volume": _safe_float(r.get("volume")),
+                    "amount": _safe_float(r.get("amount")),
+                    "float_mktcap_yi": _safe_float(r.get("float_mktcap_yi")),
+                }
+        except Exception:
+            raw_snap_available = False
+
+    # Load current universe.parquet for added-symbol metrics
+    u_map: dict[str, dict[str, Any]] = {}
+    u_pq = a_dir / "universe.parquet"
+    if u_pq.exists():
+        try:
+            udf = pd.read_parquet(u_pq)
+            for _, r in udf.iterrows():
+                u_map[str(r["symbol"])] = {
+                    "name": str(r.get("name") or ""),
+                    "trade_date": str(r.get("trade_date") or ""),
+                    "close": _safe_float(r.get("close")),
+                    "amount": _safe_float(r.get("amount")),
+                    "float_mktcap_yi": _safe_float(r.get("float_mktcap_yi")),
+                }
+        except Exception:
+            pass
+
+    same_version = (
+        str(att_a_d.get("rule_version") or "") == str(att_b_d.get("rule_version") or "")
+        and str(att_a_d.get("config_hash") or "") == str(att_b_d.get("config_hash") or "")
+    )
+    d1_dir = a_dir / "1d"
+
+    def _local_1d_last_date(sym: str) -> str:
+        p = d1_dir / f"{sym.replace('.', '_').replace('/', '_')}.parquet"
+        if not p.exists():
+            return ""
+        try:
+            df = pd.read_parquet(p)
+            if df.empty:
+                return ""
+            if isinstance(df.index, pd.DatetimeIndex):
+                return str(df.index[-1].date())
+            if "date" in df.columns:
+                return str(df["date"].iloc[-1])
+            return str(df.index[-1])[:10]
+        except Exception:
+            return ""
+
+    diff_rows: list[dict[str, Any]] = []
+    reason_counts: dict[str, int] = {}
+    unverifiable_cnt = 0
+    unexpected_cnt = 0
+    repaired_mappings: list[dict[str, Any]] = []
+
+    for sym in removed:
+        a_info = s1[sym]
+        loc_last = _local_1d_last_date(sym)
+        norm, norm_reason = normalize_cn_exchange_symbol(sym)
+        if norm_reason is not None and norm != sym:
+            cat = "INVALID_CN_EXCHANGE_SUFFIX_REMOVED"
+            dtl = f"错误交易所后缀 {sym}（正确代码 {norm} {'已在池中' if norm in s2 else '已替换入池'}）；原尝试状态={a_info['status']}"
+            verifiable = True
+            unexpected = False
+            repaired_mappings.append({"from": sym, "to": norm, "deduplicated": norm in s1 and norm in s2})
+        elif sym in dec_map and dec_map[sym]["filter_status"] != "ELIGIBLE":
+            cat = dec_map[sym]["filter_status"]
+            dtl = f"当日原始截面触发筛选规则: {dec_map[sym]['filter_reason']}（原尝试状态={a_info['status']}）"
+            verifiable = True
+            unexpected = same_version
+        else:
+            cat = "UNVERIFIABLE_MISSING_RAW_SNAPSHOT"
+            dtl = (
+                f"缺少 {target_close} 原始行情截面，无法区分停牌/低流动性/低市值/ST；"
+                f"原尝试状态={a_info['status']}(last_bar={a_info['last_bar_date']}), "
+                f"本地1d最后日期={loc_last or 'MISSING'}, 当前池在册={sym in u_map}"
+            )
+            verifiable = False
+            unexpected = True
+
+        reason_counts[f"REMOVED:{cat}"] = reason_counts.get(f"REMOVED:{cat}", 0) + 1
+        if not verifiable:
+            unverifiable_cnt += 1
+        if unexpected:
+            unexpected_cnt += 1
+        diff_rows.append(
+            {
+                "symbol": sym,
+                "change_type": "REMOVED",
+                "att_a_status": a_info["status"],
+                "att_a_last_bar_date": a_info["last_bar_date"],
+                "att_b_status": "",
+                "att_b_last_bar_date": "",
+                "local_1d_last_date": loc_last,
+                "in_current_universe": sym in u_map,
+                "reason_category": cat,
+                "reason_detail": dtl,
+                "verifiable": verifiable,
+                "unexpected_change": unexpected,
+            }
+        )
+
+    for sym in added:
+        b_info = s2[sym]
+        loc_last = _local_1d_last_date(sym)
+        u_info = u_map.get(sym)
+        if sym in dec_map and dec_map[sym]["filter_status"] == "ELIGIBLE":
+            cat = "NEWLY_ELIGIBLE_FROM_FULL_RELOAD" if same_version else "NEWLY_ELIGIBLE_IN_SNAPSHOT"
+            dtl = (
+                f"在 {target_close} 原始截面通过筛选（流通市值={dec_map[sym]['float_mktcap_yi']:.2f}亿，"
+                f"成交额={dec_map[sym]['amount']/1e4:.1f}万）；新尝试状态={b_info['status']}"
+            )
+            verifiable = True
+            unexpected = same_version
+        elif u_info is not None:
+            cat = "UNVERIFIABLE_PRIOR_EXCLUSION_FULL_RELOAD"
+            dtl = (
+                f"同版本整池重载带入（当前池在册：流通市值={u_info['float_mktcap_yi']:.2f}亿，"
+                f"成交额={u_info['amount']/1e4:.1f}万，新尝试状态={b_info['status']}）；"
+                f"缺少前一日原始截面，无法核实原尝试排除原因"
+            )
+            verifiable = False
+            unexpected = True
+        else:
+            cat = "UNVERIFIABLE_MISSING_RAW_SNAPSHOT"
+            dtl = f"缺少原始筛选截面且不在当前池中（新尝试状态={b_info['status']}）"
+            verifiable = False
+            unexpected = True
+
+        reason_counts[f"ADDED:{cat}"] = reason_counts.get(f"ADDED:{cat}", 0) + 1
+        if not verifiable:
+            unverifiable_cnt += 1
+        if unexpected:
+            unexpected_cnt += 1
+        diff_rows.append(
+            {
+                "symbol": sym,
+                "change_type": "ADDED",
+                "att_a_status": "",
+                "att_a_last_bar_date": "",
+                "att_b_status": b_info["status"],
+                "att_b_last_bar_date": b_info["last_bar_date"],
+                "local_1d_last_date": loc_last,
+                "in_current_universe": sym in u_map,
+                "reason_category": cat,
+                "reason_detail": dtl,
+                "verifiable": verifiable,
+                "unexpected_change": unexpected,
+            }
+        )
+
+    pool_swap_detected = same_version and unexpected_cnt > 0
+    manifest = {
+        "generated_at_utc": _utc_now_iso(),
+        "job_id": att_a_d["job_id"],
+        "target_close_date": target_close,
+        "attempt_a": {
+            "attempt_id": attempt_a_id,
+            "attempt_no": att_a_d.get("attempt_no"),
+            "started_at": att_a_d.get("started_at"),
+            "status": att_a_d.get("status"),
+            "end_reason": att_a_d.get("end_reason"),
+            "rule_version": att_a_d.get("rule_version"),
+            "config_hash": att_a_d.get("config_hash"),
+            "symbol_count": len(s1),
+        },
+        "attempt_b": {
+            "attempt_id": attempt_b_id,
+            "attempt_no": att_b_d.get("attempt_no"),
+            "started_at": att_b_d.get("started_at"),
+            "status": att_b_d.get("status"),
+            "end_reason": att_b_d.get("end_reason"),
+            "rule_version": att_b_d.get("rule_version"),
+            "config_hash": att_b_d.get("config_hash"),
+            "symbol_count": len(s2),
+        },
+        "same_version": same_version,
+        "raw_snapshot_available": raw_snap_available,
+        "counts": {
+            "common": len(common),
+            "removed": len(removed),
+            "added": len(added),
+            "unverifiable": unverifiable_cnt,
+            "unexpected_changes": unexpected_cnt,
+        },
+        "repaired_mappings": repaired_mappings,
+        "reason_counts": reason_counts,
+        "pool_swap_detected": pool_swap_detected,
+        "pool_swap_blocks_completion": pool_swap_detected,
+        "conclusion": (
+            "检测到同版本整池重载导致的意外换池，禁止将该次换池视为补齐原有缺口；"
+            "新代码已改为仅原地修正错误交易所后缀，并在同版本重试发生意外换池时强制阻断完成状态。"
+            if pool_swap_detected
+            else "两次尝试候选名单差异均可由预期规则或版本切换解释。"
+        ),
+    }
+
+    if output_dir is not None:
+        out_p = Path(output_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        csv_p = out_p / "universe_diff.csv"
+        cols = [
+            "symbol", "change_type", "att_a_status", "att_a_last_bar_date",
+            "att_b_status", "att_b_last_bar_date", "local_1d_last_date",
+            "in_current_universe", "reason_category", "reason_detail",
+            "verifiable", "unexpected_change",
+        ]
+        with csv_p.open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            for r in diff_rows:
+                w.writerow({c: r.get(c, "") for c in cols})
+        man_p = out_p / "inputs_manifest.json"
+        man_p.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        manifest["universe_diff_csv"] = str(csv_p)
+        manifest["inputs_manifest_json"] = str(man_p)
+
+    return manifest

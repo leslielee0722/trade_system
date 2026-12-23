@@ -316,6 +316,8 @@ class ScanJobCoordinator:
                     1 for s in result.get("entry_signals", []) if s.get("market") == m.value and s.get("approved")
                 ),
             }
+            if cl.get("universe_repair_diff"):
+                summary["universe_repair_diff"] = cl["universe_repair_diff"]
             job_rec = self.ledger.commit_scan_attempt(
                 job_id=cl["job_id"],
                 attempt_id=cl["attempt_id"],
@@ -348,11 +350,13 @@ class ScanJobCoordinator:
         # independent process (`qsys shadow-verify`) can replay and catch any real divergence.
         parity_snapshots: dict[str, str] = {}
         try:
-            from quant_system.live.shadow_runner import save_frozen_window_snapshot
+            import json as _json
+            from quant_system.live.shadow_runner import ShadowObservationStore, save_frozen_window_snapshot
             from quant_system.strategies.decision_kernel import build_observed_decisions_from_scan
 
             p_ctx = result.get("parity_context") or {}
             snap_root = Path(self.config.system.data_dir) / "shadow_snapshots"
+            shadow_db = Path(self.config.system.data_dir) / "shadow_ledger.db"
             for m, job_rec in persisted_jobs.items():
                 if job_rec.get("status") != "COMPLETED" or not job_rec.get("is_complete_coverage"):
                     continue
@@ -403,6 +407,31 @@ class ScanJobCoordinator:
                         target_close_date=target_close,
                         symbol_results=sym_results,
                     )
+                    target_batch = ShadowObservationStore.resolve_target_batch_for_window_readonly(
+                        shadow_db,
+                        environment=self.config.system.environment,
+                        rule_version=self.config.framework.rule_version,
+                        config_hash=self.config.config_hash(),
+                        market=m_enum,
+                        target_close_date=target_close,
+                    )
+                    uni_manifest: dict[str, Any] | None = None
+                    if m_enum == Market.A_SHARE:
+                        u_man_p = Path(self.config.system.data_dir) / "a_share" / "universe_snapshots" / target_close / "universe_manifest.json"
+                        if u_man_p.exists():
+                            try:
+                                uni_manifest = _json.loads(u_man_p.read_text(encoding="utf-8"))
+                            except Exception:
+                                uni_manifest = None
+                    if uni_manifest is None:
+                        uni_manifest = {
+                            "market": m_enum.value,
+                            "target_close_date": target_close,
+                            "universe_count": len(snap_syms),
+                            "universe_snapshot_hash": str(job_rec.get("universe_snapshot_hash") or ""),
+                            "dynamic_full_market": bool(m_cfg.universe.dynamic_full_market),
+                        }
+                    uni_diff = (claims.get(m_enum) or {}).get("universe_repair_diff")
                     snap_path = save_frozen_window_snapshot(
                         snapshot_root=snap_root,
                         config=self.config,
@@ -423,6 +452,9 @@ class ScanJobCoordinator:
                         universe_snapshot_hash=str(job_rec.get("universe_snapshot_hash") or ""),
                         expected_symbol_count=len(sym_results),
                         observed_source="LIVE_SCANNER_COMMITTED",
+                        batch_id=target_batch,
+                        universe_manifest=uni_manifest,
+                        universe_diff=uni_diff,
                     )
                     parity_snapshots[m] = str(snap_path)
         except Exception as snap_exc:

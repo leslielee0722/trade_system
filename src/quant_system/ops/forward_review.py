@@ -51,6 +51,7 @@ def render_forward_review_markdown(
 
     prog = shadow["observation_progress"]
     integ = shadow["integrity"]
+    bmeta = shadow.get("batch_metadata") or {}
     lines = [
         "# T28 分市场前向观察与模拟准入评审报告",
         "",
@@ -68,9 +69,11 @@ def render_forward_review_markdown(
 
     lines.extend([
         "",
-        "## 二、影子观察窗口进度（严格按当前版本批次隔离）",
+        "## 二、影子观察窗口进度（严格按当前版本与 G1 准入批次隔离）",
         "",
-        f"- 批次 ID: `{shadow['batch_id']}` | 旧版未归属/历史窗口（不计入本批）: `{shadow['legacy_unattributed_windows_count']}`",
+        f"- 批次 ID: `{shadow['batch_id']}` | 批次类型: `{bmeta.get('batch_kind', 'DIAGNOSTIC')}` | G1 获准时间(UTC): `{bmeta.get('g1_approved_at_utc') or '未固化'}`",
+        f"- G1 证据摘要: `{(bmeta.get('g1_evidence_sha256') or '无')[:16]}` | 证据有效期至: `{bmeta.get('g1_evidence_expires_at_utc') or '默认30天'}`（剩余 `{bmeta.get('g1_evidence_days_remaining')}` 天，过期=`{bmeta.get('g1_evidence_expired', False)}`，禁止自动续期）",
+        f"- 准入前诊断窗口（不计入本批、不阻断本批）: `{shadow.get('pre_g1_diagnostic_windows_count', 0)}` | 旧版未归属窗口: `{shadow['legacy_unattributed_windows_count']}`",
         f"- 连续自然日跨度: `{prog['calendar_span_days']} / {prog['required_calendar_days']}`（有效覆盖天数 `{prog['calendar_days']}`）",
         f"- A 股有效交易日: `{prog['a_share_trading_days']} / {prog['required_a_share_days']}` | BTC 日线窗口: `{prog['btc_daily_windows']} / {prog['required_btc_days']}` | 美股: `{'已停用 (NOT_APPLICABLE)' if 'US_STOCK' in dis_m else str(prog['us_trading_days'])}`",
         f"- 演练核验: 计划重启=`{prog['planned_restart_drill_passed']}` | 隔离断网=`{prog['isolated_disconnect_drill_passed']}`",

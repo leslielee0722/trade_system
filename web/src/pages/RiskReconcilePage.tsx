@@ -37,7 +37,7 @@ export function RiskReconcilePage({ data, onRefresh, onToast }: Props) {
       if (rd) setReadinessRep(rd);
     });
     return () => { active = false; };
-  }, [data.updated_at]);
+  }, [data.last_reconcile?.checked_at, data.operations?.scan?.completed_at]);
 
   const perm = data.execution_permission;
   const rec = data.last_reconcile;

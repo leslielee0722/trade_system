@@ -1,0 +1,6 @@
+symbol,direction,entry_time,closed_legs,open_legs,closed_initial_pnl,closed_addon_pnl,open_mark_net_pnl,last_leg_exit_time,complete,closed_net_pnl
+BTC/USDT,LONG,2026-04-14,1,0,461.5247,0.0,0.0,2026-05-17,True,461.5247
+BTC/USDT,SHORT,2026-05-29,1,0,2254.0069,0.0,0.0,2026-07-04,True,2254.0069
+BTC/USDT,LONG,2026-07-22,1,0,-462.0484,0.0,0.0,2026-07-24,True,-462.0484
+BTC/USDT,LONG,2026-09-22,1,0,-1049.8716,0.0,0.0,2026-10-08,True,-1049.8716
+BTC/USDT,SHORT,2026-10-30,0,1,0.0,0.0,7106.349475419037,,False,0.0

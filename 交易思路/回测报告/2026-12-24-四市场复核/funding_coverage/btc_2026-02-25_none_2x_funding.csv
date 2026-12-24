@@ -1,0 +1,6 @@
+symbol,direction,entry,addon,closed,first_funding_day,last_funding_day,archived_leg_days,fixed_proxy_leg_days,archived_funding_net,fixed_proxy_funding,archived_funding_debits,archived_funding_rebates
+BTC/USDT,LONG,2026-04-14,False,True,2026-04-14,2026-05-16,0,33,0.0,249.21862298999997,0.0,0.0
+BTC/USDT,SHORT,2026-05-29,False,True,2026-05-29,2026-07-03,0,36,0.0,290.1380896440001,0.0,0.0
+BTC/USDT,LONG,2026-07-22,False,True,2026-07-22,2026-07-23,0,2,0.0,20.820865968,0.0,0.0
+BTC/USDT,LONG,2026-09-22,False,True,2026-09-22,2026-10-08,17,0,49.680227704149495,0.0,50.265988375320596,0.5857606711710979
+BTC/USDT,SHORT,2026-10-30,False,False,2026-10-30,2026-12-18,50,0,-64.93404605389811,0.0,11.388008245784071,76.32205429968218

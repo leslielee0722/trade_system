@@ -1,0 +1,5 @@
+﻿market,data_regime,leg_count,addon_leg_count,complete_cycle_count,net_pnl,initial_legs_net_pnl,addon_legs_net_pnl,cycle_win_rate_pct,top2_cycles_pnl,top2_share_of_net_pct,ex_top2_cycles_pnl,ex_top2_cycles_return_pct,bootstrap_95_lower_cycle_pnl,meets_30_cycles_gate
+A_SHARE,LOCAL_CASH_STATIC_POOL_3.5Y,348,0,348,301391.41,301391.41,0.0,25.29,167628.86,55.62,133762.55,66.88,91.34,True
+US_STOCK,PRELISTING_PROXY_PLUS_OKX_6Y,603,133,470,153777.87,128243.88,25533.99,33.19,52939.31,34.43,100838.57,336.13,91.83,True
+COMMODITY,PRELISTING_PROXY_PLUS_OKX_6Y,143,29,114,8131.02,7799.22,331.8,37.72,4751.33,58.43,3379.69,16.9,-0.43,True
+BTC,PURE_OKX_SWAP_6.5Y,64,12,52,29248.6,24322.3,4926.3,40.38,24665.17,84.33,4583.43,30.56,86.73,True

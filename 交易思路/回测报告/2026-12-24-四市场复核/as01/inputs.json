@@ -1,0 +1,70 @@
+{
+  "config": {
+    "environment": "paper",
+    "rule_version": "v3.2-okx-rolling",
+    "config_hash": "449732e13321",
+    "strategy_params_hash": "8ad26ceeff75",
+    "app_ops_hash": "5376f0464af2",
+    "deployment_commit": "local",
+    "enabled_markets": [
+      "A_SHARE",
+      "BTC",
+      "COMMODITY",
+      "US_STOCK"
+    ],
+    "disabled_markets": []
+  },
+  "bars_source": "data_store/a_share/1d",
+  "bars_sha256": "cb0492beffd7f100bc0e90024d599b077f9d32b59997c321ef695d8f4ddc5459",
+  "stocks": 2995,
+  "start": "2023-07-01",
+  "end": "2026-12-17",
+  "first_benchmark_trade_day": "2023-07-03",
+  "last_benchmark_trade_day": "2026-12-17",
+  "benchmark": "000300.SH",
+  "benchmark_close_to_close_return_pct": 2.56,
+  "benchmark_end_vs_pre_start_close_return_pct": 3.91,
+  "independent_sizing": true,
+  "per_market_drawdown_throttle": true,
+  "industry_names_source": "data_store/a_share/universe.parquet",
+  "industry_names_source_sha256": "071978298200de711871c3d07199f24b4331023fda502660a64de9ddeb5bf0f2",
+  "industry_names_as_of": [
+    "2026-12-21"
+  ],
+  "industry_source": "Current cached names + repository curated/keyword resolver, unknowns receive per-symbol buckets",
+  "stocks_with_name": 2995,
+  "stocks_missing_name": 0,
+  "stocks_with_unclassified_industry": 1662,
+  "classified_industries": {
+    "交通运输": 17,
+    "传媒与游戏": 28,
+    "保险与券商": 40,
+    "军工与高端制造": 29,
+    "化工与新材料": 89,
+    "医药生物": 170,
+    "半导体与芯片": 28,
+    "地产与建材": 6,
+    "家电与消费": 20,
+    "建筑与基建": 10,
+    "新能源与锂电": 35,
+    "有色金属与黄金": 51,
+    "汽车与智驾": 16,
+    "消费电子": 97,
+    "煤炭与石油石化": 29,
+    "电力与公用事业": 70,
+    "白酒与食品饮料": 43,
+    "算力与光通信": 25,
+    "计算机与AI软件": 461,
+    "银行": 38,
+    "高端装备制造": 31
+  },
+  "industry_cap": 3,
+  "symbol_count_ending_before_cutoff": 0,
+  "symbol_count_starting_after_eval_start": 109,
+  "stocks_with_raw_ohlc_and_factor": 0,
+  "known_limits": [
+    "Current stock selection and names, historical membership and daily ST unavailable",
+    "Configured daily limit-lock approximation uses adjusted OHLC",
+    "No full historical raw limit prices or authoritative industry classification"
+  ]
+}

@@ -1,0 +1,126 @@
+{
+  "generated_at_utc": "2026-12-24T03:33:28Z",
+  "entrypoint": "python -m quant_system.backtest.v32_audit",
+  "selection_cutoff_date": "2026-12-18",
+  "config_identity": {
+    "environment": "paper",
+    "rule_version": "v3.2-okx-rolling",
+    "config_hash": "449732e13321",
+    "strategy_params_hash": "8ad26ceeff75",
+    "app_ops_hash": "5376f0464af2",
+    "deployment_commit": "local",
+    "enabled_markets": [
+      "A_SHARE",
+      "BTC",
+      "COMMODITY",
+      "US_STOCK"
+    ],
+    "disabled_markets": []
+  },
+  "pure_contract_bars_audit": {
+    "BTC": {
+      "configured_symbols": 1,
+      "pure_contract_loaded": 0,
+      "had_prelisting_proxy_rows_stripped": 1,
+      "missing_local_cache": 0
+    },
+    "COMMODITY": {
+      "configured_symbols": 7,
+      "pure_contract_loaded": 0,
+      "had_prelisting_proxy_rows_stripped": 0,
+      "missing_local_cache": 7
+    },
+    "US_STOCK": {
+      "configured_symbols": 69,
+      "pure_contract_loaded": 0,
+      "had_prelisting_proxy_rows_stripped": 15,
+      "missing_local_cache": 54
+    },
+    "pure_bars_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "archived_funding_coverage_count": 0,
+  "us_1x_vs_2x_divergence_summary": {},
+  "archived_full_cycle_summary": [
+    {
+      "market": "A_SHARE",
+      "data_regime": "LOCAL_CASH_STATIC_POOL_3.5Y",
+      "leg_count": 348,
+      "addon_leg_count": 0,
+      "complete_cycle_count": 348,
+      "net_pnl": 301391.41,
+      "initial_legs_net_pnl": 301391.41,
+      "addon_legs_net_pnl": 0.0,
+      "cycle_win_rate_pct": 25.29,
+      "top2_cycles_pnl": 167628.86,
+      "top2_share_of_net_pct": 55.62,
+      "ex_top2_cycles_pnl": 133762.55,
+      "ex_top2_cycles_return_pct": 66.88,
+      "bootstrap_95_lower_cycle_pnl": 91.34,
+      "meets_30_cycles_gate": true
+    },
+    {
+      "market": "US_STOCK",
+      "data_regime": "PRELISTING_PROXY_PLUS_OKX_6Y",
+      "leg_count": 603,
+      "addon_leg_count": 133,
+      "complete_cycle_count": 470,
+      "net_pnl": 153777.87,
+      "initial_legs_net_pnl": 128243.88,
+      "addon_legs_net_pnl": 25533.99,
+      "cycle_win_rate_pct": 33.19,
+      "top2_cycles_pnl": 52939.31,
+      "top2_share_of_net_pct": 34.43,
+      "ex_top2_cycles_pnl": 100838.57,
+      "ex_top2_cycles_return_pct": 336.13,
+      "bootstrap_95_lower_cycle_pnl": 91.83,
+      "meets_30_cycles_gate": true
+    },
+    {
+      "market": "COMMODITY",
+      "data_regime": "PRELISTING_PROXY_PLUS_OKX_6Y",
+      "leg_count": 143,
+      "addon_leg_count": 29,
+      "complete_cycle_count": 114,
+      "net_pnl": 8131.02,
+      "initial_legs_net_pnl": 7799.22,
+      "addon_legs_net_pnl": 331.8,
+      "cycle_win_rate_pct": 37.72,
+      "top2_cycles_pnl": 4751.33,
+      "top2_share_of_net_pct": 58.43,
+      "ex_top2_cycles_pnl": 3379.69,
+      "ex_top2_cycles_return_pct": 16.9,
+      "bootstrap_95_lower_cycle_pnl": -0.43,
+      "meets_30_cycles_gate": true
+    },
+    {
+      "market": "BTC",
+      "data_regime": "PURE_OKX_SWAP_6.5Y",
+      "leg_count": 64,
+      "addon_leg_count": 12,
+      "complete_cycle_count": 52,
+      "net_pnl": 29248.6,
+      "initial_legs_net_pnl": 24322.3,
+      "addon_legs_net_pnl": 4926.3,
+      "cycle_win_rate_pct": 40.38,
+      "top2_cycles_pnl": 24665.17,
+      "top2_share_of_net_pct": 84.33,
+      "ex_top2_cycles_pnl": 4583.43,
+      "ex_top2_cycles_return_pct": 30.56,
+      "bootstrap_95_lower_cycle_pnl": 86.73,
+      "meets_30_cycles_gate": true
+    }
+  ],
+  "pure_contract_runs": [],
+  "as01_pit_tradability_audit": {
+    "rule_version": "v3.2-okx-rolling",
+    "config_hash": "449732e13321",
+    "max_positions_per_industry": 3,
+    "enforce_cn_limit_locks": true,
+    "t_plus_one_enforced": true,
+    "cached_static_parquet_count": 3022,
+    "accumulated_pit_daily_universe_snapshots": 0,
+    "pit_daily_snapshot_files_sample": [],
+    "recorded_qfq_revision_events": 0,
+    "survivorship_bias_disclosure": "历史多年回测基于当前存续缓存池，未包含已退市股票及历史逐日 ST 进出名单；无偏逐日可见池自系统上线日起按日累积于 a_share_universe/history/，严禁回填推测历史成分。"
+  }
+}

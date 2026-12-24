@@ -1,0 +1,12 @@
+{
+  "rule_version": "v3.2-okx-rolling",
+  "config_hash": "449732e13321",
+  "max_positions_per_industry": 3,
+  "enforce_cn_limit_locks": true,
+  "t_plus_one_enforced": true,
+  "cached_static_parquet_count": 3022,
+  "accumulated_pit_daily_universe_snapshots": 0,
+  "pit_daily_snapshot_files_sample": [],
+  "recorded_qfq_revision_events": 0,
+  "survivorship_bias_disclosure": "历史多年回测基于当前存续缓存池，未包含已退市股票及历史逐日 ST 进出名单；无偏逐日可见池自系统上线日起按日累积于 a_share_universe/history/，严禁回填推测历史成分。"
+}

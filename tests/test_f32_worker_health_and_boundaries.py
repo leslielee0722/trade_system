@@ -272,6 +272,7 @@ def test_release_scripts_drain_before_start_and_ws_port443_endpoints() -> None:
     clear_idx = release_sh.index("release-drain --action clear")
     up_idx = release_sh.index("docker compose up -d --no-deps --no-build quant-system quant-worker")
     assert clear_idx < up_idx
+    assert "docker exec -i quant-worker" in release_sh
     assert 'sr_rec_st == "DRAIN_ACTIVE"' in release_sh
     assert '"release_entrypoint": entry' in release_sh
 

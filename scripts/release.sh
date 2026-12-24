@@ -152,7 +152,7 @@ verify_dual_services() {
             fi
 
             local worker_eval
-            if worker_eval=$(docker exec quant-worker /app/.venv/bin/python - "$expected_commit" "$allowed_gaps_json" <<'PY'
+            if worker_eval=$(docker exec -i quant-worker /app/.venv/bin/python - "$expected_commit" "$allowed_gaps_json" <<'PY'
 import json, pathlib, sys
 from quant_system.core.config import load_config
 from quant_system.live.ledger import PortfolioLedger
@@ -207,6 +207,10 @@ print(json.dumps({
 }, ensure_ascii=False))
 PY
             ); then
+                [[ -n "${worker_eval// /}" ]] || {
+                    echo "FATAL: Empty worker_eval output from quant-worker health check" >&2
+                    return 1
+                }
                 WORKER_RELEASE_SUMMARY="$worker_eval"
                 return 0
             else
@@ -239,7 +243,7 @@ print(json.dumps({
     "snapshot": snap,
     "config_identity": json.loads(ident_s),
     "preexisting_scan_gaps": json.loads(gaps_s),
-    "worker_health_at_release": json.loads(wh_s),
+    "worker_health_at_release": json.loads(wh_s) if wh_s.strip() else {},
 }, ensure_ascii=False))
 PY
 )

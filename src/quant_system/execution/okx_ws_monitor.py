@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 OKX_WS_PRIVATE_LIVE = "wss://ws.okx.com/ws/v5/private"
 OKX_WS_PRIVATE_DEMO = "wss://wspap.okx.com/ws/v5/private"
+OKX_WS_BUSINESS_LIVE = "wss://ws.okx.com/ws/v5/business"
+OKX_WS_BUSINESS_DEMO = "wss://wspap.okx.com/ws/v5/business"
 
 
 def build_ws_login_payload(creds: OKXCredentials, *, timestamp_sec: int | None = None) -> dict[str, Any]:
@@ -41,12 +43,22 @@ def build_ws_login_payload(creds: OKXCredentials, *, timestamp_sec: int | None =
 
 
 def build_ws_subscribe_payload() -> dict[str, Any]:
+    """OKX v5 `/ws/v5/private` channels (`orders`, `positions`; note `orders-algo` lives on `/ws/v5/business`)."""
     return {
         "op": "subscribe",
         "args": [
             {"channel": "orders", "instType": "SWAP"},
-            {"channel": "orders-algo", "instType": "SWAP"},
             {"channel": "positions", "instType": "SWAP"},
+        ],
+    }
+
+
+def build_ws_business_subscribe_payload() -> dict[str, Any]:
+    """OKX v5 `/ws/v5/business` channel for conditional / stop-loss algo order pushes (`orders-algo`)."""
+    return {
+        "op": "subscribe",
+        "args": [
+            {"channel": "orders-algo", "instType": "SWAP"},
         ],
     }
 
@@ -71,6 +83,7 @@ class OKXPrivateWSMonitor:
             "enabled": False,
             "connected": False,
             "authenticated": False,
+            "business_authenticated": False,
             "auth_state": "UNCONFIGURED",
             "simulated": True,
             "events_received": 0,
@@ -147,7 +160,11 @@ class OKXPrivateWSMonitor:
             self._state["last_error"] = f"{type(exc).__name__}: {exc}"
             self._state["connected"] = False
 
-    async def _async_loop(self) -> None:
+    async def _stream_endpoint(
+        self,
+        *,
+        is_business: bool,
+    ) -> None:
         import websockets
 
         backoff = 2.0
@@ -155,54 +172,89 @@ class OKXPrivateWSMonitor:
             creds = self._creds_loader()
             self._state["simulated"] = creds.simulated
             if not creds.is_configured:
-                self._state["connected"] = False
-                self._state["authenticated"] = False
-                self._state["auth_state"] = "UNCONFIGURED"
+                if not is_business:
+                    self._state["connected"] = False
+                    self._state["authenticated"] = False
+                    self._state["auth_state"] = "UNCONFIGURED"
+                else:
+                    self._state["business_authenticated"] = False
                 await asyncio.sleep(10.0)
                 continue
 
-            url = OKX_WS_PRIVATE_DEMO if creds.simulated else OKX_WS_PRIVATE_LIVE
+            if is_business:
+                url = OKX_WS_BUSINESS_DEMO if creds.simulated else OKX_WS_BUSINESS_LIVE
+                sub_payload = build_ws_business_subscribe_payload()
+            else:
+                url = OKX_WS_PRIVATE_DEMO if creds.simulated else OKX_WS_PRIVATE_LIVE
+                sub_payload = build_ws_subscribe_payload()
+
             login_succeeded = False
             try:
-                self._state["auth_state"] = "CONNECTING"
+                if not is_business:
+                    self._state["auth_state"] = "CONNECTING"
                 async with websockets.connect(url, ping_interval=None, close_timeout=5) as ws:
-                    self._state["connected"] = True
+                    if not is_business:
+                        self._state["connected"] = True
                     await ws.send(json.dumps(build_ws_login_payload(creds)))
                     handshake_deadline = time.monotonic() + 10.0
                     login_result = "TIMEOUT"
                     while time.monotonic() < handshake_deadline:
                         rem = max(0.2, handshake_deadline - time.monotonic())
                         login_raw = await asyncio.wait_for(ws.recv(), timeout=rem)
-                        res_tag = self.handle_raw_message(str(login_raw))
-                        if res_tag in {"NOTICE", "PONG"}:
-                            continue
-                        login_result = res_tag
-                        break
+                        if is_business:
+                            if login_raw == "pong":
+                                continue
+                            p_msg = json.loads(str(login_raw))
+                            if p_msg.get("event") == "notice":
+                                continue
+                            if p_msg.get("event") == "login":
+                                ok_b = str(p_msg.get("code", "0")) == "0"
+                                self._state["business_authenticated"] = ok_b
+                                login_result = "LOGIN_OK" if ok_b else "LOGIN_FAILED"
+                                break
+                        else:
+                            res_tag = self.handle_raw_message(str(login_raw))
+                            if res_tag in {"NOTICE", "PONG"}:
+                                continue
+                            login_result = res_tag
+                            break
                     if login_result == "LOGIN_OK":
                         login_succeeded = True
                         backoff = 2.0
-                        await ws.send(json.dumps(build_ws_subscribe_payload()))
+                        await ws.send(json.dumps(sub_payload))
                         while not self._stop_event.is_set():
                             try:
                                 frame = await asyncio.wait_for(ws.recv(), timeout=20.0)
                                 self.handle_raw_message(str(frame))
                             except asyncio.TimeoutError:
                                 await ws.send("ping")
-                    else:
+                    elif not is_business:
                         if login_result == "TIMEOUT":
                             self._state["last_error"] = "WS login handshake timeout"
                         self._state["auth_state"] = "AUTH_FAILED"
             except Exception as exc:
-                self._state["last_error"] = f"{type(exc).__name__}: {exc}"
-                self._state["auth_state"] = "DISCONNECTED"
+                if not is_business:
+                    self._state["last_error"] = f"{type(exc).__name__}: {exc}"
+                    self._state["auth_state"] = "DISCONNECTED"
             finally:
-                self._state["connected"] = False
-                self._state["authenticated"] = False
+                if is_business:
+                    self._state["business_authenticated"] = False
+                else:
+                    self._state["connected"] = False
+                    self._state["authenticated"] = False
 
             if not self._stop_event.is_set() and not login_succeeded:
-                self._state["reconnect_count"] = int(self._state.get("reconnect_count", 0)) + 1
+                if not is_business:
+                    self._state["reconnect_count"] = int(self._state.get("reconnect_count", 0)) + 1
                 await asyncio.sleep(15.0)
             elif not self._stop_event.is_set():
-                self._state["reconnect_count"] = int(self._state.get("reconnect_count", 0)) + 1
+                if not is_business:
+                    self._state["reconnect_count"] = int(self._state.get("reconnect_count", 0)) + 1
                 await asyncio.sleep(min(backoff, 60.0))
                 backoff = min(backoff * 1.8, 60.0)
+
+    async def _async_loop(self) -> None:
+        await asyncio.gather(
+            self._stream_endpoint(is_business=False),
+            self._stream_endpoint(is_business=True),
+        )

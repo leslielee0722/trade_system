@@ -616,13 +616,21 @@ def worker_health_cmd(
     max_age_seconds: float = typer.Option(120.0, help="Maximum allowed heartbeat age in seconds"),
     config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
 ) -> None:
-    """Exit 0 iff dedicated `quant-worker` heartbeat in `ledger.db` is fresh and healthy."""
+    """Exit 0 iff dedicated `quant-worker` heartbeat in `ledger.db` is RUNNING, fresh, config-matched, and job-healthy."""
+    import os
     from quant_system.live.ledger import PortfolioLedger
     from quant_system.live.worker import read_worker_heartbeat
 
     cfg = load_config(config_path)
     ledger = PortfolioLedger(db_path=Path(cfg.system.data_dir) / "ledger.db", config=cfg)
-    hb = read_worker_heartbeat(ledger, max_age_seconds=max_age_seconds)
+    exp_commit = (os.environ.get("DEPLOYMENT_COMMIT") or "local").strip()
+    hb = read_worker_heartbeat(
+        ledger,
+        max_age_seconds=max_age_seconds,
+        expected_config_hash=cfg.config_hash(),
+        expected_commit=exp_commit,
+        expected_markets=cfg.enabled_markets_list(),
+    )
     console.print_json(data=hb)
     if not hb.get("healthy"):
         raise typer.Exit(code=1)

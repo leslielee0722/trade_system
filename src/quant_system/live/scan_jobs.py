@@ -446,10 +446,18 @@ class ScanJobCoordinator:
                 if vis_bars:
                     g_eq = float(p_ctx.get("global_equity_base", 500000.0))
                     f_cash = float((p_ctx.get("free_cash_by_market") or {}).get(m, m_cfg.initial_capital))
+                    m_eq_ccy = (p_ctx.get("market_equity_by_market") or {}).get(m)
                     o_syms = set((p_ctx.get("open_symbols_by_market") or {}).get(m, []))
-                    o_risk = float(p_ctx.get("open_risk_base", 0.0))
+                    o_risk = (
+                        float((p_ctx.get("market_open_risk_base") or {}).get(m, 0.0))
+                        if self.config.framework.per_market_independent_sizing
+                        else float(p_ctx.get("open_risk_base", 0.0))
+                    )
                     g_dd = float(p_ctx.get("global_dd_ratio", 0.0))
                     m_dd = float((p_ctx.get("market_dd_ratios") or {}).get(m, 0.0))
+                    sm_act = bool(p_ctx.get("safe_mode_active", False))
+                    ks_act = bool(p_ctx.get("kill_switch_active", False))
+                    mh_act = bool((p_ctx.get("market_halts_active") or {}).get(m, False))
                     obs_decs = build_observed_decisions_from_scan(
                         config=self.config,
                         market=m_enum,
@@ -509,6 +517,10 @@ class ScanJobCoordinator:
                         global_dd_ratio=g_dd,
                         market_dd_ratio=m_dd,
                         recovery_only=recovery_only,
+                        market_equity_ccy=float(m_eq_ccy) if m_eq_ccy is not None else None,
+                        safe_mode_active=sm_act,
+                        kill_switch_active=ks_act,
+                        market_halt_active=mh_act,
                         job_id=str(job_ids.get(m, "")),
                         attempt_id=str(attempt_ids.get(m, "")),
                         universe_snapshot_hash=str(job_rec.get("universe_snapshot_hash") or ""),

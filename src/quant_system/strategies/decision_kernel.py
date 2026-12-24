@@ -370,9 +370,13 @@ def decide_bar_portfolio(
     market_equity_ccy: float | None = None,
     symbol_industries: dict[str, str] | None = None,
     symbol_names: dict[str, str] | None = None,
+    safe_mode_active: bool = False,
+    account_kill_switch_active: bool = False,
+    market_halt_active: bool = False,
 ) -> list[BarDecision]:
     """Pure, deterministic portfolio-level bar decision shared by backtest and live scanner."""
     from quant_system.risk.allocator import RiskReservationBook, allocation_priority, excessive_gap, strategy_leverage_cap
+    from quant_system.risk.unified_account_risk import evaluate_unified_account_and_market_risk
 
     fw = config.framework
     mc = config.markets[market]
@@ -386,8 +390,15 @@ def decide_bar_portfolio(
     eff_exit_mode = fw.exit_mode_for(market)
     eff_tp_r = fw.fixed_tp_r_mult_for(market)
 
-    # Portfolio hard halt & per-market vs global drawdown tiering (T22 parity with engine & scanner)
-    if global_dd_ratio >= fw.drawdown_halt_pct:
+    # F30: Unified per-market sub-account halt vs portfolio drawdown halt & tiering (100% parity with engine, scanner & OMS)
+    unified_risk = evaluate_unified_account_and_market_risk(
+        config=config,
+        market=market,
+        action="OPEN",
+        market_dd_ratio=market_dd_ratio,
+        global_dd_ratio=global_dd_ratio,
+    )
+    if not unified_risk.allowed:
         return [
             BarDecision(
                 market=market.value,
@@ -395,25 +406,16 @@ def decide_bar_portfolio(
                 bar_date=str(df.index[-1].date()) if (df is not None and not df.empty) else "",
                 direction_state="NO_TRADE",
                 action="BLOCKED",
-                block_reason="PORTFOLIO_RISK_HALT",
+                block_reason=unified_risk.block_code,
                 rule_version=fw.rule_version,
                 trailing_ma_period=fw.pullback_ma_period,
                 exit_mode=eff_exit_mode,
             )
             for sym, df in sorted(visible_bars.items())
         ]
-    eff_dd_ratio = market_dd_ratio if fw.per_market_dd_throttle else global_dd_ratio
-    dd_mult = 1.0
-    allow_heavy = True
-    require_high_only = False
-    if fw.enable_tiered_dd_throttle:
-        if eff_dd_ratio >= fw.dd_tier2_pct:
-            dd_mult = fw.dd_tier2_mult
-            allow_heavy = False
-            require_high_only = fw.enable_conviction_sizing
-        elif eff_dd_ratio >= fw.dd_tier1_pct:
-            dd_mult = fw.dd_tier1_mult
-            allow_heavy = False
+    dd_mult = unified_risk.dd_throttle_mult
+    allow_heavy = unified_risk.allow_heavy
+    require_high_only = unified_risk.require_high_conviction_only
 
     # Benchmark direction & 60d return for A-share S7 parity
     bm_state_map: dict[pd.Timestamp, str] = {}
@@ -530,8 +532,13 @@ def decide_bar_portfolio(
             pre_block = "A_SHARE_BENCHMARK_GATE"
         raw_candidates.append((sig, d_state, pre_block))
 
+    own_eq_for_book = (
+        float(market_equity_ccy if market_equity_ccy is not None else free_cash_ccy) * fx
+        if fw.per_market_independent_sizing
+        else global_equity_base
+    )
     risk_book = RiskReservationBook(
-        total_equity_base=global_equity_base,
+        total_equity_base=own_eq_for_book,
         max_portfolio_risk_pct=fw.max_portfolio_risk_pct,
         max_correlated_us_risk_pct=fw.max_correlated_us_risk_pct,
         enable_correlated_us_cap=fw.enable_correlated_us_cap,
@@ -620,6 +627,12 @@ def decide_bar_portfolio(
 
         if not block and recovery_only:
             block = "RECOVERY_ONLY_EXPIRED"
+        if not block and safe_mode_active:
+            block = "SAFE_MODE_VERSION_MISMATCH"
+        if not block and account_kill_switch_active:
+            block = "KILL_SWITCH_OR_RISK_HALT"
+        if not block and market_halt_active:
+            block = "MARKET_RISK_HALT"
 
         if not block:
             if sym in occupied:

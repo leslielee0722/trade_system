@@ -70,6 +70,10 @@ from quant_system.regime.ma60_filter import (
     compute_daily_direction_series,
 )
 from quant_system.risk.allocator import RiskReservationBook, allocation_priority, strategy_leverage_cap
+from quant_system.risk.unified_account_risk import (
+    detect_okx_margin_isolation_mode,
+    evaluate_unified_account_and_market_risk,
+)
 from quant_system.strategies.decision_kernel import compute_last_direction_state
 from quant_system.strategies.framework_modules import (
     compute_a_share_strength,
@@ -375,12 +379,46 @@ class LiveSignalScanner:
             m_hwm_rec = self.ledger.update_market_equity_hwm(m, m_eq)
             market_dd_pct_map[m] = float(m_hwm_rec.get("drawdown_pct", 0.0))
 
-        # P0-7 FIXED: Portfolio HWM MUST ONLY track max(previous_portfolio_hwm, contemporaneous_total_equity)!
+        # P0-7 / F30 FIXED: Portfolio HWM tracks contemporaneous total equity; per-market independent mode halts ONLY the breached market!
         global_hwm_rec = self.ledger.update_global_hwm(global_eq_base)
         global_hwm_base = max(float(global_hwm_rec["high_water_mark"]), global_eq_base, 1.0)
         current_dd_pct = max(0.0, (1.0 - global_eq_base / global_hwm_base) * 100.0)
         halt_dd_threshold = fw.tony_account_halt_drawdown_pct if fw.tony_canonical_mode else fw.drawdown_halt_pct
-        dd_halt_triggered = (current_dd_pct / 100.0) >= halt_dd_threshold
+        acct_halt_threshold = fw.account_halt_drawdown_pct if (independent and fw.account_halt_drawdown_pct > 0) else (0.0 if independent else halt_dd_threshold)
+        dd_halt_triggered = (acct_halt_threshold > 0) and ((current_dd_pct / 100.0) >= acct_halt_threshold)
+
+        # F30: Per-market sub-account drawdown halt (never flattens or halts healthy sibling markets!)
+        if independent:
+            for m_chk, m_dd_pct in market_dd_pct_map.items():
+                if (m_dd_pct / 100.0) >= halt_dd_threshold:
+                    cur_mh = self.ledger.get_market_halt(m_chk)
+                    if not cur_mh.get("active") or cur_mh.get("mode") not in {"EMERGENCY_FLATTEN_MARKET", "BLOCK_MARKET_NEW_ORDERS"}:
+                        armed_m = (
+                            self.ledger.get_okx_auto_config()["enabled"]
+                            and not self.ledger.get_safe_mode().get("safe_mode")
+                            and is_okx_swap_market(m_chk)
+                        )
+                        m_mode = "EMERGENCY_FLATTEN_MARKET" if armed_m else "BLOCK_MARKET_NEW_ORDERS"
+                        self.ledger.set_market_halt(
+                            m_chk,
+                            True,
+                            f"{m_chk.value} 独立子账户回撤警戒线触发 ({m_dd_pct:.2f}% >= {halt_dd_threshold*100:.0f}%) — {m_mode}",
+                            mode=m_mode,
+                        )
+                        self._emit_alert(
+                            dispatcher,
+                            push_webhooks,
+                            f"MARKET_RISK_HALT:{m_chk.value}:{datetime.now().strftime('%Y-%m-%d')}",
+                            m_chk.value,
+                            m_chk.value,
+                            "MARKET_RISK_HALT",
+                            "CRITICAL",
+                            f"🔴 触发 {m_chk.value} 单市场 {halt_dd_threshold*100:.0f}% 子账户熔断 ({m_mode})",
+                            f"- **子账户回撤**: `-{m_dd_pct:.2f}%`（阈值 `-{halt_dd_threshold*100:.0f}%`）\n- **隔离动作**: 仅阻断 `{m_chk.value}` 新增风险，不影响其余健康市场。",
+                            {"market": m_chk.value, "drawdown_pct": round(m_dd_pct, 2), "mode": m_mode},
+                        )
+
+        market_halts_map = self.ledger.get_market_halts()
         portfolio_dd_mult = 1.0
         if dd_halt_triggered:
             portfolio_dd_mult = 0.0
@@ -1211,27 +1249,41 @@ class LiveSignalScanner:
                 elif acct.get("cooldown_until"):
                     block_reason = "冷静期内禁止开仓和加仓"
                     block_code = "ACCOUNT_COOLDOWN"
-                elif self.ledger.get_safe_mode().get("safe_mode"):
-                    block_reason = "SAFE_MODE_VERSION_MISMATCH"
-                    block_code = "SAFE_MODE_VERSION_MISMATCH"
-                elif ks.get("active"):
-                    block_reason = "KILL_SWITCH_OR_RISK_HALT"
-                    block_code = "PORTFOLIO_RISK_HALT" if dd_halt_triggered else "KILL_SWITCH_OR_RISK_HALT"
-                elif dd_block:
-                    block_reason = dd_block
-                    block_code = "DD_TIER2_DEFENSE"
-                elif (
-                    m == Market.A_SHARE
-                    and not fw.tony_canonical_mode
-                    and fw.enable_a_share_benchmark_gate
-                    and a_bench_state.get(sig.timestamp.normalize()) != DirectionState.LONG_ONLY.value
-                ):
-                    bm_st = a_bench_state.get(sig.timestamp.normalize(), "UNKNOWN")
-                    block_reason = f"A股大盘总闸门拦截（沪深300={bm_st}，非MA60多头）"
-                    block_code = "A_SHARE_BENCHMARK_GATE"
-                elif qty <= 0:
-                    block_reason = "QTY_BELOW_MIN_LOT"
-                    block_code = "QTY_BELOW_MIN_LOT"
+                else:
+                    sm_cur = self.ledger.get_safe_mode()
+                    mh_cur = market_halts_map.get(m.value) or {"active": False, "reason": ""}
+                    u_verdict = evaluate_unified_account_and_market_risk(
+                        config=self.config,
+                        market=m,
+                        action="OPEN",
+                        market_dd_ratio=market_dd_pct_map.get(m, 0.0) / 100.0,
+                        global_dd_ratio=current_dd_pct / 100.0,
+                        market_halt_active=bool(mh_cur.get("active", False)),
+                        market_halt_reason=str(mh_cur.get("reason") or ""),
+                        account_kill_switch_active=bool(ks.get("active", False)),
+                        account_kill_switch_reason="PORTFOLIO_RISK_HALT" if dd_halt_triggered else "KILL_SWITCH_OR_RISK_HALT",
+                        safe_mode_active=bool(sm_cur.get("safe_mode", False)),
+                        safe_mode_reason="SAFE_MODE_VERSION_MISMATCH",
+                    )
+                    if not u_verdict.allowed:
+                        block_code = "PORTFOLIO_RISK_HALT" if (u_verdict.block_code == "KILL_SWITCH_OR_RISK_HALT" and dd_halt_triggered) else u_verdict.block_code
+                        block_reason = block_code if block_code in {"SAFE_MODE_VERSION_MISMATCH", "KILL_SWITCH_OR_RISK_HALT", "PORTFOLIO_RISK_HALT"} else u_verdict.block_reason
+                if not block_reason:
+                    if dd_block:
+                        block_reason = dd_block
+                        block_code = "DD_TIER2_DEFENSE"
+                    elif (
+                        m == Market.A_SHARE
+                        and not fw.tony_canonical_mode
+                        and fw.enable_a_share_benchmark_gate
+                        and a_bench_state.get(sig.timestamp.normalize()) != DirectionState.LONG_ONLY.value
+                    ):
+                        bm_st = a_bench_state.get(sig.timestamp.normalize(), "UNKNOWN")
+                        block_reason = f"A股大盘总闸门拦截（沪深300={bm_st}，非MA60多头）"
+                        block_code = "A_SHARE_BENCHMARK_GATE"
+                    elif qty <= 0:
+                        block_reason = "QTY_BELOW_MIN_LOT"
+                        block_code = "QTY_BELOW_MIN_LOT"
                 sig_item = {
                     **evidence(sig, e_df, ind_df),
                     "market": m.value,
@@ -1463,10 +1515,15 @@ class LiveSignalScanner:
             "parity_context": {
                 "global_equity_base": round(global_eq_base, 4),
                 "open_risk_base": round(current_open_risk_base, 4),
+                "market_open_risk_base": {mk.value: round(val, 4) for mk, val in market_open_risk_base.items()},
                 "global_dd_ratio": round(current_dd_pct / 100.0, 6),
                 "market_dd_ratios": {mk.value: round(val / 100.0, 6) for mk, val in market_dd_pct_map.items()},
+                "market_equity_by_market": {mk.value: round(val, 4) for mk, val in market_eq_ccy.items()},
                 "free_cash_by_market": {mk.value: round(float(accounts.get(mk.value, {}).get("active_cash", self.config.markets[mk].initial_capital)), 4) for mk in self.config.markets},
                 "open_symbols_by_market": {mk.value: sorted({p["symbol"] for p in open_positions if p["market"] == mk.value}) for mk in self.config.markets},
+                "safe_mode_active": bool(self.ledger.get_safe_mode().get("safe_mode", False)),
+                "kill_switch_active": bool(ks.get("active", False)),
+                "market_halts_active": {mk_k: bool(mh_v.get("active", False)) for mk_k, mh_v in market_halts_map.items()},
             },
             "position_monitors": position_monitors,
             "new_alerts_count": len(new_alerts),
@@ -1517,6 +1574,9 @@ class LiveSignalScanner:
                     )
                 ),
                 "risk_halt_triggered": dd_halt_triggered,
+                "market_drawdowns_pct": {k.value: round(v, 2) for k, v in market_dd_pct_map.items()},
+                "market_halts": self.ledger.get_market_halts(),
+                "margin_isolation": detect_okx_margin_isolation_mode(self.config),
                 "initial_risk_pct": round(fw.initial_risk_pct * 100.0, 2),
                 "addon_risk_pct": round(fw.addon_risk_pct * 100.0, 2),
                 "idea_max_risk_pct": round(fw.idea_max_risk_pct * 100.0, 2),

@@ -457,6 +457,29 @@ class PortfolioLedger:
             if "universe_refresh_ready" not in cols_jobs:
                 conn.execute("ALTER TABLE scan_jobs ADD COLUMN universe_refresh_ready INTEGER NOT NULL DEFAULT 1")
             conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS worker_job_runs (
+                    run_id TEXT PRIMARY KEY,
+                    job_name TEXT NOT NULL,
+                    trigger_source TEXT NOT NULL DEFAULT 'SCHEDULED',
+                    started_at_utc TEXT NOT NULL,
+                    finished_at_utc TEXT,
+                    status TEXT NOT NULL,
+                    attempt_id TEXT,
+                    orders_delta INTEGER NOT NULL DEFAULT 0,
+                    intents_delta INTEGER NOT NULL DEFAULT 0,
+                    error_detail TEXT NOT NULL DEFAULT '',
+                    rule_version TEXT NOT NULL DEFAULT '',
+                    config_hash TEXT NOT NULL DEFAULT '',
+                    deployment_commit TEXT NOT NULL DEFAULT 'local',
+                    detail_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_worker_job_runs_name_time ON worker_job_runs(job_name, started_at_utc DESC)"
+            )
+            conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('schema_version', ?, ?)",
                 (json.dumps({"version": SCHEMA_VERSION}), _utc_now_iso()),
             )
@@ -778,6 +801,16 @@ class PortfolioLedger:
                          (json.dumps(snapshot, ensure_ascii=False), pos_id))
             row = conn.execute("SELECT * FROM positions WHERE position_id = ?", (pos_id,)).fetchone()
         return dict(row)
+
+    def get_position(self, position_id: str | dict[str, Any]) -> dict[str, Any] | None:
+        pid = str(position_id.get("position_id") if isinstance(position_id, dict) else position_id)
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM positions WHERE position_id = ?", (pid,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["plan"] = json.loads(d["plan_json"]) if d.get("plan_json") else {}
+        return d
 
     def pyramid_add_position(
         self,
@@ -1282,6 +1315,160 @@ class PortfolioLedger:
         if active:
             self.save_okx_auto_config({"enabled": False})
         return payload
+
+    # --- Per-Market Sub-Account Circuit Breaker & Worker Job Ledger (F30 / F32) ---
+
+    def get_market_halt(self, market: Market | str) -> dict[str, Any]:
+        m_key = market.value if isinstance(market, Market) else str(market).upper()
+        kv_key = f"market_halt:{m_key}"
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key = ?", (kv_key,)).fetchone()
+        if not row:
+            return {"market": m_key, "active": False, "mode": "NONE", "reason": "", "updated_at": None}
+        data = json.loads(row["value_json"])
+        data.setdefault("market", m_key)
+        data.setdefault("mode", "BLOCK_MARKET_NEW_ORDERS" if data.get("active") else "NONE")
+        return data
+
+    def get_market_halts(self) -> dict[str, dict[str, Any]]:
+        return {m.value: self.get_market_halt(m) for m in self.config.markets}
+
+    def set_market_halt(
+        self,
+        market: Market | str,
+        active: bool,
+        reason: str = "",
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        """F30: Per-market independent sub-account halt (never flattens or halts healthy sibling markets)."""
+        now = _utc_now_iso()
+        m_key = market.value if isinstance(market, Market) else str(market).upper()
+        resolved_mode = mode if mode else ("BLOCK_MARKET_NEW_ORDERS" if active else "NONE")
+        if resolved_mode not in {"NONE", "BLOCK_MARKET_NEW_ORDERS", "EMERGENCY_FLATTEN_MARKET"}:
+            resolved_mode = "BLOCK_MARKET_NEW_ORDERS" if active else "NONE"
+        payload = {
+            "market": m_key,
+            "active": bool(active),
+            "mode": resolved_mode,
+            "reason": reason.strip(),
+            "updated_at": now,
+        }
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES (?, ?, ?)",
+                (f"market_halt:{m_key}", json.dumps(payload, ensure_ascii=False), now),
+            )
+        return payload
+
+    def count_oms_orders_and_intents(self) -> tuple[int, int]:
+        with self._connect() as conn:
+            orders_cnt = int(conn.execute("SELECT COUNT(*) FROM oms_orders").fetchone()[0])
+            tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            intents_cnt = (
+                int(conn.execute("SELECT COUNT(*) FROM strategy_intents").fetchone()[0])
+                if "strategy_intents" in tables
+                else 0
+            )
+        return orders_cnt, intents_cnt
+
+    def record_worker_job_run(
+        self,
+        *,
+        run_id: str,
+        job_name: str,
+        trigger_source: str,
+        started_at_utc: str,
+        finished_at_utc: str | None,
+        status: str,
+        attempt_id: str | None = None,
+        orders_delta: int = 0,
+        intents_delta: int = 0,
+        error_detail: str = "",
+        rule_version: str = "",
+        config_hash: str = "",
+        deployment_commit: str = "local",
+        detail: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload = {
+            "run_id": run_id,
+            "job_name": job_name,
+            "trigger_source": trigger_source,
+            "started_at_utc": started_at_utc,
+            "finished_at_utc": finished_at_utc,
+            "status": status,
+            "attempt_id": attempt_id,
+            "orders_delta": int(orders_delta),
+            "intents_delta": int(intents_delta),
+            "error_detail": str(error_detail or "")[:500],
+            "rule_version": rule_version or self.config.framework.rule_version,
+            "config_hash": config_hash or self.config.config_hash(),
+            "deployment_commit": deployment_commit,
+            "detail": detail or {},
+        }
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO worker_job_runs (
+                    run_id, job_name, trigger_source, started_at_utc, finished_at_utc,
+                    status, attempt_id, orders_delta, intents_delta, error_detail,
+                    rule_version, config_hash, deployment_commit, detail_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload["run_id"],
+                    payload["job_name"],
+                    payload["trigger_source"],
+                    payload["started_at_utc"],
+                    payload["finished_at_utc"],
+                    payload["status"],
+                    payload["attempt_id"],
+                    payload["orders_delta"],
+                    payload["intents_delta"],
+                    payload["error_detail"],
+                    payload["rule_version"],
+                    payload["config_hash"],
+                    payload["deployment_commit"],
+                    json.dumps(payload["detail"], ensure_ascii=False),
+                ),
+            )
+        return payload
+
+    def list_worker_job_runs(self, job_name: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if job_name:
+                rows = conn.execute(
+                    "SELECT * FROM worker_job_runs WHERE job_name = ? ORDER BY started_at_utc DESC LIMIT ?",
+                    (job_name, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM worker_job_runs ORDER BY started_at_utc DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["detail"] = json.loads(d.pop("detail_json", "{}") or "{}")
+            out.append(d)
+        return out
+
+    def latest_worker_job_status_map(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT w.* FROM worker_job_runs w
+                INNER JOIN (
+                    SELECT job_name, MAX(started_at_utc) AS max_started
+                    FROM worker_job_runs GROUP BY job_name
+                ) latest ON w.job_name = latest.job_name AND w.started_at_utc = latest.max_started
+                """
+            ).fetchall()
+        res: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            d["detail"] = json.loads(d.pop("detail_json", "{}") or "{}")
+            res[str(d["job_name"])] = d
+        return res
 
     def _check_market_slot(self, conn: sqlite3.Connection, market: Market, symbol: str, inst_id: str = "") -> None:
         """Caller holds a write transaction to serialize local and exchange reservations."""

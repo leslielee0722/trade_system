@@ -185,6 +185,10 @@ class FrameworkConfig(BaseModel):
     dd_tier2_pct: float = 0.15
     dd_tier2_mult: float = 0.35
     drawdown_halt_pct: float = 0.25
+    # F30: Explicit separation of per-market sub-account halt vs shared OKX account-level risk & margin floor
+    account_halt_drawdown_pct: float = 0.0  # 0.0 = inherit drawdown_halt_pct
+    shared_okx_account_max_risk_pct: float = 0.25
+    shared_okx_min_free_margin_pct: float = 0.20
 
     # Execution Timeframes: A-share, US Stock & Commodity 1D, BTC 4H/1D
     execution_timeframes: dict[str, str] = Field(
@@ -245,6 +249,11 @@ class FrameworkConfig(BaseModel):
         key = market.value if isinstance(market, Market) else str(market).upper()
         return float(self.market_compounding_cap.get(key, self.compounding_cap))
 
+    def effective_account_halt_pct(self) -> float:
+        if self.tony_canonical_mode:
+            return float(self.tony_account_halt_drawdown_pct)
+        return float(self.account_halt_drawdown_pct) if self.account_halt_drawdown_pct > 0 else float(self.drawdown_halt_pct)
+
 
 class SystemSectionConfig(BaseModel):
     environment: Literal["research", "paper", "shadow", "live"] = "paper"
@@ -263,9 +272,9 @@ class AppConfig(BaseModel):
     def fx_to_base(self, currency: str) -> float:
         return self.system.fx_rates.get(currency, 1.0)
 
-    def config_hash(self) -> str:
+    def _normalized_payload(self) -> dict[str, Any]:
         payload = self.model_dump(mode="json")
-        # Preserve frozen v2.8 config_hash bit-exactly when additive v3.0/v3.1 overrides are at legacy defaults
+        # Preserve frozen v2.8 config_hash bit-exactly when additive v3.0/v3.1/v3.2 overrides are at legacy defaults
         fw_dump = payload.get("framework")
         if isinstance(fw_dump, dict):
             for k in (
@@ -294,6 +303,9 @@ class AppConfig(BaseModel):
                 ("max_orderbook_spread_bps", 35.0),
                 ("protected_limit_slippage_bps", 15.0),
                 ("enforce_us_swap_liquidity_hours", False),
+                ("account_halt_drawdown_pct", 0.0),
+                ("shared_okx_account_max_risk_pct", 0.25),
+                ("shared_okx_min_free_margin_pct", 0.20),
             ):
                 if fw_dump.get(k) == legacy_default:
                     fw_dump.pop(k, None)
@@ -306,8 +318,57 @@ class AppConfig(BaseModel):
                 etf_copy = dict(etf_map)
                 etf_copy.pop("COMMODITY", None)
                 fw_dump["execution_timeframes"] = etf_copy
+        return payload
+
+    def config_hash(self) -> str:
+        payload = self._normalized_payload()
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+    def strategy_params_hash(self) -> str:
+        """Digest strictly over trading, market, universe, cost, and risk rules (independent of runtime paths/env)."""
+        norm = self._normalized_payload()
+        sys_d = norm.get("system") or {}
+        strat_payload = {
+            "base_currency": sys_d.get("base_currency"),
+            "fx_rates": sys_d.get("fx_rates"),
+            "framework": norm.get("framework"),
+            "markets": norm.get("markets"),
+            "risk": norm.get("risk"),
+        }
+        raw = json.dumps(strat_payload, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+    def app_ops_hash(self) -> str:
+        """Digest over operational environment, directories, and enabled/disabled market topology."""
+        sys_d = self.system.model_dump(mode="json")
+        ops_payload = {
+            "environment": sys_d.get("environment"),
+            "data_dir": sys_d.get("data_dir"),
+            "reports_dir": sys_d.get("reports_dir"),
+            "enabled_markets": self.enabled_markets_list(),
+            "disabled_markets": self.disabled_markets_list(),
+        }
+        raw = json.dumps(ops_payload, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+    def enabled_markets_list(self) -> list[str]:
+        return sorted(m.value for m, mc in self.markets.items() if mc.enabled)
+
+    def disabled_markets_list(self) -> list[str]:
+        return sorted(m.value for m, mc in self.markets.items() if not mc.enabled)
+
+    def config_identity(self, deployment_commit: str = "local") -> dict[str, Any]:
+        return {
+            "environment": self.system.environment,
+            "rule_version": self.framework.rule_version,
+            "config_hash": self.config_hash(),
+            "strategy_params_hash": self.strategy_params_hash(),
+            "app_ops_hash": self.app_ops_hash(),
+            "deployment_commit": deployment_commit,
+            "enabled_markets": self.enabled_markets_list(),
+            "disabled_markets": self.disabled_markets_list(),
+        }
 
     def assert_exchange_allowed(self, *, simulated: bool) -> None:
         """P0-8 Environment Guardrail: block research profiles from exchange execution & block unsafe params in live."""

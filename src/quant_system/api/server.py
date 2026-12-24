@@ -1230,10 +1230,13 @@ def create_app(
             "version": __version__,
             "rule_version": cfg.framework.rule_version,
             "config_hash": cfg.config_hash(),
+            "strategy_params_hash": cfg.strategy_params_hash(),
+            "app_ops_hash": cfg.app_ops_hash(),
             "deployment_commit": deploy_commit,
             "environment": cfg.system.environment,
             "safe_mode": ledger.get_safe_mode(),
-            "markets": [m.value for m, mc in cfg.markets.items() if mc.enabled],
+            "markets": cfg.enabled_markets_list(),
+            "disabled_markets": cfg.disabled_markets_list(),
             "active_modules": ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if cfg.framework.enable_pyramiding else ["TREND_BREAKOUT"],
         }
 

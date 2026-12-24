@@ -267,19 +267,28 @@ class OrderManagementSystem:
         }
 
     def recover_frozen_intents(self) -> list[dict[str, Any]]:
-        """T20: On restart, query exchange by original clOrdId for every UNKNOWN_FROZEN/SENDING intent."""
+        """T20 / F31: On restart or reconnect, query exchange by original clOrdId for every UNKNOWN_FROZEN/SENDING intent.
+
+        Idempotently reconciles partial fills + cancels, settles local OMS/position state without duplicate orders,
+        and verifies/lifts full-position stop-loss coverage on the actual live exchange quantity.
+        """
         env, acct = self._account_env_id()
         results: list[dict[str, Any]] = []
         for row in self.event_ledger.list_frozen_intents(environment=env, account_id=acct):
             iid = str(row["intent_id"])
             cl_id = str(row["cl_ord_id"])
             inst_id = str(row["inst_id"])
+            act_type = str(row.get("action_type") or "OPEN").upper()
+            dir_enum = Direction(str(row["direction"]))
+            oms_rec = self.ledger.get_oms_order(cl_id)
+            planned_sl = float(row.get("stop_loss_price") or (oms_rec or {}).get("stop_loss_price") or 0.0)
             try:
                 detail = self.adapter.get_order_detail(inst_id, cl_ord_id=cl_id)
                 ex_state = str(detail.get("state", "")).lower()
                 filled = float(detail.get("acc_fill_sz", 0.0) or 0.0)
                 avg_px = float(detail.get("avg_px", 0.0) or 0.0)
                 fee = float(detail.get("fee", 0.0) or 0.0)
+                ex_ord_id = str(detail.get("ord_id") or detail.get("order_id") or "")
                 if ex_state == "filled":
                     new_st = "FILLED"
                 elif ex_state in {"canceled", "mmp_canceled"}:
@@ -288,19 +297,122 @@ class OrderManagementSystem:
                     new_st = "SUBMITTED"
                 else:
                     new_st = "UNKNOWN_FROZEN"
+
+                delta_qty = 0.0
+                prot_check: dict[str, Any] | None = None
                 if new_st != "UNKNOWN_FROZEN":
                     self.event_ledger.mark_intent_state(iid, new_st, reason=f"recovered:{ex_state}")
+                    ct_val = float((oms_rec or {}).get("ct_val") or 1.0)
                     if filled > 0 and avg_px > 0:
-                        self.event_ledger.record_cumulative_fill_snapshot(
-                            environment=env, account_id=acct,
-                            market=str(row["market"]), symbol=str(row["symbol"]), inst_id=inst_id,
-                            cycle_id=f"CYC-{inst_id}-{cl_id[:8]}", direction=str(row["direction"]),
+                        snap = self.event_ledger.record_cumulative_fill_snapshot(
+                            environment=env,
+                            account_id=acct,
+                            market=str(row["market"]),
+                            symbol=str(row["symbol"]),
+                            inst_id=inst_id,
+                            cycle_id=f"CYC-{inst_id}-{cl_id[:8]}",
+                            direction=str(row["direction"]),
                             side="buy" if str(row["direction"]) == "LONG" else "sell",
-                            cum_qty=filled, avg_price=avg_px, cum_fee=fee,
+                            cum_qty=filled,
+                            avg_price=avg_px,
+                            cum_fee=fee,
                             event_time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            intent_id=iid, cl_ord_id=cl_id, exchange_ord_id=str(detail.get("order_id") or ""),
+                            intent_id=iid,
+                            cl_ord_id=cl_id,
+                            exchange_ord_id=ex_ord_id,
+                            ct_val=ct_val,
                         )
-                results.append({"intent_id": iid, "cl_ord_id": cl_id, "state": new_st, "filled_sz": filled})
+                        delta_qty = float(snap.get("delta_qty") or 0.0)
+
+                    # Settle OMS order & position mirror idempotently
+                    if oms_rec is not None and new_st in {"FILLED", "PARTIALLY_FILLED_CANCELED", "CANCELED"}:
+                        if act_type == "OPEN" and int(oms_rec.get("mirror_entry") or 0) == 1:
+                            try:
+                                self.ledger.settle_entry(
+                                    cl_id,
+                                    new_st,
+                                    filled if filled > 0 else 0.0,
+                                    avg_px if filled > 0 else 0.0,
+                                    fee,
+                                )
+                            except Exception:
+                                self.ledger.update_oms_order(
+                                    cl_id, state=new_st, filled_sz=filled, avg_fill_price=avg_px, fee_paid=fee
+                                )
+                        else:
+                            self.ledger.update_oms_order(
+                                cl_id,
+                                state=new_st,
+                                exchange_ord_id=ex_ord_id or oms_rec.get("exchange_ord_id"),
+                                filled_sz=filled,
+                                avg_fill_price=avg_px,
+                                fee_paid=fee,
+                            )
+                            if act_type == "ADD_ON" and delta_qty > 0 and avg_px > 0:
+                                for lp in self.ledger.list_positions(status="OPEN"):
+                                    if lp["market"] == str(row["market"]) and lp["symbol"] == str(row["symbol"]):
+                                        try:
+                                            self.ledger.pyramid_add_position(
+                                                lp["position_id"],
+                                                add_price=avg_px,
+                                                add_quantity=round(delta_qty * ct_val, 6),
+                                                new_stop_price=planned_sl if planned_sl > 0 else None,
+                                            )
+                                        except Exception:
+                                            pass
+                                        break
+
+                    # F31: If add-on or entry filled any contracts during disconnect, verify/replace full-position stop!
+                    if filled > 0 and planned_sl > 0:
+                        live_total = 0.0
+                        live_pos_side: str | None = None
+                        live_mgn_mode = self.adapter.creds.td_mode
+                        try:
+                            for p in self.adapter.get_open_positions() or []:
+                                if str(p.get("inst_id")) == inst_id and str(p.get("direction", "")).upper() == dir_enum.value:
+                                    live_total += abs(float(p.get("quantity") or 0.0))
+                                    live_pos_side = p.get("pos_side")
+                                    live_mgn_mode = str(p.get("mgn_mode") or live_mgn_mode)
+                        except Exception:
+                            live_total = 0.0
+                        eff_total = live_total if live_total > 0 else filled
+                        if act_type == "ADD_ON" and delta_qty > 0 and hasattr(self.adapter, "replace_position_stop_loss"):
+                            try:
+                                self.adapter.replace_position_stop_loss(
+                                    inst_id=inst_id,
+                                    direction=dir_enum,
+                                    total_size=eff_total,
+                                    new_stop_loss_price=planned_sl,
+                                    mgn_mode=live_mgn_mode,
+                                    pos_side=live_pos_side,
+                                )
+                            except Exception as sl_exc:
+                                self.ledger.save_okx_auto_config({"enabled": False})
+                                self.ledger.set_kill_switch(
+                                    True,
+                                    f"恢复加仓意图 {iid} 后全仓止损替换异常 ({sl_exc}) — 已保留新保护并冻结新增风险",
+                                    mode="BLOCK_NEW_ORDERS",
+                                )
+                        prot_check = self.verify_and_guard_post_fill_protection(
+                            inst_id=inst_id,
+                            direction=dir_enum,
+                            remaining_contracts=eff_total,
+                            planned_stop=planned_sl,
+                            pos_side=live_pos_side,
+                            mgn_mode=live_mgn_mode,
+                            mark_price=avg_px,
+                        )
+                results.append(
+                    {
+                        "intent_id": iid,
+                        "cl_ord_id": cl_id,
+                        "action_type": act_type,
+                        "state": new_st,
+                        "filled_sz": filled,
+                        "delta_qty": delta_qty,
+                        "protection_check": prot_check,
+                    }
+                )
             except Exception as exc:
                 self.event_ledger.mark_intent_state(iid, "UNKNOWN_FROZEN", reason=f"recover_failed:{type(exc).__name__}")
                 results.append({"intent_id": iid, "cl_ord_id": cl_id, "state": "UNKNOWN_FROZEN", "error": str(exc)})

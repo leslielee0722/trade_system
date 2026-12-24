@@ -28,11 +28,17 @@ def build_ops_and_infra_router(
 
     @router.get("/api/ops/worker-status")
     def get_worker_status() -> dict[str, Any]:
-        hb = read_worker_heartbeat(ledger)
+        hb = read_worker_heartbeat(
+            ledger,
+            expected_config_hash=cfg.config_hash(),
+            expected_markets=cfg.enabled_markets_list(),
+        )
         return {
             "architecture_mode": "DUAL_CONTAINER_WORKER" if not in_process_scheduler_enabled else "SINGLE_PROCESS_COMBINED",
             "web_in_process_scheduler": in_process_scheduler_enabled,
+            "config_identity": cfg.config_identity(),
             "dedicated_worker": hb,
+            "recent_job_runs": ledger.list_worker_job_runs(limit=20) if hasattr(ledger, "list_worker_job_runs") else [],
         }
 
     @router.get("/api/ops/funding-status")

@@ -24,6 +24,7 @@ from quant_system.data.a_share_universe import load_authoritative_a_share_univer
 from quant_system.data.contract_catalog import build_contract_verification_table
 from quant_system.live.market_clock import calendar_status, try_latest_bar
 from quant_system.ops.evidence_loader import validate_controlled_g1_evidence
+from quant_system.risk.unified_account_risk import detect_okx_margin_isolation_mode
 
 
 def _open_ro(path: Path) -> sqlite3.Connection | None:
@@ -224,14 +225,8 @@ def evaluate_release_preflight(
 
     return {
         "generated_at_utc": now_iso,
-        "config_identity": {
-            "environment": env,
-            "rule_version": rv,
-            "config_hash": ch,
-            "deployment_commit": deployment_commit,
-            "enabled_markets": enabled_markets,
-            "disabled_markets": disabled_markets,
-        },
+        "config_identity": cfg.config_identity(deployment_commit),
+        "margin_isolation": detect_okx_margin_isolation_mode(cfg),
         "operating_mode": (
             "FORMAL_SHADOW_ACTIVE"
             if (g1_all_passed and active_formal_batch is not None)

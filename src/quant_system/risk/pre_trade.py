@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from quant_system.core.config import AppConfig
 from quant_system.core.models import Direction, Market
 from quant_system.live.ledger import PortfolioLedger
+from quant_system.risk.unified_account_risk import evaluate_unified_account_and_market_risk
 
 
 @dataclass
@@ -57,18 +58,31 @@ class PreTradeRiskGate:
             except ValueError as exc:
                 return PreTradeCheckResult(False, str(exc))
 
-        # 1. P0-1 Safe Mode Version Drift Guard
+        # 1. P0-1 / F30 Unified System, Account & Per-Market Risk Halt Check
         sm = self.ledger.get_safe_mode()
-        if sm.get("safe_mode"):
-            return PreTradeCheckResult(False, f"安全模式拦截 ({sm.get('status')}): {sm.get('reason') or '请先完成对账并确认版本迁移'}")
-
-        # 2. P0-3 Global Kill Switch
         ks = self.ledger.get_kill_switch()
-        if ks.get("active"):
-            return PreTradeCheckResult(
-                False,
-                f"全局急停开关 (Kill Switch / {ks.get('mode', 'BLOCK_NEW_ORDERS')}) 已开启: {ks.get('reason') or '禁止一切发单'}",
-            )
+        m_halt = self.ledger.get_market_halt(market) if hasattr(self.ledger, "get_market_halt") else {"active": False, "reason": ""}
+        accts = {a["market"]: a for a in self.ledger.get_market_accounts()}
+        mkt_dd_ratio = float(accts.get(market.value, {}).get("drawdown_pct", 0.0) or 0.0) / 100.0
+        g_hwm = self.ledger.get_global_hwm() if hasattr(self.ledger, "get_global_hwm") else {"drawdown_pct": 0.0}
+        glob_dd_ratio = float(g_hwm.get("drawdown_pct", 0.0) or 0.0) / 100.0
+        unified = evaluate_unified_account_and_market_risk(
+            config=self.config,
+            market=market,
+            action="ADD_ON" if is_addon else "OPEN",
+            market_dd_ratio=mkt_dd_ratio,
+            global_dd_ratio=glob_dd_ratio,
+            market_halt_active=bool(m_halt.get("active", False)),
+            market_halt_reason=str(m_halt.get("reason") or ""),
+            account_kill_switch_active=bool(ks.get("active", False)),
+            account_kill_switch_reason=(
+                f"全局急停开关 (Kill Switch / {ks.get('mode', 'BLOCK_NEW_ORDERS')}) 已开启: {ks.get('reason') or '禁止一切发单'}"
+            ),
+            safe_mode_active=bool(sm.get("safe_mode", False)),
+            safe_mode_reason=f"安全模式拦截 ({sm.get('status')}): {sm.get('reason') or '请先完成对账并确认版本迁移'}",
+        )
+        if not unified.allowed:
+            return PreTradeCheckResult(False, f"{unified.block_code}: {unified.block_reason}")
 
         # 3. P0-4 / P1-1 Pending Reconciliation & Unknown-Frozen Intent Lock on same symbol/inst_id
         for key in {k for k in (inst_id, symbol) if k}:
@@ -111,7 +125,6 @@ class PreTradeRiskGate:
             return PreTradeCheckResult(False, f"{market.value} 严格禁止做空")
 
         # 5. Cooldown circuit breaker & max_open_positions market constraint (P1-8)
-        accts = {a["market"]: a for a in self.ledger.get_market_accounts()}
         if accts.get(market.value, {}).get("cooldown_until"):
             return PreTradeCheckResult(False, f"{market.value} 处于冷静期锁定 ({accts[market.value]['cooldown_until']})，禁止开仓和加仓")
 

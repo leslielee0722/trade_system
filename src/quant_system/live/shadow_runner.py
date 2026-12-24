@@ -1386,6 +1386,10 @@ class ShadowObservationStore:
         global_dd_ratio: float = 0.0,
         market_dd_ratio: float = 0.0,
         recovery_only: bool = False,
+        market_equity_ccy: float | None = None,
+        safe_mode_active: bool = False,
+        kill_switch_active: bool = False,
+        market_halt_active: bool = False,
         expected_symbol_count: int | None = None,
         attempt_id: str = "",
         job_id: str = "",
@@ -1425,6 +1429,10 @@ class ShadowObservationStore:
             global_dd_ratio=global_dd_ratio,
             market_dd_ratio=market_dd_ratio,
             recovery_only=recovery_only,
+            market_equity_ccy=market_equity_ccy,
+            safe_mode_active=safe_mode_active,
+            account_kill_switch_active=kill_switch_active,
+            market_halt_active=market_halt_active,
         )
 
         if output_dir is not None:
@@ -2442,6 +2450,10 @@ def save_frozen_window_snapshot(
     global_dd_ratio: float = 0.0,
     market_dd_ratio: float = 0.0,
     recovery_only: bool = False,
+    market_equity_ccy: float | None = None,
+    safe_mode_active: bool = False,
+    kill_switch_active: bool = False,
+    market_halt_active: bool = False,
     job_id: str = "",
     attempt_id: str = "",
     universe_snapshot_hash: str = "",
@@ -2500,7 +2512,7 @@ def save_frozen_window_snapshot(
         json.dumps(obs_rows, ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
     )
-    parity_ctx = {
+    parity_ctx: dict[str, Any] = {
         "global_equity_base": float(global_equity_base),
         "free_cash_ccy": float(free_cash_ccy),
         "open_symbols": sorted(open_symbols or set()),
@@ -2509,6 +2521,14 @@ def save_frozen_window_snapshot(
         "market_dd_ratio": float(market_dd_ratio),
         "recovery_only": bool(recovery_only),
     }
+    if market_equity_ccy is not None:
+        parity_ctx["market_equity_ccy"] = float(market_equity_ccy)
+    if safe_mode_active:
+        parity_ctx["safe_mode_active"] = True
+    if kill_switch_active:
+        parity_ctx["kill_switch_active"] = True
+    if market_halt_active:
+        parity_ctx["market_halt_active"] = True
     input_sha256 = _compute_snapshot_input_sha256(
         config_hash=ch,
         batch_id=eff_batch,
@@ -2662,6 +2682,9 @@ def replay_frozen_window_snapshot(
         "market_dd_ratio": float(meta.get("market_dd_ratio", 0.0)),
         "recovery_only": bool(meta.get("recovery_only", False)),
     }
+    for opt_k in ("market_equity_ccy", "safe_mode_active", "kill_switch_active", "market_halt_active"):
+        if opt_k in meta:
+            parity_ctx[opt_k] = meta[opt_k]
     actual_sha = _compute_snapshot_input_sha256(
         config_hash=str(meta["config_hash"]),
         batch_id=snap_batch,
@@ -2962,6 +2985,10 @@ def replay_frozen_window_snapshot(
         global_dd_ratio=parity_ctx["global_dd_ratio"],
         market_dd_ratio=parity_ctx["market_dd_ratio"],
         recovery_only=parity_ctx["recovery_only"],
+        market_equity_ccy=parity_ctx.get("market_equity_ccy"),
+        safe_mode_active=bool(parity_ctx.get("safe_mode_active", False)),
+        kill_switch_active=bool(parity_ctx.get("kill_switch_active", False)),
+        market_halt_active=bool(parity_ctx.get("market_halt_active", False)),
         expected_symbol_count=exp_sym_count,
         attempt_id=attempt_id,
         job_id=job_id,

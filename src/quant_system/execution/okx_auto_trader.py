@@ -24,7 +24,7 @@ from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import OKXExecutionAdapter, resolve_okx_inst_id
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
 from quant_system.live.discipline import closes
-from quant_system.risk.exchange import check_account
+from quant_system.risk.exchange import account_drawdown, check_account
 from quant_system.live.market_clock import CalendarCoverageError, current_signal, is_session_open, latest_bar
 from quant_system.risk.allocator import excessive_gap, strategy_leverage_cap
 from quant_system.live.ledger import PortfolioLedger
@@ -230,6 +230,143 @@ class OKXDemoAutoTrader:
         self.ledger.save_flatten_report(report)
         return report
 
+    def emergency_flatten_market(
+        self,
+        market: Market,
+        reason: str = "触发单市场子账户熔断",
+        push_webhooks: bool = True,
+    ) -> dict[str, Any]:
+        """F30 / F31: Flatten ONLY positions and pending orders belonging to `market` without touching sibling markets."""
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not self.adapter.creds.simulated or not self.adapter.creds.is_configured:
+            return {
+                "executed_at": now_str,
+                "market": market.value,
+                "status": "SKIPPED_NOT_SIMULATED_OR_UNCONFIGURED",
+                "orders_sent": 0,
+                "actions": [],
+            }
+        actions: list[dict[str, Any]] = []
+        orders_sent = 0
+        close_failures = 0
+        cancel_failed = False
+
+        def _belongs_to_market(inst_id: str) -> bool:
+            _, mk = self._reverse_map_symbol(inst_id)
+            return mk == market
+
+        try:
+            open_pos = [p for p in (self.adapter.get_open_positions() or []) if _belongs_to_market(str(p.get("inst_id", "")))]
+        except Exception as exc:
+            report = {
+                "executed_at": now_str,
+                "market": market.value,
+                "status": "FLATTEN_FAILED",
+                "orders_sent": 0,
+                "message": f"{market.value} 单市场强平查询持仓失败: {exc}",
+                "actions": [{"action": "QUERY_POSITIONS", "status": "FAILED", "error": str(exc)}],
+            }
+            self.ledger.set_market_halt(market, True, report["message"], mode="EMERGENCY_FLATTEN_MARKET")
+            return report
+
+        try:
+            reg_orders = [r for r in (self.adapter.get_pending_orders() or []) if _belongs_to_market(str(r.get("instId", "")))]
+            algo_orders = [r for r in (self.adapter.all_pending_algos() or []) if _belongs_to_market(str(r.get("instId", "")))]
+            for inst_c in sorted({str(r["instId"]) for r in [*reg_orders, *algo_orders] if r.get("instId")}):
+                c_res = self.adapter.cancel_all_pending_orders(inst_c)
+                actions.append({"action": "MARKET_CANCEL_ORDERS", "inst_id": inst_c, "detail": c_res, "status": "SUBMITTED"})
+        except Exception as exc:
+            cancel_failed = True
+            actions.append({"action": "MARKET_CANCEL_ORDERS", "status": "FAILED", "error": str(exc)})
+
+        for pos in open_pos:
+            inst_id = str(pos["inst_id"])
+            try:
+                self.adapter.close_okx_position(inst_id, mgn_mode=pos.get("mgn_mode", "cross"), pos_side=pos.get("pos_side"))
+                orders_sent += 1
+                actions.append({"action": "EMERGENCY_FLATTEN_MARKET", "market": market.value, "inst_id": inst_id, "status": "EXECUTED"})
+            except Exception as exc:
+                close_failures += 1
+                actions.append({"action": "EMERGENCY_FLATTEN_MARKET", "market": market.value, "inst_id": inst_id, "status": "FAILED", "error": str(exc)})
+
+        requery_failed = False
+        remaining_mkt: list[dict[str, Any]] = []
+        try:
+            remaining_mkt = [p for p in (self.adapter.get_open_positions() or []) if _belongs_to_market(str(p.get("inst_id", "")))]
+            reg_rem = [r for r in (self.adapter.get_pending_orders() or []) if _belongs_to_market(str(r.get("instId", "")))]
+            algo_rem = [r for r in (self.adapter.all_pending_algos() or []) if _belongs_to_market(str(r.get("instId", "")))]
+            if reg_rem or algo_rem:
+                for inst_c in sorted({str(r["instId"]) for r in [*reg_rem, *algo_rem] if r.get("instId")}):
+                    self.adapter.cancel_all_pending_orders(inst_c)
+                reg_rem = [r for r in (self.adapter.get_pending_orders() or []) if _belongs_to_market(str(r.get("instId", "")))]
+                algo_rem = [r for r in (self.adapter.all_pending_algos() or []) if _belongs_to_market(str(r.get("instId", "")))]
+                if reg_rem or algo_rem:
+                    raise RuntimeError(f"{market.value} 仍有未撤挂单")
+        except Exception as exc:
+            requery_failed = True
+            actions.append({"action": "VERIFY_MARKET_FLAT", "status": "FAILED", "error": str(exc)})
+
+        try:
+            PositionReconciler(self.config, self.ledger, self.adapter).reconcile(push_wechat=False)
+        except Exception:
+            pass
+
+        confirmed = (not cancel_failed and close_failures == 0 and not requery_failed and len(remaining_mkt) == 0)
+        if not confirmed:
+            msg = f"{market.value} 单市场强平未完全确认 (剩余 {len(remaining_mkt)} 笔，平仓失败 {close_failures})，保持 EMERGENCY_FLATTEN_MARKET"
+            self.ledger.set_market_halt(market, True, msg, mode="EMERGENCY_FLATTEN_MARKET")
+            return {
+                "executed_at": now_str,
+                "market": market.value,
+                "status": "FLATTEN_FAILED",
+                "orders_sent": orders_sent,
+                "remaining_positions_count": len(remaining_mkt),
+                "message": msg,
+                "actions": actions,
+            }
+
+        msg_ok = f"{reason}（已完成 {market.value} 单市场撤单与强平，其余健康市场不受影响，等待人工解锁）"
+        self.ledger.set_market_halt(market, True, msg_ok, mode="BLOCK_MARKET_NEW_ORDERS")
+        return {
+            "executed_at": now_str,
+            "market": market.value,
+            "status": "FLATTEN_CONFIRMED",
+            "orders_sent": orders_sent,
+            "remaining_positions_count": 0,
+            "message": msg_ok,
+            "actions": actions,
+        }
+
+    def process_emergency_reductions(self, *, push_webhooks: bool = True) -> dict[str, Any] | None:
+        """F31: Unified emergency risk-reduction entrypoint.
+
+        ALWAYS runs BEFORE and INDEPENDENTLY OF `SAFE_MODE_VERSION_MISMATCH` and `ops.scan` lease locks!
+        """
+        ks = self.ledger.get_kill_switch()
+        if ks.get("active") and ks.get("mode") == "EMERGENCY_FLATTEN":
+            return self.emergency_flatten_all(ks.get("reason") or "回撤强平触发", push_webhooks=push_webhooks)
+
+        market_reports: list[dict[str, Any]] = []
+        for m_str, mh in self.ledger.get_market_halts().items():
+            if mh.get("active") and mh.get("mode") == "EMERGENCY_FLATTEN_MARKET" and is_okx_swap_market(m_str):
+                rep = self.emergency_flatten_market(
+                    Market(m_str),
+                    mh.get("reason") or f"{m_str} 单市场回撤熔断",
+                    push_webhooks=push_webhooks,
+                )
+                market_reports.append(rep)
+        if market_reports:
+            all_ok = all(r.get("status") == "FLATTEN_CONFIRMED" for r in market_reports)
+            return {
+                "executed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "status": "MARKET_FLATTEN_CONFIRMED" if all_ok else "MARKET_FLATTEN_FAILED",
+                "orders_sent": sum(int(r.get("orders_sent") or 0) for r in market_reports),
+                "market_reports": market_reports,
+                "message": "; ".join(str(r.get("message") or "") for r in market_reports),
+                "actions": [a for r in market_reports for a in (r.get("actions") or [])],
+            }
+        return None
+
     def run_cycle(
         self,
         scan_result: dict[str, Any] | None = None,
@@ -239,7 +376,12 @@ class OKXDemoAutoTrader:
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        # HARD LOCK -1: P0-1 Safe Mode Version Drift Guard
+        # HARD LOCK 0 (F31 FIXED): Emergency risk reduction MUST run BEFORE Safe Mode & Kill Switch early returns!
+        emerg_res = self.process_emergency_reductions(push_webhooks=push_webhooks)
+        if emerg_res is not None and emerg_res.get("status") in {"FLATTEN_CONFIRMED", "FLATTEN_FAILED", "MARKET_FLATTEN_FAILED"}:
+            return emerg_res
+
+        # HARD LOCK 0.5: P0-1 Safe Mode Version Drift Guard (blocks all risk-increasing cycles after emergency reduction!)
         sm = self.ledger.get_safe_mode()
         if sm.get("safe_mode"):
             return {
@@ -250,11 +392,9 @@ class OKXDemoAutoTrader:
                 "orders_sent": 0,
             }
 
-        # HARD LOCK 0: P0-3 Two-State Kill Switch — EMERGENCY_FLATTEN MUST run before blocking!
+        # HARD LOCK 0.8: Global Kill Switch (BLOCK_NEW_ORDERS)
         ks = self.ledger.get_kill_switch()
         if ks.get("active"):
-            if ks.get("mode") == "EMERGENCY_FLATTEN":
-                return self.emergency_flatten_all(ks.get("reason") or "回撤强平触发", push_webhooks=push_webhooks)
             return {
                 "executed_at": now_str,
                 "status": "BLOCKED_KILL_SWITCH",
@@ -344,6 +484,12 @@ class OKXDemoAutoTrader:
         try:
             bal = self.adapter.get_account_balance()
             okx_equity = max(0.0, float(bal.get("total_eq_usd", 0.0)))
+            okx_avail_margin: float | None = None
+            if "avail_eq_usd" in bal and bal["avail_eq_usd"] is not None:
+                okx_avail_margin = max(0.0, float(bal["avail_eq_usd"]))
+            elif "imr_usd" in bal and bal["imr_usd"] is not None:
+                adj_eq = float(bal.get("adj_eq_usd") or okx_equity)
+                okx_avail_margin = max(0.0, adj_eq - float(bal["imr_usd"]))
             okx_positions = self.adapter.get_open_positions()
             discover_targets = list(
                 dict.fromkeys(
@@ -380,10 +526,17 @@ class OKXDemoAutoTrader:
         actions: list[dict[str, Any]] = []
         orders_sent = 0
 
-        # HARD LOCK 2: Drawdown RISK_HALT -> delegate to independent emergency_flatten_all!
-        halt_pct_str = f"{self.fw.drawdown_halt_pct * 100:.0f}%"
-        if p_risk.get("risk_halt_triggered"):
-            return self.emergency_flatten_all(f"触发 {halt_pct_str} 回撤警戒线强制全平", push_webhooks=push_webhooks)
+        # HARD LOCK 2 (F30): Separate account-level OKX drawdown halt vs per-market sub-account halts!
+        halt_pct_str = f"{self.fw.effective_account_halt_pct() * 100:.0f}%"
+        okx_acct_dd = account_drawdown(self.ledger, self.adapter.creds, okx_equity)
+        if p_risk.get("risk_halt_triggered") or okx_acct_dd >= self.fw.effective_account_halt_pct():
+            return self.emergency_flatten_all(
+                f"触发 OKX 账户级 {halt_pct_str} 回撤警戒线强制全平 (账户回撤={okx_acct_dd*100:.2f}%)",
+                push_webhooks=push_webhooks,
+            )
+        emerg_post_scan = self.process_emergency_reductions(push_webhooks=push_webhooks)
+        if emerg_post_scan is not None and emerg_post_scan.get("status") == "MARKET_FLATTEN_FAILED":
+            return emerg_post_scan
 
         # Every invocation, including manual demo cycles, must verify current protection.
         rec = PositionReconciler(self.config, self.ledger, self.adapter).reconcile(push_wechat=push_webhooks)
@@ -679,10 +832,19 @@ class OKXDemoAutoTrader:
                                     "status": "EXECUTED",
                                 }
                                 try:
-                                    check_account(self.config,self.ledger,self.adapter.creds,okx_equity,m_guess,sym_guess,direction,
-                                                  add_sz*ct_val*(abs(mark-lifted_sl)+cost_buf))
+                                    check_account(
+                                        self.config,
+                                        self.ledger,
+                                        self.adapter.creds,
+                                        okx_equity,
+                                        m_guess,
+                                        sym_guess,
+                                        direction,
+                                        add_sz * ct_val * (abs(mark - lifted_sl) + cost_buf),
+                                        avail_eq_usd=okx_avail_margin,
+                                    )
                                 except ValueError as exc:
-                                    actions.append({"action":"SKIP_ADD","reason":str(exc)})
+                                    actions.append({"action": "SKIP_ADD", "reason": str(exc)})
                                     continue
                                 add_intent_id = f"strat:{env_id}:{acct_id}:{self.fw.rule_version}:{today_str}:{inst_id}:{direction.value}:ADD_{adds_done + 1}"
                                 res_oms = self.oms.submit_okx_order(
@@ -981,8 +1143,17 @@ class OKXDemoAutoTrader:
                 )
 
             try:
-                check_account(self.config,self.ledger,self.adapter.creds,okx_equity,m_enum,sig["symbol"],Direction(sig["direction"]),
-                              okx_sz*ct_val*(stop_dist+est_unit_friction))
+                check_account(
+                    self.config,
+                    self.ledger,
+                    self.adapter.creds,
+                    okx_equity,
+                    m_enum,
+                    sig["symbol"],
+                    Direction(sig["direction"]),
+                    okx_sz * ct_val * (stop_dist + est_unit_friction),
+                    avail_eq_usd=okx_avail_margin,
+                )
                 entry_intent_id = f"strat:{env_id}:{acct_id}:{self.fw.rule_version}:{sig['signal_date']}:{inst_id}:{sig['direction']}:OPEN"
                 oms_res = self.oms.submit_okx_order(
                     market=m_enum,

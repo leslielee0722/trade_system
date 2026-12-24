@@ -23,6 +23,7 @@ from pathlib import Path
 import signal
 import socket
 import threading
+import time
 from typing import Any
 import uuid
 
@@ -49,51 +50,113 @@ from quant_system.ops.offsite_backup import create_encrypted_state_bundle
 
 logger = logging.getLogger(__name__)
 WORKER_HEARTBEAT_KEY = "worker_heartbeat"
+CRITICAL_WORKER_JOBS = ("startup_recovery", "protect", "live_scan", "a_share_post_close_sync")
+SCAN_FAMILY_JOBS = ("startup_recovery", "live_scan", "a_share_post_close_sync")
 
 
-def _external_alert_delivery_axis(ledger: PortfolioLedger) -> str:
+def _parse_utc(ts_str: str | None) -> datetime | None:
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts_str).strip().replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _external_alert_delivery_axis(ledger: PortfolioLedger) -> tuple[str, str]:
     wh_cfg = ledger.get_webhook_config()
     if not wh_cfg.get("enabled"):
-        return "DISABLED"
+        return "DISABLED", "app_kv.webhooks (enabled=false)"
     try:
         with ledger._connect() as conn:
-            row = conn.execute("SELECT 1 FROM alerts WHERE delivery_verified = 1 LIMIT 1").fetchone()
-        return "VERIFIED" if row is not None else "UNVERIFIED_EXTERNAL"
+            row = conn.execute(
+                "SELECT alert_id, created_at FROM alerts WHERE delivery_verified = 1 ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+        if row is not None:
+            return "VERIFIED", f"alerts.delivery_verified=1 (latest={row['alert_id']}@{row['created_at']})"
+        return "UNVERIFIED_EXTERNAL", "app_kv.webhooks (enabled=true, alerts.delivery_verified=0)"
     except Exception:
-        return "UNVERIFIED_EXTERNAL"
+        return "UNVERIFIED_EXTERNAL", "app_kv.webhooks (enabled=true, receipt_query_error)"
 
 
-def _protection_effective_axis(ledger: PortfolioLedger, max_age_seconds: float = 300.0) -> tuple[bool, str]:
+def _protection_effective_axis(
+    ledger: PortfolioLedger,
+    *,
+    max_age_seconds: float = 300.0,
+    now_utc: datetime | None = None,
+) -> tuple[bool, str, str]:
+    now = now_utc or datetime.now(timezone.utc)
     rec = ledger.get_last_reconcile_report()
     if not rec:
-        return False, "NEVER_RECONCILED"
+        return False, "NEVER_RECONCILED", "app_kv.last_reconcile (missing)"
     st = str(rec.get("status") or "UNKNOWN")
-    if st != "MATCHED":
-        return False, st
     chk_s = str(rec.get("checked_at") or "").strip()
-    if not chk_s:
-        return False, "MISSING_TIMESTAMP"
+    if st != "MATCHED":
+        return False, st, f"app_kv.last_reconcile (status={st}, checked_at={chk_s or 'none'})"
+    chk_dt = _parse_utc(chk_s)
+    if chk_dt is None:
+        return False, "INVALID_TIMESTAMP", "app_kv.last_reconcile (invalid_timestamp)"
+    age = (now - chk_dt).total_seconds()
+    if 0 <= age <= max_age_seconds:
+        return True, "FRESH_MATCHED", f"app_kv.last_reconcile (status=MATCHED, age={age:.1f}s <= {max_age_seconds:.0f}s)"
+    return (
+        False,
+        f"STALE_RECONCILE ({age:.0f}s)",
+        f"app_kv.last_reconcile (status=MATCHED, age={age:.1f}s > {max_age_seconds:.0f}s)",
+    )
+
+
+def _scan_coverage_gaps(ledger: PortfolioLedger, enabled_markets: list[str]) -> list[str]:
+    if not hasattr(ledger, "get_scan_coverage_summary"):
+        return []
     try:
-        chk_dt = datetime.fromisoformat(chk_s.replace("Z", "+00:00"))
-        if chk_dt.tzinfo is None:
-            chk_dt = chk_dt.replace(tzinfo=timezone.utc)
-        age = (datetime.now(timezone.utc) - chk_dt).total_seconds()
-        if 0 <= age <= max_age_seconds:
-            return True, "FRESH_MATCHED"
-        return False, f"STALE_RECONCILE ({age:.0f}s)"
+        cov = ledger.get_scan_coverage_summary()
+        mkts_map = cov.get("markets") or {}
+        gaps: list[str] = []
+        for mkt in sorted(enabled_markets):
+            m_info = mkts_map.get(mkt) or {}
+            latest_job = m_info.get("latest_job")
+            if not latest_job:
+                continue
+            j_st = str(latest_job.get("status") or "").upper()
+            j_comp = bool(latest_job.get("is_complete_coverage"))
+            if j_st == "RUNNING":
+                continue
+            if j_st != "COMPLETED" or not j_comp:
+                t_close = str(latest_job.get("target_close_date") or "unknown")
+                end_r = str(latest_job.get("end_reason") or j_st or "INCOMPLETE")
+                gaps.append(f"{mkt}:{t_close}:{end_r}")
+        return gaps
     except Exception:
-        return False, "INVALID_TIMESTAMP"
+        return []
 
 
 def read_worker_heartbeat(
     ledger: PortfolioLedger,
     *,
     max_age_seconds: float = 120.0,
+    protection_max_age_seconds: float = 300.0,
+    lease_busy_timeout_seconds: float = 900.0,
+    max_consecutive_lease_skips: int = 2,
     expected_config_hash: str | None = None,
     expected_commit: str | None = None,
     expected_markets: list[str] | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Read-only check of dedicated `quant-worker` process, config identity, and business job completion (F32)."""
+    """Read-only check of dedicated `quant-worker` process, config identity, and 4-axis business job health (F32).
+
+    Enforces strict grading across Docker healthcheck (`qsys worker-health`), API, and UI:
+    - Unresolved `FAILED` or `DEGRADED` on any critical job (`startup_recovery`, `protect`, `live_scan`,
+      `a_share_post_close_sync`), stale/mismatched protection, or unresolved scan coverage gap marks `healthy=False`.
+    - `SKIPPED_LEASE_BUSY` is temporarily deferred while within `lease_busy_timeout_seconds` AND below
+      `max_consecutive_lease_skips`, after which it escalates to `LEASE_CONTENTION_TIMEOUT` (`healthy=False`).
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    ext_axis, ext_source = _external_alert_delivery_axis(ledger)
+    prot_eff, prot_reason, prot_source = _protection_effective_axis(
+        ledger, max_age_seconds=protection_max_age_seconds, now_utc=now
+    )
     try:
         with ledger._connect() as conn:
             row = conn.execute("SELECT value_json FROM app_kv WHERE key = ?", (WORKER_HEARTBEAT_KEY,)).fetchone()
@@ -101,19 +164,27 @@ def read_worker_heartbeat(
             return {
                 "present": False,
                 "healthy": False,
+                "health_grade": "NOT_STARTED",
                 "health_reason": "NOT_STARTED",
                 "mode": "IN_PROCESS_OR_NOT_STARTED",
                 "axes": {
                     "process_running": False,
                     "scan_jobs_healthy": False,
-                    "protection_effective": False,
-                    "external_alert_delivered": _external_alert_delivery_axis(ledger),
+                    "protection_effective": prot_eff,
+                    "protection_reason": prot_reason,
+                    "external_alert_delivered": ext_axis,
+                },
+                "axis_sources": {
+                    "process_running": "app_kv.worker_heartbeat (missing)",
+                    "scan_jobs_healthy": "worker_job_runs + scan_jobs (worker_not_started)",
+                    "protection_effective": prot_source,
+                    "external_alert_delivered": ext_source,
                 },
             }
         payload = json.loads(row[0])
         hb_str = str(payload.get("heartbeat_at_utc") or "")
-        hb_dt = datetime.fromisoformat(hb_str.replace("Z", "+00:00"))
-        age = (datetime.now(timezone.utc) - hb_dt).total_seconds()
+        hb_dt = _parse_utc(hb_str)
+        age = (now - hb_dt).total_seconds() if hb_dt is not None else 999999.0
         age_fresh = 0 <= age <= max_age_seconds
         status_str = str(payload.get("status") or "").upper()
         process_running = age_fresh and status_str == "RUNNING"
@@ -126,22 +197,97 @@ def read_worker_heartbeat(
 
         config_ok = (hb_ch == exp_ch) and (hb_mkts == exp_mkts)
         commit_ok = True
-        if expected_commit and expected_commit != "local" and hb_commit != expected_commit:
+        if (
+            expected_commit
+            and expected_commit != "local"
+            and hb_commit != "local"
+            and not (hb_commit.startswith(expected_commit) or expected_commit.startswith(hb_commit))
+        ):
             commit_ok = False
 
         latest_jobs = ledger.latest_worker_job_status_map() if hasattr(ledger, "latest_worker_job_status_map") else {}
-        failed_critical_jobs = sorted(
-            j_name
-            for j_name in ("protect", "live_scan", "a_share_post_close_sync")
-            if latest_jobs.get(j_name, {}).get("status") == "FAILED"
+        unresolved_runs = (
+            ledger.list_unresolved_worker_job_runs() if hasattr(ledger, "list_unresolved_worker_job_runs") else []
         )
-        scan_jobs_healthy = (
-            latest_jobs.get("live_scan", {}).get("status") != "FAILED"
-            and latest_jobs.get("a_share_post_close_sync", {}).get("status") != "FAILED"
-        )
-        protect_job_healthy = latest_jobs.get("protect", {}).get("status") != "FAILED"
-        prot_eff, prot_reason = _protection_effective_axis(ledger)
-        ext_axis = _external_alert_delivery_axis(ledger)
+
+        failed_set: set[str] = set()
+        degraded_set: set[str] = set()
+        lease_rows_by_job: dict[str, list[dict[str, Any]]] = {}
+
+        for u_row in unresolved_runs:
+            jn = str(u_row.get("job_name") or "")
+            ust = str(u_row.get("status") or "").upper()
+            if jn in CRITICAL_WORKER_JOBS:
+                if ust == "FAILED":
+                    failed_set.add(jn)
+                elif ust == "DEGRADED":
+                    degraded_set.add(jn)
+                elif ust == "SKIPPED_LEASE_BUSY":
+                    lease_rows_by_job.setdefault(jn, []).append(u_row)
+
+        # Also inspect latest_jobs directly in case raw rows were inserted without unresolved flags
+        for jn in CRITICAL_WORKER_JOBS:
+            lj = latest_jobs.get(jn)
+            if not lj or lj.get("resolved", True):
+                continue
+            lst = str(lj.get("status") or "").upper()
+            if lst == "FAILED":
+                failed_set.add(jn)
+            elif lst == "DEGRADED":
+                degraded_set.add(jn)
+            elif lst == "SKIPPED_LEASE_BUSY" and jn not in lease_rows_by_job:
+                lease_rows_by_job[jn] = [lj]
+
+        failed_critical_jobs = sorted(failed_set)
+        degraded_critical_jobs = sorted(degraded_set - failed_set)
+        timed_out_lease_jobs: list[str] = []
+        deferred_lease_jobs: list[str] = []
+        lease_contention_details: dict[str, dict[str, Any]] = {}
+
+        for jn, lrows in sorted(lease_rows_by_job.items()):
+            first_dt = _parse_utc(str(lrows[0].get("started_at_utc") or ""))
+            streak_age = max(0.0, (now - first_dt).total_seconds()) if first_dt is not None else 999999.0
+            streak_cnt = len(lrows)
+            timed_out = (streak_cnt >= max_consecutive_lease_skips) or (streak_age > lease_busy_timeout_seconds)
+            lease_contention_details[jn] = {
+                "consecutive_skips": streak_cnt,
+                "first_skipped_at_utc": lrows[0].get("started_at_utc"),
+                "age_seconds": round(streak_age, 1),
+                "timeout_seconds": lease_busy_timeout_seconds,
+                "max_consecutive_skips": max_consecutive_lease_skips,
+                "escalated": timed_out,
+            }
+            if timed_out:
+                timed_out_lease_jobs.append(jn)
+            else:
+                deferred_lease_jobs.append(jn)
+
+        scan_gap_markets = _scan_coverage_gaps(ledger, exp_mkts)
+
+        scan_job_faults = [
+            jn for jn in SCAN_FAMILY_JOBS
+            if jn in failed_critical_jobs or jn in degraded_critical_jobs or jn in timed_out_lease_jobs
+        ]
+        scan_jobs_healthy = (len(scan_job_faults) == 0) and (len(scan_gap_markets) == 0)
+
+        protect_job_fault = ("protect" in failed_critical_jobs) or ("protect" in degraded_critical_jobs)
+        mon_state = str(((payload.get("ops_summary") or {}).get("monitor") or {}).get("state") or "")
+        has_reconcile_record = ledger.get_last_reconcile_report() is not None
+        okx_monitor_active = mon_state not in {"", "WAITING", "DISABLED"}
+        if protect_job_fault:
+            protect_gate_ok = False
+            eff_prot = False
+            eff_prot_reason = f"PROTECT_JOB_{latest_jobs.get('protect', {}).get('status', 'FAULT')}"
+        elif has_reconcile_record or okx_monitor_active:
+            protect_gate_ok = prot_eff
+            eff_prot = prot_eff
+            eff_prot_reason = prot_reason
+        else:
+            # Local-only / pre-first-reconcile with OKX unconfigured: protection_effective stays False for OKX trading,
+            # while worker daemon process health is not faulted when OKX keys are unconfigured.
+            protect_gate_ok = True
+            eff_prot = False
+            eff_prot_reason = prot_reason
 
         reasons: list[str] = []
         if status_str != "RUNNING":
@@ -154,26 +300,73 @@ def read_worker_heartbeat(
             reasons.append(f"COMMIT_MISMATCH (worker={hb_commit} != expected={expected_commit})")
         if failed_critical_jobs:
             reasons.append(f"JOB_FAILED:{','.join(failed_critical_jobs)}")
+        if degraded_critical_jobs:
+            reasons.append(f"JOB_DEGRADED:{','.join(degraded_critical_jobs)}")
+        if timed_out_lease_jobs:
+            reasons.append(f"LEASE_CONTENTION_TIMEOUT:{','.join(timed_out_lease_jobs)}")
+        if not protect_gate_ok and not protect_job_fault:
+            reasons.append(f"PROTECTION_INEFFECTIVE:{eff_prot_reason}")
+        if scan_gap_markets:
+            reasons.append(f"SCAN_COVERAGE_GAPS:{','.join(scan_gap_markets)}")
 
-        healthy = process_running and config_ok and commit_ok and protect_job_healthy and scan_jobs_healthy
+        healthy = process_running and config_ok and commit_ok and protect_gate_ok and scan_jobs_healthy
+        if healthy:
+            health_grade = "TRANSIENT_LEASE_BUSY" if deferred_lease_jobs else "HEALTHY"
+        elif not process_running or not config_ok or not commit_ok or failed_critical_jobs:
+            health_grade = "UNHEALTHY"
+        else:
+            health_grade = "DEGRADED"
+
+        ws_st = payload.get("ws_monitor") or {}
+        ws_desc = (
+            "AUTHENTICATED"
+            if ws_st.get("authenticated")
+            else str(ws_st.get("auth_state") or ("CONNECTED_UNAUTH" if ws_st.get("connected") else "DISCONNECTED"))
+        )
+        axis_sources = {
+            "process_running": (
+                f"app_kv.worker_heartbeat (status={status_str or 'UNKNOWN'}, age={age:.1f}s, "
+                f"commit={hb_commit}, pid={payload.get('pid')})"
+            ),
+            "scan_jobs_healthy": (
+                f"worker_job_runs + scan_jobs (failed={failed_critical_jobs}, degraded={degraded_critical_jobs}, "
+                f"lease_timeout={timed_out_lease_jobs}, lease_deferred={deferred_lease_jobs}, gaps={scan_gap_markets})"
+            ),
+            "protection_effective": f"{prot_source}; worker_job_runs.protect; okx_ws={ws_desc}",
+            "external_alert_delivered": ext_source,
+        }
+
         return {
             "present": True,
             "healthy": healthy,
+            "health_grade": health_grade,
             "health_reason": "OK" if healthy else "; ".join(reasons),
             "age_seconds": round(age, 1),
             "axes": {
                 "process_running": process_running,
                 "scan_jobs_healthy": scan_jobs_healthy,
-                "protection_effective": prot_eff,
-                "protection_reason": prot_reason,
+                "protection_effective": eff_prot,
+                "protection_reason": eff_prot_reason,
                 "external_alert_delivered": ext_axis,
             },
+            "axis_sources": axis_sources,
             "failed_critical_jobs": failed_critical_jobs,
+            "degraded_critical_jobs": degraded_critical_jobs,
+            "timed_out_lease_jobs": timed_out_lease_jobs,
+            "deferred_lease_jobs": deferred_lease_jobs,
+            "lease_contentions": lease_contention_details,
+            "scan_gap_markets": scan_gap_markets,
             "latest_jobs": latest_jobs,
             **payload,
         }
     except Exception as exc:
-        return {"present": False, "healthy": False, "health_reason": f"ERROR: {exc}", "error": str(exc)}
+        return {
+            "present": False,
+            "healthy": False,
+            "health_grade": "ERROR",
+            "health_reason": f"ERROR: {exc}",
+            "error": str(exc),
+        }
 
 
 class QuantBackgroundWorker:
@@ -191,7 +384,10 @@ class QuantBackgroundWorker:
         self.digest_reporter = DailyDigestReporter(self.cfg, self.ledger)
         self.alerts = AlertLifecycleManager(self.ledger)
         self.deploy_commit = (os.environ.get("DEPLOYMENT_COMMIT") or "local").strip()
+        self.startup_drain_wait_seconds = float(os.environ.get("QUANT_STARTUP_DRAIN_WAIT_SEC") or 12.0)
         self._stop_event = threading.Event()
+        self._post_drain_retry_lock = threading.Lock()
+        self._pending_post_drain_recovery = False
         self._last_scan: dict[str, Any] | None = None
         self._ws_monitor = OKXPrivateWSMonitor(
             creds_loader=self.env_store.load_okx,
@@ -236,6 +432,27 @@ class QuantBackgroundWorker:
             )
         return payload
 
+    def _maybe_retry_post_drain_startup_recovery(self) -> dict[str, Any] | None:
+        """Close any startup_recovery=DRAIN_ACTIVE fault automatically as soon as release drain clears."""
+        if self.ledger.get_scan_drain().get("active"):
+            return None
+        need_retry = self._pending_post_drain_recovery
+        if not need_retry:
+            latest = self.ledger.latest_worker_job_status_map().get("startup_recovery")
+            if latest and not latest.get("resolved", True):
+                rec_st = str((latest.get("detail") or {}).get("recovery_status") or "")
+                if rec_st in {"DRAIN_ACTIVE", "SKIPPED_CONTENTION"}:
+                    need_retry = True
+        if not need_retry:
+            return None
+        if not self._post_drain_retry_lock.acquire(blocking=False):
+            return None
+        try:
+            self._pending_post_drain_recovery = False
+            return self.run_startup_recovery_job(trigger_source="POST_DRAIN_AUTO_RETRY", drain_wait_seconds=0.0)
+        finally:
+            self._post_drain_retry_lock.release()
+
     def _execute_tracked_job(
         self,
         *,
@@ -246,11 +463,26 @@ class QuantBackgroundWorker:
         run_id = f"wjr_{job_name}_{uuid.uuid4().hex[:12]}"
         started_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         o_before, i_before = self.ledger.count_oms_orders_and_intents()
-        fault_key = f"WORKER_JOB_FAIL:{job_name}"
+        job_fault_key = f"WORKER_JOB:{job_name}"
+        lease_fault_key = f"WORKER_LEASE_CONTENTION:{job_name}"
         try:
-            status, attempt_id, detail = fn()
+            status_raw, attempt_id, detail = fn()
+            status = str(status_raw or "COMPLETED").upper()
             finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             o_after, i_after = self.ledger.count_oms_orders_and_intents()
+
+            resolves_fks: list[str] = []
+            if status == "COMPLETED":
+                resolves_fks = [job_fault_key, lease_fault_key]
+                # If a scan/recovery job completes and all enabled market scan windows are now complete,
+                # close any cross-job scan-family faults (e.g. prior startup_recovery or live_scan gap).
+                if job_name in SCAN_FAMILY_JOBS and not _scan_coverage_gaps(
+                    self.ledger, self.cfg.enabled_markets_list()
+                ):
+                    for sj in SCAN_FAMILY_JOBS:
+                        resolves_fks.extend([f"WORKER_JOB:{sj}", f"WORKER_LEASE_CONTENTION:{sj}"])
+                    resolves_fks = list(dict.fromkeys(resolves_fks))
+
             rec = self.ledger.record_worker_job_run(
                 run_id=run_id,
                 job_name=job_name,
@@ -265,9 +497,40 @@ class QuantBackgroundWorker:
                 config_hash=self.cfg.config_hash(),
                 deployment_commit=self.deploy_commit,
                 detail=detail,
+                resolves_fault_keys=resolves_fks if status == "COMPLETED" else [],
             )
-            if status in {"COMPLETED", "DEGRADED", "SKIPPED_LEASE_BUSY"}:
-                self.alerts.record_recovery(fault_key=fault_key)
+            if status == "COMPLETED":
+                for fk in resolves_fks:
+                    self.alerts.record_recovery(fault_key=fk)
+                # Keep legacy fault key compatible as well
+                self.alerts.record_recovery(fault_key=f"WORKER_JOB_FAIL:{job_name}")
+            elif status == "DEGRADED":
+                deg_reason = str(
+                    (detail or {}).get("degraded_reason")
+                    or (detail or {}).get("recovery_status")
+                    or (detail or {}).get("reason")
+                    or "DEGRADED"
+                )
+                self.alerts.report_fault(
+                    fault_key=job_fault_key,
+                    market="GLOBAL",
+                    symbol=job_name.upper(),
+                    alert_type="WORKER_JOB_DEGRADED",
+                    severity="CRITICAL" if job_name == "protect" else ("HIGH" if job_name in CRITICAL_WORKER_JOBS else "WARNING"),
+                    title=f"Worker 任务降级 ({job_name})",
+                    message=f"任务 `{job_name}` ({trigger_source}) 处于降级状态: `{deg_reason[:220]}` (run_id={run_id})",
+                )
+            elif status == "SKIPPED_LEASE_BUSY":
+                busy_reason = str((detail or {}).get("reason") or "LEASE_BUSY")
+                self.alerts.report_fault(
+                    fault_key=lease_fault_key,
+                    market="GLOBAL",
+                    symbol=job_name.upper(),
+                    alert_type="WORKER_LEASE_CONTENTION",
+                    severity="WARNING",
+                    title=f"Worker 扫描租约冲突暂缓 ({job_name})",
+                    message=f"任务 `{job_name}` ({trigger_source}) 因租约占用暂缓: `{busy_reason[:200]}` (run_id={run_id})",
+                )
             return rec
         except Exception as exc:
             finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -286,15 +549,16 @@ class QuantBackgroundWorker:
                 rule_version=self.cfg.framework.rule_version,
                 config_hash=self.cfg.config_hash(),
                 deployment_commit=self.deploy_commit,
+                fault_key=job_fault_key,
             )
             self.alerts.report_fault(
-                fault_key=fault_key,
+                fault_key=job_fault_key,
                 market="GLOBAL",
                 symbol=job_name.upper(),
                 alert_type="WORKER_JOB_FAILED",
                 severity="CRITICAL" if job_name in {"protect", "emergency_reduction"} else "HIGH",
                 title=f"Worker 后台任务异常 ({job_name})",
-                message=f"任务 `{job_name}` ({trigger_source}) 执行失败: `{err_msg[:240]}`",
+                message=f"任务 `{job_name}` ({trigger_source}) 执行失败: `{err_msg[:240]}` (run_id={run_id})",
             )
             logger.warning("Worker job %s (%s) failed: %s", job_name, trigger_source, err_msg)
             return rec
@@ -332,23 +596,81 @@ class QuantBackgroundWorker:
             if mon_state == "UNKNOWN":
                 raise RuntimeError(self.ops.monitor.get("error") or "ops.watch failed")
             st = "COMPLETED" if mon_state in {"MATCHED", "DISABLED", "RISK_BLOCK"} else "DEGRADED"
-            return st, None, {"monitor": self.ops.monitor, "emergency_result": emerg}
-
-        return self._execute_tracked_job(job_name="protect", trigger_source="INTERVAL_2M", fn=_inner)
-
-    def run_startup_recovery_job(self) -> dict[str, Any]:
-        def _inner() -> tuple[str, str | None, dict[str, Any]]:
-            self.run_emergency_and_reduction_guard()
-            res = self.scan_coordinator.recover_on_startup(refresh=True, push_webhooks=False)
-            if res.get("scan_result"):
-                self._last_scan = res["scan_result"]
-            st = "COMPLETED" if res.get("status") in {"NO_GAPS", "RECOVERED", "COMPLETED", None} else "DEGRADED"
             return st, None, {
-                "recovery_status": res.get("status"),
-                "recovered_markets": res.get("recovered_markets", []),
+                "monitor": self.ops.monitor,
+                "emergency_result": emerg,
+                "degraded_reason": "" if st == "COMPLETED" else f"MONITOR_{mon_state}",
             }
 
-        return self._execute_tracked_job(job_name="startup_recovery", trigger_source="STARTUP", fn=_inner)
+        rec = self._execute_tracked_job(job_name="protect", trigger_source="INTERVAL_2M", fn=_inner)
+        self._maybe_retry_post_drain_startup_recovery()
+        return rec
+
+    def run_startup_recovery_job(
+        self,
+        *,
+        trigger_source: str = "STARTUP",
+        drain_wait_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        wait_cap = self.startup_drain_wait_seconds if drain_wait_seconds is None else max(0.0, float(drain_wait_seconds))
+
+        def _inner() -> tuple[str, str | None, dict[str, Any]]:
+            self.run_emergency_and_reduction_guard()
+            waited_sec = 0.0
+            if wait_cap > 0 and self.ledger.get_scan_drain().get("active"):
+                deadline = time.monotonic() + wait_cap
+                while time.monotonic() < deadline and not self._stop_event.is_set():
+                    if not self.ledger.get_scan_drain().get("active"):
+                        break
+                    time.sleep(0.25)
+                waited_sec = round(min(wait_cap, max(0.0, wait_cap - (deadline - time.monotonic()))), 2)
+
+            res = self.scan_coordinator.recover_on_startup(refresh=True, push_webhooks=False)
+            scan_res = res.get("scan_result")
+            if scan_res:
+                self._last_scan = scan_res
+
+            rec_status = str(res.get("status") or "COMPLETED")
+            exhausted = list(res.get("exhausted_markets") or [])
+            persisted = (scan_res or {}).get("persisted_jobs") or {}
+            incomplete_recovered = [
+                f"{m}:{j.get('end_reason') or j.get('status')}"
+                for m, j in sorted(persisted.items())
+                if j.get("status") != "COMPLETED" or not j.get("is_complete_coverage")
+            ]
+            has_scan_gaps = bool((scan_res or {}).get("data_gaps")) or bool(incomplete_recovered)
+
+            if rec_status in {"DRAIN_ACTIVE", "SKIPPED_CONTENTION"}:
+                self._pending_post_drain_recovery = True
+                st = "DEGRADED"
+                deg_reason = rec_status
+            elif exhausted:
+                st = "DEGRADED"
+                deg_reason = f"EXHAUSTED_MARKETS:{','.join(exhausted)}"
+            elif rec_status in {"NO_RECOVERY_NEEDED", "NO_GAPS", "COMPLETED"} or (
+                rec_status == "RECOVERED" and not has_scan_gaps
+            ):
+                self._pending_post_drain_recovery = False
+                st = "COMPLETED"
+                deg_reason = ""
+            else:
+                st = "DEGRADED"
+                deg_reason = (
+                    f"INCOMPLETE_RECOVERY:{','.join(incomplete_recovered)}"
+                    if incomplete_recovered
+                    else rec_status
+                )
+
+            return st, None, {
+                "recovery_status": rec_status,
+                "recovered_markets": res.get("recovered_markets", []),
+                "exhausted_markets": exhausted,
+                "incomplete_recovered": incomplete_recovered,
+                "drain_waited_seconds": waited_sec,
+                "degraded_reason": deg_reason,
+            }
+
+        return self._execute_tracked_job(job_name="startup_recovery", trigger_source=trigger_source, fn=_inner)
 
     def run_scheduled_scan(self, trigger_type: str = "SCHEDULED") -> dict[str, Any]:
         wh = self.ledger.get_webhook_config()
@@ -367,7 +689,14 @@ class QuantBackgroundWorker:
                     push_webhooks=bool(wh.get("enabled", False)),
                 )
                 self._last_scan = scan_res
-            except (BlockingIOError, ScanLeaseBusyError, ScanDrainActiveError) as busy_exc:
+            except ScanDrainActiveError as drain_exc:
+                lease_skipped = True
+                return "DEGRADED", None, {
+                    "reason": type(drain_exc).__name__,
+                    "degraded_reason": f"DRAIN_ACTIVE:{drain_exc}",
+                    "pre_emergency": pre_emerg.get("status") if pre_emerg else None,
+                }
+            except (BlockingIOError, ScanLeaseBusyError) as busy_exc:
                 lease_skipped = True
                 return "SKIPPED_LEASE_BUSY", None, {
                     "reason": type(busy_exc).__name__,
@@ -391,8 +720,14 @@ class QuantBackgroundWorker:
 
             job_ids = scan_res.get("job_ids", {}) if isinstance(scan_res, dict) else {}
             att_ids = scan_res.get("attempt_ids", {}) if isinstance(scan_res, dict) else {}
+            persisted_jobs = scan_res.get("persisted_jobs", {}) if isinstance(scan_res, dict) else {}
+            incomplete_mkts = [
+                f"{m}:{j.get('end_reason') or j.get('status')}"
+                for m, j in sorted(persisted_jobs.items())
+                if isinstance(j, dict) and (j.get("status") != "COMPLETED" or not j.get("is_complete_coverage"))
+            ]
             first_att = next(iter(att_ids.values()), None) if isinstance(att_ids, dict) and att_ids else None
-            has_gaps = bool(scan_res and scan_res.get("data_gaps"))
+            has_gaps = bool(scan_res and scan_res.get("data_gaps")) or bool(incomplete_mkts)
             return (
                 "DEGRADED" if has_gaps else "COMPLETED",
                 first_att,
@@ -400,6 +735,12 @@ class QuantBackgroundWorker:
                     "job_ids": job_ids,
                     "attempt_ids": att_ids,
                     "data_gaps_count": len((scan_res or {}).get("data_gaps", [])),
+                    "incomplete_markets": incomplete_mkts,
+                    "degraded_reason": (
+                        f"INCOMPLETE_MARKETS:{','.join(incomplete_mkts)}"
+                        if incomplete_mkts
+                        else ("DATA_GAPS" if has_gaps else "")
+                    ),
                     "pre_emergency": pre_emerg.get("status") if pre_emerg else None,
                     "post_emergency": post_emerg.get("status") if post_emerg else None,
                     "auto_status": auto_res.get("status") if auto_res else None,
@@ -433,9 +774,17 @@ class QuantBackgroundWorker:
                 return "COMPLETED", None, {"branch": "ALREADY_COMPLETED_PRESERVED", "sync_status": sync_res.get("status")}
             if has_pre_refresh:
                 rec_res = self.scan_coordinator.recover_on_startup(refresh=True, push_webhooks=False)
-                return "COMPLETED", None, {
+                p_jobs = ((rec_res.get("scan_result") or {}).get("persisted_jobs") or {})
+                a_job = p_jobs.get(Market.A_SHARE.value)
+                a_incomplete = isinstance(a_job, dict) and (
+                    a_job.get("status") != "COMPLETED" or not a_job.get("is_complete_coverage")
+                )
+                rec_ok = rec_res.get("status") in {"RECOVERED", "NO_RECOVERY_NEEDED"} and not a_incomplete
+                return ("COMPLETED" if rec_ok else "DEGRADED"), None, {
                     "branch": "RECOVERY_BACKFILL_ZERO_ORDER",
+                    "recovery_status": rec_res.get("status"),
                     "recovered_markets": rec_res.get("recovered_markets", []),
+                    "degraded_reason": "" if rec_ok else f"POST_CLOSE_RECOVERY_{rec_res.get('status')}",
                 }
             sub = self.run_scheduled_scan(trigger_type="POST_CLOSE")
             return str(sub.get("status") or "COMPLETED"), sub.get("attempt_id"), {

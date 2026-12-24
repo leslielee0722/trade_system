@@ -689,31 +689,68 @@ export function SettingsPage({
               </div>
             </div>
 
-            <div className="queue-item" data-testid="infra-health-summary">
-              <div className="queue-item-main">
-                <b>双容器守护、资金费归档、动态汇率与美股现金通道</b>
-                <small>
-                  汇率 USD/CNY={infraStatus.fx?.rates?.USD ?? "7.20"} ({infraStatus.fx?.source || "默认"}) ·
-                  资金费已归档 {infraStatus.funding?.archived_contracts ?? 0} 合约 ·
-                  美股现金适配器(Alpaca): {infraStatus.usCash?.configured ? "已配置" : "未配置(草稿模式)"}
-                </small>
-              </div>
-              <span
-                className={`chip ${
-                  infraStatus.worker?.dedicated_worker?.healthy
-                    ? "green"
-                    : infraStatus.worker?.web_in_process_scheduler
-                    ? "blue"
-                    : "amber"
-                }`}
-              >
-                {infraStatus.worker?.dedicated_worker?.healthy
-                  ? "独立 Worker 在线"
-                  : infraStatus.worker?.web_in_process_scheduler
-                  ? "单进程内置调度"
-                  : "Worker 待启动"}
-              </span>
-            </div>
+            {(() => {
+              const dw = infraStatus.worker?.dedicated_worker || data.worker_health;
+              const axes = dw?.axes;
+              const sources = dw?.axis_sources;
+              const wsInfo = dw?.ws_monitor;
+              const chipTone = dw?.present
+                ? dw.healthy
+                  ? "green"
+                  : "red"
+                : infraStatus.worker?.web_in_process_scheduler
+                ? "blue"
+                : "amber";
+              const chipText = dw?.present
+                ? dw.healthy
+                  ? dw.health_grade === "TRANSIENT_LEASE_BUSY"
+                    ? "Worker 在线 (租约暂缓)"
+                    : "独立 Worker 健康"
+                  : `Worker 异常 (${dw.health_grade || "DEGRADED"})`
+                : infraStatus.worker?.web_in_process_scheduler
+                ? "单进程内置调度"
+                : "Worker 待启动";
+              return (
+                <>
+                  <div className="queue-item" data-testid="infra-health-summary">
+                    <div className="queue-item-main">
+                      <b>双容器守护、资金费归档、动态汇率与美股现金通道</b>
+                      <small>
+                        汇率 USD/CNY={infraStatus.fx?.rates?.USD ?? "7.20"} ({infraStatus.fx?.source || "默认"}) ·
+                        资金费已归档 {infraStatus.funding?.archived_contracts ?? 0} 合约 ·
+                        OKX 私有WS: {wsInfo?.authenticated ? "已鉴权(443)" : wsInfo?.auth_state || "未鉴权"} ·
+                        美股现金适配器(Alpaca): {infraStatus.usCash?.configured ? "已配置" : "未配置(草稿模式)"}
+                      </small>
+                      {dw?.present && !dw.healthy && dw?.health_reason && (
+                        <small style={{ color: "var(--red)", display: "block", marginTop: 4 }}>
+                          未解除降级/异常原因: {dw.health_reason}
+                        </small>
+                      )}
+                    </div>
+                    <span className={`chip ${chipTone}`}>{chipText}</span>
+                  </div>
+                  {dw?.present && axes && (
+                    <div className="queue-item" data-testid="worker-four-axes-summary">
+                      <div className="queue-item-main">
+                        <b>Worker 四轴健康门禁（与 Docker HEALTHCHECK 同源）</b>
+                        <small style={{ display: "block", marginTop: 2 }}>
+                          1) 进程运行: {axes.process_running ? "正常" : "异常"} ({sources?.process_running || "worker_heartbeat"})
+                        </small>
+                        <small style={{ display: "block" }}>
+                          2) 扫描与恢复: {axes.scan_jobs_healthy ? "正常" : "存在降级/缺口"} ({sources?.scan_jobs_healthy || "worker_job_runs"})
+                        </small>
+                        <small style={{ display: "block" }}>
+                          3) 交易所保护: {axes.protection_effective ? "有效" : axes.protection_reason || "未核实"} ({sources?.protection_effective || "last_reconcile"})
+                        </small>
+                        <small style={{ display: "block" }}>
+                          4) 外部告警送达: {axes.external_alert_delivered} ({sources?.external_alert_delivered || "webhooks"})
+                        </small>
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </section>
 

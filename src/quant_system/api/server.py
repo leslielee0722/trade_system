@@ -1462,6 +1462,14 @@ def create_app(
         global_acct = _compute_global_summary({"accounts": accounts}, force_okx_refresh=False)
         perm = _evaluate_execution_permission(okx_funds, scan)
         creds = env_store.load_okx()
+        from quant_system.live.worker import read_worker_heartbeat
+
+        worker_hb = read_worker_heartbeat(
+            ledger,
+            expected_config_hash=cfg.config_hash(),
+            expected_commit=deploy_commit,
+            expected_markets=cfg.enabled_markets_list(),
+        )
         return {
             "has_scan": scan is not None,
             "scanned_at": scan["scanned_at"] if scan is not None else "",
@@ -1477,6 +1485,7 @@ def create_app(
             "alerts": ledger.list_alerts(limit=50),
             "webhooks": redact_hooks(ledger.get_webhook_config()),
             "operations": ops.summary(),
+            "worker_health": worker_hb,
             "scan_coverage": scan_coordinator.coverage_summary(),
             "kill_switch": ledger.get_kill_switch(),
             "safe_mode": ledger.get_safe_mode(),

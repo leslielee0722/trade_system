@@ -358,8 +358,8 @@ class OrderManagementSystem:
                                                 add_quantity=round(delta_qty * ct_val, 6),
                                                 new_stop_price=planned_sl if planned_sl > 0 else None,
                                             )
-                                        except Exception:
-                                            pass
+                                        except Exception as add_exc:
+                                            logger.warning("Recovered add-on local mirror failed (%s): %s", lp["position_id"], add_exc)
                                         break
 
                     # F31: If add-on or entry filled any contracts during disconnect, verify/replace full-position stop!

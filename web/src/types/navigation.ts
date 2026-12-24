@@ -27,7 +27,8 @@ export interface CrossPageContext {
     | "pending_exits"
     | "oms"
     | "protection"
-    | "legacy";
+    | "legacy"
+    | "worker_health";
   /** Expected record identifier at click time; if missing/mutated on arrival, show "原记录已变化" */
   expectedRecordKey?: string;
   navigatedAt?: number;

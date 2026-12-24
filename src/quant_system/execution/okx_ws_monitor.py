@@ -19,8 +19,8 @@ from quant_system.execution.okx_adapter import OKXCredentials, OKXExecutionAdapt
 
 logger = logging.getLogger(__name__)
 
-OKX_WS_PRIVATE_LIVE = "wss://ws.okx.com:8443/ws/v5/private"
-OKX_WS_PRIVATE_DEMO = "wss://wspap.okx.com:8443/ws/v5/private?brokerId=9999"
+OKX_WS_PRIVATE_LIVE = "wss://ws.okx.com/ws/v5/private"
+OKX_WS_PRIVATE_DEMO = "wss://wspap.okx.com/ws/v5/private"
 
 
 def build_ws_login_payload(creds: OKXCredentials, *, timestamp_sec: int | None = None) -> dict[str, Any]:
@@ -71,11 +71,13 @@ class OKXPrivateWSMonitor:
             "enabled": False,
             "connected": False,
             "authenticated": False,
+            "auth_state": "UNCONFIGURED",
             "simulated": True,
             "events_received": 0,
             "last_event_at_utc": None,
             "last_channel": None,
             "reconnect_count": 0,
+            "last_notice": None,
             "last_error": None,
         }
 
@@ -95,17 +97,25 @@ class OKXPrivateWSMonitor:
         self._state["enabled"] = False
         self._state["connected"] = False
         self._state["authenticated"] = False
+        self._state["auth_state"] = "DISCONNECTED"
 
     def handle_raw_message(self, raw: str) -> str:
         """Parse an incoming OKX WS text frame and trigger debounced reconciliation on actionable data."""
         if raw == "pong":
             return "PONG"
         msg = json.loads(raw)
+        if msg.get("event") == "notice":
+            self._state["last_notice"] = f"{msg.get('code')}: {msg.get('msg')}"
+            return "NOTICE"
         if msg.get("event") == "login":
             ok = str(msg.get("code", "0")) == "0"
             self._state["authenticated"] = ok
-            if not ok:
-                self._state["last_error"] = f"WS login failed: {msg.get('msg')}"
+            if ok:
+                self._state["auth_state"] = "AUTHENTICATED"
+                self._state["last_error"] = None
+            else:
+                self._state["auth_state"] = "AUTH_FAILED"
+                self._state["last_error"] = f"WS login failed ({msg.get('code')}): {msg.get('msg')}"
             return "LOGIN_OK" if ok else "LOGIN_FAILED"
         if msg.get("event") in {"subscribe", "error"}:
             if msg.get("event") == "error":
@@ -147,32 +157,52 @@ class OKXPrivateWSMonitor:
             if not creds.is_configured:
                 self._state["connected"] = False
                 self._state["authenticated"] = False
+                self._state["auth_state"] = "UNCONFIGURED"
                 await asyncio.sleep(10.0)
                 continue
 
             url = OKX_WS_PRIVATE_DEMO if creds.simulated else OKX_WS_PRIVATE_LIVE
+            login_succeeded = False
             try:
+                self._state["auth_state"] = "CONNECTING"
                 async with websockets.connect(url, ping_interval=None, close_timeout=5) as ws:
                     self._state["connected"] = True
-                    self._state["last_error"] = None
-                    backoff = 2.0
                     await ws.send(json.dumps(build_ws_login_payload(creds)))
-                    login_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
-                    if self.handle_raw_message(str(login_raw)) != "LOGIN_OK":
-                        await asyncio.sleep(15.0)
-                        continue
-                    await ws.send(json.dumps(build_ws_subscribe_payload()))
-
-                    while not self._stop_event.is_set():
-                        try:
-                            frame = await asyncio.wait_for(ws.recv(), timeout=20.0)
-                            self.handle_raw_message(str(frame))
-                        except asyncio.TimeoutError:
-                            await ws.send("ping")
+                    handshake_deadline = time.monotonic() + 10.0
+                    login_result = "TIMEOUT"
+                    while time.monotonic() < handshake_deadline:
+                        rem = max(0.2, handshake_deadline - time.monotonic())
+                        login_raw = await asyncio.wait_for(ws.recv(), timeout=rem)
+                        res_tag = self.handle_raw_message(str(login_raw))
+                        if res_tag in {"NOTICE", "PONG"}:
+                            continue
+                        login_result = res_tag
+                        break
+                    if login_result == "LOGIN_OK":
+                        login_succeeded = True
+                        backoff = 2.0
+                        await ws.send(json.dumps(build_ws_subscribe_payload()))
+                        while not self._stop_event.is_set():
+                            try:
+                                frame = await asyncio.wait_for(ws.recv(), timeout=20.0)
+                                self.handle_raw_message(str(frame))
+                            except asyncio.TimeoutError:
+                                await ws.send("ping")
+                    else:
+                        if login_result == "TIMEOUT":
+                            self._state["last_error"] = "WS login handshake timeout"
+                        self._state["auth_state"] = "AUTH_FAILED"
             except Exception as exc:
+                self._state["last_error"] = f"{type(exc).__name__}: {exc}"
+                self._state["auth_state"] = "DISCONNECTED"
+            finally:
                 self._state["connected"] = False
                 self._state["authenticated"] = False
+
+            if not self._stop_event.is_set() and not login_succeeded:
                 self._state["reconnect_count"] = int(self._state.get("reconnect_count", 0)) + 1
-                self._state["last_error"] = f"{type(exc).__name__}: {exc}"
+                await asyncio.sleep(15.0)
+            elif not self._stop_event.is_set():
+                self._state["reconnect_count"] = int(self._state.get("reconnect_count", 0)) + 1
                 await asyncio.sleep(min(backoff, 60.0))
                 backoff = min(backoff * 1.8, 60.0)

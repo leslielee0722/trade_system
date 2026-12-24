@@ -493,8 +493,39 @@ export interface ScanCoveragePayload {
   markets: Record<string, ScanCoverageMarket>;
 }
 
+export interface WorkerHealthSummary {
+  present: boolean;
+  healthy: boolean;
+  health_grade?: string;
+  health_reason?: string;
+  age_seconds?: number;
+  axes?: {
+    process_running: boolean;
+    scan_jobs_healthy: boolean;
+    protection_effective: boolean;
+    protection_reason?: string;
+    external_alert_delivered: string;
+  };
+  axis_sources?: Record<string, string>;
+  failed_critical_jobs?: string[];
+  degraded_critical_jobs?: string[];
+  timed_out_lease_jobs?: string[];
+  deferred_lease_jobs?: string[];
+  scan_gap_markets?: string[];
+  ws_monitor?: {
+    enabled?: boolean;
+    connected?: boolean;
+    authenticated?: boolean;
+    auth_state?: string;
+    simulated?: boolean;
+    last_notice?: string | null;
+    last_error?: string | null;
+  };
+}
+
 export interface DashboardPayload {
   scan_coverage?: ScanCoveragePayload;
+  worker_health?: WorkerHealthSummary;
   operations?: {
     monitor: { state: string; checked_at?: string; drawdown_pct?: number };
     scan: { state: string; completed_at?: string; gaps?: number };

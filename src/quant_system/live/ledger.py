@@ -472,12 +472,60 @@ class PortfolioLedger:
                     rule_version TEXT NOT NULL DEFAULT '',
                     config_hash TEXT NOT NULL DEFAULT '',
                     deployment_commit TEXT NOT NULL DEFAULT 'local',
-                    detail_json TEXT NOT NULL DEFAULT '{}'
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    fault_key TEXT NOT NULL DEFAULT '',
+                    severity_grade TEXT NOT NULL DEFAULT 'OK',
+                    resolved INTEGER NOT NULL DEFAULT 1,
+                    resolved_by_run_id TEXT,
+                    resolved_at_utc TEXT,
+                    resolves_run_id TEXT
                 )
+                """
+            )
+            cols_wjr = [r["name"] for r in conn.execute("PRAGMA table_info(worker_job_runs)").fetchall()]
+            for col_name, col_def in (
+                ("fault_key", "TEXT NOT NULL DEFAULT ''"),
+                ("severity_grade", "TEXT NOT NULL DEFAULT 'OK'"),
+                ("resolved", "INTEGER NOT NULL DEFAULT 1"),
+                ("resolved_by_run_id", "TEXT"),
+                ("resolved_at_utc", "TEXT"),
+                ("resolves_run_id", "TEXT"),
+            ):
+                if col_name not in cols_wjr:
+                    conn.execute(f"ALTER TABLE worker_job_runs ADD COLUMN {col_name} {col_def}")
+            # Backfill legacy degraded/failed/lease-busy rows that predate fault_key / resolved tracking
+            conn.execute(
+                """
+                UPDATE worker_job_runs
+                SET fault_key = CASE
+                        WHEN status = 'SKIPPED_LEASE_BUSY' THEN 'WORKER_LEASE_CONTENTION:' || job_name
+                        ELSE 'WORKER_JOB:' || job_name
+                    END,
+                    severity_grade = CASE
+                        WHEN status = 'SKIPPED_LEASE_BUSY' THEN 'TRANSIENT_LEASE_BUSY'
+                        WHEN status = 'FAILED' AND job_name IN ('startup_recovery', 'protect', 'live_scan', 'a_share_post_close_sync') THEN 'FAILED_CRITICAL'
+                        WHEN status = 'DEGRADED' AND job_name IN ('startup_recovery', 'protect', 'live_scan', 'a_share_post_close_sync') THEN 'DEGRADED_CRITICAL'
+                        WHEN status = 'FAILED' THEN 'FAILED_AUX'
+                        ELSE 'DEGRADED_AUX'
+                    END,
+                    resolved = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM worker_job_runs newer
+                            WHERE newer.job_name = worker_job_runs.job_name
+                              AND newer.status = 'COMPLETED'
+                              AND newer.rowid > worker_job_runs.rowid
+                        ) THEN 1
+                        ELSE 0
+                    END
+                WHERE status IN ('DEGRADED', 'FAILED', 'SKIPPED_LEASE_BUSY')
+                  AND fault_key = ''
                 """
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_worker_job_runs_name_time ON worker_job_runs(job_name, started_at_utc DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_worker_job_runs_unresolved ON worker_job_runs(resolved, fault_key)"
             )
             conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('schema_version', ?, ?)",
@@ -857,8 +905,10 @@ class PortfolioLedger:
             acct = conn.execute("SELECT active_cash FROM market_accounts WHERE market = ?", (market.value,)).fetchone()
             extra_margin = min(extra_margin, max(0.0, float(acct["active_cash"]) * 0.95))
             new_margin = float(row["margin_used"]) + extra_margin
-            new_lev = (new_qty * add_price) / max(new_margin, 1e-6)
-            if new_lev > m_cfg.max_leverage:
+            # Cost-basis leverage (note: since add_price is strictly in floating profit, mark-to-market effective
+            # leverage including unrealized profit is strictly LOWER than cost-basis leverage!)
+            new_lev = (new_qty * new_avg) / max(new_margin, 1e-6)
+            if new_lev > m_cfg.max_leverage + 1e-6:
                 raise ValueError(f"Resulting leverage {new_lev:.2f}x exceeds market cap {m_cfg.max_leverage}x")
 
             cur_stop = float(row["current_stop_price"])
@@ -1388,31 +1438,95 @@ class PortfolioLedger:
         config_hash: str = "",
         deployment_commit: str = "local",
         detail: dict[str, Any] | None = None,
+        fault_key: str | None = None,
+        severity_grade: str | None = None,
+        resolved: bool | None = None,
+        resolves_fault_keys: list[str] | None = None,
     ) -> dict[str, Any]:
-        payload = {
-            "run_id": run_id,
-            "job_name": job_name,
-            "trigger_source": trigger_source,
-            "started_at_utc": started_at_utc,
-            "finished_at_utc": finished_at_utc,
-            "status": status,
-            "attempt_id": attempt_id,
-            "orders_delta": int(orders_delta),
-            "intents_delta": int(intents_delta),
-            "error_detail": str(error_detail or "")[:500],
-            "rule_version": rule_version or self.config.framework.rule_version,
-            "config_hash": config_hash or self.config.config_hash(),
-            "deployment_commit": deployment_commit,
-            "detail": detail or {},
-        }
+        critical_jobs = {"startup_recovery", "protect", "live_scan", "a_share_post_close_sync"}
+        st_up = str(status or "UNKNOWN").upper()
+        if fault_key is None:
+            if st_up == "COMPLETED":
+                eff_fk = ""
+            elif st_up == "SKIPPED_LEASE_BUSY":
+                eff_fk = f"WORKER_LEASE_CONTENTION:{job_name}"
+            else:
+                eff_fk = f"WORKER_JOB:{job_name}"
+        else:
+            eff_fk = fault_key
+
+        if severity_grade is None:
+            if st_up == "COMPLETED":
+                eff_grade = "OK"
+            elif st_up == "SKIPPED_LEASE_BUSY":
+                eff_grade = "TRANSIENT_LEASE_BUSY"
+            elif st_up == "FAILED":
+                eff_grade = "FAILED_CRITICAL" if job_name in critical_jobs else "FAILED_AUX"
+            elif st_up == "DEGRADED":
+                eff_grade = "DEGRADED_CRITICAL" if job_name in critical_jobs else "DEGRADED_AUX"
+            else:
+                eff_grade = st_up
+        else:
+            eff_grade = severity_grade
+
+        eff_resolved = int(st_up == "COMPLETED") if resolved is None else int(bool(resolved))
+        target_fks: list[str] = list(resolves_fault_keys or [])
+        if st_up == "COMPLETED" and not target_fks:
+            target_fks = [f"WORKER_JOB:{job_name}", f"WORKER_LEASE_CONTENTION:{job_name}"]
+
+        closed_ids: list[str] = []
+        res_ts = finished_at_utc or started_at_utc
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if target_fks:
+                placeholders = ",".join("?" for _ in target_fks)
+                open_rows = conn.execute(
+                    f"SELECT run_id FROM worker_job_runs WHERE resolved = 0 AND fault_key IN ({placeholders}) ORDER BY rowid ASC",
+                    tuple(target_fks),
+                ).fetchall()
+                closed_ids = [str(r["run_id"]) for r in open_rows if str(r["run_id"]) != run_id]
+                if closed_ids:
+                    id_ph = ",".join("?" for _ in closed_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE worker_job_runs
+                        SET resolved = 1, resolved_by_run_id = ?, resolved_at_utc = ?
+                        WHERE run_id IN ({id_ph})
+                        """,
+                        (run_id, res_ts, *closed_ids),
+                    )
+
+            resolves_str = ",".join(closed_ids) if closed_ids else None
+            payload = {
+                "run_id": run_id,
+                "job_name": job_name,
+                "trigger_source": trigger_source,
+                "started_at_utc": started_at_utc,
+                "finished_at_utc": finished_at_utc,
+                "status": st_up,
+                "attempt_id": attempt_id,
+                "orders_delta": int(orders_delta),
+                "intents_delta": int(intents_delta),
+                "error_detail": str(error_detail or "")[:500],
+                "rule_version": rule_version or self.config.framework.rule_version,
+                "config_hash": config_hash or self.config.config_hash(),
+                "deployment_commit": deployment_commit,
+                "detail": detail or {},
+                "fault_key": eff_fk,
+                "severity_grade": eff_grade,
+                "resolved": bool(eff_resolved),
+                "resolved_by_run_id": None,
+                "resolved_at_utc": None,
+                "resolves_run_id": resolves_str,
+            }
             conn.execute(
                 """
                 INSERT OR REPLACE INTO worker_job_runs (
                     run_id, job_name, trigger_source, started_at_utc, finished_at_utc,
                     status, attempt_id, orders_delta, intents_delta, error_detail,
-                    rule_version, config_hash, deployment_commit, detail_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    rule_version, config_hash, deployment_commit, detail_json,
+                    fault_key, severity_grade, resolved, resolved_by_run_id, resolved_at_utc, resolves_run_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload["run_id"],
@@ -1429,6 +1543,12 @@ class PortfolioLedger:
                     payload["config_hash"],
                     payload["deployment_commit"],
                     json.dumps(payload["detail"], ensure_ascii=False),
+                    payload["fault_key"],
+                    payload["severity_grade"],
+                    int(payload["resolved"]),
+                    payload["resolved_by_run_id"],
+                    payload["resolved_at_utc"],
+                    payload["resolves_run_id"],
                 ),
             )
         return payload
@@ -1437,18 +1557,32 @@ class PortfolioLedger:
         with self._connect() as conn:
             if job_name:
                 rows = conn.execute(
-                    "SELECT * FROM worker_job_runs WHERE job_name = ? ORDER BY started_at_utc DESC LIMIT ?",
+                    "SELECT * FROM worker_job_runs WHERE job_name = ? ORDER BY started_at_utc DESC, rowid DESC LIMIT ?",
                     (job_name, int(limit)),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM worker_job_runs ORDER BY started_at_utc DESC LIMIT ?",
+                    "SELECT * FROM worker_job_runs ORDER BY started_at_utc DESC, rowid DESC LIMIT ?",
                     (int(limit),),
                 ).fetchall()
         out = []
         for r in rows:
             d = dict(r)
             d["detail"] = json.loads(d.pop("detail_json", "{}") or "{}")
+            d["resolved"] = bool(int(d.get("resolved", 1)))
+            out.append(d)
+        return out
+
+    def list_unresolved_worker_job_runs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM worker_job_runs WHERE resolved = 0 ORDER BY started_at_utc ASC, rowid ASC"
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["detail"] = json.loads(d.pop("detail_json", "{}") or "{}")
+            d["resolved"] = False
             out.append(d)
         return out
 
@@ -1456,17 +1590,20 @@ class PortfolioLedger:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT w.* FROM worker_job_runs w
-                INNER JOIN (
-                    SELECT job_name, MAX(started_at_utc) AS max_started
-                    FROM worker_job_runs GROUP BY job_name
-                ) latest ON w.job_name = latest.job_name AND w.started_at_utc = latest.max_started
+                SELECT * FROM (
+                    SELECT w.*,
+                           ROW_NUMBER() OVER (PARTITION BY job_name ORDER BY started_at_utc DESC, rowid DESC) AS rn
+                    FROM worker_job_runs w
+                ) ranked
+                WHERE rn = 1
                 """
             ).fetchall()
         res: dict[str, dict[str, Any]] = {}
         for r in rows:
             d = dict(r)
+            d.pop("rn", None)
             d["detail"] = json.loads(d.pop("detail_json", "{}") or "{}")
+            d["resolved"] = bool(int(d.get("resolved", 1)))
             res[str(d["job_name"])] = d
         return res
 

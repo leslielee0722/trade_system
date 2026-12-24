@@ -204,10 +204,21 @@ def release_drain(
     if act == "start":
         res = coord.start_release_drain(reason=reason, wait_seconds=wait_seconds)
     elif act == "clear":
-        clear_out = coord.finish_release_drain(trigger_recovery=trigger_recovery, refresh=True)
-        res = {"status": "CLEARED", "result": clear_out, "coverage": coord.coverage_summary()}
+        clear_out = coord.finish_release_drain(trigger_recovery=False, refresh=True)
+        rec_job = None
+        if trigger_recovery:
+            from quant_system.live.worker import QuantBackgroundWorker
+
+            rec_job = QuantBackgroundWorker(config_path=config_path).run_startup_recovery_job(
+                trigger_source="CLI_RELEASE_CLEAR", drain_wait_seconds=0.0
+            )
+        res = {"status": "CLEARED", "result": clear_out, "recovery_job": rec_job, "coverage": coord.coverage_summary()}
     elif act == "recover":
-        res = coord.recover_on_startup(refresh=True, push_webhooks=False)
+        from quant_system.live.worker import QuantBackgroundWorker
+
+        res = QuantBackgroundWorker(config_path=config_path).run_startup_recovery_job(
+            trigger_source="CLI_RELEASE_RECOVER", drain_wait_seconds=0.0
+        )
     elif act == "status":
         res = coord.coverage_summary()
     else:
@@ -654,6 +665,23 @@ def archive_funding_cmd(
             "errors": res["errors"],
         }
     )
+
+
+@app.command("audit-natural-windows")
+def audit_natural_windows_cmd(
+    target_ashare_date: str | None = typer.Option(None, help="Target A-share close date (YYYY-MM-DD)"),
+    output_path: Path | None = typer.Option(None, help="Optional JSON output path"),
+    config_path: str | None = typer.Option(None, help="Path to custom YAML config"),
+) -> None:
+    """Read-only A-share post-close universe audit + isolated zero-diff replay of current-config snapshots."""
+    from quant_system.ops.natural_window_audit import audit_natural_windows_and_ashare_refresh
+
+    res = audit_natural_windows_and_ashare_refresh(
+        config_path=config_path,
+        target_ashare_date=target_ashare_date,
+        out_path=output_path,
+    )
+    console.print_json(data=res)
 
 
 if __name__ == "__main__":

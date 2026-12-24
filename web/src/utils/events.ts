@@ -448,6 +448,25 @@ export function deriveOperationalEvents(
     });
   }
 
+  // F32: Dedicated Worker critical job / 4-axis degradation must be marked RED consistently with Docker HEALTHCHECK!
+  const workerHb = data?.worker_health;
+  if (workerHb?.present && !workerHb.healthy) {
+    const wGrade = workerHb.health_grade || "DEGRADED";
+    const wAxes = workerHb.axes;
+    const axesBrief = wAxes
+      ? `进程:${wAxes.process_running ? "正常" : "异常"} · 扫描:${wAxes.scan_jobs_healthy ? "正常" : "降级"} · 保护:${wAxes.protection_effective ? "有效" : wAxes.protection_reason || "待核验"} · 外部通知:${wAxes.external_alert_delivered}`
+      : "";
+    blockingEvents.push({
+      id: "WORKER_HEALTH_DEGRADED",
+      tone: "danger",
+      heading: `后台 Worker 关键作业降级或异常 (${wGrade}) · 与容器健康门禁同步标红`,
+      detail: `${workerHb.health_reason || "存在未解决的关键作业降级或扫描缺口"}${axesBrief ? ` · ${axesBrief}` : ""}`,
+      ctaLabel: "查看四轴健康详情",
+      targetPage: "settings",
+      context: { section: "worker_health" },
+    });
+  }
+
   // 5. Primary Banner Construction
   let banner: OperationalBannerItem;
   let hasActiveAlert = false;

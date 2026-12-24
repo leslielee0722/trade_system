@@ -31,7 +31,7 @@ class PlaybookRecordFillReq(BaseModel):
     stop_price: float = Field(gt=0)
     conviction_tier: ConvictionTier = ConvictionTier.MEDIUM
     conviction_score: float = 65.0
-    strategy_name: str = "AS01_v3.1"
+    strategy_name: str = "AS01_v3.2"
     reason: str = ""
     allow_chase_override: bool = False
 

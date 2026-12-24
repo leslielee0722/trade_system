@@ -718,12 +718,22 @@ export function SettingsPage({
                       <small>
                         汇率 USD/CNY={infraStatus.fx?.rates?.USD ?? "7.20"} ({infraStatus.fx?.source || "默认"}) ·
                         资金费已归档 {infraStatus.funding?.archived_contracts ?? 0} 合约 ·
-                        OKX 私有WS: {wsInfo?.authenticated ? "已鉴权(443)" : wsInfo?.auth_state || "未鉴权"} ·
+                        OKX 私有WS: {wsInfo?.all_channels_ready
+                          ? "普通单+条件单双通道已订阅(443)"
+                          : wsInfo?.ws_health_state || wsInfo?.auth_state || "未鉴权"} ·
                         美股现金适配器(Alpaca): {infraStatus.usCash?.configured ? "已配置" : "未配置(草稿模式)"}
                       </small>
                       {dw?.present && !dw.healthy && dw?.health_reason && (
                         <small style={{ color: "var(--red)", display: "block", marginTop: 4 }}>
                           未解除降级/异常原因: {dw.health_reason}
+                        </small>
+                      )}
+                      {Array.isArray(dw?.recent_resolutions) && dw.recent_resolutions.length > 0 && (
+                        <small style={{ display: "block", marginTop: 2, opacity: 0.85 }}>
+                          最近闭环恢复: {dw.recent_resolutions[0].job_name} → <code>{dw.recent_resolutions[0].resolved_by_run_id}</code>
+                          {dw.recent_resolutions[0].original_latency_seconds != null
+                            ? `（原始延迟 ${dw.recent_resolutions[0].original_latency_seconds}s）`
+                            : ""}
                         </small>
                       )}
                     </div>
@@ -1100,24 +1110,24 @@ export function SettingsPage({
                 />
               </div>
               <div className="field">
-                <label>单笔首仓风险比例 (0.008 = 0.80%)</label>
+                <label>单笔首仓风险上限 (0.030 = 3.00%)</label>
                 <input
                   type="number"
                   step="0.0005"
                   min={0.001}
-                  max={0.025}
+                  max={0.030}
                   value={autoCfg.risk_per_trade_pct}
                   onChange={(e) => setAutoCfg({ ...autoCfg, risk_per_trade_pct: Number(e.target.value) })}
                 />
               </div>
               <div className="field">
-                <label>自动正金字塔加仓（v3.1 默认关闭）</label>
+                <label>自动正金字塔 4:2:1 滚仓（v3.2 三大 OKX 市场默认开启）</label>
                 <select
                   value={autoCfg.auto_pyramiding ? "on" : "off"}
                   onChange={(e) => setAutoCfg({ ...autoCfg, auto_pyramiding: e.target.value === "on" })}
                 >
-                  <option value="off">关闭（v3.1 实证主方案：仅首仓+2.5R含费保本）</option>
-                  <option value="on">开启（历史滚仓实验模式）</option>
+                  <option value="on">开启（v3.2 实证主方案：+1.25R/+2.50R 按 50%/25% 递减滚仓+同步抬全仓止损）</option>
+                  <option value="off">关闭（仅首仓+2.5R含费保本对照）</option>
                 </select>
               </div>
             </div>
@@ -1219,7 +1229,7 @@ export function SettingsPage({
               </label>
               <details>
                 <summary className="muted" style={{ cursor: "pointer" }}>
-                  高级实验项：分市场正金字塔滚仓开关（v3.1 实证默认关闭）
+                  分市场正金字塔滚仓总开关（v3.2 默认开启：美股/大宗/BTC 限加 2 次，A股 0 次）
                 </summary>
                 <label style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 6 }}>
                   <input
@@ -1227,7 +1237,7 @@ export function SettingsPage({
                     checked={enablePyr}
                     onChange={(e) => setEnablePyr(e.target.checked)}
                   />
-                  开启分市场正金字塔加仓实验开关
+                  开启分市场正金字塔 4:2:1 滚仓（PYR2）
                 </label>
               </details>
             </div>
@@ -1441,7 +1451,7 @@ export function SettingsPage({
                 </div>
 
                 <div className="record-card">
-                  <strong>滚仓三大铁律（A1 / US1 / BTC2）</strong>
+                  <strong>PYR2 滚仓三大铁律（AS0 · US2 · CM2 · BTC2）</strong>
                   <div className="grid-3" style={{ marginTop: 8 }}>
                     {logic.addon_triggers.map((t, i) => (
                       <div key={i} className="info-box">

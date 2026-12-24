@@ -265,7 +265,7 @@ class OKXAutoConfigReq(BaseModel):
     max_positions: int = Field(default=6, ge=1, le=20)
     max_daily_orders: int = Field(default=6, ge=1, le=30)
     max_leverage: float = Field(default=15.0, ge=1.0, le=15.0)
-    risk_per_trade_pct: float = Field(default=0.0080, ge=0.001, le=0.025)
+    risk_per_trade_pct: float = Field(default=0.0300, ge=0.001, le=0.030)
     auto_pyramiding: bool = True
     allowed_markets: list[str] = Field(default_factory=lambda: ["BTC", "US_STOCK", "COMMODITY"])
 
@@ -1242,13 +1242,14 @@ def create_app(
 
     @app.get("/api/system-logic")
     def get_system_logic() -> dict[str, Any]:
-        """Return live, config-synced YC_Trading v2.1 core rulebook."""
+        """Return live, config-synced YC_Trading v3.2 OKX four-market rolling rulebook."""
         fw = cfg.framework
         markets_matrix: list[dict[str, Any]] = []
-        active_mods = ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if fw.enable_pyramiding else ["TREND_BREAKOUT"]
 
         for m, mc in cfg.markets.items():
             exec_tf = fw.execution_timeframes.get(m.value, "1D")
+            m_max_adds, _ = fw.pyramiding_rules_for(m)
+            m_mods = ["TREND_BREAKOUT", "TONY_PYRAMID_ADDON"] if (fw.enable_pyramiding and m_max_adds > 0) else ["TREND_BREAKOUT"]
             markets_matrix.append(
                 {
                     "market": m.value,
@@ -1259,116 +1260,139 @@ def create_app(
                     "allow_short": mc.allow_short,
                     "normal_leverage_cap": mc.normal_leverage_cap,
                     "max_leverage": mc.max_leverage,
-                    "short_min_tier": "日线MA60空头" if mc.allow_short else "禁止做空",
+                    "short_min_tier": "日线MA60空头" if mc.allow_short else "严格只做多",
                     "t_plus_one": mc.t_plus_one,
                     "price_limit_pct": mc.price_limit_pct,
                     "maintenance_margin_rate": mc.maintenance_margin_rate,
-                    "routed_strategies": active_mods,
+                    "routed_strategies": m_mods,
                 }
             )
+
+        as_risk = fw.initial_risk_pct_for(Market.A_SHARE) * 100
+        us_risk = fw.initial_risk_pct_for(Market.US_STOCK) * 100
+        cm_risk = fw.initial_risk_pct_for(Market.COMMODITY) * 100
+        btc_risk = fw.initial_risk_pct_for(Market.BTC) * 100
+        us_cnt = len(cfg.markets[Market.US_STOCK].universe.all_symbols)
+        cm_cnt = len(cfg.markets[Market.COMMODITY].universe.all_symbols)
 
         strategies_meta = [
             {
                 "id": "TREND_BREAKOUT",
-                "title": "核心入场 · 分市场趋势突破（日线 MA60 顺势）",
-                "origin": "YC_Trading v2.4 主引擎（只赚趋势、不碰震荡）",
-                "logic": f"日线 MA{fw.direction_ma_period} 确认主方向后执行日线 20 周期突破入场：A 股保持严苛蓄势收敛（BBWidth ≤ 120日 20%分位持续 ≥ 5根 + 突破20日高点 + ≥{fw.volume_confirm_mult}×放量）；美股科技龙头（{fw.execution_timeframes.get('US_STOCK', '1D')} 仅做多）与 BTC（{fw.execution_timeframes.get('BTC', '1D')} 多空双向）直接采用高效 20 周期趋势突破，下一根开盘执行。",
-                "stop_rule": f"固定 {fw.initial_stop_atr_mult:g} × ATR({fw.atr_period}) 初始硬止损 + {f'MA{fw.pullback_ma_period} 收盘破位趋势跟踪（让中长线利润奔跑）' if fw.exit_mode == 'MA20_TRAILING' else f'固定 {fw.fixed_tp_r_mult:g}R 止盈'} + 依据消失退出（{'10根时间止损已关闭，避免洗出慢趋势' if not fw.enable_time_stop else f'{fw.time_stop_bars}根时间止损'}）。",
+                "title": "核心入场 · 四市场独立子账户趋势突破（日线 MA60 统一方向锚）",
+                "origin": f"YC_Trading {fw.rule_version} 主引擎（四市场完全独立 · 统一顺势突破框架）",
+                "logic": (
+                    f"日线 MA{fw.direction_ma_period} 确认主方向后执行区间突破入场：A 股（沪深300 MA60总闸门 + S7强度排序 + 20日 ≥{fw.volume_confirm_mult}×放量突破 + 0.5 ATR防追高 + 同行业≤{fw.max_positions_per_industry or 3}席）；"
+                    f"OKX 美股永续（{us_cnt} 只非杠杆活跃合约，20日放量突破，严格只做多）；"
+                    f"OKX 大宗商品永续（{cm_cnt} 只去天然气合约，{fw.breakout_lookback_for(Market.COMMODITY)}日突破，严格只做多）；"
+                    f"OKX BTC 永续（20日多空双向突破），全部收盘确认、下一根开盘执行。"
+                ),
+                "stop_rule": (
+                    f"固定 {fw.initial_stop_atr_mult:g} × ATR({fw.atr_period}) 初始硬止损 + "
+                    f"MA{fw.pullback_ma_period} 收盘破位趋势跟踪 + 单腿 +{fw.breakeven_trigger_r:g}R 含往返费用与资金费缓冲保本 + 依据消失退出。"
+                ),
                 "active_markets": ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"],
                 "status": "ACTIVE",
             },
             {
                 "id": "HIGH_CONVICTION_SIZING",
-                "title": "核心分级定仓 · A级高确定性 2x 重仓 / 高波 0.5x 防守",
-                "origin": "无前视偏差客观结构评分模型（遇到大机会果断重仓）",
-                "logic": f"低波起爆(LOW_VOL) + 60周期大级别突破 / 日线MA60早期启动(≤10%) + 均线零缠绕，综合评分 ≥ {fw.high_conviction_score_threshold:.0f} 分触发 A级 {fw.high_conviction_risk_mult:g}x 重仓（单笔风险 {fw.initial_risk_pct * fw.high_conviction_risk_mult * 100:.2f}%）；B级标准 {fw.initial_risk_pct * 100:.2f}%；HIGH_VOL 高波乱市自动减半至 0.5x 试探防插针。",
-                "stop_rule": "同样严格受 2×ATR 交易所硬止损、组合总风险上限与三档阶梯回撤降仓约束。",
+                "title": "核心独立定仓 · 四子账户独立风险预算（高确定性 2x / 分市场高波调节）",
+                "origin": "独立子账户以损定仓 + 自然线性净值复利（关闭超线性峰值放大）",
+                "logic": (
+                    f"各市场严格按自身子账户权益独立定仓：A股 {as_risk:.2f}%（高波 0.5x）、美股 {us_risk:.2f}%（HV=1.0）、"
+                    f"大宗商品 {cm_risk:.2f}%（高波 0.5x）、BTC {btc_risk:.2f}%（HV=1.0）；综合评分 ≥ {fw.high_conviction_score_threshold:.0f} 分触发 A级 {fw.high_conviction_risk_mult:g}x 重仓。"
+                ),
+                "stop_rule": (
+                    f"各子账户独立执行 {fw.dd_tier1_pct*100:.0f}%→{fw.dd_tier1_mult:.2f}x、{fw.dd_tier2_pct*100:.0f}%→{fw.dd_tier2_mult:.2f}x 阶梯降档与 {fw.drawdown_halt_pct*100:.0f}% 独立熔断（互不波及），并叠加 OKX 共享保证金 25% 总风险 / 20% 可用保证金率双门禁。"
+                ),
                 "active_markets": ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"],
                 "status": "ACTIVE",
             },
             {
                 "id": "TONY_PYRAMID_ADDON",
-                "title": "核心滚仓 · 法师 Tony 正金字塔 4:2:1（同步上移全仓止损）",
-                "origin": "HH/HL 纯价格结构接力与加速 + 滚仓三大铁律",
-                "logic": f"趋势明确后，首仓浮盈达 +{fw.pyramid_trigger_r_steps[0]:g}R 在 HL/LH 顺势回调企稳接力点或 10 周期加速点开②仓（≤50%首仓），达 +{fw.pyramid_trigger_r_steps[1]:g}R 加速开③仓（≤25%首仓），三仓张数严格呈 4:2:1（57.1% / 28.6% / 14.3%）递减。",
-                "stop_rule": "每次加仓强制同步抬升全仓合并止损：②仓触发「止损上移① · 利润兜底（不伤本金）」；③仓触发「止损上移② · 锁定盈利」；OKX 端自动撤销旧止损并重挂全仓合并新止损单。",
+                "title": "核心滚仓 · PYR2 经典正金字塔 4:2:1（三大 OKX 永续市场启用）",
+                "origin": "浮盈确认递减加仓 + 加仓同步抬升全仓止损至综合保本+成本位",
+                "logic": (
+                    f"三大 OKX 市场（美股、大宗、BTC）首仓浮盈达 +{fw.pyramid_trigger_r_steps[0]:g}R 且再次顺势突破时开②仓（≤50%首仓），"
+                    f"达 +{fw.pyramid_trigger_r_steps[1]:g}R 开③仓（≤25%首仓），整轮周期严格限加 2 次（4:2:1 递减）；A股 1x 现金市场保持 0 加仓首仓轮动。"
+                ),
+                "stop_rule": "单腿未加仓时维持 +2.5R 保本防早震出；每次加仓成交瞬间同步将全仓所有分腿止损抬升至「合并均价 + 往返成本缓冲」（保留 ≥1.25 ATR 波动空间）。",
                 "active_markets": [mk.value for mk in (Market.A_SHARE, Market.US_STOCK, Market.COMMODITY, Market.BTC) if fw.pyramiding_rules_for(mk)[0] > 0] if fw.enable_pyramiding else [],
                 "status": "ACTIVE" if fw.enable_pyramiding else "TOGGLED_OFF",
             },
         ]
 
         indicator_roles = [
-            {"indicator": f"MA{fw.direction_ma_period} (日线)", "role": "唯一方向过滤器：连续2日站上=LONG_ONLY，跌破=SHORT_ONLY，近20日穿越≥3次=NO_TRADE"},
-            {"indicator": f"MA{fw.pullback_ma_period} (执行周期)", "role": "主趋势跟踪离场线（收盘破位平仓，让利润奔跑）及 Tony 滚仓回调接力锚"},
-            {"indicator": f"ATR({fw.atr_period})", "role": f"唯一波动率标尺：{fw.initial_stop_atr_mult:g}×ATR 初始止损、{fw.max_entry_gap_atr} ATR 跳空拒单、风险定仓与高低波状态切分"},
-            {"indicator": f"{fw.breakout_lookback}/{60} 周期高低点 (+A股BBWidth)", "role": "核心趋势突破入场（A股叠加 BBWidth 120日20%分位收敛≥5根防震荡）与 60 周期大级别突破高确定性加分"},
-            {"indicator": "成交量 (美股/A股) & 账户权益", "role": f"股票放量确认(≥{fw.volume_confirm_mult}×20均量)；全局风险定仓({fw.initial_risk_pct*100:.2f}%起)、{fw.max_portfolio_risk_pct*100:.0f}%总风险上限与 10/15/25% 阶梯回撤防爆"},
+            {"indicator": f"MA{fw.direction_ma_period} (日线)", "role": "四市场统一方向锚：连续2日站上=LONG_ONLY，跌破=SHORT_ONLY（A股/美股/大宗只做多，BTC双向），近20日穿越≥3次=NO_TRADE"},
+            {"indicator": f"MA{fw.pullback_ma_period} (日线)", "role": "四市场统一主趋势跟踪离场线（收盘破位下一根开盘离场，吃透右尾大趋势）"},
+            {"indicator": f"ATR({fw.atr_period})", "role": f"唯一波动率标尺：{fw.initial_stop_atr_mult:g}×ATR 初始止损、A股 0.5 ATR / 三大OKX市场 1.0 ATR 跳空拒单、独立子账户以损定仓"},
+            {"indicator": f"20 / {fw.breakout_lookback_for(Market.COMMODITY)} 日区间突破", "role": f"A股/美股/BTC 采用 20 日突破，大宗商品采用 {fw.breakout_lookback_for(Market.COMMODITY)} 日中长周期突破（比较区间严格不含当日）"},
+            {"indicator": "独立子账户权益 & 真实资金费", "role": f"四子账户完全独立定仓（AS {as_risk:.2f}% / US {us_risk:.2f}% / CM {cm_risk:.2f}% / BTC {btc_risk:.2f}%）、逐期正负资金费归档核算与 {fw.dd_tier1_pct*100:.0f}%/{fw.dd_tier2_pct*100:.0f}%/{fw.drawdown_halt_pct*100:.0f}% 独立回撤防爆"},
         ]
 
         return {
             "framework_config": fw.model_dump(),
             "indicator_roles": indicator_roles,
             "philosophy": {
-                "core_motto": "只赚趋势的钱，不赚震荡的钱：日线 MA60 定方向，突破顺势入场，高概率大机会果断 2x 重仓，法师 Tony 正金字塔 4:2:1 滚仓同步抬止损，回撤分级降仓，仍有强平风险",
+                "core_motto": "四市场完全独立 · 统一顺势突破方向：日线 MA60 定大势，区间突破入场，三大 OKX 永续市场 4:2:1 浮盈滚仓同步抬全仓止损，A 股 10 席现金轮动，子账户 20%/28%/35% 独立控险",
                 "constitution": [
                     {
-                        "title": "1. 极简纯净：一指标一职责，彻底剔除噪音策略",
-                        "detail": f"全系统仅保留日线 MA{fw.direction_ma_period}（方向）、执行周期 MA{fw.pullback_ma_period}（趋势跟踪）、ATR({fw.atr_period})（止损与波动率）与高低点突破结构；已永久删除所有历史冗余策略与多指标重复计票。",
+                        "title": "1. 四市场完全独立子账户，统一顺势突破框架",
+                        "detail": f"A股、美股、大宗商品、BTC 各自独立核算本金、风险预算与回撤熔断（位级零交叉干扰），共用日线 MA{fw.direction_ma_period} 方向 + 区间突破 + MA{fw.pullback_ma_period} 跟踪退出。",
                     },
                     {
-                        "title": "2. 亏小钱、赚大钱 + 高确定性果断重仓",
-                        "detail": f"常态首仓以损定仓 {fw.initial_risk_pct*100:.2f}%；遇低波大级别突破/早期起爆（≥{fw.high_conviction_score_threshold:.0f}分）自动 {fw.high_conviction_risk_mult:g}x 重仓至 {fw.initial_risk_pct*fw.high_conviction_risk_mult*100:.2f}%；高波乱市自动减半至 0.5x 防插针；全组合风险上限 {fw.max_portfolio_risk_pct*100:.0f}%（美股同向 ≤ {fw.max_correlated_us_risk_pct*100:.1f}%）。",
+                        "title": "2. 分市场实证独立风险预算 + 自然线性复利",
+                        "detail": f"A股 {as_risk:.2f}%（10席）、美股 {us_risk:.2f}%（8席）、大宗 {cm_risk:.2f}%（4席）、BTC {btc_risk:.2f}%（1席）；随子账户净值自然线性复利，拒绝净值高点超线性放大风险比例。",
                     },
                     {
-                        "title": "3. 法师 Tony 正金字塔 4:2:1 滚仓三大铁律",
-                        "detail": "前提一：日线方向未破且价格结构创 HH/HL 回调接力或加速突破才加仓；前提二：每次加仓同步抬升全仓止损（①利润兜底不伤本金 / ②锁定正利润）；前提三：张数严格按 4:2:1（57.1% / 28.6% / 14.3%）递减，严禁浮亏摊平。",
+                        "title": "3. PYR2 经典正金字塔 4:2:1 浮盈滚仓（US2 / CM2 / BTC2 · AS0）",
+                        "detail": "三大 OKX 永续市场在 +1.25R 加首仓 50%、+2.50R 再加首仓 25%（整轮限加 2 次），加仓同步将全仓止损抬升至合并均价+费用缓冲；单腿未加仓维持 +2.5R 保本；A股保持 0 加仓。",
                     },
                     {
-                        "title": "4. 三档阶梯回撤防爆护城河（10% / 15% / 25%）",
-                        "detail": f"回撤达 {fw.dd_tier1_pct*100:.0f}% 自动降仓至 {fw.dd_tier1_mult:.2f}x 并暂停重仓；回撤达 {fw.dd_tier2_pct*100:.0f}% 降至 {fw.dd_tier2_mult:.2f}x 且仅放行 A 级机会修复净值；触及 {fw.drawdown_halt_pct*100:.0f}% 触发 RISK_HALT 强平停机。",
+                        "title": f"4. 子账户独立三档回撤防爆（{fw.dd_tier1_pct*100:.0f}% / {fw.dd_tier2_pct*100:.0f}% / {fw.drawdown_halt_pct*100:.0f}%）",
+                        "detail": f"单市场回撤达 {fw.dd_tier1_pct*100:.0f}% 降仓至 {fw.dd_tier1_mult:.2f}x；达 {fw.dd_tier2_pct*100:.0f}% 降至 {fw.dd_tier2_mult:.2f}x 且仅放行 A 级信号；触及 {fw.drawdown_halt_pct*100:.0f}% 仅熔断平仓该子账户，绝不波及其他市场。",
                     },
                     {
-                        "title": "5. 严防未来函数与跳空滑点拒单",
-                        "detail": f"所有信号均采用收盘确认、下一根 K 线开盘执行；BTC 4H 严格读取前一日已收盘日线 MA60；开盘不利跳空超过 {fw.max_entry_gap_atr} ATR 自动拒单。",
+                        "title": "5. 严防未来函数、一字板与跳空滑点拒单",
+                        "detail": "所有信号收盘确认、下一根开盘执行；A股严格执行 0.5 ATR 防追高、同行业≤3席与一字涨跌停门禁；三大 OKX 市场执行 1.0 ATR 跳空保护。",
                     },
                     {
-                        "title": "6. 交易所托管止损 · 实盘物理隔离",
+                        "title": "6. 三大品类统一 OKX 永续合约 (SWAP) + 全仓 3x 零强平纪律",
                         "detail": (
-                            f"大宗商品（8 个永续合约，最高 {cfg.markets.get(Market.COMMODITY, cfg.markets[Market.BTC]).max_leverage:.0f}x 双向多空）、"
-                            f"美股（{len(cfg.markets[Market.US_STOCK].universe.all_symbols)} 个永续合约，最高 {cfg.markets[Market.US_STOCK].max_leverage:.0f}x 双向多空）"
-                            f"与 BTC（最高 {cfg.markets[Market.BTC].max_leverage:.0f}x 双向多空）统一在 OKX 仅通过永续合约 (SWAP) 交易，"
-                            "进场即托管交易所硬止损；自动交易物理锁死在 OKX 模拟盘。"
+                            f"大宗商品（{cm_cnt} 个去天然气永续，常规 {cfg.markets[Market.COMMODITY].normal_leverage_cap:.0f}x 纯多头）、"
+                            f"美股（{us_cnt} 个非杠杆活跃永续，常规 {cfg.markets[Market.US_STOCK].normal_leverage_cap:.0f}x 纯多头）"
+                            f"与 BTC（最高 {cfg.markets[Market.BTC].max_leverage:.0f}x 双向多空）全部在 OKX 仅通过 *-USDT-SWAP 交易，"
+                            "进场即托管交易所硬止损，共享保证金池受 25% 总风险与 20% 可用保证金率双门禁保护；自动交易物理锁死在 OKX 虚拟盘且默认关闭。"
                         ),
                     },
                 ],
             },
             "pipeline_layers": [
-                {"layer": "部件 1", "name": "方向过滤器", "summary": f"日线 MA{fw.direction_ma_period} 连续 2 日确认 + 近 20 日穿越 ≥ 3 次强制 NO_TRADE（严防震荡磨损）。"},
-                {"layer": "部件 2", "name": "核心突破入场 & 高确定性分级", "summary": f"A股蓄势收敛突破 / 美股科技与 BTC 20周期突破；客观评分 ≥{fw.high_conviction_score_threshold:.0f} 分自动 {fw.high_conviction_risk_mult:g}x 重仓，高波乱市 0.5x 防守。"},
-                {"layer": "部件 3", "name": "法师 Tony 4:2:1 滚仓", "summary": f"+{fw.pyramid_trigger_r_steps[0]:g}R / +{fw.pyramid_trigger_r_steps[1]:g}R 利润垫下捕捉 HH/HL 回调接力与加速突破，按 4:2:1 递减加仓并同步抬升全仓止损。"},
-                {"layer": "部件 4", "name": "趋势跟踪与机械离场", "summary": f"{fw.initial_stop_atr_mult:g}×ATR 初始止损 + {f'MA{fw.pullback_ma_period} 收盘破位跟踪（吃透中长线主升浪）' if fw.exit_mode == 'MA20_TRAILING' else f'固定 {fw.fixed_tp_r_mult:g}R 止盈'} + 依据消失退出。"},
-                {"layer": "部件 5", "name": "三档阶梯降仓风控", "summary": f"组合风险 ≤ {fw.max_portfolio_risk_pct*100:.0f}% + 美股同向 ≤ {fw.max_correlated_us_risk_pct*100:.1f}% + 10%/15% 阶梯降仓 + {fw.drawdown_halt_pct*100:.0f}% RISK_HALT 强平。"},
-                {"layer": "部件 6", "name": "统一日线执行与 OKX 托管", "summary": f"A股 {fw.execution_timeframes.get('A_SHARE', '1D')} / 美股 {fw.execution_timeframes.get('US_STOCK', '1D')} / BTC {fw.execution_timeframes.get('BTC', '1D')} + OKX 双向持仓/步长对齐/同步移止损托管 + 30 字段标准交易日志 + 防过拟合高原验证。"},
+                {"layer": "部件 1", "name": "统一方向过滤器", "summary": f"日线 MA{fw.direction_ma_period} 连续 2 日确认 + 近 20 日穿越 ≥ 3 次强制 NO_TRADE（A股叠加沪深300总闸门）。"},
+                {"layer": "部件 2", "name": "分市场突破入场 & 独立定仓", "summary": f"A股/美股/BTC 20日突破、大宗 {fw.breakout_lookback_for(Market.COMMODITY)}日突破；按各子账户独立权益定仓（{as_risk:.2f}% / {us_risk:.2f}% / {cm_risk:.2f}% / {btc_risk:.2f}%）。"},
+                {"layer": "部件 3", "name": "PYR2 经典 4:2:1 滚仓", "summary": f"三大 OKX 永续市场在 +{fw.pyramid_trigger_r_steps[0]:g}R / +{fw.pyramid_trigger_r_steps[1]:g}R 递减加仓 50% / 25%（整轮限2次）并同步上移全仓止损；A股保持 10 席首仓轮动。"},
+                {"layer": "部件 4", "name": "MA30 趋势跟踪与 +2.5R 含费保本", "summary": f"{fw.initial_stop_atr_mult:g}×ATR 初始止损 + 单腿 +{fw.breakeven_trigger_r:g}R 含成本与资金费缓冲保本 + MA{fw.pullback_ma_period} 收盘破位离场。"},
+                {"layer": "部件 5", "name": "独立子账户熔断 & 共享保证金门禁", "summary": f"分市场独立 {fw.dd_tier1_pct*100:.0f}%/{fw.dd_tier2_pct*100:.0f}% 降档与 {fw.drawdown_halt_pct*100:.0f}% 隔离熔断 + OKX 共享保证金 25% 总风险 / 20% 可用保证金率底线。"},
+                {"layer": "部件 6", "name": "统一日线执行与 OKX 止损托管", "summary": "四市场统一 1D 日线执行 + OKX *-USDT-SWAP 真实合约步长对齐/同步改挂全仓止损单 + 逐期正负资金费归档与完整持仓周期审计。"},
             ],
             "markets_matrix": markets_matrix,
             "strategies_catalog": strategies_meta,
             "addon_triggers": [
-                {"name": "前提一 · 趋势明确 + HH/HL 结构延续才加", "rule": "日线 MA60 方向从未翻转，且价格创出更高高点(HH)/更低低点(LL)后，在顺势回调企稳接力点(HL/LH)或10周期趋势加速点才触发；首仓需先达 +1.25R 开②仓、+2.50R 趋势加速开③仓（高波乱市禁止滚仓）"},
-                {"name": "前提二 · 每次加仓同步上移全仓止损", "rule": "加②仓触发「止损上移① · 利润兜底」将全仓止损同步抬升至合并成本保本位（不伤本金）；加③仓触发「止损上移② · 锁定盈利」将全仓止损抬升至合并均价上方锁死正利润（OKX 端自动撤旧止损并重挂覆盖全仓合并张数的新止损单）"},
-                {"name": "前提三 · 分市场正金字塔严格递减 (A1/US1/BTC2)", "rule": "A股与美股最多加仓 1 次（首仓 + ≤50% 浮盈加仓，规避高位二次摩擦回吐）；BTC 保留完整 2 次 4:2:1（①57.1% → ②28.6% → ③14.3%），全链路代码硬锁，物理杜绝倒金字塔摊薄"},
+                {"name": "前提一 · 首仓脱离成本区且顺势再突破 (PYR2)", "rule": "日线 MA60 方向未翻转且非 HIGH_VOL 异常高波；首仓达 +1.25R 且顺势再突破开②仓（≤50%），达 +2.50R 开③仓（≤25%）；单腿未加仓时保本维持 +2.5R 防止首仓被提前震出"},
+                {"name": "前提二 · 加仓成交同步抬升全仓合并止损", "rule": "加②仓将全仓所有分腿止损同步上移至「合并均价 + 往返费用缓冲」；加③仓抬升至合并均价上方 +0.30R 锁定正利润（受 1.25 ATR 最小波动空间约束，OKX 端自动撤旧挂新）"},
+                {"name": "前提三 · 分市场严格 4:2:1 递减与整轮限次 (AS0 / US2 / CM2 / BTC2)", "rule": "三大 OKX 永续市场（美股/大宗/BTC）整轮首仓至全平严格限加 2 次（pyramid_count_full_cycle=true），张数按 4:2:1 递减；A股 1x 现金市场关闭加仓（0 次）专注首仓轮动"},
             ],
             "scoring": {
                 "weights": {
-                    "initial_risk_pct": round(fw.initial_risk_pct * 100, 2),
+                    "initial_risk_pct": round(btc_risk, 2),
                     "addon_risk_pct": round(fw.addon_risk_pct * 100, 2),
                     "idea_max_risk_pct": round(fw.idea_max_risk_pct * 100, 2),
                     "portfolio_cap_pct": round(fw.max_portfolio_risk_pct * 100, 2),
                     "drawdown_halt_pct": round(fw.drawdown_halt_pct * 100, 1),
                 },
                 "tiers": [
-                    {"tier": "A级 · 高确定性重仓 (HIGH)", "score_range": f"≥ {fw.high_conviction_score_threshold:.0f} 分 (低波起爆)", "trade_enabled": True, "probe_fraction_pct": 57, "target_position_pct": round(fw.initial_risk_pct * fw.high_conviction_risk_mult * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.initial_risk_pct * fw.high_conviction_risk_mult * 100, 2), "allow_pyramiding": fw.enable_pyramiding},
-                    {"tier": "B级 · 标准趋势仓 (MEDIUM)", "score_range": "正常低波突破", "trade_enabled": True, "probe_fraction_pct": 57, "target_position_pct": round(fw.initial_risk_pct * 100, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(fw.initial_risk_pct * 100, 2), "allow_pyramiding": fw.enable_pyramiding},
-                    {"tier": "防守级 · 高波减半 (LOW)", "score_range": "HIGH_VOL 高波防插针", "trade_enabled": True, "probe_fraction_pct": 50, "target_position_pct": round(fw.initial_risk_pct * 0.5 * 100, 2), "max_leverage": cfg.markets[Market.BTC].normal_leverage_cap, "risk_per_trade_pct": round(fw.initial_risk_pct * 0.5 * 100, 2), "allow_pyramiding": False},
+                    {"tier": "A级 · 高确定性重仓 (HIGH)", "score_range": f"≥ {fw.high_conviction_score_threshold:.0f} 分 (低波起爆)", "trade_enabled": True, "probe_fraction_pct": 57, "target_position_pct": round(us_risk * fw.high_conviction_risk_mult, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(us_risk * fw.high_conviction_risk_mult, 2), "allow_pyramiding": fw.enable_pyramiding},
+                    {"tier": "B级 · 标准趋势仓 (MEDIUM)", "score_range": "正常低波突破", "trade_enabled": True, "probe_fraction_pct": 57, "target_position_pct": round(us_risk, 2), "max_leverage": cfg.markets[Market.BTC].max_leverage, "risk_per_trade_pct": round(us_risk, 2), "allow_pyramiding": fw.enable_pyramiding},
+                    {"tier": "防守级 · 高波调节 (LOW)", "score_range": "HIGH_VOL 高波状态 (AS/CM 0.5x, US/BTC 1.0x)", "trade_enabled": True, "probe_fraction_pct": 50, "target_position_pct": round(as_risk * 0.5, 2), "max_leverage": cfg.markets[Market.BTC].normal_leverage_cap, "risk_per_trade_pct": round(as_risk * 0.5, 2), "allow_pyramiding": False},
                 ],
             },
             "risk_params": {
@@ -1386,13 +1410,13 @@ def create_app(
                 "high_amplitude_threshold_equity_pct": 0,
                 "high_amplitude_leverage_mult": 0.5,
                 "max_consecutive_losses": cfg.risk.max_consecutive_losses,
-                "cooldown_bars": fw.time_stop_bars,
+                "cooldown_bars": cfg.risk.cooldown_bars,
                 "vault_trigger_gain_pct": round(cfg.risk.vault_trigger_gain_pct * 100, 0),
                 "vault_skim_ratio_pct": round(cfg.risk.vault_skim_ratio * 100, 0),
                 "enable_three_day_rule": False,
                 "equity_leverage_tiers": [
                     {"min_multiple": 1.0, "leverage_cap": cfg.markets[Market.BTC].max_leverage},
-                    {"min_multiple": 3.0, "leverage_cap": 5.0},
+                    {"min_multiple": 3.0, "leverage_cap": 3.0},
                     {"min_multiple": 10.0, "leverage_cap": 3.0},
                     {"min_multiple": 30.0, "leverage_cap": 1.0},
                 ],
@@ -1400,12 +1424,12 @@ def create_app(
             "evolution_history": [
                 {
                     "round": fw.rule_version,
-                    "change": "交易日历、行情时效、账户风控与独立保护单核对。回测采用静态研究池，美股支持合约上市日期过滤。",
-                    "global_return": "见回测与研究",
-                    "max_dd": "按报告区间计算",
-                    "sharpe": "按报告区间计算",
-                    "pf": "按报告区间计算",
-                    "takeaway": "核对报告版本、配置及市场范围。保证金压力测试单独展示，不计入回放净值。",
+                    "change": f"四市场独立子账户 + OKX 永续全池普查（美股{us_cnt}只非杠杆合约/大宗{cm_cnt}只去NG 55d纯多/BTC双向）+ PYR2 4:2:1 浮盈滚仓 + 20%/28%/35% 独立熔断与共享保证金双门禁。",
+                    "global_return": "AS +169.6% | US +530.5%(纯OKX +5.2%) | CM +40.7%(纯OKX +3.2%) | BTC +324.4%",
+                    "max_dd": "AS -21.2% | US -30.0% | CM -26.0% | BTC -24.1%",
+                    "sharpe": "1.10 / 1.15 / 0.40 / 1.03",
+                    "pf": "全仓 3x 强平 0 次",
+                    "takeaway": "多年窗口含上市前价格代理；当前维持 RESEARCH_AND_SHADOW_ONLY 只读影子核验，自动下单关闭。",
                 },
             ],
         }

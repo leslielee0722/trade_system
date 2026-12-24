@@ -20,7 +20,7 @@ from quant_system.live.discipline import closes
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.regime.ma60_filter import align_daily_direction_to_execution, compute_daily_direction_series
 from quant_system.strategies.decision_kernel import compute_breakeven_stop_price, decide_open_position_action
-from quant_system.strategies.framework_modules import prepare_execution_indicators
+from quant_system.strategies.framework_modules import detect_framework_signals_at_bar, prepare_execution_indicators
 
 
 def _load_a_share_meta_lookup(data_dir: str | Path) -> dict[str, dict[str, str]]:
@@ -105,6 +105,8 @@ def _evaluate_single_position(
     trailing_ma_val: float | None = None
     cur_atr = abs(entry_px - init_stop) / max(fw.initial_stop_atr_mult, 1.0)
     dir_state = "LONG_ONLY" if direction == Direction.LONG else "SHORT_ONLY"
+    ind_df: pd.DataFrame | None = None
+    aligned: pd.DataFrame | None = None
 
     if not d_df.empty and len(d_df) >= max(30, fw.pullback_ma_period):
         ind_df = prepare_execution_indicators(d_df, fw, market=m_enum)
@@ -193,6 +195,63 @@ def _evaluate_single_position(
     stock_name = meta.get("name", "")
     industry = meta.get("industry") or resolve_symbol_industry(m_enum, sym, name=stock_name)
 
+    # PYR2 4:2:1 Floating-Profit Rolling Evaluation (+1.25R add 50%, +2.50R add 25% + synchronized combined stop lift)
+    adds_cnt = int(pos.get("adds_count") or 0)
+    init_qty = float(pos.get("initial_quantity") or qty)
+    eff_max_adds, eff_pyr_ratios = fw.pyramiding_rules_for(m_enum)
+    pyramid_ready = False
+    pyramid_info: dict[str, Any] | None = None
+    if (
+        not is_closed
+        and fw.enable_pyramiding
+        and adds_cnt < eff_max_adds
+        and (not fw.pyramid_requires_breakeven or be_done)
+        and decision.action == "HOLD"
+        and gross_price_pnl > 0
+        and ind_df is not None
+        and aligned is not None
+    ):
+        first_entry = float(plan.get("initial_entry") or entry_px)
+        first_stop = float(plan.get("initial_stop") or init_stop)
+        init_r_dist = max(abs(first_entry - first_stop), 1e-6)
+        init_u_r = sign * (mark_px - first_entry) / init_r_dist
+        req_add_r = (
+            fw.pyramid_trigger_r_steps[adds_cnt]
+            if adds_cnt < len(fw.pyramid_trigger_r_steps)
+            else float(adds_cnt + 1)
+        )
+        v_reg = str(aligned["volatility_regime"].iloc[-1]) if "volatility_regime" in aligned.columns else "NORMAL_VOL"
+        if init_u_r >= req_add_r and v_reg != "HIGH_VOL":
+            re_sig = detect_framework_signals_at_bar(
+                len(d_df) - 1, m_enum, sym, Timeframe.D1, mc.allow_short, d_df, ind_df, aligned, fw
+            )
+            if re_sig is not None and re_sig.direction == direction:
+                ratio = float(eff_pyr_ratios[adds_cnt]) if adds_cnt < len(eff_pyr_ratios) else (0.5 ** (adds_cnt + 1))
+                add_qty = round(max(init_qty * ratio, 0.0), 4)
+                new_tot_qty = max(qty + add_qty, 1e-9)
+                comb_avg = (entry_px * qty + mark_px * add_qty) / new_tot_qty
+                cost_buf = comb_avg * (
+                    2.0 * mc.commission_rate + mc.stamp_duty_sell_rate + 2.0 * mc.slippage_bps / 10000.0
+                ) * fw.breakeven_cost_buffer_mult
+                if direction == Direction.LONG:
+                    target_sl = (comb_avg + cost_buf) if adds_cnt == 0 else (comb_avg + 0.30 * init_r_dist)
+                    lifted_sl = max(cur_stop, min(target_sl, mark_px - 1.25 * cur_atr))
+                else:
+                    target_sl = (comb_avg - cost_buf) if adds_cnt == 0 else (comb_avg - 0.30 * init_r_dist)
+                    lifted_sl = min(cur_stop, max(target_sl, mark_px + 1.25 * cur_atr))
+                pyramid_ready = True
+                pyramid_info = {
+                    "step": adds_cnt + 1,
+                    "max_adds": eff_max_adds,
+                    "qty_ratio": ratio,
+                    "trigger_r": req_add_r,
+                    "current_initial_r": round(init_u_r, 2),
+                    "suggested_add_qty": add_qty,
+                    "combined_avg_entry": round(comb_avg, 4),
+                    "suggested_lifted_stop": round(lifted_sl, 4),
+                    "label": "②50%递减加仓+全仓保本兜底" if adds_cnt == 0 else "③25%加速再加+锁定正利润",
+                }
+
     return {
         "position_id": pos.get("position_id"),
         "status": pos.get("status", "OPEN"),
@@ -203,13 +262,17 @@ def _evaluate_single_position(
         "industry": industry,
         "direction": direction.value,
         "quantity": qty,
+        "adds_count": adds_cnt,
+        "max_adds": eff_max_adds,
         "entry_price": round(entry_px, 4),
         "theoretical_entry_price": round(theo_px, 4),
         "mark_or_exit_price": round(mark_px, 4),
         "initial_stop_price": round(init_stop, 4),
         "current_stop_price": round(cur_stop, 4),
         "breakeven_activated": be_done,
-        "recommended_action": "CLOSED" if is_closed else decision.action,
+        "pyramid_ready": pyramid_ready,
+        "pyramid_plan": pyramid_info,
+        "recommended_action": "CLOSED" if is_closed else ("PYRAMID_ADDON" if pyramid_ready else decision.action),
         "action_reason": pos.get("close_reason") if is_closed else decision.reason,
         "recommended_stop": round(decision.recommended_stop, 4),
         "breakeven_stop": round(decision.breakeven_stop, 4),
@@ -285,8 +348,11 @@ def build_action_playbook(
     move_to_breakeven = [
         e for e in open_evals if e["recommended_action"] == "MOVE_STOP_BREAKEVEN"
     ]
+    pyramid_addons = [
+        e for e in open_evals if e.get("pyramid_ready")
+    ]
     hold_healthy = [
-        e for e in open_evals if e["recommended_action"] == "HOLD"
+        e for e in open_evals if e["recommended_action"] in {"HOLD", "PYRAMID_ADDON"}
     ]
 
     # Build industry occupancy summary for A-share open positions
@@ -399,11 +465,13 @@ def build_action_playbook(
         "counts": {
             "must_exit": len(must_exit),
             "move_to_breakeven": len(move_to_breakeven),
+            "pyramid_addons": len(pyramid_addons),
             "top_new_candidates": len(top_candidates),
             "healthy_holds": len(hold_healthy),
         },
         "must_exit": must_exit,
         "move_to_breakeven": move_to_breakeven,
+        "pyramid_addons": pyramid_addons,
         "top_new_candidates": top_candidates,
         "healthy_holds": hold_healthy,
         "a_share_industry_occupancy": a_share_industry_occupancy,
@@ -413,116 +481,133 @@ def build_action_playbook(
 def build_strategy_ledger_overview(config: AppConfig) -> dict[str, Any]:
     """Structured read-only overview of the 4 formal strategies (`AS01`, `US01`, `BTC01`, `CM01`) & correlation matrix."""
     fw = config.framework
+    us_cnt = len(config.markets[Market.US_STOCK].universe.all_symbols)
+    cm_cnt = len(config.markets[Market.COMMODITY].universe.all_symbols)
     return {
         "updated_date": "2026-12-24",
-        "ledger_version": "v5 · v3.1-four-market",
+        "ledger_version": f"v8 · {fw.rule_version}",
         "active_rule_version": fw.rule_version,
         "active_config_hash": config.config_hash(),
+        "strategy_params_hash": config.strategy_params_hash(),
         "trailing_exit_label": f"MA{fw.pullback_ma_period} 趋势跟踪",
-        "breakeven_rule": f"+{fw.breakeven_trigger_r:g}R 含双边成本+资金费缓冲保本（保本离场不计连亏）",
+        "breakeven_rule": (
+            f"单腿 +{fw.breakeven_trigger_r:g}R 含费保本 · 三大OKX市场 PYR2 (+1.25R/+2.50R 按 50%/25% 递减滚仓并同步抬全仓止损)"
+        ),
         "industry_concentration_rule": (
-            f"A股同行业最多 {fw.max_positions_per_industry} 席" if fw.max_positions_per_industry > 0 else "未启用行业席位上限"
+            f"A股同行业最多 {fw.max_positions_per_industry} 席 · 四市场独立 {int(fw.dd_tier1_pct*100)}%/{int(fw.dd_tier2_pct*100)}%/{int(fw.drawdown_halt_pct*100)}% 回撤风控"
+            if fw.max_positions_per_industry > 0
+            else f"四市场独立 {int(fw.dd_tier1_pct*100)}%/{int(fw.dd_tier2_pct*100)}%/{int(fw.drawdown_halt_pct*100)}% 回撤风控"
         ),
         "strategies": [
             {
                 "id": "AS01",
-                "name": "A股全市场领涨趋势 (AS01)",
+                "name": "A股全市场领涨趋势 · 仅首仓轮动 (AS01)",
                 "market": "A_SHARE",
                 "enabled": config.markets[Market.A_SHARE].enabled,
-                "carrier": "本地账本 + 人工券商整手执行（仅做多 · T+1 · 一字涨跌停约束）",
-                "window": "2023-07 ~ 2026-12 (2,995 标的池)",
-                "baseline_1x_2x": "+54.72% / +58.56%",
-                "v31_1x_2x": "+80.89% / +107.67%",
-                "cagr": "18.68%",
-                "max_dd": "-18.02%",
-                "calmar": 1.037,
-                "sharpe": 0.963,
-                "ex_top2_profit": "+61,240 CNY",
+                "carrier": "本地人民币账本 + 人工券商整手执行（1.0x现金 · 仅做多 · T+1 · 一字板门禁 · 关闭单票加仓）",
+                "window": "2023-07 ~ 2026-12 (2,995 标的静态池)",
+                "baseline_1x_2x": "+54.72% / +58.56% (v3.1: +80.89%)",
+                "v31_1x_2x": "+169.63% / +149.52%",
+                "v32_1x_2x": "+169.63% / +149.52%",
+                "pure_okx_window": "本地CNY账本 (4个起点全正: +32.1%~+169.6%)",
+                "cagr": "33.19%",
+                "max_dd": "-21.19%",
+                "calmar": 1.566,
+                "sharpe": 1.104,
+                "ex_top2_profit": "+159,920 CNY (+79.96%)",
                 "risk_per_trade_pct": round(fw.initial_risk_pct_for(Market.A_SHARE) * 100, 2),
                 "max_slots": config.markets[Market.A_SHARE].max_open_positions,
-                "key_rules": f"沪深300 MA60闸门 · S7相对强度排序 · 20日突破(去布林蓄势) · 0.5 ATR防追高 · 同行业≤{fw.max_positions_per_industry or 3}席 · MA{fw.pullback_ma_period}退出",
+                "max_adds": fw.pyramiding_rules_for(Market.A_SHARE)[0],
+                "key_rules": f"沪深300 MA60总闸门 · S7相对强度排序 · 20日放量突破 · 0.5 ATR防追高 · 同行业≤{fw.max_positions_per_industry or 3}席 · 仅首仓10席轮动 · MA{fw.pullback_ma_period}退出",
                 "verdict": "ACTIVE_UPGRADED",
-                "verdict_label": "有效升级 · 启用观察",
-                "caveat": "仍含期末存活池偏差，待前向逐日权威截面与退市/ST PIT复核",
+                "verdict_label": "启用 · 仅首仓轮动 (观察)",
+                "caveat": "1x现金市场实证首仓轮动(+169.63%)远优于单票加仓(+4.32%)；静态池仍含幸存者偏差，待逐日可见池前向复核",
             },
             {
                 "id": "US01",
-                "name": "美股60龙头与宽基纯多头趋势 (US01 / US02实验)",
+                "name": f"美股 {us_cnt} 只非杠杆 OKX 永续纯多滚仓 (US01 / US02)",
                 "market": "US_STOCK",
                 "enabled": config.markets[Market.US_STOCK].enabled,
-                "carrier": "正式基线：美股零资金费现金券商 (Alpaca Adapter) | 载体实验：OKX *-USDT-SWAP (自动发单关闭)",
-                "window": "2021-01 ~ 2026-12 (60 标的现金 0 资金费)",
-                "baseline_1x_2x": "+84.66% / +76.26%",
-                "v31_1x_2x": "+193.39% / +158.88%",
-                "cagr": "19.82%",
-                "max_dd": "-23.10%",
-                "calmar": 0.858,
-                "sharpe": 0.994,
-                "ex_top2_profit": "+38,238 USD",
+                "carrier": f"OKX {us_cnt} 只非杠杆高流动性 *-USDT-SWAP（纯多头 · 全仓常规 3x / 上限 5x · 自动发单关闭）",
+                "window": "2021-01 ~ 2026-12 (多年拼接+实盘资金费) & 2026-02~12 纯OKX上市窗",
+                "baseline_1x_2x": "+84.66% / +76.26% (v3.1现金: +193.39%)",
+                "v31_1x_2x": "+530.48% / +384.73%",
+                "v32_1x_2x": "+530.48% / +384.73%",
+                "pure_okx_window": "纯OKX上市后 +5.17% / +5.22% (9.8月)",
+                "cagr": "36.25%",
+                "max_dd": "-30.00%",
+                "calmar": 1.209,
+                "sharpe": 1.145,
+                "ex_top2_profit": "+365.79% (剔除前十牛股EX10仍 +366.51%)",
                 "risk_per_trade_pct": round(fw.initial_risk_pct_for(Market.US_STOCK) * 100, 2),
                 "max_slots": config.markets[Market.US_STOCK].max_open_positions,
-                "key_rules": f"严格只做多(对称做空已证伪停用) · 6席 · HV=1.0 · 1.0 ATR跳空 · 主力时段流动性保护 · MA{fw.pullback_ma_period}退出",
-                "verdict": "ACTIVE_CASH_LONG_ONLY",
-                "verdict_label": "现金多头有效 · US02永续仅观察",
-                "caveat": "US02 OKX永续实盘7.5月受多头资金费与短样本拖累为 -5.32%（Demo 仅上架 22/60 只），不宜用永续长持纯多头",
+                "max_adds": fw.pyramiding_rules_for(Market.US_STOCK)[0],
+                "key_rules": f"普查261合约剔除杠杆ETF锁定{us_cnt}标的 · 严格只做多 · 8席 · HV=1.0 · 1.0 ATR跳空 · PYR2 4:2:1递减滚仓(+1.25R/+2.50R) · MA{fw.pullback_ma_period}退出",
+                "verdict": "ACTIVE_OKX_SWAP_ROLLING",
+                "verdict_label": "启用 · 纯多4:2:1滚仓 (观察)",
+                "caveat": "多年长窗含上市前股票价格代理；纯OKX短窗(9.8月)滚仓增量尚待样本外30周期G1观察确认，自动发单保持关闭",
             },
             {
                 "id": "BTC01",
-                "name": "BTC 永续双向大波动趋势 (BTC01)",
+                "name": "BTC 永续双向 4:2:1 滚仓趋势 (BTC01)",
                 "market": "BTC",
                 "enabled": config.markets[Market.BTC].enabled,
-                "carrier": "OKX BTC-USDT-SWAP 永续合约（双向多空 · 最高 3x · 逐期正负资金费归档）",
-                "window": "2020-07 ~ 2026-12 (6.5年 OKX 1Dutc + 真实手数/资金费)",
-                "baseline_1x_2x": "+22.86% / +17.39%",
-                "v31_1x_2x": "+114.29% / +88.35%",
-                "cagr": "12.51%",
-                "max_dd": "-12.08%",
-                "calmar": 1.036,
-                "sharpe": 1.01,
-                "ex_top2_profit": "+5,199 USDT",
+                "carrier": "OKX BTC-USDT-SWAP 永续合约（双向多空 · 全仓 3x 硬封顶 · 100%真实OKX K线与资金费）",
+                "window": "2020-07 ~ 2026-12 (6.5年真实 OKX 1Dutc + 合约手数/正负资金费)",
+                "baseline_1x_2x": "+22.86% / +17.39% (v3.1首仓: +114.29%)",
+                "v31_1x_2x": "+324.42% / +264.21%",
+                "v32_1x_2x": "+324.42% / +264.21%",
+                "pure_okx_window": "6.5年全窗纯OKX | 2026窗 +60.22% / +55.74%",
+                "cagr": "25.06%",
+                "max_dd": "-24.07%",
+                "calmar": 1.041,
+                "sharpe": 1.028,
+                "ex_top2_profit": "+62.70% (12笔滚仓净贡献 +4,926 USDT)",
                 "risk_per_trade_pct": round(fw.initial_risk_pct_for(Market.BTC) * 100, 2),
                 "max_slots": config.markets[Market.BTC].max_open_positions,
-                "key_rules": f"20日双向突破 · 退出由固定4R升级为 MA{fw.pullback_ma_period} 跟踪(全三段2年周期均+25%~+32%) · HV=1.0 · +2.5R含费保本",
-                "verdict": "ACTIVE_UPGRADED",
-                "verdict_label": "有效升级 · 双向启用观察",
-                "caveat": "每日自动归档 OKX 真实资金费以突破公开 API 93 天窗口限制",
+                "max_adds": fw.pyramiding_rules_for(Market.BTC)[0],
+                "key_rules": f"20日双向突破 · PYR2 4:2:1递减滚仓(+1.25R/+2.50R同步抬全仓止损) · 3x全仓0强平(最低缓冲+46.5%) · HV=1.0 · MA{fw.pullback_ma_period}跟踪",
+                "verdict": "ACTIVE_OKX_SWAP_ROLLING",
+                "verdict_label": "启用 · 双向4:2:1滚仓 (观察)",
+                "caveat": "前两大完整周期占总净利比例较高(右尾集中特征)，维持RESEARCH_AND_SHADOW_ONLY影子核验，自动发单保持关闭",
             },
             {
                 "id": "CM01",
-                "name": "大宗商品 8 品种突破探索 (CM01)",
+                "name": f"大宗商品 {cm_cnt} 品种去NG 55日纯多滚仓 (CM01)",
                 "market": "COMMODITY",
                 "enabled": config.markets[Market.COMMODITY].enabled,
-                "carrier": "已暂停 (enabled=false) · 保留 8 合约映射供独立 CTA 模型研发",
-                "window": "2021–2026 期货代理 + 2025-06~2026-12 OKX 实盘永续",
-                "baseline_1x_2x": "6年 -4.16% | OKX -1.29%",
-                "v31_1x_2x": "55d纯多 6年 +21.57% | OKX 2x -1.51% ~ -5.50%",
-                "cagr": "—",
-                "max_dd": "-16.4% ~ -25.1%",
-                "calmar": 0.136,
-                "sharpe": 0.18,
-                "ex_top2_profit": "全线为负",
+                "carrier": f"OKX {cm_cnt} 只去天然气 *-USDT-SWAP (XAU/XAG/XPT/XPD/XCU/CL/BZ · 纯多头 · 全仓常规 3x)",
+                "window": "2021-01 ~ 2026-12 (期货代理+实盘资金费) & 2025-04~2026-12 纯OKX上市窗",
+                "baseline_1x_2x": "8品种双向 -4.16% (v3.1暂停)",
+                "v31_1x_2x": "+40.66% / +19.15%",
+                "v32_1x_2x": "+40.66% / +19.15%",
+                "pure_okx_window": "纯OKX上市后 +3.20% / -0.65% (1.0%档 +1.80%)",
+                "cagr": "5.90%",
+                "max_dd": "-25.97%",
+                "calmar": 0.227,
+                "sharpe": 0.400,
+                "ex_top2_profit": "+19.95% (前后半程 +35.9% / +37.9%)",
                 "risk_per_trade_pct": round(fw.initial_risk_pct_for(Market.COMMODITY) * 100, 2),
                 "max_slots": config.markets[Market.COMMODITY].max_open_positions,
-                "key_rules": "20d/55d突破均无稳健正期望，且OKX能源永续资金费极度畸变(BZ -38.6%/年、NG +36.4%/年)",
-                "verdict": "FALSIFIED_PAUSED",
-                "verdict_label": "诚实证伪 · 已暂停",
-                "caveat": "严禁强行调参过拟合；后续需引入展期收益(Carry)与资金费过滤单独立项",
+                "max_adds": fw.pyramiding_rules_for(Market.COMMODITY)[0],
+                "key_rules": f"剔除+36.4%/年多头重税NG · 规避原油-17%~-39%/年空头负费率严格只做多 · 55日突破 · 高波0.5x · PYR2 4:2:1滚仓 · MA{fw.pullback_ma_period}退出",
+                "verdict": "ACTIVE_OKX_SWAP_ROLLING",
+                "verdict_label": "启用 · 55日纯多滚仓 (观察)",
+                "caveat": "纯OKX上市后完整周期尚不足30个且2x成本微负，维持只读影子诊断持续积累纯合约样本，自动发单保持关闭",
             },
         ],
         "portfolio_diversification": {
-            "window": "2023-07-01 ~ 2026-12-18 (AS01 + US01现金 + BTC01 独立子账户)",
+            "window": "2023-07-01 ~ 2026-12-18 (AS01 + US01 + CM01 + BTC01 四独立子账户)",
             "correlations": {
-                "AS01_vs_US01": 0.035,
-                "AS01_vs_BTC01": -0.015,
-                "US01_vs_BTC01": 0.134,
+                "AS01_vs_US01": 0.086,
+                "AS01_vs_BTC01": -0.001,
+                "AS01_vs_CM01": 0.047,
+                "US01_vs_BTC01": 0.062,
+                "US01_vs_CM01": 0.069,
+                "BTC01_vs_CM01": 0.022,
             },
-            "equal_weight_return": "+70.65%",
-            "equal_weight_cagr": "16.70%",
-            "equal_weight_max_dd": "-11.19%",
-            "equal_weight_calmar": 1.49,
-            "equal_weight_sharpe": 1.18,
-            "capital_weighted_return": "+74.84%",
-            "capital_weighted_max_dd": "-12.22%",
-            "capital_weighted_calmar": 1.43,
+            "bit_exact_subaccount_isolation": True,
+            "margin_isolation_mode": "SHARED_OKX_MARGIN (单市场35%独立熔断 + 共享OKX账户25%总风险/20%可用保证金率双门禁)",
+            "execution_stage": "RESEARCH_AND_SHADOW_ONLY (自动下单与真实资金T47锁定关闭)",
         },
     }

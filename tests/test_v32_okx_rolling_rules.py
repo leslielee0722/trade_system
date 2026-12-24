@@ -157,3 +157,87 @@ def test_v32_live_scanner_emits_pyramid_ready_before_2_5r_breakeven(tmp_path: Pa
     flags = monitors[0]["status_flags"]
     assert any(f.startswith("TONY_PYRAMID_READY:") for f in flags), f"Expected TONY_PYRAMID_READY in {flags}"
     assert "BREAKEVEN_READY" not in flags  # +1.75R < +2.5R single-leg breakeven
+
+
+def test_v32_system_api_strategy_ledger_playbook_and_audit_sync(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    import yaml
+    from quant_system.api.server import create_app
+    from quant_system.backtest.v32_audit import load_archived_daily_funding_series
+    from quant_system.live.playbook import build_action_playbook, build_strategy_ledger_overview
+
+    cfg = load_config("config/default.yaml")
+    assert cfg.config_hash() == "449732e13321"
+    assert cfg.strategy_params_hash() == "8ad26ceeff75"
+
+    # 1. Strategy ledger reflects v3.2-okx-rolling across all 4 active markets
+    ov = build_strategy_ledger_overview(cfg)
+    assert "v3.2-okx-rolling" in ov["ledger_version"]
+    assert ov["active_config_hash"] == "449732e13321"
+    by_id = {s["id"]: s for s in ov["strategies"]}
+    assert by_id["AS01"]["enabled"] is True and by_id["AS01"]["max_adds"] == 0
+    assert by_id["US01"]["enabled"] is True and by_id["US01"]["max_adds"] == 2 and by_id["US01"]["max_slots"] == 8
+    assert by_id["CM01"]["enabled"] is True and by_id["CM01"]["max_adds"] == 2 and by_id["CM01"]["verdict"] != "FALSIFIED_PAUSED"
+    assert by_id["BTC01"]["enabled"] is True and by_id["BTC01"]["max_adds"] == 2 and by_id["BTC01"]["risk_per_trade_pct"] == 3.0
+
+    # 2. Playbook detects PYR2 4:2:1 add-on readiness on open BTC position
+    cfg_t = cfg.model_copy(deep=True)
+    cfg_t.system.data_dir = str(tmp_path / "ds")
+    cfg_t.system.reports_dir = str(tmp_path / "rep")
+    wh = DataWarehouse(cfg_t.system.data_dir, providers={Market.BTC: _NoopProvider()})
+    idx = pd.date_range(end="2026-12-20", periods=130, freq="D")
+    close = np.concatenate([np.linspace(60000.0, 75000.0, 100), np.full(29, 75200.0), np.array([79000.0])])
+    open_px = np.r_[close[0], close[:-1]]
+    wh.save_ohlcv(
+        Market.BTC,
+        "BTC/USDT",
+        pd.DataFrame(
+            {
+                "open": open_px,
+                "high": np.maximum(open_px, close) * np.r_[np.full(129, 1.03), [1.005]],
+                "low": np.minimum(open_px, close) * np.r_[np.full(129, 0.97), [0.995]],
+                "close": close,
+                "volume": np.full(len(idx), 5000.0),
+                "bar_source": "okx:swap",
+            },
+            index=idx,
+        ),
+        Timeframe.D1,
+    )
+    ledger = PortfolioLedger(tmp_path / "ds" / "ledger.db", cfg_t)
+    ledger.open_manual_position(
+        market=Market.BTC,
+        symbol="BTC/USDT",
+        direction=Direction.LONG,
+        entry_price=75500.0,
+        quantity=0.10,
+        stop_price=73500.0,
+        leverage=2.0,
+    )
+    pb = build_action_playbook(cfg_t, wh, ledger)
+    assert pb["counts"]["pyramid_addons"] == 1
+    assert pb["pyramid_addons"][0]["pyramid_plan"]["suggested_add_qty"] == 0.05
+
+    # 3. v32_audit loads canonical `funding_time_ms` + `rate` archived funding files
+    f_dir = Path(cfg_t.system.data_dir) / "okx_funding"
+    f_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "funding_time_ms": [int(pd.Timestamp("2026-12-19T08:00:00Z").timestamp() * 1000)],
+            "rate": [0.00012],
+        }
+    ).to_parquet(f_dir / "BTC-USDT-SWAP.parquet")
+    f_map, f_cov = load_archived_daily_funding_series(cfg_t.system.data_dir, {Market.BTC: ["BTC/USDT"]})
+    assert f_cov["BTC-USDT-SWAP"]["archived"] is True
+    assert (Market.BTC, "BTC/USDT") in f_map
+
+    # 4. /api/system-logic routes TONY_PYRAMID_ADDON only to US_STOCK, COMMODITY, BTC (not A_SHARE) and allows 0.030 auto risk cap
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg_t.model_dump(mode="json")), encoding="utf-8")
+    client = TestClient(create_app(config_path=cfg_path, enable_scheduler=False, env_path=tmp_path / ".env"))
+    logic = client.get("/api/system-logic").json()
+    by_mkt = {m["market"]: m for m in logic["markets_matrix"]}
+    assert by_mkt["A_SHARE"]["routed_strategies"] == ["TREND_BREAKOUT"]
+    assert "TONY_PYRAMID_ADDON" in by_mkt["US_STOCK"]["routed_strategies"]
+    assert "TONY_PYRAMID_ADDON" in by_mkt["COMMODITY"]["routed_strategies"]
+    assert "TONY_PYRAMID_ADDON" in by_mkt["BTC"]["routed_strategies"]

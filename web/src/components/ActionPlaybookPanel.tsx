@@ -50,6 +50,7 @@ export function ActionPlaybookPanel({
 
   const mustExit: any[] = playbook?.must_exit || [];
   const moveBe: any[] = playbook?.move_to_breakeven || [];
+  const pyramidAddons: any[] = playbook?.pyramid_addons || [];
   const topCands: any[] = playbook?.top_new_candidates || [];
   const beTriggerR = playbook?.breakeven_trigger_r ?? 2.5;
   const maLabel = playbook?.trailing_ma_label || "MA30";
@@ -88,7 +89,7 @@ export function ActionPlaybookPanel({
         quantity: Number(qty),
         stop_price: Number(cand.initial_stop_price),
         conviction_tier: cand.conviction_tier,
-        strategy_name: playbook?.rule_version || "v3.1-four-market",
+        strategy_name: playbook?.rule_version || "v3.2-okx-rolling",
         reason: cand.reason,
       });
       onToast?.(`已按作战计划转入本地持仓：${cand.symbol} ${qty} 股/张 @ ${fillPrice}`);
@@ -114,11 +115,11 @@ export function ActionPlaybookPanel({
             <ClipboardList size={18} />
             <h2>今日待执行动作清单（早盘作战卡）</h2>
             <span className="chip blue" style={{ whiteSpace: "normal" }}>
-              {maLabel} 趋势跟踪 · +{beTriggerR}R 含费保本 · A股同行业≤{indCap}席
+              {maLabel} 趋势跟踪 · +{beTriggerR}R 含费保本 · OKX 4:2:1 浮盈滚仓 · A股同行业≤{indCap}席
             </span>
           </div>
           <small>
-            直接汇总「必卖离场」「+{beTriggerR}R 推保本」与「新开仓最高允许追高价 / 100股整手股数」，免手工按计算器
+            直接汇总「必卖离场」「+{beTriggerR}R 推保本 / +1.25R·+2.50R 浮盈滚仓」与「新开仓最高允许追高价 / 整手张数」
           </small>
         </div>
         <small className="muted">{loading ? "同步中..." : `在途健康持有 ${playbook?.counts?.healthy_holds ?? 0} 笔`}</small>
@@ -164,20 +165,47 @@ export function ActionPlaybookPanel({
           )}
         </div>
 
-        {/* Column 2: Move Stop to +2.5R Cost-Buffered Breakeven */}
+        {/* Column 2: Move Stop to +2.5R Cost-Buffered Breakeven & PYR2 4:2:1 Rolling Add-ons */}
         <div className="record-card">
           <div className="between" style={{ marginBottom: 8 }}>
             <strong className="row" style={{ gap: 6 }}>
-              <CheckCircle2 size={15} /> ② 待上移 +{beTriggerR}R 保本
+              <CheckCircle2 size={15} /> ② 待推 +{beTriggerR}R 保本 / 4:2:1 滚仓
             </strong>
-            <span className={`chip ${moveBe.length > 0 ? "amber" : ""}`}>{moveBe.length} 笔</span>
+            <span className={`chip ${moveBe.length + pyramidAddons.length > 0 ? "amber" : ""}`}>
+              {moveBe.length + pyramidAddons.length} 笔
+            </span>
           </div>
-          {moveBe.length === 0 ? (
+          {moveBe.length === 0 && pyramidAddons.length === 0 ? (
             <small className="muted">
-              当前无新触达 +{beTriggerR}R 待推保本的持仓（未达门槛前严禁提前推保本防震出）。
+              当前无新触达 +{beTriggerR}R 待推保本或 +1.25R/+2.50R 待浮盈加仓的持仓（未达门槛严禁提前推保本防震出）。
             </small>
           ) : (
             <div style={{ display: "grid", gap: 8 }}>
+              {pyramidAddons.map((item) => (
+                <div key={`pyr:${item.position_id}`} className="info-box" style={{ padding: 8 }}>
+                  <div className="between" style={{ flexWrap: "wrap", gap: 4 }}>
+                    <strong>
+                      {item.symbol} {item.name}
+                    </strong>
+                    <span className="chip blue">{item.pyramid_plan?.label || "4:2:1浮盈加仓"}</span>
+                  </div>
+                  <div className="mono" style={{ fontSize: 12, marginTop: 4 }}>
+                    首仓 +{item.pyramid_plan?.current_initial_r}R · 建议加{" "}
+                    <strong>{item.pyramid_plan?.suggested_add_qty}</strong> · 全仓止损同步上移至{" "}
+                    <strong>{fmtPrice(item.pyramid_plan?.suggested_lifted_stop)}</strong>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    style={{ marginTop: 6 }}
+                    onClick={() =>
+                      onNavigate("positions", { market: item.market, symbol: item.symbol })
+                    }
+                  >
+                    前往核对滚仓加仓
+                  </button>
+                </div>
+              ))}
               {moveBe.map((item) => (
                 <div key={item.position_id} className="info-box" style={{ padding: 8 }}>
                   <div className="between" style={{ flexWrap: "wrap", gap: 4 }}>

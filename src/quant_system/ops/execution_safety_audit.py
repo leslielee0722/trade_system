@@ -546,6 +546,11 @@ def build_legacy_issues_audit_report(
     now_iso = _utc_now_iso()
     positions: list[dict[str, Any]] = []
     adjustments: list[dict[str, Any]] = []
+    oms_orders: list[dict[str, Any]] = []
+    order_fills: list[dict[str, Any]] = []
+    fee_events: list[dict[str, Any]] = []
+    cash_rows: list[dict[str, Any]] = []
+    legacy_alerts: list[dict[str, Any]] = []
     if db_p.exists():
         conn = sqlite3.connect(f"file:{db_p.resolve()}?mode=ro", uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
@@ -555,8 +560,159 @@ def build_legacy_issues_audit_report(
                 positions = [dict(r) for r in conn.execute("SELECT * FROM positions ORDER BY entry_time ASC").fetchall()]
             if "ledger_adjustments" in tbls:
                 adjustments = [dict(r) for r in conn.execute("SELECT * FROM ledger_adjustments ORDER BY created_at ASC").fetchall()]
+            if "oms_orders" in tbls:
+                oms_orders = [dict(r) for r in conn.execute("SELECT * FROM oms_orders ORDER BY created_at ASC").fetchall()]
+            if "order_fills" in tbls:
+                order_fills = [dict(r) for r in conn.execute("SELECT * FROM order_fills ORDER BY event_time_utc ASC").fetchall()]
+            if "fee_events" in tbls:
+                fee_events = [dict(r) for r in conn.execute("SELECT * FROM fee_events ORDER BY event_time_utc ASC").fetchall()]
+            if "cash_ledger" in tbls:
+                cash_rows = [dict(r) for r in conn.execute("SELECT * FROM cash_ledger ORDER BY rowid ASC").fetchall()]
+            if "alerts" in tbls:
+                legacy_alerts = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT alert_id, created_at, market, symbol, alert_type, severity, title, message
+                        FROM alerts
+                        WHERE alert_type IN (
+                            'STOP_LOSS', 'LIQUIDATION', 'RECONCILE_MISMATCH',
+                            'OKX_AUTO_ENTRY', 'OKX_AUTO_EXIT', 'EMERGENCY_FLATTEN', 'POSITION_EXIT'
+                        )
+                        OR title LIKE '%强平%' OR title LIKE '%止损%' OR title LIKE '%对账%'
+                        ORDER BY created_at ASC
+                        LIMIT 200
+                        """
+                    ).fetchall()
+                ]
         finally:
             conn.close()
+
+    # F37 / T33: Assemble unified chronological timeline of legacy positions, stops, fills, cashflows & liquidation notice
+    timeline: list[dict[str, Any]] = []
+    for p in positions:
+        timeline.append(
+            {
+                "event_time_utc": str(p.get("entry_time") or ""),
+                "category": "POSITION_OPEN",
+                "market": p.get("market"),
+                "symbol": p.get("symbol"),
+                "ref_id": p.get("position_id"),
+                "direction": p.get("direction"),
+                "quantity": p.get("quantity"),
+                "price": p.get("avg_entry_price"),
+                "stop_price": p.get("initial_stop_price") or p.get("current_stop_price"),
+                "notes": p.get("notes"),
+            }
+        )
+        if str(p.get("status") or "").upper() == "CLOSED" or p.get("exit_time"):
+            timeline.append(
+                {
+                    "event_time_utc": str(p.get("exit_time") or p.get("updated_at") or ""),
+                    "category": "POSITION_CLOSE_OR_STOP",
+                    "market": p.get("market"),
+                    "symbol": p.get("symbol"),
+                    "ref_id": p.get("position_id"),
+                    "direction": p.get("direction"),
+                    "quantity": p.get("quantity"),
+                    "price": p.get("exit_price"),
+                    "realized_pnl": p.get("realized_pnl"),
+                    "exit_reason": p.get("exit_reason"),
+                }
+            )
+    for o in oms_orders:
+        timeline.append(
+            {
+                "event_time_utc": str(o.get("created_at") or ""),
+                "category": "OMS_ORDER",
+                "market": o.get("market"),
+                "symbol": o.get("symbol"),
+                "ref_id": o.get("cl_ord_id"),
+                "exchange_ord_id": o.get("exchange_ord_id"),
+                "state": o.get("state"),
+                "requested_sz": o.get("requested_sz"),
+                "filled_sz": o.get("filled_sz"),
+                "avg_fill_price": o.get("avg_fill_price"),
+                "stop_loss_price": o.get("stop_loss_price"),
+                "fee_paid": o.get("fee_paid"),
+            }
+        )
+    for fl in order_fills:
+        timeline.append(
+            {
+                "event_time_utc": str(fl.get("event_time_utc") or ""),
+                "category": "EXCHANGE_FILL",
+                "market": fl.get("market"),
+                "symbol": fl.get("symbol"),
+                "ref_id": fl.get("exchange_event_id"),
+                "qty": fl.get("qty"),
+                "price": fl.get("price"),
+                "fee": fl.get("fee"),
+            }
+        )
+    for fe in fee_events:
+        timeline.append(
+            {
+                "event_time_utc": str(fe.get("event_time_utc") or ""),
+                "category": f"FEE_OR_{fe.get('fee_type', 'FUNDING')}",
+                "market": fe.get("market"),
+                "symbol": fe.get("symbol"),
+                "ref_id": fe.get("exchange_event_id"),
+                "amount": fe.get("amount"),
+                "currency": fe.get("currency"),
+            }
+        )
+    for cr in cash_rows:
+        timeline.append(
+            {
+                "event_time_utc": str(cr.get("created_at") or cr.get("timestamp") or ""),
+                "category": "CASH_MOVEMENT",
+                "market": cr.get("market"),
+                "symbol": cr.get("symbol"),
+                "ref_id": str(cr.get("entry_id") or cr.get("id") or ""),
+                "delta": cr.get("amount") or cr.get("delta"),
+                "reason": cr.get("event_type") or cr.get("reason") or cr.get("note"),
+            }
+        )
+    for adj in adjustments:
+        timeline.append(
+            {
+                "event_time_utc": str(adj.get("created_at") or ""),
+                "category": "LEDGER_ADJUSTMENT",
+                "market": adj.get("market"),
+                "symbol": adj.get("symbol"),
+                "ref_id": adj.get("adjustment_id"),
+                "position_id": adj.get("position_id"),
+                "delta_amount": adj.get("delta_amount"),
+                "status": adj.get("status"),
+                "evidence_ref": adj.get("evidence_ref"),
+            }
+        )
+    for al in legacy_alerts:
+        timeline.append(
+            {
+                "event_time_utc": str(al.get("created_at") or ""),
+                "category": f"ALERT:{al.get('alert_type')}",
+                "market": al.get("market"),
+                "symbol": al.get("symbol"),
+                "ref_id": al.get("alert_id"),
+                "severity": al.get("severity"),
+                "title": al.get("title"),
+            }
+        )
+    timeline.append(
+        {
+            "event_time_utc": "UNCORROBORATED_HISTORICAL_NOTICE",
+            "category": "PENDING_LIQUIDATION_VERIFICATION",
+            "market": "BTC",
+            "symbol": "BTC/USDT",
+            "ref_id": "LEGACY-BTC-LIQUIDATION-NOTICE",
+            "position_id": "POS-BTC-79539884",
+            "status": "PENDING_VERIFICATION",
+            "note": "OKX positions-history shows normal close (type=2, liqPenalty=0); independent exchange liquidation bill (type=3/4) still uncorroborated -> blocks G2.",
+        }
+    )
+    timeline.sort(key=lambda x: (str(x.get("event_time_utc") or "9999"), str(x.get("category") or "")))
 
     adj_by_pos = {str(a.get("position_id") or ""): a for a in adjustments}
     items: list[dict[str, Any]] = []
@@ -609,9 +765,17 @@ def build_legacy_issues_audit_report(
         "source_ledger_path": str(db_p),
         "positions_checked": len(positions),
         "adjustments_checked": len(adjustments),
+        "oms_orders_checked": len(oms_orders),
+        "fills_checked": len(order_fills),
+        "fee_events_checked": len(fee_events),
+        "cash_movements_checked": len(cash_rows),
+        "alerts_checked": len(legacy_alerts),
+        "timeline_events_count": len(timeline),
         "open_items_count": len(open_items),
+        "g2_blocked": len(open_items) > 0,
         "blocks_g2_release": len(open_items) > 0,
         "items": items,
+        "unified_timeline": timeline,
     }
 
     if output_dir is not None:
@@ -619,6 +783,11 @@ def build_legacy_issues_audit_report(
         out_p.mkdir(parents=True, exist_ok=True)
         out_f = out_p / "legacy_issues.json"
         out_f.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tl_f = out_p / "legacy_event_timeline.jsonl"
+        with tl_f.open("w", encoding="utf-8") as f_tl:
+            for ev in timeline:
+                f_tl.write(json.dumps(ev, ensure_ascii=False) + "\n")
         payload["legacy_issues_json"] = str(out_f)
+        payload["legacy_event_timeline_jsonl"] = str(tl_f)
 
     return payload

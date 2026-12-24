@@ -53,9 +53,9 @@ set -euo pipefail
 cd ~/quant-system
 git fetch -q origin main
 [[ "$(git rev-parse FETCH_HEAD)" == "$1" ]]
-RELEASE_ENTRYPOINT="$2" \
-RELEASE_CALLER_HOST="$3" \
-RELEASE_CI_CHECK_ID="$4" \
-RELEASE_CI_CHECK_URL="$5" \
+export RELEASE_ENTRYPOINT="$2"
+export RELEASE_CALLER_HOST="$3"
+export RELEASE_CI_CHECK_ID="$4"
+export RELEASE_CI_CHECK_URL="$5"
 git show "$1:scripts/release.sh" | bash -s -- "$1"
 REMOTE

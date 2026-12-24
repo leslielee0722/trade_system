@@ -159,8 +159,10 @@ class AlertLifecycleManager:
         fault_key: str,
         webhook_url: str | None = None,
         now_dt: datetime | None = None,
+        resolved_by_run_id: str | None = None,
     ) -> dict[str, Any] | None:
-        now_s = _iso(now_dt or _utc_now())
+        now = now_dt or _utc_now()
+        now_s = _iso(now)
         with self.ledger._connect() as conn:
             existing = conn.execute(
                 "SELECT * FROM alerts WHERE dedup_key = ? AND resolved = 0 ORDER BY created_at DESC LIMIT 1",
@@ -168,16 +170,33 @@ class AlertLifecycleManager:
             ).fetchone()
             if existing is None:
                 return None
+            first_s = str(existing["first_seen_at"] or existing["created_at"] or now_s)
+            first_dt = _parse_iso(first_s)
+            orig_latency = round(max(0.0, (now - first_dt).total_seconds()), 1) if first_dt is not None else 0.0
+            try:
+                det = json.loads(existing["detail_json"] or "{}")
+            except Exception:
+                det = {}
+            det["original_first_seen_at"] = first_s
+            det["original_latency_seconds"] = orig_latency
+            if resolved_by_run_id:
+                det["resolved_by_run_id"] = resolved_by_run_id
             conn.execute(
-                "UPDATE alerts SET resolved = 1, resolved_at = ?, recovered_at = ? WHERE alert_id = ?",
-                (now_s, now_s, existing["alert_id"]),
+                "UPDATE alerts SET resolved = 1, resolved_at = ?, recovered_at = ?, detail_json = ? WHERE alert_id = ?",
+                (now_s, now_s, json.dumps(det, ensure_ascii=False), existing["alert_id"]),
             )
         delivered = False
         if webhook_url:
             try:
                 r = requests.post(
                     webhook_url,
-                    json={"fault_key": fault_key, "event": "RECOVERED", "recovered_at": now_s},
+                    json={
+                        "fault_key": fault_key,
+                        "event": "RECOVERED",
+                        "recovered_at": now_s,
+                        "original_latency_seconds": orig_latency,
+                        "resolved_by_run_id": resolved_by_run_id,
+                    },
                     timeout=3.0,
                 )
                 delivered = 200 <= r.status_code < 300
@@ -186,7 +205,10 @@ class AlertLifecycleManager:
         return {
             "alert_id": str(existing["alert_id"]),
             "fault_key": fault_key,
+            "first_seen_at": first_s,
             "recovered_at": now_s,
+            "original_latency_seconds": orig_latency,
+            "resolved_by_run_id": resolved_by_run_id,
             "recovery_notified": delivered,
         }
 

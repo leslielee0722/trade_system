@@ -278,13 +278,51 @@ def verify_encrypted_backup_restore(
                     "exact_match": s_counts == counts,
                 }
 
+        funding_dir_restored = extract_dir / "okx_funding"
         funding_files_restored = (
-            sorted(p.name for p in (extract_dir / "okx_funding").glob("*.parquet"))
-            if (extract_dir / "okx_funding").is_dir()
+            sorted(p for p in funding_dir_restored.glob("*.parquet"))
+            if funding_dir_restored.is_dir()
             else []
         )
+        required_funding_cols = {"inst_id", "funding_time_ms", "funding_time_utc", "funding_rate"}
+        funding_total_rows = 0
+        funding_schema_ok = True
+        funding_parity_ok = True
+        funding_files_summary: dict[str, dict[str, Any]] = {}
+        if funding_files_restored:
+            import pandas as pd
+
+            for fp in funding_files_restored:
+                fdf = pd.read_parquet(fp)
+                cols_set = set(fdf.columns)
+                has_req = required_funding_cols.issubset(cols_set)
+                rows_n = int(len(fdf))
+                funding_total_rows += rows_n
+                if not has_req or rows_n <= 0:
+                    funding_schema_ok = False
+                src_match = True
+                if source_data_dir is not None:
+                    src_fp = Path(source_data_dir) / "okx_funding" / fp.name
+                    if src_fp.exists():
+                        src_match = _sha256_file(src_fp) == _sha256_file(fp)
+                        if not src_match:
+                            funding_parity_ok = False
+                funding_files_summary[fp.name] = {
+                    "rows": rows_n,
+                    "schema_valid": has_req,
+                    "sha256_match": src_match,
+                }
+        else:
+            funding_schema_ok = False
+
+        funding_archive_verified = (
+            len(funding_files_restored) > 0
+            and funding_total_rows > 0
+            and funding_schema_ok
+            and funding_parity_ok
+        )
         all_sqlite_ok = bool(sqlite_checks) and all(v["integrity_ok"] for v in sqlite_checks.values())
-        all_parity_ok = all(v["exact_match"] for v in row_parity.values()) if row_parity else True
+        all_parity_ok = (all(v["exact_match"] for v in row_parity.values()) if row_parity else True) and funding_parity_ok
 
         return {
             "verified_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -295,8 +333,12 @@ def verify_encrypted_backup_restore(
             "sqlite_integrity": sqlite_checks,
             "row_parity": row_parity,
             "funding_parquet_files_count": len(funding_files_restored),
-            "restore_integrity_verified": all_sqlite_ok and all_parity_ok,
+            "funding_total_rows": funding_total_rows,
+            "funding_schema_verified": funding_schema_ok,
+            "funding_archive_verified": funding_archive_verified,
+            "funding_files": funding_files_summary,
+            "restore_integrity_verified": all_sqlite_ok and all_parity_ok and funding_archive_verified,
             "environment_scope": "SECOND_INDEPENDENT_HOST" if second_independent_host else "SAME_HOST_ISOLATED_TEMPDIR",
             "second_independent_host_verified": bool(second_independent_host),
-            "dr_gate_passed": bool(second_independent_host and all_sqlite_ok and all_parity_ok),
+            "dr_gate_passed": bool(second_independent_host and all_sqlite_ok and all_parity_ok and funding_archive_verified),
         }

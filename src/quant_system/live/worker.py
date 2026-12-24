@@ -2,20 +2,21 @@
 
 Isolates time-critical operational jobs from the `quant-system` Web API & Research container:
 - Every 2m: `run_protection_watch_job` exchange protection, reconcile & independent emergency reduction guard
-- Authenticated OKX v5 Private WebSocket monitor (instant reconcile on fill / algo stop trigger)
+- Authenticated OKX v5 Private + Business WebSocket monitor (instant reconcile on fill / algo stop trigger)
 - Scheduled market scans + `15:18` A-share post-close dynamic universe refresh & completion backfill
 - Daily `00:15 UTC`: OKX historical funding-rate Parquet archival (defeats 93-day retention cliff)
 - Daily `00:20 UTC`: Spot `USD/CNY` & `USDT/CNY` FX snapshot refresh
 - Daily `00:35 UTC`: Encrypted full-state backup bundle (`ledger.db` + `shadow_ledger.db` + `okx_funding/`)
 - Twice-daily trader battle reports (`08:10` CST 1Dutc close & `15:25` CST A-share post-close)
 - Every 25s: Persists `worker_heartbeat` into `ledger.db` (`app_kv`) for Docker healthcheck & UI monitoring.
-- Persists every job execution in `worker_job_runs` with `orders_delta`, `intents_delta`, and coalesced alerts (F32).
+- Persists every job execution in `worker_job_runs` with `orders_delta`, `intents_delta`, scoped recovery
+  closure, and calendar-driven overdue scan obligation verification (F32 / F36 / F37).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -31,7 +32,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 import pandas as pd
 
 from quant_system.core.config import AppConfig, load_config
-from quant_system.core.models import Market, is_okx_swap_market
+from quant_system.core.models import Market, Timeframe, is_okx_swap_market
 from quant_system.data.funding_archiver import archive_funding_rates, get_funding_archive_status
 from quant_system.data.fx_service import get_fx_snapshot_status, refresh_fx_rates_snapshot
 from quant_system.data.store import DataWarehouse
@@ -41,6 +42,7 @@ from quant_system.execution.okx_ws_monitor import OKXPrivateWSMonitor
 from quant_system.execution.oms import PositionReconciler
 from quant_system.live.daily_digest import DailyDigestReporter
 from quant_system.live.ledger import PortfolioLedger
+from quant_system.live.market_clock import expected_sessions, session_close_utc, try_latest_bar
 from quant_system.live.operations import Operations
 from quant_system.live.playbook import build_action_playbook
 from quant_system.live.scan_jobs import ScanDrainActiveError, ScanJobCoordinator, ScanLeaseBusyError
@@ -107,27 +109,313 @@ def _protection_effective_axis(
     )
 
 
-def _scan_coverage_gaps(ledger: PortfolioLedger, enabled_markets: list[str]) -> list[str]:
+def _market_exec_tf(cfg: AppConfig, market: Market) -> Timeframe:
+    raw = cfg.framework.execution_timeframes.get(market.value, "1D").upper()
+    return Timeframe.H4 if raw == "4H" else Timeframe.D1
+
+
+def _market_post_close_grace_seconds(cfg: AppConfig, market: Market) -> float:
+    # A-share dynamic universe post-close refresh runs at 15:18 CST (18m after 15:00 CST close) -> 25m grace.
+    if market == Market.A_SHARE and cfg.markets.get(market) and cfg.markets[market].universe.dynamic_full_market:
+        return 25.0 * 60.0
+    # US_STOCK pure okx:swap 1Dutc bars confirm at D+1 00:00Z (3h after 21:00Z winter XNYS close) + 15m grace.
+    if market == Market.US_STOCK:
+        return 3.25 * 3600.0
+    return 15.0 * 60.0
+
+
+def evaluate_calendar_scan_obligations(
+    ledger: PortfolioLedger,
+    enabled_markets: list[str],
+    *,
+    now_utc: datetime | None = None,
+    expected_config_hash: str | None = None,
+    worker_started_at_utc: str | None = None,
+    startup_grace_seconds: float = 300.0,
+) -> dict[str, Any]:
+    """F36: Calendar & schedule-driven due scan obligation evaluator.
+
+    Explicitly distinguishes per enabled market:
+    - `NOT_YET_DUE`: Within post-close schedule window OR initial Worker boot grace on an empty ledger
+    - `OVERDUE_NO_JOB`: Expected trading window past deadline with no `scan_jobs` row (never created,
+      consecutive missed days, or older date `COMPLETED` while new due date has no job)
+    - `LEASE_EXPIRED`: `scan_jobs.status == 'RUNNING'` past `lease_expires_at`
+    - `IN_PROGRESS_LEASE_VALID`: Actively running within valid lease TTL
+    - `INCOMPLETE_OR_DEGRADED`: `FAILED`, `DEGRADED`, `INTERRUPTED`, `EXHAUSTED`, or superseded `config_hash`
+    - `COMPLETE`: Expected window `COMPLETED` with `is_complete_coverage == True` under `expected_config_hash`
+    - `QUERY_FAILED`: Never swallows DB errors as empty gaps (`coverage_verified = False`)
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    now_ts = pd.Timestamp(now)
+    now_utc_ts = now_ts.tz_convert("UTC") if now_ts.tzinfo else now_ts.tz_localize("UTC")
+    cfg = ledger.config
+    exp_cfg_hash = expected_config_hash if expected_config_hash is not None else cfg.config_hash()
+
+    expected_by_market: dict[str, str] = {}
+    close_utc_by_market: dict[str, pd.Timestamp] = {}
+    calendar_paused: dict[str, str] = {}
+
+    for m_str in sorted(enabled_markets):
+        try:
+            m_enum = Market(m_str)
+        except Exception:
+            continue
+        tf = _market_exec_tf(cfg, m_enum)
+        bar_ts, cal_err = try_latest_bar(m_enum, tf, now_utc_ts)
+        if cal_err is not None or bar_ts is None:
+            calendar_paused[m_str] = str(cal_err or "PAUSED_CALENDAR_UNAVAILABLE")
+            continue
+        t_close = str(bar_ts.date()) if tf == Timeframe.D1 else bar_ts.isoformat()
+        expected_by_market[m_str] = t_close
+        try:
+            if tf == Timeframe.D1:
+                close_utc_by_market[m_str] = session_close_utc(m_enum, t_close)
+            else:
+                b_utc = bar_ts.tz_convert("UTC") if bar_ts.tzinfo else bar_ts.tz_localize("UTC")
+                close_utc_by_market[m_str] = b_utc + pd.Timedelta(hours=4)
+        except Exception:
+            close_utc_by_market[m_str] = now_utc_ts
+
     if not hasattr(ledger, "get_scan_coverage_summary"):
+        return {
+            "coverage_verified": False,
+            "query_error": "LEDGER_MISSING_COVERAGE_API",
+            "gaps": ["GLOBAL:UNKNOWN:COVERAGE_API_MISSING"],
+            "markets": {},
+        }
+
+    try:
+        cov = ledger.get_scan_coverage_summary(expected_by_market=expected_by_market)
+        mkts_map = cov.get("markets") or {}
+        jobs_for_expected: dict[str, dict[str, Any] | None] = {}
+        with ledger._connect() as conn:
+            for m_str, exp_date in expected_by_market.items():
+                row = conn.execute(
+                    """
+                    SELECT job_id, market, target_close_date, status, is_complete_coverage,
+                           end_reason, config_hash, rule_version, lease_expires_at,
+                           scheduled_at, completed_at, updated_at
+                    FROM scan_jobs
+                    WHERE market = ? AND target_close_date = ?
+                    LIMIT 1
+                    """,
+                    (m_str, exp_date),
+                ).fetchone()
+                jobs_for_expected[m_str] = dict(row) if row is not None else None
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        return {
+            "coverage_verified": False,
+            "query_error": err_msg,
+            "gaps": [f"GLOBAL:UNKNOWN:COVERAGE_QUERY_FAILED({type(exc).__name__})"],
+            "markets": {},
+        }
+
+    started_dt = _parse_utc(worker_started_at_utc)
+    in_initial_boot_grace = (
+        started_dt is not None
+        and startup_grace_seconds > 0
+        and 0.0 <= (now - started_dt).total_seconds() <= startup_grace_seconds
+    )
+
+    gaps: list[str] = []
+    market_details: dict[str, dict[str, Any]] = {}
+
+    for m_str in sorted(enabled_markets):
+        if m_str in calendar_paused:
+            gaps.append(f"{m_str}:CALENDAR_UNKNOWN:PAUSED_CALENDAR_UNAVAILABLE")
+            market_details[m_str] = {
+                "market": m_str,
+                "obligation_state": "CALENDAR_UNAVAILABLE",
+                "expected_close_date": None,
+                "reason": calendar_paused[m_str],
+            }
+            continue
+
+        exp_date = expected_by_market.get(m_str)
+        if not exp_date:
+            continue
+
+        m_enum = Market(m_str)
+        m_info = mkts_map.get(m_str) or {}
+        latest_job = m_info.get("latest_job")
+        last_ok_date = m_info.get("last_successful_close_date")
+        exp_job = jobs_for_expected.get(m_str)
+        close_utc = close_utc_by_market.get(m_str)
+        post_close_grace = _market_post_close_grace_seconds(cfg, m_enum)
+        since_close_sec = (
+            (now - close_utc.to_pydatetime()).total_seconds() if close_utc is not None else 999999.0
+        )
+        within_post_close_window = 0.0 <= since_close_sec <= post_close_grace
+
+        if exp_job is None:
+            # Distinguish first-round/post-close grace vs overdue missing job (never created / older date only / streak)
+            has_any_prior_job = latest_job is not None
+            if within_post_close_window:
+                market_details[m_str] = {
+                    "market": m_str,
+                    "obligation_state": "NOT_YET_DUE",
+                    "sub_reason": "WITHIN_POST_CLOSE_SCHEDULE_WINDOW",
+                    "expected_close_date": exp_date,
+                    "seconds_since_close": round(since_close_sec, 1),
+                    "grace_seconds": post_close_grace,
+                }
+                continue
+            if not has_any_prior_job and in_initial_boot_grace:
+                market_details[m_str] = {
+                    "market": m_str,
+                    "obligation_state": "NOT_YET_DUE",
+                    "sub_reason": "INITIAL_STARTUP_GRACE",
+                    "expected_close_date": exp_date,
+                    "worker_age_seconds": round((now - started_dt).total_seconds(), 1) if started_dt else None,
+                    "startup_grace_seconds": startup_grace_seconds,
+                }
+                continue
+
+            missed_dates = [exp_date]
+            if last_ok_date and last_ok_date < exp_date:
+                try:
+                    start_check = (pd.Timestamp(last_ok_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+                    es = expected_sessions(m_enum, start_check, exp_date, now_utc=now_utc_ts, grace_minutes=15)
+                    due_list = [s["target_close_date"] for s in es.get("sessions", []) if s.get("due")]
+                    if due_list:
+                        missed_dates = due_list
+                except Exception:
+                    missed_dates = [exp_date]
+
+            gaps.append(f"{m_str}:{exp_date}:OVERDUE_NO_JOB")
+            market_details[m_str] = {
+                "market": m_str,
+                "obligation_state": "OVERDUE_NO_JOB",
+                "expected_close_date": exp_date,
+                "last_successful_close_date": last_ok_date,
+                "missed_due_dates": missed_dates,
+                "missed_window_count": len(missed_dates),
+                "overdue_seconds": round(max(0.0, since_close_sec), 1),
+            }
+            continue
+
+        j_st = str(exp_job.get("status") or "").upper()
+        j_comp = bool(int(exp_job.get("is_complete_coverage") or 0))
+        j_ch = str(exp_job.get("config_hash") or "")
+
+        if j_st == "RUNNING":
+            lease_exp_dt = _parse_utc(exp_job.get("lease_expires_at"))
+            if lease_exp_dt is None or now >= lease_exp_dt:
+                gaps.append(f"{m_str}:{exp_date}:LEASE_EXPIRED")
+                market_details[m_str] = {
+                    "market": m_str,
+                    "obligation_state": "LEASE_EXPIRED",
+                    "expected_close_date": exp_date,
+                    "job_id": exp_job.get("job_id"),
+                    "lease_expires_at": exp_job.get("lease_expires_at"),
+                }
+            else:
+                market_details[m_str] = {
+                    "market": m_str,
+                    "obligation_state": "IN_PROGRESS_LEASE_VALID",
+                    "expected_close_date": exp_date,
+                    "job_id": exp_job.get("job_id"),
+                    "lease_expires_at": exp_job.get("lease_expires_at"),
+                }
+            continue
+
+        if exp_cfg_hash and j_ch and j_ch != exp_cfg_hash:
+            gaps.append(f"{m_str}:{exp_date}:CONFIG_SUPERSEDED")
+            market_details[m_str] = {
+                "market": m_str,
+                "obligation_state": "INCOMPLETE_OR_DEGRADED",
+                "expected_close_date": exp_date,
+                "job_id": exp_job.get("job_id"),
+                "end_reason": "CONFIG_SUPERSEDED",
+            }
+            continue
+
+        if j_st != "COMPLETED" or not j_comp:
+            end_r = str(exp_job.get("end_reason") or j_st or "INCOMPLETE")
+            gaps.append(f"{m_str}:{exp_date}:{end_r}")
+            market_details[m_str] = {
+                "market": m_str,
+                "obligation_state": "INCOMPLETE_OR_DEGRADED",
+                "expected_close_date": exp_date,
+                "job_id": exp_job.get("job_id"),
+                "status": j_st,
+                "end_reason": end_r,
+            }
+            continue
+
+        comp_dt = _parse_utc(exp_job.get("completed_at"))
+        orig_delay_sec = (
+            round(max(0.0, (comp_dt - close_utc.to_pydatetime()).total_seconds()), 1)
+            if (comp_dt is not None and close_utc is not None)
+            else None
+        )
+        market_details[m_str] = {
+            "market": m_str,
+            "obligation_state": "COMPLETE",
+            "expected_close_date": exp_date,
+            "job_id": exp_job.get("job_id"),
+            "completed_at": exp_job.get("completed_at"),
+            "original_completion_delay_seconds": orig_delay_sec,
+        }
+
+    return {
+        "coverage_verified": True,
+        "query_error": None,
+        "gaps": gaps,
+        "markets": market_details,
+    }
+
+
+def _format_ws_axis_description(ws_st: dict[str, Any]) -> str:
+    if not ws_st:
+        return "DISCONNECTED"
+    conns = ws_st.get("connections") or {}
+    priv = conns.get("private") or {}
+    biz = conns.get("business") or {}
+    if ws_st.get("all_channels_ready"):
+        p_subs = ",".join(priv.get("subscribed_channels") or [])
+        b_subs = ",".join(biz.get("subscribed_channels") or [])
+        return f"READY_ALL_SUBSCRIBED(private=[{p_subs}],business=[{b_subs}])"
+    ws_h = str(ws_st.get("ws_health_state") or ws_st.get("auth_state") or "")
+    if priv or biz:
+        p_st = priv.get("channel_state") or ("LOGGED_IN" if priv.get("logged_in") else "DISCONNECTED")
+        b_st = biz.get("channel_state") or ("LOGGED_IN" if biz.get("logged_in") else "DISCONNECTED")
+        return f"{ws_h or 'DEGRADED'}(private={p_st},business={b_st})"
+    if ws_st.get("authenticated") and ws_st.get("all_channels_ready") is not False:
+        return "AUTHENTICATED"
+    return ws_h or ("CONNECTED_UNAUTH" if ws_st.get("connected") else "DISCONNECTED")
+
+
+def _recent_fault_resolutions(ledger: PortfolioLedger, limit: int = 10) -> list[dict[str, Any]]:
+    if not hasattr(ledger, "list_worker_job_runs"):
         return []
     try:
-        cov = ledger.get_scan_coverage_summary()
-        mkts_map = cov.get("markets") or {}
-        gaps: list[str] = []
-        for mkt in sorted(enabled_markets):
-            m_info = mkts_map.get(mkt) or {}
-            latest_job = m_info.get("latest_job")
-            if not latest_job:
-                continue
-            j_st = str(latest_job.get("status") or "").upper()
-            j_comp = bool(latest_job.get("is_complete_coverage"))
-            if j_st == "RUNNING":
-                continue
-            if j_st != "COMPLETED" or not j_comp:
-                t_close = str(latest_job.get("target_close_date") or "unknown")
-                end_r = str(latest_job.get("end_reason") or j_st or "INCOMPLETE")
-                gaps.append(f"{mkt}:{t_close}:{end_r}")
-        return gaps
+        rows = ledger.list_worker_job_runs(limit=40)
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if r.get("resolved_by_run_id"):
+                st_dt = _parse_utc(r.get("started_at_utc"))
+                res_dt = _parse_utc(r.get("resolved_at_utc"))
+                lat = (
+                    round(max(0.0, (res_dt - st_dt).total_seconds()), 1)
+                    if (st_dt is not None and res_dt is not None)
+                    else None
+                )
+                out.append(
+                    {
+                        "fault_run_id": r.get("run_id"),
+                        "job_name": r.get("job_name"),
+                        "fault_key": r.get("fault_key"),
+                        "original_started_at_utc": r.get("started_at_utc"),
+                        "resolved_at_utc": r.get("resolved_at_utc"),
+                        "original_latency_seconds": lat,
+                        "resolved_by_run_id": r.get("resolved_by_run_id"),
+                    }
+                )
+                if len(out) >= limit:
+                    break
+        return out
     except Exception:
         return []
 
@@ -139,19 +427,13 @@ def read_worker_heartbeat(
     protection_max_age_seconds: float = 300.0,
     lease_busy_timeout_seconds: float = 900.0,
     max_consecutive_lease_skips: int = 2,
+    startup_grace_seconds: float = 300.0,
     expected_config_hash: str | None = None,
     expected_commit: str | None = None,
     expected_markets: list[str] | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Read-only check of dedicated `quant-worker` process, config identity, and 4-axis business job health (F32).
-
-    Enforces strict grading across Docker healthcheck (`qsys worker-health`), API, and UI:
-    - Unresolved `FAILED` or `DEGRADED` on any critical job (`startup_recovery`, `protect`, `live_scan`,
-      `a_share_post_close_sync`), stale/mismatched protection, or unresolved scan coverage gap marks `healthy=False`.
-    - `SKIPPED_LEASE_BUSY` is temporarily deferred while within `lease_busy_timeout_seconds` AND below
-      `max_consecutive_lease_skips`, after which it escalates to `LEASE_CONTENTION_TIMEOUT` (`healthy=False`).
-    """
+    """Read-only check of dedicated `quant-worker` process, config identity, and 4-axis business job health (F32 / F36 / F37)."""
     now = now_utc or datetime.now(timezone.utc)
     ext_axis, ext_source = _external_alert_delivery_axis(ledger)
     prot_eff, prot_reason, prot_source = _protection_effective_axis(
@@ -225,7 +507,6 @@ def read_worker_heartbeat(
                 elif ust == "SKIPPED_LEASE_BUSY":
                     lease_rows_by_job.setdefault(jn, []).append(u_row)
 
-        # Also inspect latest_jobs directly in case raw rows were inserted without unresolved flags
         for jn in CRITICAL_WORKER_JOBS:
             lj = latest_jobs.get(jn)
             if not lj or lj.get("resolved", True):
@@ -262,13 +543,23 @@ def read_worker_heartbeat(
             else:
                 deferred_lease_jobs.append(jn)
 
-        scan_gap_markets = _scan_coverage_gaps(ledger, exp_mkts)
+        obligations = evaluate_calendar_scan_obligations(
+            ledger,
+            exp_mkts,
+            now_utc=now,
+            expected_config_hash=exp_ch,
+            worker_started_at_utc=payload.get("started_at_utc"),
+            startup_grace_seconds=startup_grace_seconds,
+        )
+        coverage_verified = bool(obligations["coverage_verified"])
+        scan_gap_markets = list(obligations["gaps"])
 
         scan_job_faults = [
-            jn for jn in SCAN_FAMILY_JOBS
+            jn
+            for jn in SCAN_FAMILY_JOBS
             if jn in failed_critical_jobs or jn in degraded_critical_jobs or jn in timed_out_lease_jobs
         ]
-        scan_jobs_healthy = (len(scan_job_faults) == 0) and (len(scan_gap_markets) == 0)
+        scan_jobs_healthy = coverage_verified and (len(scan_job_faults) == 0) and (len(scan_gap_markets) == 0)
 
         protect_job_fault = ("protect" in failed_critical_jobs) or ("protect" in degraded_critical_jobs)
         mon_state = str(((payload.get("ops_summary") or {}).get("monitor") or {}).get("state") or "")
@@ -283,8 +574,6 @@ def read_worker_heartbeat(
             eff_prot = prot_eff
             eff_prot_reason = prot_reason
         else:
-            # Local-only / pre-first-reconcile with OKX unconfigured: protection_effective stays False for OKX trading,
-            # while worker daemon process health is not faulted when OKX keys are unconfigured.
             protect_gate_ok = True
             eff_prot = False
             eff_prot_reason = prot_reason
@@ -306,31 +595,30 @@ def read_worker_heartbeat(
             reasons.append(f"LEASE_CONTENTION_TIMEOUT:{','.join(timed_out_lease_jobs)}")
         if not protect_gate_ok and not protect_job_fault:
             reasons.append(f"PROTECTION_INEFFECTIVE:{eff_prot_reason}")
-        if scan_gap_markets:
+        if not coverage_verified:
+            reasons.append(f"SCAN_COVERAGE_QUERY_FAILED:{obligations.get('query_error')}")
+        elif scan_gap_markets:
             reasons.append(f"SCAN_COVERAGE_GAPS:{','.join(scan_gap_markets)}")
 
         healthy = process_running and config_ok and commit_ok and protect_gate_ok and scan_jobs_healthy
         if healthy:
             health_grade = "TRANSIENT_LEASE_BUSY" if deferred_lease_jobs else "HEALTHY"
-        elif not process_running or not config_ok or not commit_ok or failed_critical_jobs:
+        elif not process_running or not config_ok or not commit_ok or failed_critical_jobs or not coverage_verified:
             health_grade = "UNHEALTHY"
         else:
             health_grade = "DEGRADED"
 
         ws_st = payload.get("ws_monitor") or {}
-        ws_desc = (
-            "AUTHENTICATED"
-            if ws_st.get("authenticated")
-            else str(ws_st.get("auth_state") or ("CONNECTED_UNAUTH" if ws_st.get("connected") else "DISCONNECTED"))
-        )
+        ws_desc = _format_ws_axis_description(ws_st)
         axis_sources = {
             "process_running": (
                 f"app_kv.worker_heartbeat (status={status_str or 'UNKNOWN'}, age={age:.1f}s, "
                 f"commit={hb_commit}, pid={payload.get('pid')})"
             ),
             "scan_jobs_healthy": (
-                f"worker_job_runs + scan_jobs (failed={failed_critical_jobs}, degraded={degraded_critical_jobs}, "
-                f"lease_timeout={timed_out_lease_jobs}, lease_deferred={deferred_lease_jobs}, gaps={scan_gap_markets})"
+                f"worker_job_runs + calendar_obligations (verified={coverage_verified}, failed={failed_critical_jobs}, "
+                f"degraded={degraded_critical_jobs}, lease_timeout={timed_out_lease_jobs}, "
+                f"lease_deferred={deferred_lease_jobs}, gaps={scan_gap_markets})"
             ),
             "protection_effective": f"{prot_source}; worker_job_runs.protect; okx_ws={ws_desc}",
             "external_alert_delivered": ext_source,
@@ -342,6 +630,10 @@ def read_worker_heartbeat(
             "health_grade": health_grade,
             "health_reason": "OK" if healthy else "; ".join(reasons),
             "age_seconds": round(age, 1),
+            "has_reconcile_record": has_reconcile_record,
+            "scan_coverage_verified": coverage_verified,
+            "scan_obligations": obligations,
+            "recent_resolutions": _recent_fault_resolutions(ledger),
             "axes": {
                 "process_running": process_running,
                 "scan_jobs_healthy": scan_jobs_healthy,
@@ -384,6 +676,7 @@ class QuantBackgroundWorker:
         self.digest_reporter = DailyDigestReporter(self.cfg, self.ledger)
         self.alerts = AlertLifecycleManager(self.ledger)
         self.deploy_commit = (os.environ.get("DEPLOYMENT_COMMIT") or "local").strip()
+        self.started_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.startup_drain_wait_seconds = float(os.environ.get("QUANT_STARTUP_DRAIN_WAIT_SEC") or 12.0)
         self._stop_event = threading.Event()
         self._post_drain_retry_lock = threading.Lock()
@@ -399,7 +692,7 @@ class QuantBackgroundWorker:
         return OKXExecutionAdapter(creds)
 
     def _on_okx_ws_event(self, channel: str, _msg: dict[str, Any]) -> None:
-        """Triggered immediately on OKX private WebSocket order/algo/position push."""
+        """Triggered immediately on OKX private/business WebSocket order/algo/position push."""
         try:
             creds = self.env_store.load_okx()
             if creds.is_configured and self.cfg.system.environment != "research":
@@ -415,6 +708,7 @@ class QuantBackgroundWorker:
             "status": status,
             "hostname": socket.gethostname(),
             "pid": os.getpid(),
+            "started_at_utc": getattr(self, "started_at_utc", now_iso),
             "deployment_commit": self.deploy_commit,
             "rule_version": ident["rule_version"],
             "config_hash": ident["config_hash"],
@@ -453,6 +747,99 @@ class QuantBackgroundWorker:
         finally:
             self._post_drain_retry_lock.release()
 
+    def _resolve_verified_scan_fault_keys(
+        self,
+        *,
+        job_name: str,
+        cfg_hash: str,
+        now_dt: datetime,
+    ) -> tuple[list[str], dict[str, Any]]:
+        """F36: Only close scan-family faults when coverage query succeeds AND target scope is verified COMPLETE."""
+        job_fault_key = f"WORKER_JOB:{job_name}"
+        lease_fault_key = f"WORKER_LEASE_CONTENTION:{job_name}"
+        obligations = evaluate_calendar_scan_obligations(
+            self.ledger,
+            self.cfg.enabled_markets_list(),
+            now_utc=now_dt,
+            expected_config_hash=cfg_hash,
+            worker_started_at_utc=getattr(self, "started_at_utc", None),
+        )
+        if not obligations["coverage_verified"]:
+            # Coverage query failed -> NEVER close existing faults or alerts while coverage is unknown!
+            return [], obligations
+
+        if obligations["gaps"]:
+            # Only close faults strictly scoped to markets/dates that are now COMPLETE, never global/incomplete ones!
+            resolves_fks: list[str] = []
+            open_rows = (
+                self.ledger.list_unresolved_worker_job_runs()
+                if hasattr(self.ledger, "list_unresolved_worker_job_runs")
+                else []
+            )
+            mkts_obs = obligations.get("markets") or {}
+            for u_row in open_rows:
+                if str(u_row.get("config_hash") or cfg_hash) != cfg_hash:
+                    continue
+                u_fk = str(u_row.get("fault_key") or "")
+                u_det = u_row.get("detail") or {}
+                scope_dates = u_det.get("target_close_dates") if isinstance(u_det.get("target_close_dates"), dict) else {}
+                if scope_dates and all(
+                    (mkts_obs.get(m) or {}).get("obligation_state") == "COMPLETE"
+                    and (mkts_obs.get(m) or {}).get("expected_close_date") == dt
+                    for m, dt in scope_dates.items()
+                ):
+                    if u_fk:
+                        resolves_fks.append(u_fk)
+            return list(dict.fromkeys(resolves_fks)), obligations
+
+        # Coverage verified with 0 gaps -> safe to close same-config scan-family faults
+        resolves_fks = [job_fault_key, lease_fault_key]
+        open_rows = (
+            self.ledger.list_unresolved_worker_job_runs()
+            if hasattr(self.ledger, "list_unresolved_worker_job_runs")
+            else []
+        )
+        mkts_obs = obligations.get("markets") or {}
+        for u_row in open_rows:
+            u_jn = str(u_row.get("job_name") or "")
+            if u_jn not in SCAN_FAMILY_JOBS:
+                continue
+            if str(u_row.get("config_hash") or cfg_hash) != cfg_hash:
+                continue
+            u_fk = str(u_row.get("fault_key") or "")
+            u_det = u_row.get("detail") or {}
+            scope_dates = u_det.get("target_close_dates") if isinstance(u_det.get("target_close_dates"), dict) else {}
+            if scope_dates:
+                # Verify every scoped (market, target_close_date) is actually COMPLETED in scan_jobs
+                all_scoped_done = True
+                try:
+                    with self.ledger._connect() as conn:
+                        for m_s, dt_s in scope_dates.items():
+                            r_chk = conn.execute(
+                                "SELECT status, is_complete_coverage, config_hash FROM scan_jobs WHERE market = ? AND target_close_date = ?",
+                                (m_s, dt_s),
+                            ).fetchone()
+                            if (
+                                r_chk is None
+                                or str(r_chk["status"]).upper() != "COMPLETED"
+                                or int(r_chk["is_complete_coverage"] or 0) != 1
+                                or str(r_chk["config_hash"] or cfg_hash) != cfg_hash
+                            ):
+                                all_scoped_done = False
+                                break
+                except Exception:
+                    all_scoped_done = False
+                if not all_scoped_done:
+                    continue
+            elif any(
+                (mkts_obs.get(m) or {}).get("obligation_state") not in {"COMPLETE", "NOT_YET_DUE"}
+                for m in self.cfg.enabled_markets_list()
+            ):
+                continue
+            if u_fk:
+                resolves_fks.append(u_fk)
+        return list(dict.fromkeys(resolves_fks)), obligations
+
     def _execute_tracked_job(
         self,
         *,
@@ -461,27 +848,34 @@ class QuantBackgroundWorker:
         fn: Callable[[], tuple[str, str | None, dict[str, Any]]],
     ) -> dict[str, Any]:
         run_id = f"wjr_{job_name}_{uuid.uuid4().hex[:12]}"
-        started_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        started_dt = datetime.now(timezone.utc)
+        started_iso = started_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         o_before, i_before = self.ledger.count_oms_orders_and_intents()
         job_fault_key = f"WORKER_JOB:{job_name}"
         lease_fault_key = f"WORKER_LEASE_CONTENTION:{job_name}"
+        cfg_hash = self.cfg.config_hash()
         try:
             status_raw, attempt_id, detail = fn()
             status = str(status_raw or "COMPLETED").upper()
-            finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            finished_dt = datetime.now(timezone.utc)
+            finished_iso = finished_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
             o_after, i_after = self.ledger.count_oms_orders_and_intents()
+            eff_detail = dict(detail or {})
 
             resolves_fks: list[str] = []
+            coverage_check_failed = False
             if status == "COMPLETED":
-                resolves_fks = [job_fault_key, lease_fault_key]
-                # If a scan/recovery job completes and all enabled market scan windows are now complete,
-                # close any cross-job scan-family faults (e.g. prior startup_recovery or live_scan gap).
-                if job_name in SCAN_FAMILY_JOBS and not _scan_coverage_gaps(
-                    self.ledger, self.cfg.enabled_markets_list()
-                ):
-                    for sj in SCAN_FAMILY_JOBS:
-                        resolves_fks.extend([f"WORKER_JOB:{sj}", f"WORKER_LEASE_CONTENTION:{sj}"])
-                    resolves_fks = list(dict.fromkeys(resolves_fks))
+                if job_name in SCAN_FAMILY_JOBS:
+                    resolves_fks, obs = self._resolve_verified_scan_fault_keys(
+                        job_name=job_name,
+                        cfg_hash=cfg_hash,
+                        now_dt=finished_dt,
+                    )
+                    if not obs["coverage_verified"]:
+                        coverage_check_failed = True
+                        eff_detail["coverage_verification_error"] = obs.get("query_error")
+                else:
+                    resolves_fks = [job_fault_key, lease_fault_key]
 
             rec = self.ledger.record_worker_job_run(
                 run_id=run_id,
@@ -494,21 +888,28 @@ class QuantBackgroundWorker:
                 orders_delta=o_after - o_before,
                 intents_delta=i_after - i_before,
                 rule_version=self.cfg.framework.rule_version,
-                config_hash=self.cfg.config_hash(),
+                config_hash=cfg_hash,
                 deployment_commit=self.deploy_commit,
-                detail=detail,
-                resolves_fault_keys=resolves_fks if status == "COMPLETED" else [],
+                detail=eff_detail,
+                resolves_fault_keys=resolves_fks if (status == "COMPLETED" and not coverage_check_failed) else [],
             )
-            if status == "COMPLETED":
+            # Notice: in ledger.record_worker_job_run, if target_fks is empty and status=="COMPLETED",
+            # it defaulted to `[WORKER_JOB:job_name, WORKER_LEASE_CONTENTION:job_name]`.
+            # When `coverage_check_failed` is True, we explicitly pass a non-matching sentinel to prevent ANY resolution!
+            if status == "COMPLETED" and not coverage_check_failed:
                 for fk in resolves_fks:
-                    self.alerts.record_recovery(fault_key=fk)
-                # Keep legacy fault key compatible as well
-                self.alerts.record_recovery(fault_key=f"WORKER_JOB_FAIL:{job_name}")
+                    self.alerts.record_recovery(fault_key=fk, now_dt=finished_dt, resolved_by_run_id=run_id)
+                if job_fault_key in resolves_fks:
+                    self.alerts.record_recovery(
+                        fault_key=f"WORKER_JOB_FAIL:{job_name}",
+                        now_dt=finished_dt,
+                        resolved_by_run_id=run_id,
+                    )
             elif status == "DEGRADED":
                 deg_reason = str(
-                    (detail or {}).get("degraded_reason")
-                    or (detail or {}).get("recovery_status")
-                    or (detail or {}).get("reason")
+                    eff_detail.get("degraded_reason")
+                    or eff_detail.get("recovery_status")
+                    or eff_detail.get("reason")
                     or "DEGRADED"
                 )
                 self.alerts.report_fault(
@@ -521,7 +922,7 @@ class QuantBackgroundWorker:
                     message=f"任务 `{job_name}` ({trigger_source}) 处于降级状态: `{deg_reason[:220]}` (run_id={run_id})",
                 )
             elif status == "SKIPPED_LEASE_BUSY":
-                busy_reason = str((detail or {}).get("reason") or "LEASE_BUSY")
+                busy_reason = str(eff_detail.get("reason") or "LEASE_BUSY")
                 self.alerts.report_fault(
                     fault_key=lease_fault_key,
                     market="GLOBAL",
@@ -547,7 +948,7 @@ class QuantBackgroundWorker:
                 intents_delta=i_after - i_before,
                 error_detail=err_msg,
                 rule_version=self.cfg.framework.rule_version,
-                config_hash=self.cfg.config_hash(),
+                config_hash=cfg_hash,
                 deployment_commit=self.deploy_commit,
                 fault_key=job_fault_key,
             )
@@ -564,12 +965,7 @@ class QuantBackgroundWorker:
             return rec
 
     def run_emergency_and_reduction_guard(self, *, push_webhooks: bool | None = None) -> dict[str, Any] | None:
-        """F31: Independent emergency de-risking guard.
-
-        Decoupled from `ops.scan` and `SAFE_MODE_VERSION_MISMATCH`: executes immediately whenever
-        account-level `EMERGENCY_FLATTEN` or per-market `EMERGENCY_FLATTEN_MARKET` is active,
-        even if a scan lease is busy, draining, timed out, or in migration safe mode!
-        """
+        """F31: Independent emergency de-risking guard."""
         ks = self.ledger.get_kill_switch()
         need_acct_flat = bool(ks.get("active") and ks.get("mode") == "EMERGENCY_FLATTEN")
         need_mkt_flat = any(
@@ -633,6 +1029,14 @@ class QuantBackgroundWorker:
             rec_status = str(res.get("status") or "COMPLETED")
             exhausted = list(res.get("exhausted_markets") or [])
             persisted = (scan_res or {}).get("persisted_jobs") or {}
+            job_ids = (scan_res or {}).get("job_ids") or res.get("job_ids") or {}
+            att_ids = (scan_res or {}).get("attempt_ids") or {}
+            target_dates = {
+                m: j.get("target_close_date")
+                for m, j in sorted(persisted.items())
+                if isinstance(j, dict) and j.get("target_close_date")
+            }
+            first_att = next(iter(att_ids.values()), None) if isinstance(att_ids, dict) and att_ids else None
             incomplete_recovered = [
                 f"{m}:{j.get('end_reason') or j.get('status')}"
                 for m, j in sorted(persisted.items())
@@ -661,9 +1065,12 @@ class QuantBackgroundWorker:
                     else rec_status
                 )
 
-            return st, None, {
+            return st, first_att, {
                 "recovery_status": rec_status,
                 "recovered_markets": res.get("recovered_markets", []),
+                "job_ids": job_ids,
+                "attempt_ids": att_ids,
+                "target_close_dates": target_dates,
                 "exhausted_markets": exhausted,
                 "incomplete_recovered": incomplete_recovered,
                 "drain_waited_seconds": waited_sec,
@@ -676,7 +1083,6 @@ class QuantBackgroundWorker:
         wh = self.ledger.get_webhook_config()
 
         def _inner() -> tuple[str, str | None, dict[str, Any]]:
-            # F31: Always service emergency flatten BEFORE attempting scan lease!
             pre_emerg = self.run_emergency_and_reduction_guard(push_webhooks=bool(wh.get("enabled", True)))
             scan_res: dict[str, Any] | None = None
             lease_skipped = False
@@ -703,7 +1109,6 @@ class QuantBackgroundWorker:
                     "pre_emergency": pre_emerg.get("status") if pre_emerg else None,
                 }
             finally:
-                # F31: Even if scan triggered a halt or raised an error, run emergency de-risking immediately!
                 post_emerg = self.run_emergency_and_reduction_guard(push_webhooks=bool(wh.get("enabled", True)))
 
             auto_res: dict[str, Any] | None = None
@@ -721,6 +1126,11 @@ class QuantBackgroundWorker:
             job_ids = scan_res.get("job_ids", {}) if isinstance(scan_res, dict) else {}
             att_ids = scan_res.get("attempt_ids", {}) if isinstance(scan_res, dict) else {}
             persisted_jobs = scan_res.get("persisted_jobs", {}) if isinstance(scan_res, dict) else {}
+            target_dates = {
+                m: j.get("target_close_date")
+                for m, j in sorted(persisted_jobs.items())
+                if isinstance(j, dict) and j.get("target_close_date")
+            }
             incomplete_mkts = [
                 f"{m}:{j.get('end_reason') or j.get('status')}"
                 for m, j in sorted(persisted_jobs.items())
@@ -734,6 +1144,7 @@ class QuantBackgroundWorker:
                 {
                     "job_ids": job_ids,
                     "attempt_ids": att_ids,
+                    "target_close_dates": target_dates,
                     "data_gaps_count": len((scan_res or {}).get("data_gaps", [])),
                     "incomplete_markets": incomplete_mkts,
                     "degraded_reason": (
@@ -761,10 +1172,11 @@ class QuantBackgroundWorker:
             a_win = expected_wins.get(Market.A_SHARE)
             has_pre_refresh = False
             already_completed = False
+            a_close_str = ""
             if a_win is not None:
-                _, a_close = a_win
+                _, a_close_str = a_win
                 recent_a = self.ledger.list_scan_jobs(market=Market.A_SHARE.value, limit=3)
-                match_a = next((j for j in recent_a if j["target_close_date"] == a_close), None)
+                match_a = next((j for j in recent_a if j["target_close_date"] == a_close_str), None)
                 if match_a is not None:
                     if match_a.get("is_complete_coverage") and match_a.get("status") == "COMPLETED":
                         already_completed = True
@@ -774,16 +1186,32 @@ class QuantBackgroundWorker:
                 return "COMPLETED", None, {"branch": "ALREADY_COMPLETED_PRESERVED", "sync_status": sync_res.get("status")}
             if has_pre_refresh:
                 rec_res = self.scan_coordinator.recover_on_startup(refresh=True, push_webhooks=False)
-                p_jobs = ((rec_res.get("scan_result") or {}).get("persisted_jobs") or {})
+                rec_scan = rec_res.get("scan_result") or {}
+                p_jobs = rec_scan.get("persisted_jobs") or {}
+                job_ids = rec_scan.get("job_ids") or rec_res.get("job_ids") or {}
+                att_ids = rec_scan.get("attempt_ids") or {}
+                target_dates = {
+                    m: j.get("target_close_date")
+                    for m, j in sorted(p_jobs.items())
+                    if isinstance(j, dict) and j.get("target_close_date")
+                }
+                if a_close_str and Market.A_SHARE.value not in target_dates:
+                    target_dates[Market.A_SHARE.value] = a_close_str
+                a_att = att_ids.get(Market.A_SHARE.value) or (
+                    next(iter(att_ids.values()), None) if isinstance(att_ids, dict) and att_ids else None
+                )
                 a_job = p_jobs.get(Market.A_SHARE.value)
                 a_incomplete = isinstance(a_job, dict) and (
                     a_job.get("status") != "COMPLETED" or not a_job.get("is_complete_coverage")
                 )
                 rec_ok = rec_res.get("status") in {"RECOVERED", "NO_RECOVERY_NEEDED"} and not a_incomplete
-                return ("COMPLETED" if rec_ok else "DEGRADED"), None, {
+                return ("COMPLETED" if rec_ok else "DEGRADED"), a_att, {
                     "branch": "RECOVERY_BACKFILL_ZERO_ORDER",
                     "recovery_status": rec_res.get("status"),
                     "recovered_markets": rec_res.get("recovered_markets", []),
+                    "job_ids": job_ids,
+                    "attempt_ids": att_ids,
+                    "target_close_dates": target_dates,
                     "degraded_reason": "" if rec_ok else f"POST_CLOSE_RECOVERY_{rec_res.get('status')}",
                 }
             sub = self.run_scheduled_scan(trigger_type="POST_CLOSE")

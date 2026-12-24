@@ -1470,9 +1470,12 @@ class PortfolioLedger:
             eff_grade = severity_grade
 
         eff_resolved = int(st_up == "COMPLETED") if resolved is None else int(bool(resolved))
-        target_fks: list[str] = list(resolves_fault_keys or [])
-        if st_up == "COMPLETED" and not target_fks:
-            target_fks = [f"WORKER_JOB:{job_name}", f"WORKER_LEASE_CONTENTION:{job_name}"]
+        if resolves_fault_keys is None:
+            target_fks: list[str] = (
+                [f"WORKER_JOB:{job_name}", f"WORKER_LEASE_CONTENTION:{job_name}"] if st_up == "COMPLETED" else []
+            )
+        else:
+            target_fks = list(resolves_fault_keys)
 
         closed_ids: list[str] = []
         res_ts = finished_at_utc or started_at_utc

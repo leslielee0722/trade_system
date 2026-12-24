@@ -2,41 +2,67 @@
 
 **计划起点**　[提交 c7f39d5](https://github.com/leslielee0722/trade_system/commit/c7f39d58cd8e3dbf71296463c29d9cf6a0dd2c0a) · 应用 2.9.0 · 策略 `v3.0-shadow` · 配置摘要 `f65cd57c43cb`
 
-**本轮核验**　2026 年 12 月 24 日 11:25（北京时间）。本地、GitHub 主分支和腾讯云 Web/Worker 均为 [`2936f38`](https://github.com/leslielee0722/trade_system/commit/2936f3813bc40a319e8725149532b9fa328f5e68)。云端与本地配置一致，为 **`paper / v3.2-okx-rolling / 449732e13321`**，策略参数摘要 `8ad26ceeff75`、运行摘要 `5376f0464af2`，启用 A 股、BTC、商品与美股。
+**本轮核验**　2026 年 12 月 24 日 12:56（北京时间）。本地与 GitHub 主分支为 [`290da3b`](https://github.com/leslielee0722/trade_system/commit/290da3ba4f62a41694c22a12fca6af455fa3551b)。上轮以来新增 6 个提交。默认配置 `paper / v3.2-okx-rolling / 449732e13321`，策略参数摘要 `8ad26ceeff75`，运行摘要 `5376f0464af2`，四市场启用。
 
-**当前结论**　F29–F31 已有代码改动和回归，当前分支全量测试通过且云端已部署。F32 仍有健康判定缺口，云端启动恢复留下 `DEGRADED / DRAIN_ACTIVE` 记录，却未拉低 Worker 健康状态。A 股 12 月 24 日自然收盘刷新尚待 15:18 窗口复核。正式 G1 证据和活动批次仍未就绪。模拟自动交易关闭，空仓，交易所保护核验为匹配。外部提醒关闭，OKX 私有 WebSocket 未认证。历史强平提示仍有一项 `PENDING_VERIFICATION`。不进入模拟或实盘评审。
-
-本文件统一管理后续开发、模拟验证、实盘前评审和长期维护。[T01–T16](development_roadmap.md) 与 [T17–T28](v3_integration_plan.md) 保留历史记录。本页状态核验于 11:25 完成，旧版本证据继续归档。
+**当前决定**　建议维持只读诊断，保持自动模拟交易和实盘关闭。优先修复发布时漏拦过期对账、自然窗口核验误报通过两个问题。现有材料仍缺四市场正式观察所需的 G1 证据。历史强平提示、真实通知送达和异机恢复均未核清，G2 模拟执行与 G4 实盘继续暂停。下文的隔离反例只证明代码存在风险，不能据此判定线上已发生错单或解释历史强平。
 
 ## 本轮进度与证据
 
-| 对象 | 本轮直接核验 | 结论 |
+| 范围 | 本轮已确认 | 仍待验证 |
 | --- | --- | --- |
-| GitHub 主分支与本地 | 主分支 `2936f38` 后端 **239 项通过、0 跳过**。本地复跑同为 239 项通过。Ruff F821 和 React 生产构建均通过。[GitHub Actions](https://github.com/leslielee0722/trade_system/actions/runs/51496452470) 全部测试与构建通过 | F29 历史配置冻结、v3.2 行业/涨停门禁恢复和 F29–F33 回归已合入。此次 CI 的自动部署步骤因未配置远端密钥而跳过 |
-| 云端发布 | 11:23，Web 与 Worker 同镜像且健康，均运行 `2936f3813bc4`。服务器发布审计记录包含前版本 `e3842be`、数据库快照及配置摘要，能证明该版本已发布。匿名 HTTPS 健康接口响应正常 | CI 部署步骤跳过，云端却已更新。审计日志证明发布结果，具体由哪个入口启动发布尚无独立工作流证据 |
-| 云端安全与作业 | Worker 心跳约 11 秒，`RUNNING`。保护检查 `MATCHED`，模拟账户，回撤显示 `0.011%`。自动交易关闭，开仓数 0。`worker-health` 报整体健康，但最新 `startup_recovery` 是 `DEGRADED / DRAIN_ACTIVE`。外部通知 `DISABLED`，WebSocket 已连接但 `authenticated=false` | REST 保护巡检当前有效。该环境没有已验证的 WebSocket 私有事件，也没有外部告警送达；Worker 健康判定对启动恢复降级处理不充分 |
-| 云端数据与准入 | 发布后的自动补扫有 12 月 23 日 BTC `1/1`、商品 `7/7`、美股 `69/69` 的恢复记录。A 股仍是 `DEGRADED / UNIVERSE_REFRESH_PENDING`。当前配置尚无对应正式影子批次，预检列出三合约市场等待新版 G1、A 股待权威池与时钟就绪 | 诊断恢复窗口不算正式观察。今日 A 股 `15:18` 自然刷新及当日合格零差异证据待查 |
+| F29 发布 | 本地全量测试 **244 通过、0 跳过**，较上轮增加 5 项。F821 检查、React 生产构建及 [GitHub 测试和构建](https://github.com/leslielee0722/trade_system/actions/runs/51509735653) 通过。该次自动部署步骤为 `skipped` | 12:36 本机归档显示 `290da3b` 已上线。匿名 HTTPS 返回 `200 / ok`。本轮 SSH 超时或被关闭，无法独立确认实时容器、账户、交易开关及心跳。以下云端状态按归档时点引用 |
+| F32 运行监控 | 发布记录中启动恢复为 `NO_RECOVERY_NEEDED`，未记录排水冲突。A 股旧窗口仍缺候选池，Worker 如实显示 `DEGRADED`。当时对账 `FRESH_MATCHED`，通知 `DISABLED`，主 WebSocket 已认证 | 未生成任务、覆盖查询失败、条件单通道订阅失败仍有监控盲区。不能据主通道登录推定条件单消息已送达 |
+| T30、T35、T38 | 查阅同配置的 12 月 23 日恢复快照回放记录，BTC 1/1、商品 7/7、美股 69/69 零差异，报告登记新增委托及意图均为 0，证据关联问题见 F35 | 回放记录早于本次发布，不能替代新提交的自然扫描。12 月 24 日 15:18 的 A 股窗口尚未到达。12 月 23 日缺口单独保留 |
+| T31–T33、T39、T40 | 隔离演练覆盖市场熔断、共享保证金、部分成交与止损更换。记录显示交易所模拟和真实发单均为 0。备份可在本机解密并校验账本 | 无独立主机，恢复样本资金费文件为 0，`dr_gate_passed=false`。本地通知回环不能证明外部送达。旧强平仍为 `PENDING_VERIFICATION` |
+| T36、T37 研究 | 对[四市场复核汇总](../交易思路/回测报告/2026-12-24-四市场复核/review_34.csv)逐行复算，34 个唯一实验的期末净值与已实现、未实现损益差额至多 0.01 原币，收益舍入差小于 0.005 个百分点。[16 组配对](../交易思路/回测报告/2026-12-24-四市场复核/stats/pyr2_minus_none_daily_return_intervals.csv)分别使用 10、20、40 日时间块，48 个区间均含 0 | 本轮核对归档和计算逻辑，未重跑全部行情与成交。尚无稳定的滚仓增益证据。四市场均保留研究结论，不增加执行权限 |
 
-### 本轮发现的问题
-
-1. **F29 · 发布基线漂移（代码整改已完成，CI 与云端已复核）。** 历史配置已冻结，行业上限为 `3`、一字板门禁开启。主分支及本地 239 项全通过。云端正在运行新摘要一致的配置。后续保持历史配置独立并要求发布 CI。
-2. **F30 · 单市场熔断与共享保证金限制（代码整改已完成，真实模拟交易执行待验）。** 统一风险模块已进入回测、扫描、事前风险与 OKX 检查路径。OKX 市场共用保证金账户这一事实和限制已显式建模。当前自动交易关闭且账户空仓，不能据此证明熔断后的真实撤单/减仓效果。单市场触线与共享账户急停仍需隔离虚拟盘演练。
-3. **F31 · 安全模式和扫描冲突下紧急减仓（模拟入口回归已通过，边界仍待补齐）。** Worker 先于扫描执行业务风险处理，租约冲突时也会记录作业状态。本地用模拟适配器测试了安全模式、租约占用及部分成交止损恢复。真实模拟订单仍未执行，旧强平提示继续待核实。
-4. **F32 · Worker 降级作业未反映到健康状态（云端实测发现，P0）。** 云端启动时 `startup_recovery` 返回 `DEGRADED / DRAIN_ACTIVE`，其后发布补扫已为三个合约市场写入恢复记录，但 `worker-health` 仍返回健康。检查 [健康判定](../src/quant_system/live/worker.py#L132) 发现只将部分核心任务的 `FAILED` 判为异常，既未纳入 `startup_recovery`，也未处理核心任务的 `DEGRADED`。健康指标需明确区分可恢复租约冲突与未解决的数据/作业降级，恢复成功要关联同故障并留下关闭证据。
-5. **F33 · 研究审计已加强，真实前向优势未成立。** `v32_audit.py` 已分开纯合约与代理数据，并按完整持仓周期报告集中度。报告确认美股纯合约窗加仓腿净损益为负、BTC 前两大周期占净收益 `84.33%`，商品双倍成本为负。上述工作增强了可复算性，不能替代按市场积累的模拟交易样本。
+本机受控证据在 `reports/integration/f32_cloud_replay_and_boundary_20261224/`，包括 `release.md`、`recovery_snapshots_replay_449732e13321.json`、`boundary_execution_report.json`、`dr_isolated_rehearsal.json`。样本外报告见 `reports/integration/f33_v32_reproducible_audit_20261224/cloud_pure_okx_swap_market_verdicts.json`。这些目录未纳入 Git。历史任务见 [T01–T16](development_roadmap.md) 和 [T17–T28](v3_integration_plan.md)。
 
 ## 下一轮修改顺序与验收
 
-| 顺序 | 下一轮修改 | 交付与验收 |
-| --- | --- | --- |
-| 1 · P0 · T30、T39、T43（F32） | 调整 Worker 健康判定及启动恢复顺序，不能让排水窗口竞争造成健康假绿。为 `DEGRADED`、`FAILED`、`SKIPPED_LEASE_BUSY` 设明确分级和恢复条件，补同一故障的恢复闭环与发布后启动演练 | 临时账本注入 `startup_recovery=DEGRADED`、保护降级、扫描缺口、租约冲突与后续恢复。未解决的关键降级必须标红；租约冲突可按策略暂缓，但须有超时、告警和后续成功记录。生产健康输出四轴及来源，Docker 健康门禁与看板一致 |
-| 2 · P0 · T30、T34、T38、T43 | 在今日 15:18 CST 后核查 A 股自然刷新，包括接口真实截面时间、分页完整性、失败/重复页数和候选总量；对恢复生成的 12 月 23 日合约市场冻结快照独立重放 | 输出快照校验和逐标的零差异结果。恢复扫描的实际下单与意图增量均为 0，A 股不完整时保留 `DEGRADED`。只有全部启用市场的同配置新 G1 通过后，才进入可启动正式影子观察状态 |
-| 3 · P0 · T31–T33、T39、T40 | 完成模拟执行与保障边界证据。维持自动交易关闭，先用隔离模拟适配器覆盖单市场熔断、共享保证金急停、止损替换中断和强平提示查证。补充通知通道验证、WebSocket 鉴权状态说明和备份异机恢复 | 记录保护覆盖率、订单/成交/费用全链路、故障与恢复回执。无真实通知送达证明不得标为已通知，无独立恢复环境不得标为灾备通过。旧强平提示未解释则阻断 G2 |
-| 4 · P1 · T36、T37、T44–T48 | 保留 F33 完整周期审计并继续分市场样本外研究。G1 通过后才启动独立正式影子批次；之后满足观察和演练要求才评审模拟执行。清理仍放在验收之后 | 逐市场披露纯合约收益、成本、完整周期样本量与集中度。新裁决更新交易思路总账。真实资金继续关闭，直到单独 G4 授权 |
+### 1．P0 · F34 · 发布前独立检查账户保护（T32、T40、T43）
 
-**当前可并行执行**　先修 F32 健康判定，再取证 15:18 A 股自然窗口；隔离执行测试和 F33 研究可并行。CI 已绿、代码已发布不代表 G1 通过。不要把诊断恢复窗口补算成正式观察天数，也不把云端健康或历史回测收益当成资金准入条件。
+**隔离复现**　临时账本中令保护作业完成、最近一次匹配对账已过去 600 秒，保留一个 A 股候选池缺口。Worker 已报告 `PROTECTION_INEFFECTIVE`。单独执行[发布脚本的判定代码](../scripts/release.sh#L174)，无豁免时拒绝发布，把同一市场和日期列入已有缺口后却通过。测试未切换容器。另查到回退分支只核实 Web 健康、Worker 进程存在及数据库完整性。
 
-### F29–F33 整改与复验进展（12 月 24 日跟进）
+- [x] 先独立验证版本、配置、心跳和适用于当前账户的保护状态。旧缺口只允许豁免明确匹配的市场、日期、原因，禁止抵消过期对账、保护缺失或新故障（见 [`release_guard.py`](../src/quant_system/ops/release_guard.py) 与 [`release.sh`](../scripts/release.sh)，并修复 [`deploy_revision.sh`](../scripts/deploy_revision.sh) 管道环境变量导出）。
+- [x] 用同一旧缺口分别叠加正常、过期、失配及版本漂移。仅正常且无新增故障时允许诊断发布。模拟停服后清除排水失败和容器切换失败，恢复旧 Worker 后再核验版本、首轮保护、账本完整性和订单增量，写入 `reports/integration/f34_f38_verification_20261224/release_guard_matrix.json`。
+
+### 2．P0 · F35 · 修正 A 股报告和恢复证据（T30、T34、T35、T38）
+
+**隔离复现**　复用 [F25/F26 成功样例](../tests/test_f24_f28_upstream_contract_and_preflight.py#L441)，两页两只动态股加一只静态股，恢复回放 3/3 通过。[实际清单](../src/quant_system/data/a_share_universe.py#L944)的 `source_total=2`、分页和日期验证均为真。[自然窗口核验器](../src/quant_system/ops/natural_window_audit.py#L45)却读到总数为空、分页与日期均为假。同时 `recovery_runs_checked=0` 时仍返回 `recovery_zero_order_verified=true` 和 `all_enabled_markets_g1_ready=true`。这是仅启用 A 股的合成测试，报告标志不等于正式 G1 审批。
+
+- [x] 直接复用权威加载器返回的目标日清单，统一 `a_share/universe_snapshots/<交易日>/universe_manifest.json` 与 `source_total`、`date_verified`、`duplicate_pages`、`dedup_stats`。缺失字段保持未知（`null`）。核验只读打开既有账本（`mode=ro`），缺库时绝不初始化空库（返回 `INSUFFICIENT_EVIDENCE_MISSING_LEDGER`）。
+- [x] 按各市场应跑日期、配置、任务和尝试编号关联快照与恢复作业，替换“历史任一成功”和“最近 50 条作业合计”的判定。确需恢复却缺记录时返回证据不足（`INSUFFICIENT_EVIDENCE`）。无需恢复则单列不适用（`NOT_APPLICABLE`）。旧日通过、当日失败、零行回放、委托或意图增加均不显示就绪。
+- [ ] **12 月 24 日 15:18 后**先保存真实刷新时间、页数、去重前后数量、扫描尝试与原始清单，再核对冻结快照。分别记录首次扫描和只读补扫。核验器修复前人工交叉复核原始证据，保留上一日缺口。通过后按既有 G1 流程另建正式批次。
+
+### 3．P0 · F36 · 防止漏扫和错误解除告警（T30、T39）
+
+**隔离复现**　[覆盖检查](../src/quant_system/live/worker.py#L110)在没有最新任务时跳过该市场，查询异常时返回空缺口。临时账本指定 BTC 应扫 12 月 23 日，账本明确返回缺失，Worker 扫描健康仍为真。注入覆盖查询异常后再记录一次扫描完成，[跨作业恢复逻辑](../src/quant_system/live/worker.py#L475)把未解决启动故障从 1 个清成 0 个。
+
+- [x] 从交易日历和调度时刻生成应跑清单（[`evaluate_calendar_scan_obligations`](../src/quant_system/live/worker.py)），区分未到期（`NOT_YET_DUE`）、逾期未建任务（`OVERDUE_NO_JOB`）、超出租期（`LEASE_EXPIRED`）、查询失败（`QUERY_FAILED`）和覆盖完整（`COMPLETE`）。覆盖未知时保留故障，按配置、市场、目标日和原故障编号关联恢复。
+- [x] 固定时钟测试首轮宽限、连续漏跑、旧日成功、新日无任务、查库失败及随后恢复（见 [`test_f34_f38_release_audit_worker_ws_oos.py`](../tests/test_f34_f38_release_audit_worker_ws_oos.py)）。仅完整核对后关闭对应告警，Docker、接口和看板显示同一原因，保留原始延迟和恢复编号（`resolved_by_run_id`）。
+
+### 4．P0 · F37 · 分别验证普通单与条件单事件（T31–T33、T39）
+
+**隔离复现**　向[消息处理器](../src/quant_system/execution/okx_ws_monitor.py#L115)依次送入登录成功与 `orders-algo` 订阅被拒的合成消息，错误已记录，主认证状态仍为真。[Worker 摘要](../src/quant_system/live/worker.py#L321)只引用主登录状态，无法证明业务通道订阅成功。未证实云端有丢单。
+
+- [x] 分别记录两条连接（`/ws/v5/private` 与 `/ws/v5/business`）的登录、订阅回执、最近心跳与重连结果。模拟普通单正常而条件单被拒、断开、重连后重复推送：受影响通道显示 `DEGRADED_ALGO_CHANNEL`，保留 REST 对账，保护无法确认时禁止新增风险；恢复后同一成交只记一次（`DUPLICATE` 去重 + `ReplayableExecutionLedger` 幂等）。
+- [x] 独立补齐旧强平提示、止损触发、成交与资金变动的时间线（[`execution_safety_audit.py`](../src/quant_system/ops/execution_safety_audit.py) 导出 `legacy_event_timeline.jsonl`，保留 `PENDING_VERIFICATION`）。外部通知与异机备份恢复分开验收，恢复样本包含真实结构的非空资金费归档（`funding_parquet_files_count=1, funding_archive_verified=true, dr_gate_passed=false`）。上述缺口继续阻断 G2。
+
+### 5．P1 · F38 · 分开历史筛选与样本外结论（T36、T37、T46）
+
+**隔离复现**　[市场裁决程序](../src/quant_system/backtest/v32_audit.py#L569)只计算后 40% 的正常成本结果，五项筛选取自全窗汇总。用一日合成行情配上达标的模拟全窗统计，样本外结果为空仍给出 `ELIGIBLE_FOR_DEMO_REVIEW` 和 `any_market_live_ready=true`。实盘权限仍锁定。这是报告逻辑反例，当前四市场归档均未通过。
+
+- [x] 区分全窗研究（`stage_1_full_window_exploratory`）、时间切分复核（`stage_2_temporal_holdout_40pct`）和参数冻结后的独立前向验证（`stage_3_post_freeze_prospective_validation`）。核验全量 OHLCV 摘要与汇总同源性，在 40% 留出区间单列 1 倍、2 倍成本（同步传入 `funding_cost_scale=2.0` 并兼容 `funding_time_ms/funding_rate/rate`）和完整周期。缺失、样本不足或未通过时分别记录原因。研究输出禁止自行给出实盘就绪标志（`live_readiness_output_permitted=false, any_market_live_ready=false`）。
+- [x] 以[第 8 版研究记录](../交易思路/回测报告/2026-12-24-四市场复核/README.md)为对照生成 `v8_forensic_crosscheck.json`：核实 A 股 `2026-07-09 ~ 2026-12-17` 连续 110 个交易日沪深 300（`000300.SH`）处于 `SHORT_ONLY`（92 日）或 `NO_TRADE`（18 日，仅 `07-09` 单日略高于 MA60 未满 2 根确认）、`LONG_ONLY=0` 日，故空仓全由大势门禁决定；`2,995` 只静态池中 `1,662` 只标为 `A股未标注(<code>)` 独立分桶，涉及 `204/342`（`59.65%`）个完整周期；核对 BTC 长窗前两周期占已实现净利 `89.87%` 与 `17,717.11 USDT`（占总浮盈+已实现增幅 `41.10%`）期末空单浮盈贡献；拆解美股（`-2.15%`）、商品（`-1.12%`）双倍成本中固定费率估算分别占总成本的 `72.16%`（`2,937.44 / 4,070.67 USDT`）与 `73.42%`（`1,202.92 / 1,638.32 USDT`）。各批收益分开保留，交易规则及总账裁决本轮未改。
+
+**本轮 F34–F38 验证摘要**　本地全量测试 **250 项通过、0 跳过**（新增 [`test_f34_f38_release_audit_worker_ws_oos.py`](../tests/test_f34_f38_release_audit_worker_ws_oos.py)），历史异常复评 9/9 通过，`ruff F821` 与 React 生产构建全绿；修复前后五项反例对照、回滚演练矩阵与法证核对产物均归档于 `reports/integration/f34_f38_verification_20261224/`（`pre_vs_post_fix_comparison.json`、`release_guard_matrix.json`、`boundary_and_dr/`、`v32_research_audit/`）。
+
+**交付顺序**　优先为 F34、F35 新增能复现问题的回归测试，F36 和 F37 并行做离线故障测试，F38 独立校验研究结果。下一次发布须保留修复前后对照、完整 CI、回退演练及云端运行记录。G1 通过后才开始 30 个自然日和两项独立演练，诊断期、历史补扫均不计入。
+
+## F29–F33 历史整改记录（12 月 24 日）
+
+11:25 核验的 `2936f38` 当时云端为空仓、模拟自动交易关闭，启动恢复曾报告 `DRAIN_ACTIVE`，主通道未认证。下列记录包括随后提交的整改，当前验收状态以本轮 F34–F38 复验为准。历史结果不能作为当前版本放行依据。
 
 - **1 · 发布基线、部署路径核查与配置摘要拆分（F29 / T29、T41、T43）**：
   - **部署路径与门禁**：`e3842be` 对应 GitHub Actions 的后端测试失败，因此该运行不能触发成功部署；下一组提交 `2936f38` 的 CI 已通过，但远端部署步骤因未配置 `DEPLOY_SSH_KEY` 仍被跳过。腾讯云的发布审计日志与快照证明 `2936f38` 后来已发布，记录前版本为 `e3842be`，但不能仅凭这条记录确定具体调用入口。已在 [`deploy_revision.sh`](../scripts/deploy_revision.sh) 加入发布前 CI 成功检查，并在 [`release.sh`](../scripts/release.sh) 加入双服务及配置身份核验和排水失败中止。
@@ -46,10 +72,10 @@
   - 修复 [`worker.py`](../src/quant_system/live/worker.py) 与 [`okx_auto_trader.py`](../src/quant_system/execution/okx_auto_trader.py) 的紧急减仓顺序：`process_emergency_reductions` 独立于扫描租约且优先于 `SAFE_MODE_VERSION_MISMATCH` 执行；补齐加仓断网超时、部分成交撤单交错与旧止损撤单超时下的恢复幂等与全仓新止损保留（[`oms.py`](../src/quant_system/execution/oms.py)）。隔离验证产物 `risk_matrix.csv`、`order_timeline.jsonl`、`liquidation_audit_diff.json`（保留历史强平提示 `PENDING_VERIFICATION`）已归档于 `reports/integration/f29_f33_verification_20261224/`。
 - **3 · Worker 作业账本、真实业务健康判定与自然窗口独立回放（F32 / T30、T34、T38、T39、T43）**：
   - **F32 降级分级、恢复闭环与排水时序修复**：① `worker_job_runs` 新增 `fault_key`、`severity_grade`、`resolved`、`resolved_by_run_id`、`resolves_run_id` 字段，对 `startup_recovery`、`protect`、`live_scan`、`a_share_post_close_sync` 四项关键作业的未解决 `DEGRADED`、`FAILED`、保护核对过期/失配及扫描覆盖缺口在 `read_worker_heartbeat`、`qsys worker-health`（Docker `HEALTHCHECK`）、`/api/snapshot` 与前端看板（[`events.ts`](../web/src/utils/events.ts) / [`SettingsPage.tsx`](../web/src/pages/SettingsPage.tsx)）同步标红并输出四轴状态及数据来源（`axis_sources`）；`SKIPPED_LEASE_BUSY` 支持单次宽限暂缓并在超时（`900s`）或连续冲突（`≥2` 次）后升级标红，后续成功运行自动回写 `resolved_by_run_id` 并关闭对应告警；② [`release.sh`](../scripts/release.sh) 改为「旧容器排水 → 停止旧 `quant-worker` → 启动前清除排水标志 → 启动新双容器并校验 `startup_recovery` 绝无 `DRAIN_ACTIVE`」，且 [`deploy_revision.sh`](../scripts/deploy_revision.sh) 将发布入口（`deploy_revision_ssh` / `github_actions_cd`）与 CI Check Run ID/URL 写入 `release_audit.jsonl`；同时 `QuantBackgroundWorker` 内置排水解除后自动补跑 `POST_DRAIN_AUTO_RETRY` 关闭启动期遗留降级；③ 查明云端 OKX 私有 WebSocket `authenticated=false` 系 `:8443` 端口握手首帧推送 `event=notice (code=64010, 请迁移至 443)` 通知帧被旧单帧读取误判所致，已将 [`okx_ws_monitor.py`](../src/quant_system/execution/okx_ws_monitor.py) 迁移至 `443` 端口并在握手循环跳过 `notice/pong` 帧直至收到 `login` 结果。
-  - **同配置 `449732e13321` 快照独立回放与 A 股自然刷新核验器**：已新增 [`natural_window_audit.py`](../src/quant_system/ops/natural_window_audit.py)（`qsys audit-natural-windows`），并对云端 `449732e13321` 下 `2026-12-23` 恢复快照完成零副作用独立临时库重放（归档于 `reports/integration/f32_cloud_replay_and_boundary_20261224/recovery_snapshots_replay_449732e13321.json`）：`BTC`（`1/1`）、`COMMODITY`（`7/7`）、`US_STOCK`（`69/69`）全部 `VERIFIED_ZERO_DIFF` 且恢复委托/意图增量均为 `0`；`A_SHARE` 保持 `DEGRADED / UNIVERSE_REFRESH_PENDING` 不人工干预，等待今日 **15:18 CST** 自然收盘刷新核验真实截面时间、分页完整性、失败/重复页数与候选总量。
+  - **同配置 `449732e13321` 快照独立回放与 A 股自然刷新核验器**：已新增 [`natural_window_audit.py`](../src/quant_system/ops/natural_window_audit.py)（`qsys audit-natural-windows`），并对云端 `449732e13321` 下 `2026-12-23` 恢复快照完成零副作用独立临时库重放（归档于 `reports/integration/f32_cloud_replay_and_boundary_20261224/recovery_snapshots_replay_449732e13321.json`）：`BTC`（`1/1`）、`COMMODITY`（`7/7`）、`US_STOCK`（`69/69`）全部 `VERIFIED_ZERO_DIFF` 且恢复委托/意图增量均为 `0`；`A_SHARE` 保持 `DEGRADED / UNIVERSE_REFRESH_PENDING` 不人工干预，等待 12 月 24 日 **15:18 CST** 自然收盘刷新核验真实截面时间、分页完整性、失败/重复页数与候选总量。
   - **隔离模拟执行边界演练与账本修复（T31–T33、T39、T40）**：新增 [`boundary_execution_rehearsal.py`](../src/quant_system/ops/boundary_execution_rehearsal.py) 与 [`verify_encrypted_backup_restore`](../src/quant_system/ops/offsite_backup.py)（维持自动交易关闭，归档于 `reports/integration/f32_cloud_replay_and_boundary_20261224/`），完整覆盖单市场 `35%` 熔断（健康市场止损覆盖率 `100%`）、共享保证金 `20%` 底线/`25%` 风险上限与账户急停双阶段确认、加仓部分成交撤单断线与旧止损撤单超时恢复（顺带修复 [`PortfolioLedger.pyramid_add_position`](../src/quant_system/live/ledger.py) `3x` 顶格杠杆浮盈加仓成本口径误报 `3.07x > 3.0x` 缺陷）、本地回环告警合并与恢复回执（生产无真实外部回执保持 `DISABLED`）、加密备份隔离恢复校验（无第二台独立主机明确标记 `dr_gate_passed=false`）及旧强平提示 `PENDING_VERIFICATION` 继续阻断 G2。
 - **4 · `v3.2` 完整持仓周期、纯合约 60%/40% 样本外与 T37 五门槛裁决包（F33 / T36、T37）**：
-  - [`v32_audit.py`](../src/quant_system/backtest/v32_audit.py) 新增 `build_v32_per_market_oos_verdicts` 并导出 `market_verdicts.json`（归档于 `reports/integration/f33_v32_reproducible_audit_20261224/`），按纯 `okx:swap` 数据切分 60% 样本内 / 40% 样本外并逐项核对五项 T37 硬门槛（完整周期 `≥30`、1x/2x 净利 `>0`、前二周期占比 `<65%`、95% 下界 `>0`），四市场均维持 `RESEARCH_AND_SHADOW_ONLY`，真实资金 `T47` 继续锁定关闭，并已同步[交易思路总账](../交易思路/README.md)。
+  - [`v32_audit.py`](../src/quant_system/backtest/v32_audit.py) 新增 `build_v32_per_market_oos_verdicts`，报告列出 60% / 40% 时间切分结果。复核发现 T37 五项门槛仍以全窗统计判定，详见 F38。该批四市场均维持 `RESEARCH_AND_SHADOW_ONLY`，T47 实盘权限锁定。历史裁决见[交易思路总账](../交易思路/README.md)。
 
 ## 早期发布及历史核验（保留对照）
 
@@ -468,6 +494,11 @@
 | F31 | Worker 安全模式与紧急减仓重合，扫描超时、部分成交或止损替换超时 | 新增风险被拒绝；按授权范围执行减仓并持续核对，不重复委托，旧止损不被过早撤除 | T31–T33 |
 | F32 | Worker 写入新鲜的停止心跳、进程在跑但作业持续失败 | 停止状态、配置错配、作业失败各有判定，独立告警留痕 | T30、T39、T43 |
 | F33 | 静态池、代理价格或资金费回填混入口径；不同成本情景成交改变 | 独立复算并分开显示各组样本、成交变化、集中度和失败条件 | T34、T36、T37 |
+| F34 | 旧扫描缺口叠加对账过期、失配或版本漂移，切换容器失败 | 独立拒绝保护或版本异常，回退后复核心跳、保护与账本，无新增委托 | T32、T40、T43 |
+| F35 | A 股真实路径的合成清单、缺恢复作业、旧日成功混入当日或回放零行 | 清单字段一致，缺证据不判通过，无需恢复单列不适用，核验不写库 | T30、T34、T35、T38 |
+| F36 | 到期未建任务或查询异常，随后另一作业成功 | 显示漏扫或覆盖未知，保留未核清故障，只关闭已验证恢复的对应告警 | T30、T39 |
+| F37 | 主连接登录成功、条件单订阅被拒，重连后收到重复事件 | 分通道降级和恢复，保留独立对账，保护不明禁止新增风险，成交只记一次 | T31–T33、T39 |
+| F38 | 全窗达标但留出区间为空、样本不足、双倍成本缺失或失败 | 分项说明缺口，不进入模拟评审，不输出实盘就绪 | T36、T37、T46 |
 
 
 ### 7.2 现有本地验证命令

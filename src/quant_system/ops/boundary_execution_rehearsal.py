@@ -660,7 +660,7 @@ def run_isolated_execution_boundary_suite(
         prod_ledger_for_axis = PortfolioLedger(td / "prod_axis_check.db", cfg)
         axis_check = read_worker_heartbeat(prod_ledger_for_axis)
 
-        # OKX WS Port-443 Notice-frame (`64010`) + Login verification
+        # OKX Dual-Endpoint WS (`/ws/v5/private` + `/ws/v5/business`) Port-443 Notice, Subscribe, Rejection & Dedup (F37)
         ws_events: list[str] = []
         ws_mon = OKXPrivateWSMonitor(
             creds_loader=lambda: OKXCredentials("k", "s", "p", simulated=True),
@@ -668,13 +668,54 @@ def run_isolated_execution_boundary_suite(
             min_callback_interval_sec=0.0,
         )
         t_notice = ws_mon.handle_raw_message(
-            json.dumps({"event": "notice", "code": "64010", "msg": "WebSocket port 8443 will be retired soon. Please migrate to port 443."})
+            json.dumps({"event": "notice", "code": "64010", "msg": "WebSocket port 8443 will be retired soon. Please migrate to port 443."}),
+            endpoint="private",
         )
-        t_login = ws_mon.handle_raw_message(json.dumps({"event": "login", "code": "0", "msg": ""}))
-        t_data = ws_mon.handle_raw_message(
-            json.dumps({"arg": {"channel": "orders-algo"}, "data": [{"algoId": "A1", "state": "effective"}]})
+        t_priv_login = ws_mon.handle_raw_message(json.dumps({"event": "login", "code": "0", "msg": ""}), endpoint="private")
+        ws_mon.handle_raw_message(json.dumps({"event": "subscribe", "arg": {"channel": "orders", "instType": "SWAP"}}), endpoint="private")
+        ws_mon.handle_raw_message(json.dumps({"event": "subscribe", "arg": {"channel": "positions", "instType": "SWAP"}}), endpoint="private")
+        # Simulate business `orders-algo` rejected first -> MUST mark DEGRADED_ALGO_CHANNEL & authenticated=False!
+        ws_mon.handle_raw_message(
+            json.dumps({"event": "error", "code": "60018", "msg": "Wrong URL or channel:orders-algo,instType:SWAP doesn't exist"}),
+            endpoint="business",
         )
+        ws_degraded_snap = ws_mon.status()
+        # Reconnect business endpoint cleanly on /ws/v5/business -> login + subscribe `orders-algo` -> READY_ALL_SUBSCRIBED!
+        ws_mon.mark_endpoint_disconnected("business", "RECONNECTING_ON_BUSINESS_URL")
+        t_biz_login = ws_mon.handle_raw_message(json.dumps({"event": "login", "code": "0", "msg": ""}), endpoint="business")
+        ws_mon.handle_raw_message(json.dumps({"event": "subscribe", "arg": {"channel": "orders-algo", "instType": "SWAP"}}), endpoint="business")
+        algo_frame = json.dumps({"arg": {"channel": "orders-algo"}, "data": [{"algoId": "A1", "state": "effective", "uTime": "1766550000000"}]})
+        t_data_first = ws_mon.handle_raw_message(algo_frame, endpoint="business")
+        t_data_dup = ws_mon.handle_raw_message(algo_frame, endpoint="business")
         ws_snapshot = ws_mon.status()
+
+        # Seed real-schema non-empty `okx_funding/BTC-USDT-SWAP.parquet` & `shadow_ledger.db` before encrypted backup (F37 / T40)
+        import pandas as pd
+        from quant_system.live.shadow_runner import ShadowObservationStore
+
+        ShadowObservationStore(Path(cfg.system.data_dir) / "shadow_ledger.db")
+        f_dir = Path(cfg.system.data_dir) / "okx_funding"
+        f_dir.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            [
+                {
+                    "inst_id": "BTC-USDT-SWAP",
+                    "funding_time_ms": 1766448000000,
+                    "funding_time_utc": "2026-12-23T00:00:00Z",
+                    "funding_rate": 0.0001,
+                    "realized_rate": 0.0001,
+                    "method": "next_period",
+                },
+                {
+                    "inst_id": "BTC-USDT-SWAP",
+                    "funding_time_ms": 1766476800000,
+                    "funding_time_utc": "2026-12-23T08:00:00Z",
+                    "funding_rate": 0.00008,
+                    "realized_rate": 0.00008,
+                    "method": "next_period",
+                },
+            ]
+        ).to_parquet(f_dir / "BTC-USDT-SWAP.parquet", index=False)
 
         # Encrypted backup + isolated restore verification (honestly reporting dr_gate_passed=False without 2nd host)
         fernet_key = Fernet.generate_key().decode("utf-8")
@@ -762,8 +803,23 @@ def run_isolated_execution_boundary_suite(
             },
             "okx_private_ws_port443_handshake": {
                 "notice_64010_skipped": t_notice == "NOTICE",
-                "login_authenticated": t_login == "LOGIN_OK" and ws_snapshot["authenticated"] is True,
-                "private_algo_push_routed": t_data == "DATA:orders-algo" and ws_events == ["orders-algo"],
+                "degraded_when_algo_rejected": (
+                    ws_degraded_snap["private_channels_ready"] is True
+                    and ws_degraded_snap["algo_channel_ready"] is False
+                    and ws_degraded_snap["authenticated"] is False
+                    and ws_degraded_snap["ws_health_state"] == "DEGRADED_ALGO_CHANNEL"
+                ),
+                "login_authenticated": (
+                    t_priv_login == "LOGIN_OK"
+                    and t_biz_login == "LOGIN_OK"
+                    and ws_snapshot["all_channels_ready"] is True
+                    and ws_snapshot["authenticated"] is True
+                ),
+                "private_algo_push_routed": (
+                    t_data_first == "DATA:orders-algo"
+                    and t_data_dup == "DUPLICATE:orders-algo"
+                    and ws_events == ["orders-algo"]
+                ),
                 "ws_status": ws_snapshot,
             },
             "encrypted_backup_isolated_restore": dr_verify,

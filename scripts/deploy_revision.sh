@@ -20,13 +20,13 @@ else
         ci_run_id="EMERGENCY_OVERRIDE"
         ci_run_url="override:${ALLOW_UNVERIFIED_DEPLOY_REASON// /_}"
     else
-        ci_meta=$(python3 - "$repo" "$revision" <<'PY'
-import json, sys, urllib.request
+        ci_json=$(curl -fsSL --retry 2 -H "Accept: application/vnd.github+json" -H "User-Agent: yc-trading-deploy-gate" \
+            "https://api.github.com/repos/${repo}/commits/${revision}/check-runs")
+        ci_meta=$(printf '%s' "$ci_json" | python3 - "$revision" <<'PY'
+import json, sys
 
-repo, sha = sys.argv[1], sys.argv[2]
-url = f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs"
-req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "yc-trading-deploy-gate"})
-data = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
+sha = sys.argv[1]
+data = json.load(sys.stdin)
 runs = [r for r in data.get("check_runs", []) if r.get("name") == "Backend Pytest & Frontend Build"]
 if not runs:
     sys.stderr.write(f"ABORT: No 'Backend Pytest & Frontend Build' GitHub CI check-run found for {sha[:12]}.\n")

@@ -1,0 +1,5 @@
+market,solo_ret%,comb_ret%,solo_dd%,comb_dd%,solo_trades,comb_trades,bit_exact
+A_SHARE,150.7,150.7,-22.39,-22.39,348,348,True
+US_STOCK,491.8,491.8,-27.17,-27.17,376,376,True
+COMMODITY,37.87,37.87,-22.32,-22.32,80,80,True
+BTC,103.4,103.4,-23.16,-23.16,33,33,True

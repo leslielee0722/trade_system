@@ -22,11 +22,11 @@ else
     else
         ci_json=$(curl -fsSL --retry 2 -H "Accept: application/vnd.github+json" -H "User-Agent: yc-trading-deploy-gate" \
             "https://api.github.com/repos/${repo}/commits/${revision}/check-runs")
-        ci_meta=$(printf '%s' "$ci_json" | python3 - "$revision" <<'PY'
-import json, sys
+        ci_meta=$(CI_JSON="$ci_json" python3 - "$revision" <<'PY'
+import json, os, sys
 
 sha = sys.argv[1]
-data = json.load(sys.stdin)
+data = json.loads(os.environ["CI_JSON"])
 runs = [r for r in data.get("check_runs", []) if r.get("name") == "Backend Pytest & Frontend Build"]
 if not runs:
     sys.stderr.write(f"ABORT: No 'Backend Pytest & Frontend Build' GitHub CI check-run found for {sha[:12]}.\n")

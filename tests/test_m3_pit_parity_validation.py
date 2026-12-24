@@ -248,11 +248,22 @@ def test_v3_candidate_per_market_exit_and_frozen_v28_hash() -> None:
     assert c28.framework.exit_mode_for(Market.A_SHARE) == "MA20_TRAILING"
     assert c28.framework.exit_mode_for(Market.BTC) == "MA20_TRAILING"
 
+    c31 = load_config("config/v3.1_four_market_frozen.yaml")
+    assert c31.framework.rule_version == "v3.1-four-market"
+    assert len(c31.markets[Market.US_STOCK].universe.all_symbols) == 60
+    assert c31.markets[Market.COMMODITY].enabled is False
+    assert len(c31.markets[Market.COMMODITY].universe.all_symbols) == 8
+
     c_prod = load_config("config/default.yaml")
     assert c_prod.system.environment == "paper"
-    assert c_prod.framework.rule_version == "v3.1-four-market"
+    assert c_prod.framework.rule_version == "v3.2-okx-rolling"
+    assert c_prod.framework.max_positions_per_industry == 3
+    assert c_prod.framework.enforce_cn_limit_locks is True
     assert c_prod.framework.per_market_dd_throttle is True
     assert c_prod.framework.per_market_independent_sizing is True
+    assert c_prod.framework.enable_pyramiding is True
+    assert c_prod.framework.pyramid_requires_breakeven is False
+    assert c_prod.framework.pyramid_count_full_cycle is True
     assert c_prod.framework.exit_mode_for(Market.A_SHARE) == "MA20_TRAILING"
     assert c_prod.framework.exit_mode_for(Market.BTC) == "MA20_TRAILING"
     assert c_prod.framework.breakeven_trigger_r_for(Market.BTC) == 2.5
@@ -260,9 +271,10 @@ def test_v3_candidate_per_market_exit_and_frozen_v28_hash() -> None:
     assert c_prod.markets[Market.BTC].max_leverage == 3.0
     assert c_prod.markets[Market.US_STOCK].enabled is True
     assert c_prod.markets[Market.US_STOCK].allow_short is False
-    assert len(c_prod.markets[Market.US_STOCK].universe.all_symbols) == 60
-    assert c_prod.markets[Market.COMMODITY].enabled is False
-    assert len(c_prod.markets[Market.COMMODITY].universe.all_symbols) == 8
+    assert len(c_prod.markets[Market.US_STOCK].universe.all_symbols) == 69
+    assert c_prod.markets[Market.COMMODITY].enabled is True
+    assert c_prod.markets[Market.COMMODITY].allow_short is False
+    assert len(c_prod.markets[Market.COMMODITY].universe.all_symbols) == 7
 
     c30 = load_config("config/v3_candidate.yaml")
     assert c30.system.environment == "research"

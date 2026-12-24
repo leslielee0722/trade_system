@@ -55,9 +55,11 @@ framework:
   volume_confirm_mult: 1.2
   volume_confirm_window: 20
 
-  # 3.5 A股全市场总闸门与 S7 相对强度主排序
+  # 3.5 A股全市场总闸门、S7 相对强度主排序、行业集中度上限与一字板真实可成交门禁
   enable_a_share_benchmark_gate: true
   enable_a_share_strength_ranking: true
+  max_positions_per_industry: 3
+  enforce_cn_limit_locks: true
 
   # 4. 高确定性三档仓位模型（A股与大宗保留高波 0.5x 防假突破；美股与 BTC 高波不二次砍半 HV=1.0）
   enable_conviction_sizing: true

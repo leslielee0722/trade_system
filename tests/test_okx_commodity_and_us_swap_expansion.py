@@ -32,24 +32,36 @@ from quant_system.live.market_clock import calendar_status, expected_sessions
 
 
 def test_default_config_enables_commodity_and_expanded_us_stock_okx_swap_long_short() -> None:
+    # F29: Verify frozen v3.0 (60 US + 8 Commodity bidirectional) AND frozen v3.1 (Commodity paused) AND active v3.2 (69 US + 7 Commodity ex-NG)
+    cfg_v30 = load_config("config/v3.0_four_market_frozen.yaml")
+    assert cfg_v30.markets[Market.COMMODITY].enabled is True
+    assert cfg_v30.markets[Market.COMMODITY].allow_short is True
+    assert set(cfg_v30.markets[Market.COMMODITY].universe.all_symbols) == {"XAU", "XAG", "XPT", "XPD", "XCU", "CL", "BZ", "NG"}
+    assert len(cfg_v30.markets[Market.US_STOCK].universe.all_symbols) == 60
+
+    cfg_v31 = load_config("config/v3.1_four_market_frozen.yaml")
+    assert cfg_v31.markets[Market.COMMODITY].enabled is False
+    assert cfg_v31.markets[Market.US_STOCK].allow_short is False
+    assert len(cfg_v31.markets[Market.US_STOCK].universe.all_symbols) == 60
+
     cfg = load_config("config/default.yaml")
 
     assert Market.COMMODITY in cfg.markets
     cmdty = cfg.markets[Market.COMMODITY]
-    # v3.1: CM01 disabled by default after 6yr + OKX real-funding falsification; 8-symbol swap catalog preserved
-    assert cmdty.enabled is False
-    assert cmdty.allow_short is True
+    # v3.2: CM01 enabled on 7 OKX swaps (ex-NG +36.4%/yr long funding drag), 55d long-only + 4:2:1 rolling
+    assert cmdty.enabled is True
+    assert cmdty.allow_short is False
     assert cmdty.currency == "USDT"
-    assert set(cmdty.universe.all_symbols) == {"XAU", "XAG", "XPT", "XPD", "XCU", "CL", "BZ", "NG"}
-    assert len(cmdty.universe.all_symbols) == 8
+    assert set(cmdty.universe.all_symbols) == {"XAU", "XAG", "XPT", "XPD", "XCU", "CL", "BZ"}
+    assert len(cmdty.universe.all_symbols) == 7
 
     us = cfg.markets[Market.US_STOCK]
     assert us.enabled is True
-    # v3.1: US symmetric shorting disabled after 60-symbol 6yr + OKX real-funding falsification
+    # v3.2: US 69 strictly non-leveraged liquid OKX *-USDT-SWAP contracts, long-only + 4:2:1 rolling
     assert us.allow_short is False
     assert us.currency == "USDT"
-    assert len(us.universe.all_symbols) == 60
-    assert {"SPY", "QQQ", "SMH", "SOXX", "NVDA", "AAPL", "MSFT", "TSLA", "AVGO", "PLTR", "COIN", "BRKB"}.issubset(
+    assert len(us.universe.all_symbols) == 69
+    assert {"SPY", "QQQ", "SOXX", "NVDA", "AAPL", "MSFT", "TSLA", "AVGO", "PLTR", "COIN"}.issubset(
         set(us.universe.all_symbols)
     )
 
@@ -262,6 +274,7 @@ def test_api_order_preview_and_reconciler_support_commodity_and_us_swap_only(
     # PositionReconciler must reconcile BTC + US_STOCK + COMMODITY positions while ignoring A_SHARE
     cfg_rec = cfg.model_copy(deep=True)
     cfg_rec.markets[Market.COMMODITY].enabled = True
+    cfg_rec.markets[Market.COMMODITY].allow_short = True
     cfg_rec.markets[Market.US_STOCK].allow_short = True
     ledger = PortfolioLedger(tmp_path / "rec.db", cfg_rec)
     for m, sym, d, entry, stop in [

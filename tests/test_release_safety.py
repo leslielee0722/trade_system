@@ -127,20 +127,33 @@ def test_receipt_requires_complete_evidence_and_is_idempotent(ledger):
     assert ledger.list_positions("CLOSED")[0]["realized_pnl"] == -5.25
 
 
-def test_separate_peak_and_risk_budget(ledger):
+def test_separate_peak_and_risk_budget(tmp_path):
+    # F29: Preserve original v3.0 25% halt (700/1000 = 30% DD) & 3% per-trade cap (35 > 30) verbatim!
+    ledger_v30 = PortfolioLedger(tmp_path / "ledger_v30.db", load_config("config/v3.0_four_market_frozen.yaml"))
     creds = OKXCredentials(api_key="demo", simulated=True)
-    assert account_drawdown(ledger, creds, 1000) == 0
-    assert account_drawdown(ledger, creds, 700) == pytest.approx(0.3)
+    assert account_drawdown(ledger_v30, creds, 1000) == 0
+    assert account_drawdown(ledger_v30, creds, 700) == pytest.approx(0.3)
     assert (
-        account_drawdown(ledger, OKXCredentials(api_key="demo", simulated=False), 700)
+        account_drawdown(ledger_v30, OKXCredentials(api_key="demo", simulated=False), 700)
         == 0
     )
     args = (Market.BTC, "BTC/USDT", Direction.LONG)
     with pytest.raises(ValueError, match="回撤"):
-        check_account(ledger.config, ledger, creds, 700, *args, 3)
+        check_account(ledger_v30.config, ledger_v30, creds, 700, *args, 3)
     with pytest.raises(ValueError, match="风险限额"):
-        check_account(ledger.config, ledger, creds, 1000, *args, 35)
-    check_account(ledger.config, ledger, creds, 1000, *args, 5)
+        check_account(ledger_v30.config, ledger_v30, creds, 1000, *args, 35)
+    check_account(ledger_v30.config, ledger_v30, creds, 1000, *args, 5)
+
+    # v3.2 rule-change boundary test: 35% halt (650/1000 = 35% blocks; 700/1000 = 30% allowed), 8% trade cap, 25% shared OKX cap & 20% free-margin floor
+    ledger_v32 = PortfolioLedger(tmp_path / "ledger_v32.db", load_config("config/default.yaml"))
+    assert account_drawdown(ledger_v32, creds, 1000) == 0
+    check_account(ledger_v32.config, ledger_v32, creds, 700, *args, 5)
+    with pytest.raises(ValueError, match="回撤"):
+        check_account(ledger_v32.config, ledger_v32, creds, 650, *args, 5)
+    with pytest.raises(ValueError, match="风险限额"):
+        check_account(ledger_v32.config, ledger_v32, creds, 1000, *args, 90)
+    with pytest.raises(ValueError, match="SHARED_MARGIN_INSUFFICIENT"):
+        check_account(ledger_v32.config, ledger_v32, creds, 1000, *args, 10, avail_eq_usd=150.0)
 
 
 def test_watch_failure_halts_auto_and_scan_lock_recovers(ledger, monkeypatch):

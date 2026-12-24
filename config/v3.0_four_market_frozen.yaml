@@ -1,0 +1,298 @@
+# YC_Trading 全局核心配置文件（四市场架构：A股本地账本 + OKX 三大永续合约市场：美股 / 大宗商品 / BTC）
+# 核心架构：
+#   - A股（仅本地账本·仅做多）：日线 MA60 + 沪深300大盘闸门 + 全市场 S7 强度主排序 + 蓄势 q30/3根 + 10 席分散 + MA30 跟踪
+#   - 美股（OKX 永续合约 *-USDT-SWAP · 支持多空）：60 只经 OKX 实盘核验的宽基/行业 ETF 与全行业龙头合约，1D 双向趋势突破 + MA30 跟踪
+#   - 大宗商品（OKX 永续合约 *-USDT-SWAP · 支持多空）：贵金属（黄金 XAU / 白银 XAG / 铂金 XPT / 钯金 XPD）+ 工业金属（铜 XCU）+ 能源（WTI 原油 CL / 布伦特 BZ / 天然气 NG），1D 双向趋势突破 + MA30 跟踪
+#   - BTC（OKX 永续合约 BTC-USDT-SWAP · 支持多空）：日线 1D 双向 + 20日突破 + 4R 固定止盈 + 3x 低杠杆硬封顶
+#   - 执行铁律：大宗商品、美股、BTC 全部在 OKX 仅通过永续合约 (SWAP) 交易（严禁现货），强制附带交易所保护止损单
+
+system:
+  environment: "paper"
+  base_currency: "CNY"
+  fx_rates:
+    CNY: 1.0
+    USD: 7.20
+    USDT: 7.20
+  data_dir: "data_store"
+  reports_dir: "reports"
+
+framework:
+  rule_version: "v3.0-shadow"
+  # 1. 日线 MA60 纯净方向过滤器
+  direction_ma_period: 60
+  direction_confirm_bars: 2
+  direction_cross_lookback: 20
+  direction_max_crosses: 3
+
+  # 2. 趋势跟踪长持均线（主离场规则）
+  pullback_ma_period: 30
+  use_daily_exit_for_intraday: false
+
+  # 3. 核心入场规则：分市场趋势突破（A股 q30/3根收敛突破；美股/大宗商品/BTC 20日双向趋势突破）
+  bb_period: 20
+  bb_std: 2.0
+  bb_width_window: 120
+  bb_width_quantile: 0.30
+  bb_min_squeeze_bars: 3
+  market_bb_width_quantile:
+    A_SHARE: 0.30
+    US_STOCK: 1.00
+    COMMODITY: 1.00
+    BTC: 1.00
+  market_bb_min_squeeze_bars:
+    A_SHARE: 3
+    US_STOCK: 1
+    COMMODITY: 1
+    BTC: 1
+  breakout_lookback: 20
+  enable_us_volume_confirm: true
+  volume_confirm_mult: 1.2
+  volume_confirm_window: 20
+
+  # 3.5 A股全市场总闸门与 S7 相对强度主排序
+  enable_a_share_benchmark_gate: true
+  enable_a_share_strength_ranking: true
+
+  # 4. 高确定性三档仓位模型
+  enable_conviction_sizing: true
+  high_conviction_score_threshold: 65.0
+  high_conviction_risk_mult: 2.0
+
+  # 5. 止损、分市场止盈/跟踪与保本规则
+  atr_period: 14
+  initial_stop_atr_mult: 2.0
+  exit_mode: "MA20_TRAILING"
+  fixed_tp_r_mult: 4.0
+  market_exit_mode:
+    A_SHARE: "MA20_TRAILING"
+    US_STOCK: "MA20_TRAILING"
+    COMMODITY: "MA20_TRAILING"
+    BTC: "FIXED_2R"
+  market_fixed_tp_r_mult:
+    BTC: 4.0
+  breakeven_trigger_r: 1.0
+  enable_time_stop: false
+  time_stop_bars: 10
+  max_entry_gap_atr: 0.5
+  enforce_idea_risk_cap: true
+  breakeven_cost_buffer_mult: 1.0
+
+  # 6. 资金管理、仅首仓稳健配置与分市场独立回撤降档 + 组合级 25% 防爆兜底
+  idea_max_risk_pct: 0.0150
+  initial_risk_pct: 0.0055
+  addon_risk_pct: 0.0030
+  max_sub_account_trade_risk_pct: 0.03
+  enable_pyramiding: false
+  max_adds: 0
+  market_pyramiding:
+    A_SHARE:
+      max_adds: 0
+      ratios: []
+    US_STOCK:
+      max_adds: 0
+      ratios: []
+    COMMODITY:
+      max_adds: 0
+      ratios: []
+    BTC:
+      max_adds: 0
+      ratios: []
+  enable_tony_pyramid: false
+  pyramid_qty_ratios: [0.50, 0.25]
+  pyramid_trigger_r_steps: [1.25, 2.50]
+  pyramid_allow_pullback_relay: true
+  pyramid_sync_stop_lift: true
+  max_portfolio_risk_pct: 0.08
+  enable_correlated_us_cap: true
+  max_correlated_us_risk_pct: 0.045
+  enable_tiered_dd_throttle: true
+  per_market_dd_throttle: true           # 分市场子账户独立回撤降档
+  dd_tier1_pct: 0.10
+  dd_tier1_mult: 0.60
+  dd_tier2_pct: 0.15
+  dd_tier2_mult: 0.35
+  drawdown_halt_pct: 0.25                # 组合级极限回撤 >= 25% 强平熔断
+
+  # 7. 执行周期：四市场统一日线 1D
+  execution_timeframes:
+    A_SHARE: "1D"
+    US_STOCK: "1D"
+    COMMODITY: "1D"
+    BTC: "1D"
+
+markets:
+  A_SHARE:
+    enabled: true
+    currency: "CNY"
+    initial_capital: 200000.0
+    allow_short: false
+    max_leverage: 1.0
+    normal_leverage_cap: 1.0
+    t_plus_one: true
+    price_limit_pct: 0.10
+    commission_rate: 0.00025
+    stamp_duty_sell_rate: 0.0005
+    slippage_bps: 5.0
+    margin_annual_rate: 0.0
+    funding_rate_8h: 0.0
+    maintenance_margin_rate: 0.0
+    benchmark: "000300.SH"
+    policy_switch: "NEUTRAL"
+    max_open_positions: 10
+    universe:
+      etfs: ["510300.SH", "510500.SH", "159915.SZ", "512010.SH", "512480.SH"]
+      watchlist: ["600519.SH", "300750.SZ", "601318.SH", "000858.SZ", "600036.SH"]
+      dynamic_full_market: true
+      exclude_st: true
+      exclude_bse: true
+      min_float_mktcap_yi: 30.0
+      min_daily_amount_wan: 5000.0
+      history_bars: 360
+      max_watchlist_observations: 60
+      max_entry_signals: 50
+
+  US_STOCK:
+    enabled: true                        # OKX 美股永续合约 (*-USDT-SWAP)，仅做合约，支持双向多空
+    currency: "USDT"
+    initial_capital: 30000.0
+    allow_short: true
+    max_leverage: 5.0
+    normal_leverage_cap: 3.0
+    t_plus_one: false
+    price_limit_pct: null
+    commission_rate: 0.0005
+    stamp_duty_sell_rate: 0.0
+    slippage_bps: 5.0
+    margin_annual_rate: 0.0
+    funding_rate_8h: 0.0001
+    maintenance_margin_rate: 0.05
+    benchmark: "SPY"
+    policy_switch: "NEUTRAL"
+    max_open_positions: 6
+    universe:
+      etfs:
+        - "SPY"
+        - "QQQ"
+        - "IWM"
+        - "SMH"
+        - "SOXX"
+        - "XLE"
+        - "XLF"
+        - "XLV"
+        - "TLT"
+      watchlist:
+        # 科技七巨头与 AI 核心
+        - "NVDA"
+        - "AAPL"
+        - "MSFT"
+        - "GOOGL"
+        - "AMZN"
+        - "META"
+        - "TSLA"
+        # 半导体、存储与算力硬件（全部对应 OKX 活跃 *-USDT-SWAP）
+        - "AVGO"
+        - "AMD"
+        - "TSM"
+        - "ASML"
+        - "ARM"
+        - "MU"
+        - "AMAT"
+        - "LRCX"
+        - "KLAC"
+        - "QCOM"
+        - "MRVL"
+        - "INTC"
+        - "SNDK"
+        - "WDC"
+        - "DELL"
+        - "SMCI"
+        - "VRT"
+        # 企业软件、云与网络安全
+        - "ORCL"
+        - "CRM"
+        - "ADBE"
+        - "NOW"
+        - "PLTR"
+        - "CRWD"
+        - "PANW"
+        - "SNOW"
+        - "DDOG"
+        - "NET"
+        - "SHOP"
+        # 互联网、消费与加密生态美股
+        - "NFLX"
+        - "COIN"
+        - "MSTR"
+        - "HOOD"
+        - "COST"
+        - "WMT"
+        - "DIS"
+        # 金融、医药、核电与传统能源巨头
+        - "JPM"
+        - "GS"
+        - "V"
+        - "BRKB"
+        - "LLY"
+        - "UNH"
+        - "CEG"
+        - "VST"
+        - "XOM"
+
+  COMMODITY:
+    enabled: true                        # OKX 大宗商品永续合约 (*-USDT-SWAP)，仅做合约，支持双向多空
+    currency: "USDT"
+    initial_capital: 20000.0
+    allow_short: true
+    max_leverage: 5.0
+    normal_leverage_cap: 3.0
+    t_plus_one: false
+    price_limit_pct: null
+    commission_rate: 0.0005
+    stamp_duty_sell_rate: 0.0
+    slippage_bps: 5.0
+    margin_annual_rate: 0.0
+    funding_rate_8h: 0.0001
+    maintenance_margin_rate: 0.03
+    benchmark: "XAU"
+    policy_switch: "NEUTRAL"
+    max_open_positions: 4
+    universe:
+      etfs: []
+      watchlist:
+        - "XAU"   # 黄金永续 XAU-USDT-SWAP
+        - "XAG"   # 白银永续 XAG-USDT-SWAP
+        - "XPT"   # 铂金永续 XPT-USDT-SWAP
+        - "XPD"   # 钯金永续 XPD-USDT-SWAP
+        - "XCU"   # 铜永续 XCU-USDT-SWAP
+        - "CL"    # WTI 原油永续 CL-USDT-SWAP
+        - "BZ"    # 布伦特原油永续 BZ-USDT-SWAP
+        - "NG"    # 天然气永续 NG-USDT-SWAP
+
+  BTC:
+    enabled: true                        # OKX BTC 永续合约 (BTC-USDT-SWAP)，仅做合约，支持双向多空
+    currency: "USDT"
+    initial_capital: 15000.0
+    allow_short: true
+    max_leverage: 3.0
+    normal_leverage_cap: 3.0
+    t_plus_one: false
+    price_limit_pct: null
+    commission_rate: 0.0005
+    stamp_duty_sell_rate: 0.0
+    slippage_bps: 6.0
+    margin_annual_rate: 0.0
+    funding_rate_8h: 0.0001
+    maintenance_margin_rate: 0.03
+    benchmark: "BTC/USDT"
+    policy_switch: "NEUTRAL"
+    max_open_positions: 1
+    universe:
+      etfs: []
+      watchlist: ["BTC/USDT"]
+
+risk:
+  pyramiding_max_add_ratio: 0.50
+  max_consecutive_losses: 3
+  cooldown_bars: 5
+  vault_trigger_gain_pct: 0.50
+  vault_skim_ratio: 0.50

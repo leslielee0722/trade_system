@@ -38,7 +38,10 @@ def _synth_breakout_df(n: int = 160, end: str = "2026-12-18", base: float = 100.
 
 
 def test_t22_warmup_boundaries_disabled_market_per_market_dd_and_future_invariance(tmp_path: Path) -> None:
-    cfg = load_config("config/default.yaml")
+    # F29: Bind historical T22 assertions to frozen v3.0 four-market baseline (drawdown_halt_pct=0.25, BTC FIXED_2R),
+    # preserving the original 0.26 global drawdown halt test verbatim, then contrast v3.2 per-market isolation below.
+    cfg = load_config("config/v3.0_four_market_frozen.yaml")
+    assert cfg.config_hash() == "44795980d817"
 
     # 1. Warmup boundaries: 59 bars MUST be WARMUP_INSUFFICIENT; 60 bars evaluated cleanly
     d59 = decide_bar_portfolio(
@@ -82,22 +85,34 @@ def test_t22_warmup_boundaries_disabled_market_per_market_dd_and_future_invarian
         global_dd_ratio=0.0, market_dd_ratio=0.0,
     )
     assert d_btc_normal == d_btc_zero_dd
-    assert d_btc_normal[0].exit_mode == "MA20_TRAILING"
-    cfg_btc_4r = cfg.model_copy(deep=True)
-    cfg_btc_4r.framework.market_exit_mode["BTC"] = "FIXED_2R"
-    d_btc_4r = decide_bar_portfolio(
-        config=cfg_btc_4r, market=Market.BTC, visible_bars={"BTC/USDT": btc_df},
-        benchmark_bars=None, global_equity_base=300000.0, free_cash_ccy=15000.0,
+    assert d_btc_normal[0].exit_mode == "FIXED_2R"
+    assert d_btc_normal[0].target_price == pytest.approx(
+        d_btc_normal[0].entry_ref + 4.0 * (d_btc_normal[0].entry_ref - d_btc_normal[0].stop_price),
+        abs=1e-2,
     )
-    assert d_btc_4r[0].exit_mode == "FIXED_2R"
 
-    # Global 25% hard halt STILL blocks BTC even if market_dd_ratio == 0%!
+    # Global 25% hard halt STILL blocks BTC even if market_dd_ratio == 0% in v3.0 shared-sizing mode!
     d_btc_halt = decide_bar_portfolio(
         config=cfg, market=Market.BTC, visible_bars={"BTC/USDT": btc_df},
         benchmark_bars=None, global_equity_base=300000.0, free_cash_ccy=15000.0,
         global_dd_ratio=0.26, market_dd_ratio=0.0,
     )
     assert d_btc_halt[0].action == "BLOCKED" and d_btc_halt[0].block_reason == "PORTFOLIO_RISK_HALT"
+
+    # v3.2 rule-change contrast: per_market_independent_sizing=True isolates sub-account halts at 35%
+    cfg_v32 = load_config("config/default.yaml")
+    d_v32_isolated = decide_bar_portfolio(
+        config=cfg_v32, market=Market.BTC, visible_bars={"BTC/USDT": btc_df},
+        benchmark_bars=None, global_equity_base=300000.0, free_cash_ccy=15000.0,
+        global_dd_ratio=0.26, market_dd_ratio=0.0,
+    )
+    assert d_v32_isolated[0].action == "ENTER" and d_v32_isolated[0].exit_mode == "MA20_TRAILING"
+    d_v32_mkt_halt = decide_bar_portfolio(
+        config=cfg_v32, market=Market.BTC, visible_bars={"BTC/USDT": btc_df},
+        benchmark_bars=None, global_equity_base=300000.0, free_cash_ccy=15000.0,
+        global_dd_ratio=0.10, market_dd_ratio=0.36,
+    )
+    assert d_v32_mkt_halt[0].action == "BLOCKED" and d_v32_mkt_halt[0].block_reason == "MARKET_RISK_HALT"
 
     # 4. Future bar mutation invariance: mutating bar t+1 MUST NOT change decision at t!
     base_full = _synth_breakout_df(161, base=100.0)

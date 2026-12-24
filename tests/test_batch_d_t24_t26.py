@@ -167,9 +167,13 @@ def test_t26_rbac_permission_matrix_and_readonly_browsing_zero_writes(
         headers=ro_hdr,
     ).status_code == 403
 
-    # 3. T28 Forward Review Markdown renders cleanly without mutating DBs
+    # 3. T28 Forward Review Markdown renders cleanly without mutating DBs (both frozen v3.1 disabled COMMODITY and v3.2 enabled COMMODITY)
+    cfg_v31 = load_config("config/v3.1_four_market_frozen.yaml")
+    _, payload_v31 = render_forward_review_markdown(cfg_v31, data_dir=tmp_path / "data_store", reports_dir=tmp_path / "reports", deployment_commit="test1234")
+    assert payload_v31["readiness"]["markets"]["COMMODITY"]["status"] == "NOT_APPLICABLE"
+
     md, payload = render_forward_review_markdown(cfg, data_dir=tmp_path / "data_store", reports_dir=tmp_path / "reports", deployment_commit="test1234")
     assert "T28 分市场前向观察与模拟准入评审报告" in md
     assert payload["readiness"]["auto_enables_trading"] is False
     assert payload["readiness"]["markets"]["US_STOCK"]["status"] == "INSUFFICIENT_EVIDENCE"
-    assert payload["readiness"]["markets"]["COMMODITY"]["status"] == "NOT_APPLICABLE"
+    assert payload["readiness"]["markets"]["COMMODITY"]["status"] == "INSUFFICIENT_EVIDENCE"

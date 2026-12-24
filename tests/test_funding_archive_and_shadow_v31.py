@@ -79,6 +79,7 @@ def test_shadow_compare_v31_vs_v30_readonly_export(tmp_path: Path) -> None:
 
     out_dir = tmp_path / "shadow_out"
     res = run_shadow_comparison(
+        v31_config_path="config/v3.1_four_market_frozen.yaml",
         data_dir=tmp_path / "data_store",
         out_dir=out_dir,
         markets=[Market.BTC],
@@ -90,3 +91,13 @@ def test_shadow_compare_v31_vs_v30_readonly_export(tmp_path: Path) -> None:
     assert (out_dir / "decision_diff.csv").exists()
     assert (out_dir / "summary.json").exists()
     assert (out_dir / "README.md").exists()
+
+    # Also verify active default v3.2-okx-rolling comparator runs cleanly
+    res_v32 = run_shadow_comparison(
+        v31_config_path="config/default.yaml",
+        data_dir=tmp_path / "data_store",
+        out_dir=tmp_path / "shadow_out_v32",
+        markets=[Market.BTC],
+    )
+    assert res_v32["v31_rule_version"] == "v3.2-okx-rolling"
+    assert res_v32["markets"]["BTC"]["v31_enters"] == 1

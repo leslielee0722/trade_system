@@ -39,24 +39,60 @@ def _make_breakout_bars(direction: str = "LONG") -> pd.DataFrame:
 
 
 def test_v31_config_defaults_and_v28_hash_preserved() -> None:
+    # F29: Preserve historical v3.1 assertions bound to frozen v3.1_four_market_frozen.yaml,
+    # and assert active v3.2-okx-rolling defaults separately with explicit rule-change verification.
+    cfg_v31 = load_config("config/v3.1_four_market_frozen.yaml")
+    fw31 = cfg_v31.framework
+    assert fw31.rule_version == "v3.1-four-market"
+    assert fw31.per_market_independent_sizing is True
+    assert fw31.breakeven_trigger_r == 2.5
+    assert fw31.breakeven_include_cost_buffer is True
+    assert fw31.breakeven_counts_as_loss is False
+    assert fw31.market_exit_mode["BTC"] == "MA20_TRAILING"
+    assert fw31.market_bb_width_quantile["A_SHARE"] == 1.0
+    assert fw31.market_initial_risk_pct["A_SHARE"] == 0.0075
+    assert fw31.market_initial_risk_pct["US_STOCK"] == 0.0085
+    assert fw31.market_initial_risk_pct["BTC"] == 0.0125
+    assert fw31.max_positions_per_industry == 3
+    assert fw31.enforce_cn_limit_locks is True
+    assert cfg_v31.markets[Market.US_STOCK].allow_short is False
+    assert cfg_v31.markets[Market.COMMODITY].enabled is False
+    assert cfg_v31.risk.cooldown_bars == 0
+
     cfg = load_config("config/default.yaml")
     fw = cfg.framework
-    assert fw.rule_version == "v3.1-four-market"
+    assert fw.rule_version == "v3.2-okx-rolling"
     assert fw.per_market_independent_sizing is True
+    assert fw.per_market_dd_throttle is True
+    assert fw.max_positions_per_industry == 3
+    assert fw.enforce_cn_limit_locks is True
+    assert fw.enable_pyramiding is True
+    assert fw.pyramid_requires_breakeven is False
+    assert fw.pyramid_count_full_cycle is True
+    assert fw.pyramiding_rules_for(Market.A_SHARE)[0] == 0
+    assert fw.pyramiding_rules_for(Market.US_STOCK) == (2, [0.5, 0.25])
+    assert fw.pyramiding_rules_for(Market.COMMODITY) == (2, [0.5, 0.25])
+    assert fw.pyramiding_rules_for(Market.BTC) == (2, [0.5, 0.25])
     assert fw.breakeven_trigger_r == 2.5
     assert fw.breakeven_include_cost_buffer is True
     assert fw.breakeven_counts_as_loss is False
     assert fw.market_exit_mode["BTC"] == "MA20_TRAILING"
     assert fw.market_bb_width_quantile["A_SHARE"] == 1.0
-    assert fw.market_initial_risk_pct["A_SHARE"] == 0.0075
-    assert fw.market_initial_risk_pct["US_STOCK"] == 0.0085
-    assert fw.market_initial_risk_pct["BTC"] == 0.0125
+    assert fw.market_initial_risk_pct["A_SHARE"] == 0.0100
+    assert fw.market_initial_risk_pct["US_STOCK"] == 0.0100
+    assert fw.market_initial_risk_pct["COMMODITY"] == 0.0125
+    assert fw.market_initial_risk_pct["BTC"] == 0.0300
+    assert fw.drawdown_halt_pct == 0.35
     assert cfg.markets[Market.US_STOCK].allow_short is False
-    assert cfg.markets[Market.COMMODITY].enabled is False
+    assert cfg.markets[Market.COMMODITY].enabled is True
+    assert cfg.markets[Market.COMMODITY].allow_short is False
+    assert cfg.markets[Market.BTC].allow_short is True
     assert cfg.risk.cooldown_bars == 0
 
     frozen = load_config("config/v2.8_frozen.yaml")
     assert frozen.config_hash() == "fb03ac7a636e"
+    frozen30 = load_config("config/v3.0_four_market_frozen.yaml")
+    assert frozen30.config_hash() == "44795980d817"
 
 
 def test_independent_sub_account_sizing_isolates_markets() -> None:

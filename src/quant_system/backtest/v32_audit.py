@@ -486,6 +486,7 @@ def run_v32_reproducible_audit(
                         "complete_cycle_count": cyc["complete_cycle_count"],
                         "initial_legs_net_pnl": cyc["initial_legs_net_pnl"],
                         "addon_legs_net_pnl": cyc["addon_legs_net_pnl"],
+                        "top2_share_of_net_pct": cyc["top2_share_of_net_pct"],
                         "ex_top2_cycles_return_pct": cyc["ex_top2_cycles_return_pct"],
                         "bootstrap_95_lower_cycle_pnl": cyc["bootstrap_95_lower_cycle_pnl"],
                         "meets_30_cycles_gate": cyc["meets_30_cycles_gate"],
@@ -508,6 +509,20 @@ def run_v32_reproducible_audit(
         encoding="utf-8",
     )
 
+    market_verdicts = build_v32_per_market_oos_verdicts(
+        cfg=cfg,
+        pure_bars=pure_bars,
+        funding_map=funding_map,
+        pure_contract_runs=pure_contract_runs,
+        archived_cycle_rows=archived_cycle_rows,
+        as01_audit=as01_audit,
+        selection_cutoff_date=selection_cutoff_date,
+    )
+    (out / "market_verdicts.json").write_text(
+        json.dumps(market_verdicts, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
     manifest = {
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "entrypoint": "python -m quant_system.backtest.v32_audit",
@@ -519,12 +534,153 @@ def run_v32_reproducible_audit(
         "archived_full_cycle_summary": archived_cycle_rows,
         "pure_contract_runs": pure_contract_runs,
         "as01_pit_tradability_audit": as01_audit,
+        "market_verdicts": market_verdicts,
     }
     (out / "v32_frozen_manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     return manifest
+
+
+def build_v32_per_market_oos_verdicts(
+    *,
+    cfg: AppConfig,
+    pure_bars: dict[Market, dict[str, pd.DataFrame]],
+    funding_map: dict[str, pd.Series],
+    pure_contract_runs: list[dict[str, Any]],
+    archived_cycle_rows: list[dict[str, Any]],
+    as01_audit: dict[str, Any],
+    selection_cutoff_date: str,
+) -> dict[str, Any]:
+    """T37: Strict per-market pure-contract IS/OOS & 5-criterion live-promotion screening verdicts.
+
+    Frozen T37 screening criteria (evaluated on pure-contract / dynamic-pool complete cycles):
+    1. complete_cycle_count >= 30
+    2. net_return_1x_pct > 0
+    3. net_return_2x_pct > 0
+    4. top2_cycle_profit_share < 0.65 (65%)
+    5. bootstrap_95_lower_cycle_pnl > 0
+    """
+    pure_lookup = {(r["market"], r["rolling_mode"], r["cost_mult"]): r for r in pure_contract_runs}
+    arch_lookup = {r["market"]: r for r in archived_cycle_rows}
+    verdicts: dict[str, Any] = {}
+
+    # 1. Compute 60% IS / 40% OOS temporal split on pure `okx:swap` bars for OKX swap markets
+    for m, idea_id in ((Market.BTC, "BTC01"), (Market.US_STOCK, "US01"), (Market.COMMODITY, "CM01")):
+        frames = pure_bars.get(m) or {}
+        r1 = pure_lookup.get((m.value, "PYR2_4_2_1", 1))
+        r2 = pure_lookup.get((m.value, "PYR2_4_2_1", 2))
+        arch = arch_lookup.get(m.value) or {}
+        oos_metrics: dict[str, Any] = {}
+        if frames:
+            all_dates = sorted({ts for df in frames.values() for ts in df.index if str(ts)[:10] <= selection_cutoff_date})
+            if len(all_dates) >= 80:
+                split_ts = all_dates[int(len(all_dates) * 0.60)]
+                c_oos = _scale_costs(cfg, 1)
+                c_oos.system.environment = "research"
+                for mk_i in c_oos.markets:
+                    c_oos.markets[mk_i].enabled = mk_i == m
+                bt_oos = FrameworkPortfolioBacktester(c_oos).run(
+                    {m: frames},
+                    eval_start=str(split_ts)[:10],
+                    eval_end=selection_cutoff_date,
+                    funding_rates=funding_map if funding_map else None,
+                )
+                s_oos = bt_oos.market_summaries[m]
+                cyc_oos = aggregate_complete_holding_cycles(bt_oos.trades, initial_capital=s_oos.initial_capital)
+                oos_metrics = {
+                    "oos_start_date": str(split_ts)[:10],
+                    "oos_end_date": selection_cutoff_date,
+                    "oos_return_1x_pct": s_oos.total_return_pct,
+                    "oos_max_drawdown_pct": s_oos.max_drawdown_pct,
+                    "oos_complete_cycles": cyc_oos["complete_cycle_count"],
+                    "oos_addon_net_pnl": cyc_oos["addon_legs_net_pnl"],
+                }
+
+        cycles_n = int((r1 or {}).get("complete_cycle_count") or 0)
+        ret_1x = float((r1 or {}).get("total_return_pct") or 0.0)
+        ret_2x = float((r2 or {}).get("total_return_pct") or 0.0)
+        lb_95 = float((r1 or {}).get("bootstrap_95_lower_cycle_pnl") or -1.0)
+        pure_top2_pct = (r1 or {}).get("top2_share_of_net_pct")
+        arch_top2_pct = arch.get("top2_share_of_net_pct")
+        eff_top2_pct = float(pure_top2_pct if pure_top2_pct is not None else (arch_top2_pct if arch_top2_pct is not None else 100.0))
+        top2_share = eff_top2_pct / 100.0
+
+        failed_gates: list[str] = []
+        if not frames:
+            failed_gates.append("PURE_OKX_SWAP_CACHE_NOT_PRESENT_IN_DATA_DIR")
+        if cycles_n < 30:
+            failed_gates.append(f"PURE_CONTRACT_CYCLES_LT_30 ({cycles_n} < 30)")
+        if ret_1x <= 0:
+            failed_gates.append(f"NET_RETURN_1X_NON_POSITIVE ({ret_1x:.2f}%)")
+        if ret_2x <= 0:
+            failed_gates.append(f"NET_RETURN_2X_NON_POSITIVE ({ret_2x:.2f}%)")
+        if top2_share >= 0.65:
+            failed_gates.append(f"TOP2_CYCLE_CONCENTRATION_GE_65PCT ({top2_share * 100:.2f}%)")
+        if lb_95 <= 0:
+            failed_gates.append(f"BOOTSTRAP_95_LB_NON_POSITIVE ({lb_95:.2f})")
+
+        verdicts[m.value] = {
+            "idea_id": idea_id,
+            "market": m.value,
+            "data_regime": "STRICT_PURE_OKX_SWAP_ONLY",
+            "loaded_pure_symbols": len(frames),
+            "pure_contract_cycles": cycles_n,
+            "pure_return_1x_pct": ret_1x,
+            "pure_return_2x_pct": ret_2x,
+            "pure_addon_net_pnl": (r1 or {}).get("addon_legs_net_pnl"),
+            "pure_top2_share_pct": pure_top2_pct,
+            "pure_ex_top2_return_pct": (r1 or {}).get("ex_top2_cycles_return_pct"),
+            "pure_bootstrap_95_lb": lb_95,
+            "proxy_extended_top2_share_pct": arch_top2_pct,
+            "oos_40pct_window": oos_metrics,
+            "t37_failed_gates": failed_gates,
+            "t37_live_promotion_passed": len(failed_gates) == 0,
+            "verdict": "RESEARCH_AND_SHADOW_ONLY" if failed_gates else "ELIGIBLE_FOR_DEMO_REVIEW",
+        }
+
+    # 2. A_SHARE verdict combining AS01 PIT / survivorship disclosure & full-cycle concentration
+    arch_a = arch_lookup.get(Market.A_SHARE.value) or {}
+    a_cycles = int(arch_a.get("complete_cycle_count") or 0)
+    a_lb = float(arch_a.get("bootstrap_95_lower_cycle_pnl") or -1.0)
+    a_top2 = float(arch_a.get("top2_share_of_net_pct") or 0.0) / 100.0
+    a_failed = ["SURVIVORSHIP_FREE_DELISTED_PIT_MISSING", "DYNAMIC_POOL_EX_TOP2_AND_LB95_NEGATIVE"]
+    if a_cycles < 30:
+        a_failed.append(f"COMPLETE_CYCLES_LT_30 ({a_cycles} < 30)")
+    if a_top2 >= 0.65:
+        a_failed.append(f"TOP2_CYCLE_CONCENTRATION_GE_65PCT ({a_top2 * 100:.2f}%)")
+    if a_lb <= 0:
+        a_failed.append(f"BOOTSTRAP_95_LB_NON_POSITIVE ({a_lb:.2f})")
+
+    verdicts[Market.A_SHARE.value] = {
+        "idea_id": "AS01",
+        "market": Market.A_SHARE.value,
+        "data_regime": "STATIC_AND_CACHED_DYNAMIC_SURVIVORSHIP_BIASED",
+        "archived_static_complete_cycles": a_cycles,
+        "archived_top2_share_pct": arch_a.get("top2_share_of_net_pct"),
+        "archived_bootstrap_95_lb": a_lb,
+        "pit_tradability_audit": as01_audit,
+        "t37_failed_gates": a_failed,
+        "t37_live_promotion_passed": False,
+        "verdict": "RESEARCH_AND_SHADOW_ONLY",
+    }
+
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "config_hash": cfg.config_hash(),
+        "rule_version": cfg.framework.rule_version,
+        "frozen_t37_thresholds": {
+            "min_complete_cycles": 30,
+            "min_net_return_1x_pct": 0.0,
+            "min_net_return_2x_pct": 0.0,
+            "max_top2_cycle_profit_share": 0.65,
+            "min_bootstrap_95_lower_cycle_pnl": 0.0,
+        },
+        "any_market_live_ready": any(v["t37_live_promotion_passed"] for v in verdicts.values()),
+        "real_funds_t47_locked": True,
+        "markets": verdicts,
+    }
 
 
 def main() -> None:

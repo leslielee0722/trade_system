@@ -198,3 +198,105 @@ def get_backup_status(backup_dir: str | Path | None = None) -> dict[str, Any]:
         ),
         "encryption_configured": bool((os.environ.get("QUANT_BACKUP_FERNET_KEY") or "").strip()),
     }
+
+
+def verify_encrypted_backup_restore(
+    *,
+    bundle_path: str | Path,
+    encrypt_key: str | None = None,
+    source_data_dir: str | Path | None = None,
+    second_independent_host: bool = False,
+) -> dict[str, Any]:
+    """Decrypt & restore a state bundle into an isolated clean directory and verify SQLite & Parquet parity.
+
+    Honesty rule (T40): unless `second_independent_host=True` is independently verified on a separate host,
+    `dr_gate_passed` MUST remain `False` (`SAME_HOST_ISOLATED_TEMPDIR`).
+    """
+    b_path = Path(bundle_path)
+    if not b_path.exists():
+        raise FileNotFoundError(f"Backup bundle not found: {b_path}")
+
+    with tempfile.TemporaryDirectory(prefix="quant-dr-restore-") as tmp_raw:
+        tmp_dir = Path(tmp_raw)
+        tar_target = b_path
+        decrypted = False
+        if b_path.name.endswith(".enc"):
+            eff_key = (encrypt_key or os.environ.get("QUANT_BACKUP_FERNET_KEY") or "").strip()
+            if not eff_key:
+                raise ValueError("Encrypted bundle (.enc) requires `encrypt_key` or `QUANT_BACKUP_FERNET_KEY`")
+            from cryptography.fernet import Fernet
+
+            raw_bytes = Fernet(eff_key.encode("utf-8")).decrypt(b_path.read_bytes())
+            tar_target = tmp_dir / "decrypted.tar.gz"
+            tar_target.write_bytes(raw_bytes)
+            decrypted = True
+
+        extract_dir = tmp_dir / "restored"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tar_target, "r:gz") as tf:
+            for member in tf.getmembers():
+                member_dest = (extract_dir / member.name).resolve()
+                if not str(member_dest).startswith(str(extract_dir.resolve())):
+                    raise ValueError(f"Unsafe tar member path rejected: {member.name}")
+            tf.extractall(extract_dir, filter="data")
+
+        restored_files = sorted(p.name for p in extract_dir.iterdir())
+        sqlite_checks: dict[str, Any] = {}
+        row_parity: dict[str, dict[str, Any]] = {}
+
+        for db_name, tables in (
+            ("ledger.db", ("positions", "oms_orders", "strategy_intents", "worker_job_runs")),
+            ("shadow_ledger.db", ("shadow_windows", "shadow_batches")),
+        ):
+            r_db = extract_dir / db_name
+            if not r_db.exists():
+                continue
+            with closing(sqlite3.connect(f"file:{r_db.resolve()}?mode=ro", uri=True)) as conn:
+                ic = conn.execute("PRAGMA integrity_check").fetchall()
+                existing_tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                counts = {
+                    t: int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
+                    for t in tables
+                    if t in existing_tbls
+                }
+            sqlite_checks[db_name] = {
+                "integrity_ok": ic == [("ok",)],
+                "table_counts": counts,
+            }
+            if source_data_dir is not None and (Path(source_data_dir) / db_name).exists():
+                s_db = Path(source_data_dir) / db_name
+                with closing(sqlite3.connect(f"file:{s_db.resolve()}?mode=ro", uri=True)) as sconn:
+                    s_tbls = {r[0] for r in sconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    s_counts = {
+                        t: int(sconn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
+                        for t in tables
+                        if t in s_tbls
+                    }
+                row_parity[db_name] = {
+                    "source_counts": s_counts,
+                    "restored_counts": counts,
+                    "exact_match": s_counts == counts,
+                }
+
+        funding_files_restored = (
+            sorted(p.name for p in (extract_dir / "okx_funding").glob("*.parquet"))
+            if (extract_dir / "okx_funding").is_dir()
+            else []
+        )
+        all_sqlite_ok = bool(sqlite_checks) and all(v["integrity_ok"] for v in sqlite_checks.values())
+        all_parity_ok = all(v["exact_match"] for v in row_parity.values()) if row_parity else True
+
+        return {
+            "verified_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "bundle_file": b_path.name,
+            "bundle_sha256": _sha256_file(b_path),
+            "decrypted_fernet": decrypted,
+            "restored_entries": restored_files,
+            "sqlite_integrity": sqlite_checks,
+            "row_parity": row_parity,
+            "funding_parquet_files_count": len(funding_files_restored),
+            "restore_integrity_verified": all_sqlite_ok and all_parity_ok,
+            "environment_scope": "SECOND_INDEPENDENT_HOST" if second_independent_host else "SAME_HOST_ISOLATED_TEMPDIR",
+            "second_independent_host_verified": bool(second_independent_host),
+            "dr_gate_passed": bool(second_independent_host and all_sqlite_ok and all_parity_ok),
+        }

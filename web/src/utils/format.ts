@@ -35,31 +35,31 @@ export interface StatusMeta {
 
 export const RECONCILE_STATUS_META: Record<string, StatusMeta> = {
   MATCHED: {
-    label: "核对一致 (MATCHED)",
+    label: "核对一致",
     badgeClass: "badge-ok",
     description: "交易所仓位与保护止损单均与本地账本一致",
     nextAction: "可结合单笔预检结果正常操作",
   },
   MISMATCH: {
-    label: "核对有差异 (MISMATCH)",
+    label: "核对有差异",
     badgeClass: "badge-danger",
     description: "发现持仓数量差异或缺少交易所保护止损单",
     nextAction: "已限制 OKX 增仓；请核查成交与止损单并重新对账",
   },
   UNKNOWN: {
-    label: "核验待确认 (UNKNOWN)",
+    label: "核验待确认",
     badgeClass: "badge-warn",
     description: "查询交易所保护单或持仓超时/失败，无法确认保护覆盖",
     nextAction: "已暂停自动交易并限制增仓；请重查对账",
   },
   STALE: {
-    label: "对账已过期 (STALE)",
+    label: "对账已过期",
     badgeClass: "badge-warn",
     description: "距离上次成功对账已超过 5 分钟",
     nextAction: "请先执行重新对账刷新状态后再提交新委托",
   },
   NEVER_RUN: {
-    label: "尚未对账 (NEVER_RUN)",
+    label: "尚未对账",
     badgeClass: "badge-warn",
     description: "当前尚未运行本地账本与交易所的核对",
     nextAction: "请在风控与对账页执行首次对账",

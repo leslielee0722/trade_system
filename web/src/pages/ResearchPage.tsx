@@ -154,7 +154,25 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
   return (
     <div className="stack">
       {/* 0. Formal 4-Market Strategy Ledger (AS01 / US01 / BTC01 / CM01) & Correlation Matrix */}
-      <StrategyLedgerPanel />
+      {research && !isBusy && !formDiffersFromBatch && (
+        <section className="panel" aria-label="回测摘要">
+          <div className="between">
+            <h2>回测摘要 · {research.start} 至 {research.end}</h2>
+            <span className="chip amber">{insufficient ? "样本不足" : "历史回测 · 仅供研究"}</span>
+          </div>
+          <div className="daily-metrics" style={{ marginTop: 12 }}>
+            <div><small>累计净收益率</small><strong>{insufficient || gs.total_return_pct == null ? "—" : fmtPct(Number(gs.total_return_pct))}</strong></div>
+            <div><small>最大回撤</small><strong>{insufficient || gs.max_drawdown_pct == null ? "—" : fmtPct(-Math.abs(Number(gs.max_drawdown_pct)))}</strong></div>
+            <div><small>已平仓交易</small><strong>{tradesCount} 笔</strong></div>
+            <div><small>与当前版本比较</small><strong>{comparableToLive ? "版本一致" : "需核对"}</strong></div>
+          </div>
+          <small>本批结果不能代替独立样本外验证。A 股使用静态研究池。</small>
+        </section>
+      )}
+      <details className="panel-disclosure">
+        <summary>四市场策略结论与历史对照</summary>
+        <StrategyLedgerPanel />
+      </details>
 
       {/* 1. First-Screen Batch Control & Parameter Binding Header */}
       <section className="panel" aria-label="回测批次与重算控制">
@@ -162,7 +180,7 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
           <div>
             <div className="row" style={{ gap: 8 }}>
               <FlaskConical size={18} />
-              <h2>研究批次与参数范围</h2>
+              <h2>回测参数</h2>
               {research && (
                 <span className="chip blue mono">
                   当前批次：{runId || "缓存批次（无 run_id）"}
@@ -272,6 +290,8 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
           </div>
         )}
 
+        <details>
+          <summary>版本、样本范围与交易成本</summary>
         {/* First-Screen Metadata Strip: Batch, Time Range, Requested vs Loaded, Rule, Price Proxy & Cost */}
         {research && (
           <div className="grid-3">
@@ -351,6 +371,7 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
             </div>
           </div>
         )}
+        </details>
       </section>
 
       {loading ? (

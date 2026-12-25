@@ -46,6 +46,9 @@ jobs:
           npm --prefix web ci --no-audit --no-fund
           npm --prefix web run build
 
+      - name: Check dashboard flows with isolated browser fixtures
+        run: npm --prefix web run test:ui
+
   deploy-tencent-cloud:
     name: Auto-Deploy to Tencent Cloud Seoul
     needs: test-and-build

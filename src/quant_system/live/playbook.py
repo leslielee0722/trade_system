@@ -365,7 +365,9 @@ def build_action_playbook(
     # Enrich top approved signals with Max Chase Open Price, Board Lot Shares, & Breakeven Trigger Price
     # Strictly read-only: if in-memory `latest_scan` is empty, read latest committed SIGNAL_APPROVED rows from ledger.db!
     raw_signals = list((latest_scan or {}).get("entry_signals") or [])
-    if not raw_signals:
+    # A completed empty scan must not resurrect an earlier batch of candidates.
+    candidates_available = True
+    if latest_scan is None or "entry_signals" not in latest_scan:
         try:
             for mk_i, mc_i in config.markets.items():
                 if not mc_i.enabled:
@@ -379,7 +381,9 @@ def build_action_playbook(
                             sig_d.setdefault("approved", True)
                             raw_signals.append(sig_d)
         except Exception:
-            pass
+            # Do not present a partial fallback as the complete candidate list.
+            candidates_available = False
+            raw_signals.clear()
     approved_signals = [s for s in raw_signals if s.get("approved")]
     top_candidates: list[dict[str, Any]] = []
 
@@ -473,6 +477,7 @@ def build_action_playbook(
         "move_to_breakeven": move_to_breakeven,
         "pyramid_addons": pyramid_addons,
         "top_new_candidates": top_candidates,
+        "candidates_available": candidates_available,
         "healthy_holds": hold_healthy,
         "a_share_industry_occupancy": a_share_industry_occupancy,
     }

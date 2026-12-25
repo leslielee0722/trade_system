@@ -128,9 +128,11 @@ def test_f32_worker_degraded_grading_lease_timeout_and_same_fault_recovery_closu
     assert hb_prot_ok["healthy"] is True and hb_prot_ok["axes"]["protection_effective"] is True
 
     # --- 3. Scan coverage gap (`scan_jobs` DEGRADED + `live_scan=DEGRADED`) -> RED -> full completion closes fault ---
+    # F36 evaluates the most recently closed BTC daily bar, not the last row inserted.
+    btc_close = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
     cl = worker.ledger.claim_scan_job(
         market="BTC",
-        target_close_date="2026-12-23",
+        target_close_date=btc_close,
         scheduled_at=now_iso,
         trigger_type="SCHEDULED",
         lease_owner="test:1",
@@ -166,12 +168,12 @@ def test_f32_worker_degraded_grading_lease_timeout_and_same_fault_recovery_closu
     hb_gap = read_worker_heartbeat(worker.ledger)
     assert hb_gap["healthy"] is False
     assert hb_gap["axes"]["scan_jobs_healthy"] is False
-    assert any(g.startswith("BTC:2026-12-23:") for g in hb_gap["scan_gap_markets"])
+    assert any(g.startswith(f"BTC:{btc_close}:") for g in hb_gap["scan_gap_markets"])
 
     # Recover BTC scan job to COMPLETED
     cl2 = worker.ledger.claim_scan_job(
         market="BTC",
-        target_close_date="2026-12-23",
+        target_close_date=btc_close,
         scheduled_at=now_iso,
         trigger_type="SCHEDULED",
         lease_owner="test:1",
@@ -192,7 +194,7 @@ def test_f32_worker_degraded_grading_lease_timeout_and_same_fault_recovery_closu
         end_reason="OK",
         universe_known=True,
         universe_symbols=["BTC/USDT"],
-        symbol_results=[{"symbol": "BTC/USDT", "status": "NO_SIGNAL", "bar_count": 150, "last_bar_date": "2026-12-23"}],
+        symbol_results=[{"symbol": "BTC/USDT", "status": "NO_SIGNAL", "bar_count": 150, "last_bar_date": btc_close}],
         is_complete_coverage=True,
         summary={"fault_count": 0},
     )

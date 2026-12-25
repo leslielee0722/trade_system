@@ -306,7 +306,7 @@ export function deriveOperationalEvents(
     blockingEvents.push({
       id: "SAFE_MODE",
       tone: "danger",
-      heading: `安全模式锁定 (${data.safe_mode.status}) · 自动交易已暂停`,
+      heading: "安全模式已锁定 · 自动交易已暂停",
       detail: `${data.safe_mode.reason || "检测到策略或配置版本变更"}。请先核实待退出持仓、在途委托与保护单后再人工解锁。`,
       ctaLabel: "核对版本并解锁",
       targetPage: "risk",
@@ -318,7 +318,7 @@ export function deriveOperationalEvents(
     blockingEvents.push({
       id: "KILL_SWITCH",
       tone: "danger",
-      heading: `已激活禁止新开仓 (${data.kill_switch.mode || "BLOCK_NEW_ORDERS"}) · 保留已有持仓`,
+      heading: "已禁止新开仓 · 保留已有持仓",
       detail: `${data.kill_switch.reason || "所有自动与手工新开仓委托已被阻断"} · 更新于 ${fmtTimeShort(data.kill_switch.updated_at, tz)}。`,
       ctaLabel: "查看阻断与解除条件",
       targetPage: "risk",
@@ -451,17 +451,18 @@ export function deriveOperationalEvents(
   // F32: Dedicated Worker critical job / 4-axis degradation must be marked RED consistently with Docker HEALTHCHECK!
   const workerHb = data?.worker_health;
   if (workerHb?.present && !workerHb.healthy) {
-    const wGrade = workerHb.health_grade || "DEGRADED";
     const wAxes = workerHb.axes;
-    const axesBrief = wAxes
-      ? `进程:${wAxes.process_running ? "正常" : "异常"} · 扫描:${wAxes.scan_jobs_healthy ? "正常" : "降级"} · 保护:${wAxes.protection_effective ? "有效" : wAxes.protection_reason || "待核验"} · 外部通知:${wAxes.external_alert_delivered}`
-      : "";
+    const issues = wAxes ? [
+      !wAxes.process_running && "后台进程异常",
+      !wAxes.scan_jobs_healthy && "扫描不完整",
+      !wAxes.protection_effective && "持仓保护待核验",
+    ].filter(Boolean).join(" · ") : "";
     blockingEvents.push({
       id: "WORKER_HEALTH_DEGRADED",
       tone: "danger",
-      heading: `后台 Worker 关键作业降级或异常 (${wGrade}) · 与容器健康门禁同步标红`,
-      detail: `${workerHb.health_reason || "存在未解决的关键作业降级或扫描缺口"}${axesBrief ? ` · ${axesBrief}` : ""}`,
-      ctaLabel: "查看四轴健康详情",
+      heading: "后台任务异常，请核查",
+      detail: issues || workerHb.health_reason || "存在未解决的任务异常",
+      ctaLabel: "查看运行详情",
       targetPage: "settings",
       context: { section: "worker_health" },
     });
@@ -491,7 +492,23 @@ export function deriveOperationalEvents(
   } else {
     hasActiveAlert = false;
     const approvedCount = (data?.entry_signals || []).filter((s) => s.approved).length;
-    if (okxConfigured && effectiveOkxAllowed) {
+    if ((!okxConfigured || effectiveOkxAllowed) && (scanGapCount || dataGapsCount)) {
+      hasActiveAlert = true;
+      const firstGap = scanGapMarkets[0];
+      banner = {
+        id: "SCAN_INCOMPLETE",
+        tone: "warn",
+        heading: "扫描未完成，候选可能不全",
+        detail: firstGap
+          ? scanGapMarkets.map((r) => r.marketLabel + " " + r.statusLabel).join(" · ")
+          : "本轮存在行情缺口，请核对扫描记录。",
+        ctaLabel: "核查扫描",
+        targetPage: "signals",
+        context: firstGap
+          ? { section: "scan_job", market: firstGap.market, jobId: firstGap.jobId ?? undefined }
+          : { section: "signals" },
+      };
+    } else if (okxConfigured && effectiveOkxAllowed) {
       banner = {
         id: "READY_OK",
         tone: "ok",
@@ -567,7 +584,7 @@ export function deriveOperationalEvents(
       }
     : dataGapsCount > 0
     ? { key: "scan", label: "行情扫描", value: `${dataGapsCount} 项数据缺口`, tone: "amber" }
-    : { key: "scan", label: "行情扫描", value: "三市场完整", tone: "green" };
+    : { key: "scan", label: "行情扫描", value: "四市场完整", tone: "green" };
 
   const permissionItem: FiveStatusItem = isLost
     ? { key: "permission", label: "OKX 增仓许可", value: "待核验", tone: "amber" }

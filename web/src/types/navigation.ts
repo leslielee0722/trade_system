@@ -1,6 +1,6 @@
-import type { Direction, Market, Venue } from "../api";
+import type { EntrySignal, Direction, Market, Venue } from "../api";
 
-export type PrimaryPage = "workbench" | "signals" | "positions" | "risk" | "research" | "settings";
+export type PrimaryPage = "workbench" | "signals" | "positions" | "risk" | "research" | "settings" | "more";
 
 export type DisplayTimezone = "Asia/Shanghai" | "UTC";
 
@@ -79,10 +79,31 @@ export interface SettingsPageState {
 }
 
 export const PAGE_LABELS: Record<PrimaryPage, { full: string; short: string }> = {
-  workbench: { full: "工作台", short: "首页" },
+  workbench: { full: "今日概览", short: "今日" },
+  more: { full: "更多", short: "更多" },
   signals: { full: "信号与图表", short: "信号" },
   positions: { full: "持仓与订单", short: "持仓" },
   risk: { full: "风控与对账", short: "风控" },
   research: { full: "回测与研究", short: "研究" },
   settings: { full: "设置", short: "设置" },
 };
+
+// A filter change must also change the review target, including an empty market.
+export function selectMarket(
+  state: SignalsPageState,
+  market: SignalsPageState["marketFilter"],
+  signals: EntrySignal[],
+): SignalsPageState {
+  const match = (s: EntrySignal) => market === "ALL" || s.market === market;
+  const first = signals.find((s) => match(s) && s.approved)
+    ?? (state.showBlocked ? signals.find(match) : undefined);
+  return {
+    ...state,
+    marketFilter: market,
+    selectedMarket: first?.market ?? (market === "ALL" ? state.selectedMarket : market),
+    selectedSymbol: first?.symbol ?? "",
+    selectedDirection: first?.direction,
+    selectedSignalDate: first?.signal_date,
+    listScrollTop: 0,
+  };
+}

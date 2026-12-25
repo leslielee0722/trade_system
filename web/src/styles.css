@@ -1,4 +1,4 @@
-/* YC Trading Six-Page Institutional Dark Dashboard — Responsive 1440 / 1024 / 768 / 390 / 320 */
+/* YC Trading Institutional Dark Dashboard — Responsive 1440 / 1024 / 768 / 390 / 320 */
 :root {
   color-scheme: dark;
   --base: #0c1118;
@@ -1290,7 +1290,7 @@ details.panel-disclosure[open] > summary {
     background: var(--bg-header);
     border-top: 1px solid var(--line);
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 0;
     padding-bottom: env(safe-area-inset-bottom);
   }
@@ -1485,4 +1485,53 @@ details.panel-disclosure[open] > summary {
   table.resp-table td:last-child {
     grid-column: 2 / 3;
   }
+}
+
+
+/* Daily overview */
+.daily-grid, .daily-metrics, .market-summary, .task-grid {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.daily-grid {
+  grid-template-columns: minmax(0, 1.4fr) minmax(350px, 1fr);
+  align-items: start;
+}
+.daily-metrics, .market-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.daily-metrics strong { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+.daily-link, .market-summary button {
+  background: var(--bg-inset);
+  color: var(--text-0);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  min-height: 44px;
+  font: inherit;
+  cursor: pointer;
+}
+.daily-link { text-align: left; background: none; border: none; padding: 0; }
+.daily-link small, .market-summary button:hover { color: var(--green); }
+.market-summary { gap: 6px; }
+.market-summary button { padding: 8px 2px; overflow-wrap: anywhere; }
+.market-summary small { display: block; margin-top: 3px; }
+.daily-grid .panel { min-width: 0; }
+.task-grid { margin-top: 10px; grid-template-columns: repeat(auto-fit, minmax(min(260px,100%), 1fr)); }
+.daily-grid details { margin-top: 6px; }
+.daily-grid summary { line-height: 2; }
+@media (max-width: 900px) {
+  .daily-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+  .daily-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .daily-metrics strong { font-size: 16px; }
+  .daily-grid .panel, .panel.daily-metrics { padding: 12px; }
+}
+
+@media (min-width: 901px) {
+  .daily-grid:has(.quiet-playbook) { grid-template-columns: minmax(0, 1fr); }
+  .daily-grid:has(.quiet-playbook) .market-summary button { display: flex; align-items: center; justify-content: center; gap: 12px; }
+}
+@media (max-width: 760px) {
+  .page-heading-left { flex: 1; gap: 3px; flex-direction: column; }
+  .page-heading { align-items: center; }
 }

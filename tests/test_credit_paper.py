@@ -27,6 +27,9 @@ class Clock:
 class Quotes:
     stale = False
 
+    def prepare(self, symbols):
+        pass
+
     def trade_dates(self):
         return [TODAY, NEXT]
 
@@ -392,3 +395,39 @@ def test_auto_breakeven(automatic):
     assert auto.ledger.get_position(p["position_id"])["current_stop_price"] == 9
     auto.protect(scan)
     assert auto.ledger.get_position(p["position_id"])["current_stop_price"] == 10.1
+
+
+def test_session_quotes_freshness_and_stream(automatic, monkeypatch):
+    from types import SimpleNamespace
+
+    import requests
+
+    from quant_system._vendor.ptrade.datasource import DataUnavailable
+    from quant_system.execution.credit_quotes import SessionQuotes
+
+    auto, _, _ = automatic
+    fields = ["模拟", "10", "10", "10", "10", "10", "10", "10", "10000"] + ["0"] * 21
+    line = (
+        'var hq_str_sh600036="'
+        + ",".join(fields + [Clock.day, "09:30:55", "00"])
+        + '";'
+    )
+
+    def fetch(url, **kwargs):
+        assert not paper.store.in_critical_section()
+        assert url.endswith("sh600036")
+        return SimpleNamespace(
+            content=line.encode("gbk"), raise_for_status=lambda: None
+        )
+
+    monkeypatch.setattr(requests, "get", fetch)
+    auto.ds = SessionQuotes(auto.paper, auto.clock)
+    auto.run()
+    (event,) = auto.ledger.paper_records()
+    assert event["status"] == "filled"
+    assert event["detail"]["order"]["price_fetched_at"].endswith("09:30:55+08:00")
+    auto.ds.clock = lambda: pd.Timestamp(Clock.day + " 09:32", tz="Asia/Shanghai")
+    with pytest.raises(DataUnavailable):
+        auto.ds.live_quote("600036")
+    with pytest.raises(DataUnavailable):
+        auto.ds.live_quote("000001")

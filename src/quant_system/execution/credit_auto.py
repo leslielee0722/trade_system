@@ -15,7 +15,7 @@ from quant_system._vendor.ptrade.datasource import DataUnavailable
 from quant_system._vendor.ptrade.engine import Engine, OrderRequest
 from quant_system.core.models import ConvictionTier, Direction, Market, Timeframe
 from quant_system.data.pit_a_share import round_cn_order_shares
-from quant_system.execution.credit_quotes import CreditQuotes
+from quant_system.execution.credit_quotes import SessionQuotes
 from quant_system.live.market_clock import latest_bar, session_close_utc
 from quant_system.risk.pre_trade import PreTradeRiskGate
 
@@ -76,7 +76,7 @@ class CreditAuto:
         self.cfg = ledger.config
         self.clock = clock or (lambda: pd.Timestamp.now(tz="UTC"))
         self.paper = load_config(str(Path(self.cfg.system.data_dir) / "credit_paper"))
-        self.ds = CreditQuotes(self.paper, offline=False)
+        self.ds = SessionQuotes(self.paper, self.clock)
 
     def armed(self):
         return (
@@ -142,6 +142,13 @@ class CreditAuto:
             return "NO_ACTION"
         if not self.ds.is_trade_date(day):
             raise ValueError("交易日历不一致")
+        symbols = {item["symbol"] for item in owned + planned}
+        state = store.read_state(self.paper)
+        if state:
+            for code, position in state.positions.items():
+                if position.is_active:
+                    symbols.add(code)
+        self.ds.prepare(symbols)
         missing = []
         for items, selling in ((owned, True), (planned, False)):
             for item in items:
@@ -181,7 +188,6 @@ class CreditAuto:
         def skip(reason):
             self.ledger.paper_record(key, "AS01", sym, side, "skipped", reason, detail)
 
-        service.prewarm_before_write(self.paper, self.ds, day, (code,), side=side)
         with store.state_lock(self.paper):
             window = trading_window(self.clock())
             if (

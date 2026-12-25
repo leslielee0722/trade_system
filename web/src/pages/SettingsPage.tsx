@@ -622,6 +622,7 @@ export function SettingsPage({
     : !backup.encryption_configured ? "未配置加密密钥，定时备份无法运行"
     : backup.last_job_status === "FAILED" ? "最近一次定时备份失败，请检查后台任务"
     : !backup.encrypted_file_present ? "尚未找到加密备份文件"
+    : backup.checksum_ok === false ? "备份文件校验失败，请检查密文和备份清单"
     : !backup.fresh ? "加密备份已超过 26 小时或时间异常"
     : backup.credit_account_present && !backup.latest_bundle?.credit_paper_included ? "最近备份未包含 A 股模拟账户"
     : backup.last_job_status === "DEGRADED" ? "本地备份已保存，异地同步失败"

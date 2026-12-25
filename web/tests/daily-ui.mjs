@@ -9,6 +9,7 @@ try {
   page.setDefaultTimeout(8000);
   const errors = [];
   const writes = [];
+  let corruptBackup = false;
   page.on("pageerror", error => { errors.push(error.message); console.error(error.message); });
   const snapshot = {
     global: { accounts: [], okx_status: "DISCONNECTED" },
@@ -34,7 +35,8 @@ try {
     }
     if (req.method() !== "GET") writes.push([req.method(), pathname]);
     if (pathname === "/api/ops/backup-status") return route.fulfill({ json: {
-      encryption_configured: true, last_job_status: "FAILED",
+      encryption_configured: true, last_job_status: corruptBackup ? "COMPLETED" : "FAILED",
+      checksum_ok: !corruptBackup,
       encrypted_file_present: true, fresh: true,
     } });
     if (pathname === "/api/credit-paper") return route.fulfill({ json: {
@@ -129,6 +131,12 @@ try {
   await page.getByText("设置", { exact: true }).click();
   await visible("通知与扫描");
   await visible("最近一次定时备份失败");
+  corruptBackup = true;
+  await tab("风控与对账");
+  await visible("当前限制与处理方法");
+  await tab("更多");
+  await page.getByText("设置", { exact: true }).click();
+  await visible("备份文件校验失败");
   await tab("更多");
   await page.getByText("回测与研究", { exact: true }).click();
   await visible("回测参数");

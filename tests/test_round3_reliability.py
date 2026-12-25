@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import tarfile
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from quant_system.api.server import create_app
 from quant_system.core.config import load_config
 from quant_system.data.providers import a_share
 from quant_system.live.worker import QuantBackgroundWorker
+from quant_system.live.watchdog import ExternalWatchdog
 from quant_system.ops.offsite_backup import (
     create_encrypted_state_bundle,
     verify_encrypted_backup_restore,
@@ -166,6 +168,81 @@ def test_restore_production_funding_files(backup_worker, tmp_path, defect):
     )
     assert result["funding_archive_verified"] is (defect is None)
     assert result["restore_integrity_verified"] is (defect is None)
+
+
+def test_watchdog_encrypted_bundle_integrity_and_recovery(backup_worker, tmp_path, monkeypatch):
+    wd = ExternalWatchdog(backup_worker.ledger)
+    directory = tmp_path / "backups"
+    directory.mkdir()
+    (directory / "recent.db").write_bytes(b"legacy snapshot")
+    now = datetime.now(timezone.utc)
+    assert wd._backup_health(now)[1] == "MISSING_BUNDLE"
+    monkeypatch.setenv("QUANT_BACKUP_FERNET_KEY", Fernet.generate_key().decode())
+    run = backup_worker.run_backup_job()
+    assert run["status"] == "COMPLETED"
+    manifest = directory / "bundle_manifest.json"
+    entry = json.loads(manifest.read_text())[0]
+    when = datetime.fromisoformat(entry["created_at_utc"].replace("Z", "+00:00"))
+    assert wd._backup_health(when + timedelta(hours=26))[1] == "OK"
+    for delta in (timedelta(hours=26, seconds=1), timedelta(seconds=-1)):
+        assert wd._backup_health(when + delta)[1] == "STALE_OR_FUTURE"
+    archive = directory / entry["encrypted_file"]
+    original = archive.read_bytes()
+    archive.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    assert wd._backup_health(when)[1] == "CHECKSUM_MISMATCH"
+    archive.write_bytes(original)
+    for overrides, expected in [
+        ({"credit_paper_included": False}, "MISSING_CREDIT_ACCOUNT"),
+        ({"offsite_status": "OFFSITE_SYNC_FAILED"}, "OFFSITE_SYNC_FAILED"),
+        ({"encrypted_file": "../untrusted.enc"}, "MISSING_BUNDLE"),
+    ]:
+        manifest.write_text(json.dumps([{**entry, **overrides}]))
+        assert wd._backup_health(when)[1] == expected
+    manifest.write_text("malformed")
+    assert wd._backup_health(when)[1] == "MISSING_BUNDLE"
+    manifest.write_text(json.dumps([entry]))
+    assert wd._backup_health(when)[1] == "OK"
+    monkeypatch.delenv("QUANT_BACKUP_FERNET_KEY")
+    assert backup_worker.run_backup_job()["status"] == "FAILED"
+    assert wd._backup_health(when)[1] == "JOB_FAILED"
+
+
+def test_watchdog_storage_faults_coalesce_and_clear(backup_worker, monkeypatch):
+    wd = ExternalWatchdog(backup_worker.ledger)
+    disk = SimpleNamespace(used=81, free=9, total=100)
+    monkeypatch.setattr("quant_system.live.watchdog.shutil.disk_usage", lambda _: disk)
+    def check(record=True):
+        return wd.inspect(enforce_block_on_stale_protection=False, record_storage_alerts=record)
+
+    def alerts():
+        with wd.ledger._connect() as db:
+            return [tuple(r) for r in db.execute(
+                "SELECT dedup_key, occurrence_count, resolved FROM alerts "
+                "WHERE dedup_key IN ('WATCHDOG:BACKUP','WATCHDOG:DISK') ORDER BY dedup_key"
+            )]
+
+    assert check(False)["disk_used_pct"] == 90
+    assert not alerts()
+    assert check()["backup_status"] == "MISSING_BUNDLE"
+    assert check()["disk_warning"]
+    assert alerts() == [("WATCHDOG:BACKUP", 2, 0), ("WATCHDOG:DISK", 2, 0)]
+    disk.free = 19
+    monkeypatch.setenv("QUANT_BACKUP_FERNET_KEY", Fernet.generate_key().decode())
+    assert backup_worker.run_backup_job()["status"] == "COMPLETED"
+    assert check()["backup_status"] == "OK"
+    assert alerts() == [("WATCHDOG:BACKUP", 2, 1), ("WATCHDOG:DISK", 2, 1)]
+
+
+def test_watchdog_legacy_snapshot_excludes_wal(backup_worker, tmp_path, monkeypatch):
+    monkeypatch.delenv("QUANT_BACKUP_DIR")
+    wd = ExternalWatchdog(backup_worker.ledger)
+    now = datetime.now(timezone.utc)
+    assert wd._backup_health(now)[1] == "NOT_MONITORED"
+    wd = ExternalWatchdog(backup_worker.ledger, backup_dir=tmp_path)
+    (tmp_path / "backup.db-wal").write_bytes(b"active")
+    assert wd._backup_health(now)[1] == "MISSING_SNAPSHOT"
+    (tmp_path / "backup.db.enc").write_bytes(b"legacy")
+    assert wd._backup_health(datetime.now(timezone.utc) + timedelta(seconds=1))[1] == "OK"
 
 
 def test_encrypted_backup_blocks_diverged_paper_ledger(backup_worker, tmp_path):
@@ -368,6 +445,7 @@ def test_worker_vault_key_and_status_endpoint_are_usable_without_exposing_key(
     status = response.json()
     assert status["encryption_configured"] is True
     assert status["encrypted_file_present"] is True
+    assert status["checksum_ok"] is True
     assert status["fresh"] is True
     assert status["last_job_status"] == "COMPLETED"
     assert status["credit_account_present"] is True

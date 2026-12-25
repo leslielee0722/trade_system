@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -24,6 +25,7 @@ import requests
 
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.market_clock import calendar_status
+from quant_system.ops.offsite_backup import get_backup_status
 
 
 def _utc_now() -> datetime:
@@ -236,12 +238,51 @@ class ExternalWatchdog:
         self.tls_host = tls_host
         self.alerts = AlertLifecycleManager(ledger)
 
+    def _backup_health(self, now: datetime) -> tuple[float | None, str]:
+        configured = os.environ.get("QUANT_BACKUP_DIR")
+        directory = self.backup_dir or (Path(configured) if configured else None)
+        if directory is None:
+            return None, "NOT_MONITORED"
+        if (configured and directory == Path(configured)) or (directory / "bundle_manifest.json").exists():
+            info = get_backup_status(directory, now_dt=now, verify_checksum=True)
+            entry = info["latest_bundle"] or {}
+            age = info["age_hours"]
+            if not info["encrypted_file_present"]:
+                return age, "MISSING_BUNDLE"
+            if not info["checksum_ok"]:
+                return age, "CHECKSUM_MISMATCH"
+            if not info["fresh"]:
+                return age, "STALE_OR_FUTURE"
+            if (self.ledger.db_path.parent / "credit_paper/data/state.json").is_file() and not entry.get("credit_paper_included"):
+                return age, "MISSING_CREDIT_ACCOUNT"
+            jobs = self.ledger.list_worker_job_runs(job_name="daily_encrypted_backup", limit=1)
+            if jobs and jobs[0]["status"] == "FAILED":
+                return age, "JOB_FAILED"
+            if entry.get("offsite_status") == "OFFSITE_SYNC_FAILED":
+                return age, "OFFSITE_SYNC_FAILED"
+            return age, "OK"
+        # Explicit legacy SQLite directories must not treat WAL or temporary files as snapshots.
+        try:
+            stamp = max(
+                (p.stat().st_mtime for p in directory.glob("*.db*")
+                 if p.name.endswith((".db", ".db.enc")) and not p.is_symlink()
+                 and p.is_file() and p.stat().st_size > 0),
+                default=None,
+            )
+        except OSError:
+            stamp = None
+        if stamp is None:
+            return None, "MISSING_SNAPSHOT"
+        age = (now - datetime.fromtimestamp(stamp, timezone.utc)).total_seconds() / 3600
+        return age, "OK" if 0 <= age <= self.backup_max_age_hours else "STALE_OR_FUTURE"
+
     def inspect(
         self,
         *,
         now_dt: datetime | None = None,
         webhook_url: str | None = None,
         enforce_block_on_stale_protection: bool = True,
+        record_storage_alerts: bool = False,
     ) -> dict[str, Any]:
         now = now_dt or _utc_now()
         now_s = _iso(now)
@@ -299,13 +340,23 @@ class ExternalWatchdog:
 
         # 4. Disk & backup freshness
         disk_usage = shutil.disk_usage(self.ledger.db_path.parent)
-        disk_pct = round(disk_usage.used / max(disk_usage.total, 1) * 100.0, 2)
-        backup_age_hours: float | None = None
-        if self.backup_dir and self.backup_dir.exists():
-            snaps = sorted(self.backup_dir.glob("*.db*"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if snaps:
-                mtime = datetime.fromtimestamp(snaps[0].stat().st_mtime, timezone.utc)
-                backup_age_hours = round((now - mtime).total_seconds() / 3600.0, 2)
+        # Match df's denominator, excluding blocks reserved for the host administrator.
+        disk_pct = round(disk_usage.used / max(disk_usage.used + disk_usage.free, 1) * 100.0, 2)
+        backup_age_hours, backup_status = self._backup_health(now)
+        if record_storage_alerts:
+            checks = [("DISK", disk_pct >= self.disk_warn_pct, "交易系统磁盘空间不足",
+                       f"已使用 {disk_pct}%，剩余 {disk_usage.free / 2**30:.1f} GiB")]
+            if backup_status != "NOT_MONITORED":
+                checks.append(("BACKUP", backup_status != "OK", "账本备份巡检异常", backup_status))
+            for kind, failed, title, message in checks:
+                key = f"WATCHDOG:{kind}"
+                if failed:
+                    self.alerts.report_fault(
+                        fault_key=key, market="GLOBAL", symbol=kind, alert_type=f"WATCHDOG_{kind}",
+                        severity="HIGH", title=title, message=message, now_dt=now, webhook_url=webhook_url,
+                    )
+                else:
+                    self.alerts.record_recovery(fault_key=key, now_dt=now, webhook_url=webhook_url)
 
         # 5. Notification channel verification status (explicitly UNVERIFIED unless receipt confirmed!)
         wh_cfg = self.ledger.get_webhook_config()
@@ -492,7 +543,10 @@ class ExternalWatchdog:
             "evidence_expiry_warning": bool(evidence_expiry["expiring_soon"] or evidence_expiry["expired"]),
             "disk_used_pct": disk_pct,
             "disk_warning": disk_pct >= self.disk_warn_pct,
-            "backup_age_hours": backup_age_hours,
-            "backup_stale": (backup_age_hours is None or backup_age_hours > self.backup_max_age_hours) if self.backup_dir else None,
+            "backup_age_hours": round(backup_age_hours, 2) if backup_age_hours is not None else None,
+            "backup_status": backup_status,
+            "backup_stale": None if backup_status == "NOT_MONITORED" else (
+                backup_age_hours is None or backup_status in {"STALE_OR_FUTURE", "MISSING_BUNDLE", "MISSING_SNAPSHOT"}
+            ),
             "tls_days_remaining": tls_days,
         }

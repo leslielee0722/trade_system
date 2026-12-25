@@ -325,7 +325,7 @@ def watchdog_cmd(
     cfg = load_config(config_path)
     ledger = PortfolioLedger(Path(cfg.system.data_dir) / "ledger.db", cfg)
     wd = ExternalWatchdog(ledger, health_url=health_url, backup_dir=backup_dir)
-    console.print_json(data=wd.inspect(enforce_block_on_stale_protection=enforce_block))
+    console.print_json(data=wd.inspect(enforce_block_on_stale_protection=enforce_block, record_storage_alerts=True))
 
 
 @app.command("dr-verify")

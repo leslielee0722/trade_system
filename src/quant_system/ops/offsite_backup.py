@@ -222,7 +222,9 @@ def create_encrypted_state_bundle(
     return entry
 
 
-def get_backup_status(backup_dir: str | Path | None = None) -> dict[str, Any]:
+def get_backup_status(
+    backup_dir: str | Path | None = None, *, now_dt: datetime | None = None, verify_checksum: bool = False
+) -> dict[str, Any]:
     """Read-only inspection of local & offsite encrypted bundle backup status."""
     b_dir = _bundle_dir(backup_dir)
     mpath = b_dir / "bundle_manifest.json"
@@ -231,7 +233,7 @@ def get_backup_status(backup_dir: str | Path | None = None) -> dict[str, Any]:
     if mpath.exists():
         try:
             items = json.loads(mpath.read_text(encoding="utf-8"))
-            if items:
+            if isinstance(items, list) and items and isinstance(items[0], dict):
                 latest_bundle = items[0]
         except Exception:
             latest_bundle = None
@@ -245,19 +247,27 @@ def get_backup_status(backup_dir: str | Path | None = None) -> dict[str, Any]:
             latest_legacy = None
     available = False
     fresh = False
+    age_hours = None
+    checksum_ok = False if verify_checksum else None
     if isinstance(latest_bundle, dict):
         try:
             name = latest_bundle["encrypted_file"]
             stamp = datetime.fromisoformat(latest_bundle["created_at_utc"].replace("Z", "+00:00"))
-            fresh = 0 <= (datetime.now(timezone.utc) - stamp).total_seconds() <= 26 * 3600
+            age_hours = ((now_dt or datetime.now(timezone.utc)) - stamp).total_seconds() / 3600
+            fresh = 0 <= age_hours <= 26
             available = (
                 isinstance(name, str) and Path(name).name == name and name.endswith(".enc")
-                and (b_dir / name).is_file() and (b_dir / name).stat().st_size > 0
+                and not (b_dir / name).is_symlink() and (b_dir / name).is_file()
+                and (b_dir / name).stat().st_size > 0
             )
+            if available and verify_checksum:
+                checksum_ok = _sha256_file(b_dir / name) == latest_bundle.get("encrypted_sha256")
         except (OSError, KeyError, ValueError, TypeError, AttributeError):
             pass
     return {
         "encrypted_file_present": available,
+        "checksum_ok": checksum_ok,
+        "age_hours": age_hours,
         "fresh": fresh,
         "bundle_backup_dir": str(b_dir),
         "latest_bundle": latest_bundle,

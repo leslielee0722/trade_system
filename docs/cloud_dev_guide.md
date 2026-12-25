@@ -24,9 +24,6 @@ uv run uvicorn quant_system.api.server:app --reload --host 127.0.0.1 --port 8001
 # 前端热重载开发（自动代理 API）
 npm --prefix web run dev
 
-# 构建前端并重启云端正式 HTTPS 生产容器（https://yuchi-quant.duckdns.org）
-docker compose up -d --build
-
 # 查看生产容器实时日志
 docker compose logs -f quant-system
 ```
@@ -53,7 +50,9 @@ git push origin main
 
 每次 `git push origin main` 后，`.github/workflows/ci-deploy.yml` 会自动执行：
 1. **`test-and-build`**：在 GitHub 云端跑完 `uv run pytest -q` 与 `npm --prefix web run build`；
-2. **`deploy-tencent-cloud`**（可选开启）：若在 GitHub 仓库 `Settings → Secrets and variables → Actions` 中添加私钥 `DEPLOY_SSH_KEY`，测试通过后将自动登录 `43.166.15.132:2222` 执行 `git pull --ff-only && docker compose up -d --build` 并做健康检查。
+2. **`deploy-tencent-cloud`** 在配置 `DEPLOY_SSH_KEY` 时校验主机身份并调用 [deploy_revision.sh](../scripts/deploy_revision.sh)。未配置时部署步骤会跳过，工作流成功不能单独证明线上版本已切换。
+
+人工发布时，在配置好 SSH 的开发机上确认目标为最新主分支并运行 `./scripts/deploy_revision.sh "$(git rev-parse HEAD)"`。脚本要求对应提交的 GitHub 检查通过。核对 [release.sh](../scripts/release.sh) 的发布日志、两个容器版本和实际运行状态。检查账户保护时效和订单增量。发布记录在服务器的 `~/backups/releases/release_audit.jsonl`。
 
 ---
 
@@ -71,3 +70,11 @@ git push origin main
 3. 在设置页查看最近任务、文件时间、账户覆盖及异地同步状态。超过 26 小时、缺密钥、缺密文、漏 A 股账本或任务异常时会显示提醒。时间和文件存在性仅用于巡检，不能证明可以解密恢复。
 4. 在独立临时环境中把 `verify_encrypted_backup_restore` 的 `bundle_path` 指向密文，使用对应批次密钥。核对 SQLite 完整性、资金费内容和 `credit_paper_verified`。如需比较源数据，`source_data_dir` 应指向同一时点的只读副本。运行中的账本在备份后会继续变化。空仓也需确认 A 股账户、委托、冻结资金与流水一致。
 5. 只有独立主机真实恢复并完成比对后才能认定异机恢复通过。异地同步失败时保留本地密文并标记降级。没有有效的异地副本前，主机或本地磁盘故障仍会影响恢复。
+
+### 磁盘与备份巡检
+
+宿主机每 15 分钟调用容器内的 `qsys watchdog`。使用 Compose 中的 `QUANT_BACKUP_DIR` 时检查最新密文、清单时间、SHA-256、A 股账户覆盖、最近一次备份任务失败及异地同步失败。指定旧式快照目录时仅检查非空的 `.db` 和 `.db.enc` 文件。出现 `NOT_MONITORED` 说明本次没有检查备份。排查时以 `backup_status` 为准，文件很新也可能损坏。校验通过不能替代解密和恢复演练。
+
+磁盘按普通用户可用容量计算，使用率达到 85% 时记录告警。命令行巡检按故障类型合并重复事件并在恢复时关闭，设置页提示密文校验异常。站内记录和外部送达分开核验。容器无法运行时，现有宿主机任务也无法执行容器内检查，仍需独立的外部监控。
+
+清理前先查 `df -h`、`docker system df -v` 和发布审计。维护期间与发布共用 `~/.quant-release.lock`。只按完整镜像 ID 清理由本项目生成、无标签、无容器引用且确认不需保留的旧镜像。保留版本标签、回退镜像、数据卷、账本及备份。新镜像先安装锁定的第三方依赖，再安装项目和写入提交号，便于源码更新时复用依赖层。

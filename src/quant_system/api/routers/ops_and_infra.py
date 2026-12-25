@@ -72,7 +72,7 @@ def build_ops_and_infra_router(
 
     @router.get("/api/ops/backup-status")
     def get_encrypted_backup_status() -> dict[str, Any]:
-        status = get_backup_status()
+        status = get_backup_status(verify_checksum=True)
         status["encryption_configured"] = status["encryption_configured"] or bool(
             env_store._read_map().get("QUANT_BACKUP_FERNET_KEY")
         )

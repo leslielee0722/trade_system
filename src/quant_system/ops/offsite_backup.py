@@ -28,6 +28,8 @@ def _bundle_dir(override=None) -> Path:
 
 def _credit_snapshot(root: Path) -> dict[str, str]:
     """Validate the ptrade checkpoint under its account lock. Never include lock or temp files."""
+    # ptrade returns absolute paths even when the worker runs with data_dir="data_store".
+    root = root.resolve()
     cfg = load_paper_config(str(root))
     files = [Path(fn(cfg)) for fn in (paper_store.state_path, paper_store.ledger_path, paper_store.audit_path)]
     if not any(p.exists() for p in files):

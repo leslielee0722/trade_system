@@ -82,10 +82,14 @@ def backup_worker(tmp_path, monkeypatch):
     return worker
 
 
+@pytest.mark.parametrize("relative_root", [False, True])
 def test_encrypted_backup_restores_ptrade_trade_and_checks_source(
-    backup_worker, tmp_path
+    backup_worker, tmp_path, monkeypatch, relative_root
 ):
     data = Path(backup_worker.cfg.system.data_dir)
+    if relative_root:
+        monkeypatch.chdir(data.parent)
+        data = Path(data.name)
     destination = tmp_path / "backups"
     key = Fernet.generate_key()
     backup = create_encrypted_state_bundle(

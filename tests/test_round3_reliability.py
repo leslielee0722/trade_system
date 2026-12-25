@@ -135,6 +135,35 @@ def test_encrypted_backup_restores_ptrade_trade_and_checks_source(
     assert not result["restore_integrity_verified"]
 
 
+@pytest.mark.parametrize("defect", [None, "date", "rate", "duplicate", "missing_file"])
+def test_restore_production_funding_files(backup_worker, tmp_path, defect):
+    from quant_system.data.funding_archiver import merge_funding_frames
+
+    data = Path(backup_worker.cfg.system.data_dir)
+    funding = data / "okx_funding"
+    incoming = pd.DataFrame({"funding_time_ms": [1798156800000], "rate": [-0.0001]})
+    incoming["timestamp"] = pd.to_datetime(incoming["funding_time_ms"], unit="ms")
+    incoming["date"] = incoming["timestamp"].dt.normalize()
+    df = merge_funding_frames(pd.DataFrame(), incoming)
+    if defect == "date":
+        df["date"] += pd.Timedelta(days=1)
+    elif defect == "rate":
+        df["rate"] = float("inf")
+    elif defect == "duplicate":
+        df = pd.concat([df, df], ignore_index=True)
+    df.to_parquet(funding / "BTC-USDT-SWAP.parquet", index=False)
+    key = Fernet.generate_key().decode()
+    dest = tmp_path / "bundles"
+    bundle = create_encrypted_state_bundle(data_dir=data, backup_dir=dest, encrypt_key=key)
+    if defect == "missing_file":
+        df.to_parquet(funding / "ETH-USDT-SWAP.parquet", index=False)
+    result = verify_encrypted_backup_restore(
+        bundle_path=dest / bundle["encrypted_file"], encrypt_key=key, source_data_dir=data
+    )
+    assert result["funding_archive_verified"] is (defect is None)
+    assert result["restore_integrity_verified"] is (defect is None)
+
+
 def test_encrypted_backup_blocks_diverged_paper_ledger(backup_worker, tmp_path):
     data = Path(backup_worker.cfg.system.data_dir)
     trade_file = data / "credit_paper/data/ledger.jsonl"

@@ -372,13 +372,31 @@ def verify_encrypted_backup_restore(
         funding_schema_ok = True
         funding_parity_ok = True
         funding_files_summary: dict[str, dict[str, Any]] = {}
+        if source_data_dir is not None:
+            source_names = {p.name for p in (Path(source_data_dir) / "okx_funding").glob("*.parquet")}
+            funding_parity_ok = source_names == {p.name for p in funding_files_restored}
         if funding_files_restored:
+            import numpy as np
             import pandas as pd
+            from quant_system.data.funding_archiver import COLUMNS as archive_columns
 
             for fp in funding_files_restored:
                 fdf = pd.read_parquet(fp)
                 cols_set = set(fdf.columns)
                 has_req = required_funding_cols.issubset(cols_set)
+                # Production files encode the contract in the filename. Keep the older
+                # embedded-contract format readable for previous backup batches.
+                if set(archive_columns).issubset(cols_set):
+                    ms = fdf["funding_time_ms"]
+                    ts = pd.to_datetime(ms, unit="ms", utc=True, errors="coerce").dt.tz_localize(None)
+                    has_req = bool(
+                        fp.stem.endswith("-SWAP") and pd.api.types.is_integer_dtype(ms)
+                        and ms.is_unique and ts.notna().all()
+                        and ts.eq(fdf["timestamp"]).fillna(False).all()
+                        and ts.dt.normalize().eq(fdf["date"]).fillna(False).all()
+                        and pd.api.types.is_numeric_dtype(fdf["rate"])
+                        and fdf["rate"].notna().all() and np.isfinite(fdf["rate"]).all()
+                    )
                 rows_n = int(len(fdf))
                 funding_total_rows += rows_n
                 if not has_req or rows_n <= 0:

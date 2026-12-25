@@ -238,7 +238,7 @@ export function WorkbenchPage({
       </div>
 
       <details className="panel-disclosure">
-        <summary>运行状态与风险预算 · {isLost ? "待核验" : data.okx_auto?.enabled ? "自动交易开启" : "自动交易关闭"} · 外部通知{notification?.value ?? "待核验"}</summary>
+        <summary>运行状态与风险预算 · OKX {isLost ? "待核验" : data.okx_auto?.enabled ? "自动交易开启" : "自动交易关闭"} · 外部通知{notification?.value ?? "待核验"}</summary>
       <section className="panel status-strip" aria-label="五项运行状态">
         {events.fiveStatuses.map((st) => (
           <div key={st.key}>
@@ -420,7 +420,7 @@ export function WorkbenchPage({
             <div className="grid-2">
               <div className="card" style={{ background: "var(--bg-inset)" }}>
                 <div className="card-header">
-                  <div className="card-title">今日待审候选信号 ({approvedSignals.length})</div>
+                  <div className="card-title">今日策略候选信号 ({approvedSignals.length})</div>
                   <button
                     type="button"
                     className="btn btn-sm"

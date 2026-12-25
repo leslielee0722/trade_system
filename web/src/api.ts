@@ -923,6 +923,11 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export interface PaperAutomation {
+  enabled: boolean;
+  records: {event_key:string; venue:string; created_at:string; symbol:string; action:string;
+    status:string; reason:string; detail:{order?:{price:number; qty:number}; size?: number; avg_fill_price?: number; cl_ord_id?:string; exit_reason?:string}}[];
+}
 export type PaperSide = "buy" | "sell" | "margin_buy" | "short_sell" | "buy_to_cover" | "repay_margin";
 export type CreditPaper = { initialized: false; cash: number } | {
   initialized: true; revision: string; trade_date: string; blocked: boolean;
@@ -934,6 +939,8 @@ export type CreditPaper = { initialized: false; cash: number } | {
 };
 
 export const api = {
+  paperAutomation: (enabled?:boolean) => request<PaperAutomation>("/api/credit-paper/automation",
+    enabled === undefined ? undefined : {method:"PUT",body:JSON.stringify({enabled})}),
   creditPaper: () => request<CreditPaper>("/api/credit-paper"),
   paperAction: (action: "init" | "order" | "settle", body: {revision?: string; code?: string; side?: PaperSide; qty?: number}) =>
     request<CreditPaper>(`/api/credit-paper/${action}`, {method: "POST", body: JSON.stringify(body)}),

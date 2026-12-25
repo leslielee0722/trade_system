@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -372,6 +373,23 @@ class OKXDemoAutoTrader:
         scan_result: dict[str, Any] | None = None,
         push_webhooks: bool = True,
     ) -> dict[str, Any]:
+        if scan_result and scan_result.get("recovery_only"):
+            return {"status": "BLOCKED_RECOVERY", "orders_sent": 0, "actions": []}
+        result = self._run_cycle(scan_result, push_webhooks)
+        if self.adapter.creds.simulated and self.config.system.environment == "paper":
+            for action in result.get("actions", []):
+                detail = {k: action[k] for k in (
+                    "order_id", "cl_ord_id", "avg_fill_price", "direction", "size",
+                    "qty", "leverage", "stop_price", "signal_date", "strategy"
+                ) if k in action}
+                self.ledger.paper_record(
+                    uuid.uuid4().hex, "OKX", action.get("inst_id") or action.get("symbol") or "-",
+                    action.get("action") or "CHECK", action.get("status") or ("skipped" if action.get("action", "").startswith(("SKIP","PAUSE")) else result["status"]),
+                    str(action.get("reason") or "")[:180], detail,
+                )
+        return result
+
+    def _run_cycle(self, scan_result, push_webhooks):
         auto_cfg = self.ledger.get_okx_auto_config()
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -547,6 +565,13 @@ class OKXDemoAutoTrader:
         # --- Phase 1: Manage existing OKX Demo positions (MA60 Premise Invalidated / MA20 Trailing / Single +1R Pyramid) ---
         end_dt = pd.Timestamp.now().normalize() + pd.Timedelta(days=1)
         start_dt = end_dt - pd.Timedelta(days=260)
+
+        def complete(market):
+            if "persisted_jobs" not in scan:
+                return True
+            job = scan["persisted_jobs"].get(market, {})
+            return (job.get("status") == "COMPLETED" and job.get("is_complete_coverage")
+                    and not job.get("recovery_only") and job.get("config_hash") == self.config.config_hash())
 
         exit_required=bool(self.ledger.pending_exits())
         for inst_id, pos in open_inst_map.items():
@@ -742,6 +767,7 @@ class OKXDemoAutoTrader:
                 not exit_required
                 and self.fw.enable_pyramiding
                 and auto_pyramiding
+                and complete(m_guess.value)
                 and adds_done < eff_max_adds
                 and (not self.fw.pyramid_requires_breakeven or (local_pos is not None and int(local_pos["breakeven_activated"]) == 1))
                 and daily_sent + orders_sent < max_daily_orders
@@ -998,6 +1024,9 @@ class OKXDemoAutoTrader:
                 continue
             if not sig.get("approved"):
                 continue
+            if not complete(m_str):
+                actions.append({"action":"SKIP_ENTRY", "symbol":sig["symbol"], "reason":"扫描不完整或版本不符"})
+                continue
             if current_open_count >= max_positions or daily_sent + orders_sent >= max_daily_orders:
                 break
 
@@ -1154,6 +1183,7 @@ class OKXDemoAutoTrader:
                     okx_sz * ct_val * (stop_dist + est_unit_friction),
                     avail_eq_usd=okx_avail_margin,
                 )
+                act.update(signal_date=sig["signal_date"], strategy=sig["strategy"], size=okx_sz)
                 entry_intent_id = f"strat:{env_id}:{acct_id}:{self.fw.rule_version}:{sig['signal_date']}:{inst_id}:{sig['direction']}:OPEN"
                 oms_res = self.oms.submit_okx_order(
                     market=m_enum,

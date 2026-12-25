@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, type CreditPaper, type EntrySignal, type PaperSide } from "../api";
+import { api, type CreditPaper, type PaperAutomation, type EntrySignal, type PaperSide } from "../api";
 
 const sides: Record<PaperSide, string> = {
   buy: "普通买入", sell: "普通卖出", margin_buy: "融资买入",
@@ -8,6 +8,7 @@ const sides: Record<PaperSide, string> = {
 const money = (n: number) => n.toLocaleString("zh-CN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 
 export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
+  const [auto, setAuto] = useState<PaperAutomation>();
   const [account, setAccount] = useState<CreditPaper>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -17,14 +18,17 @@ export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
   const approved = signals.filter(s => s.market === "A_SHARE" && s.approved);
   const opening = ["buy", "margin_buy", "short_sell"].includes(side);
 
-  async function run(action: "refresh" | "init" | "settle" | "order") {
+  async function run(action: "toggle" | "refresh" | "init" | "settle" | "order") {
     if (busy) return;
     if (action === "order" && !window.confirm("仅模拟 · " + sides[side] + " " + code + " × " + qty + " 股，按当日行情快照撮合。确认提交？")) return;
     setBusy(true);
     setError("");
     try {
+      if (action === "toggle" || action === "refresh") {
+        setAuto(await api.paperAutomation(action === "toggle" ? !auto?.enabled : undefined));
+      }
       const revision = account?.initialized ? account.revision : undefined;
-      const next = action === "refresh" ? await api.creditPaper() : await api.paperAction(action,
+      const next = action === "refresh" || action === "toggle" ? await api.creditPaper() : await api.paperAction(action,
         action === "order" ? {revision, code, side, qty: Number(qty)} : {revision});
       setAccount(next);
       if (action === "order") setQty("");
@@ -40,14 +44,30 @@ export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
     if (e.currentTarget.open) void run("refresh");
   }}>
     <summary>A 股两融模拟盘 <small>独立账本 · 仅模拟</small></summary>
-    <p>使用 ptrade 模拟成交，独立计算利息与担保比例。不会同步到普通账本或券商。触及强平线只提示风险，不会自动平仓。</p>
+    <p>AS01 只用现金做多。策略成交同步至本地持仓供扫描和风控使用，两处显示同一笔仓位。手工两融独立管理，触及强平线只提示。</p>
     <div className="credit-actions">
+      {account?.initialized && auto && <button className="btn btn-sm" disabled={busy} onClick={() => run("toggle")}>
+        {auto.enabled ? "暂停 A 股自动模拟" : "开启 A 股自动模拟"}
+      </button>}
       <button className="btn btn-sm" disabled={busy} onClick={() => run("refresh")}>刷新账本</button>
       {busy && <span role="status">处理中，请等待结果…</span>}
       {account?.initialized === false && <button className="btn btn-primary" disabled={busy}
         onClick={() => run("init")}>创建模拟账户 · ¥{money(account.cash)}</button>}
       {account?.initialized && <button className="btn btn-sm" disabled={busy} onClick={() => run("settle")}>结算至最近收盘日</button>}
     </div>
+    {auto && <p>A 股自动模拟 · {auto.enabled ? "已开启，次日开盘按策略执行，无需逐笔确认" : "已关闭，自动开仓和退出均暂停"}</p>}
+    {auto && <details>
+      <summary>自动执行记录 · A 股与 OKX 模拟盘</summary>
+      {!auto.records?.length && <p>暂无执行记录。OKX 委托和成交详情见订单流水。</p>}
+      {auto.records?.map(r => <p key={r.event_key}>
+        {new Date(r.created_at).toLocaleString("zh-CN")}　{r.venue}　{r.symbol}　
+        {sides[r.action as PaperSide] || r.action}　{r.status === "filled" ? "成交" : r.status === "rejected" ? "拒单" : r.status === "skipped" ? "跳过" : r.status}
+        {r.detail.order && " · " + r.detail.order.qty + " 股 @ " + r.detail.order.price}
+        {r.detail.size && " · " + r.detail.size + " 张"}
+        {r.detail.avg_fill_price && " @ " + r.detail.avg_fill_price}
+        {" · " + (r.detail.exit_reason || r.reason || r.detail.cl_ord_id || "见委托记录")}
+      </p>)}
+    </details>}
     {error && <p role="alert">{error}</p>}
     {account?.initialized && <>
       <p>账本日期 {account.trade_date || "尚未结算"} · 金额单位为元 · 估值随交易或跨日结算更新</p>
@@ -60,7 +80,7 @@ export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
           "累计利息": money(account.interest_accrued), "维持担保比例": account.maintenance_ratio === null ? "无负债" : (account.maintenance_ratio * 100).toFixed(1) + "%",
         }).map(([label,value]) => <div key={label}><small>{label}</small><strong>{value}</strong></div>)}
       </div>
-      <h3>模拟委托</h3>
+      <h3>手工模拟委托</h3>
       {approved.length > 0 && <div className="credit-actions">带入已通过的信号
         {approved.map(s => <button className="btn btn-sm" disabled={busy} key={s.symbol + s.signal_date + s.direction}
           onClick={() => {setCode(s.symbol.split(".")[0]); setQty(String(s.suggested_qty)); setSide(s.direction === "LONG" ? "buy" : "short_sell");}}>

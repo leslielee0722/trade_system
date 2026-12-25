@@ -1287,7 +1287,7 @@ export function PositionsOrdersPage({
             <small>
               {isLost
                 ? "当前状态未知。"
-                : "仅本地手工账本托管（遵守 T+1 与最多加仓 1 次规则），与 OKX 账户分别独立核对。"}
+                : "含 AS01 成交镜像与手工记录。策略托管仓位自动管理，不要重复记账。"}
             </small>
           </div>
           <button

@@ -60,6 +60,12 @@ class PortfolioLedger:
         with self._connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS paper_decisions (
+                    event_key TEXT PRIMARY KEY, venue TEXT NOT NULL, created_at TEXT NOT NULL,
+                    symbol TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL,
+                    reason TEXT NOT NULL, detail_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS paper_recent ON paper_decisions(created_at);
                 CREATE TABLE IF NOT EXISTS exchange_closures (
                     event_key TEXT PRIMARY KEY,
                     position_id TEXT NOT NULL UNIQUE,
@@ -1131,6 +1137,42 @@ class PortfolioLedger:
                 (date_prefix_utc, f"{alert_prefix}%"),
             ).fetchone()
         return int(row["c"]) if row else 0
+
+    def credit_enabled(self) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM app_kv WHERE key='credit_auto'").fetchone()
+        return bool(row and json.loads(row[0]).get("enabled") is True)
+
+    def set_credit_enabled(self, enabled: bool) -> None:
+        with self._connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO app_kv VALUES ('credit_auto',?,?)",
+                         (json.dumps({"enabled": enabled}), _utc_now_iso()))
+
+    def credit_in_doubt(self) -> bool:
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM paper_decisions WHERE venue='AS01' AND status='SUBMITTING' LIMIT 1").fetchone() is not None
+
+    def paper_record(self, key, venue, symbol, action, status, reason, detail) -> bool:
+        with self._connect() as conn:
+            return bool(conn.execute(
+                "INSERT OR IGNORE INTO paper_decisions VALUES (?,?,?,?,?,?,?,?)",
+                (key, venue, _utc_now_iso(), symbol, action, status, reason, json.dumps(detail, ensure_ascii=False)),
+            ).rowcount)
+
+    def finish_credit_order(self, key, order, position_id):
+        with self._connect() as conn:
+            conn.execute("""UPDATE paper_decisions SET status=?, reason=?,
+                            detail_json=json_set(detail_json,'$.order',json(?),'$.position_id',?)
+                            WHERE event_key=? AND status='SUBMITTING'""",
+                         (order["status"], order["reason"], json.dumps(order), position_id, key))
+
+    def paper_records(self, limit=60):
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM paper_decisions ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)).fetchall()
+        records = [dict(row) for row in rows]
+        for record in records:
+            record["detail"] = json.loads(record.pop("detail_json"))
+        return records
 
     def get_okx_auto_config(self) -> dict[str, Any]:
         with self._connect() as conn:

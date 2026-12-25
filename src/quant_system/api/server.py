@@ -2057,6 +2057,8 @@ def create_app(
     @app.post("/api/positions/{position_id}/add")
     @exclusive(ops.execution)
     def pyramid_add(position_id: str, req: PyramidAddReq) -> dict[str, Any]:
+        if (ledger.get_position(position_id) or {}).get("plan", {}).get("credit_order_id"):
+            raise HTTPException(409, "策略托管仓位，禁止单独修改本地镜像")
         # P0-6: Route manual pyramid add through PreTradeRiskGate (Safe Mode, Kill Switch, Pending Rec Lock, Stop Geometry)!
         open_pos = next((p for p in ledger.list_positions(status="OPEN") if p["position_id"] == position_id), None)
         if open_pos is None:
@@ -2087,6 +2089,8 @@ def create_app(
     @app.patch("/api/positions/{position_id}/stop")
     @exclusive(ops.execution)
     def update_stop(position_id: str, req: UpdateStopReq) -> dict[str, Any]:
+        if (ledger.get_position(position_id) or {}).get("plan", {}).get("credit_order_id"):
+            raise HTTPException(409, "策略托管仓位，禁止单独修改本地镜像")
         try:
             return ledger.update_position_stop(position_id, req.new_stop_price, req.mark_breakeven)
         except KeyError as exc:
@@ -2097,6 +2101,8 @@ def create_app(
     @app.post("/api/positions/{position_id}/close")
     @exclusive(ops.execution)
     def close_position(position_id: str, req: ClosePositionReq) -> dict[str, Any]:
+        if (ledger.get_position(position_id) or {}).get("plan", {}).get("credit_order_id"):
+            raise HTTPException(409, "策略托管仓位，禁止单独修改本地镜像")
         try:
             return ledger.close_manual_position(position_id, req.exit_price, req.exit_reason, req.close_ratio)
         except KeyError as exc:
@@ -2945,6 +2951,7 @@ def create_app(
             Path(cfg.system.data_dir),
             cfg.markets[Market.A_SHARE].initial_capital,
             ledger.get_kill_switch,
+            ledger,
         )
     )
 

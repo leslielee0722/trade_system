@@ -37,6 +37,7 @@ from quant_system.data.funding_archiver import archive_funding_rates, get_fundin
 from quant_system.data.fx_service import get_fx_snapshot_status, refresh_fx_rates_snapshot
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import EnvSecretStore, OKXExecutionAdapter
+from quant_system.execution.credit_auto import CreditAuto
 from quant_system.execution.okx_auto_trader import OKXDemoAutoTrader
 from quant_system.execution.okx_ws_monitor import OKXPrivateWSMonitor
 from quant_system.execution.oms import PositionReconciler
@@ -1113,9 +1114,11 @@ class QuantBackgroundWorker:
 
             auto_res: dict[str, Any] | None = None
             if not lease_skipped and scan_res and not scan_res.get("recovery_only"):
+                if self.ledger.credit_enabled():
+                    CreditAuto(self.ledger).protect(scan_res)
                 auto_cfg = self.ledger.get_okx_auto_config()
                 creds = self.env_store.load_okx()
-                if auto_cfg.get("enabled") and creds.simulated and creds.is_configured:
+                if self.cfg.system.environment == "paper" and auto_cfg.get("enabled") and creds.simulated and creds.is_configured:
                     if not self.ledger.get_safe_mode().get("safe_mode") and not self.ledger.get_kill_switch().get("active"):
                         with self.ops.execution:
                             trader = OKXDemoAutoTrader(
@@ -1271,6 +1274,15 @@ class QuantBackgroundWorker:
 
         return self._execute_tracked_job(job_name="battle_report", trigger_source=slot_label, fn=_inner)
 
+    def run_credit_auto(self):
+        if not self.ledger.credit_enabled() or self.cfg.system.environment != "paper":
+            return
+
+        def run():
+            return "COMPLETED", None, {"credit_status": CreditAuto(self.ledger).run()}
+
+        return self._execute_tracked_job(job_name="credit_auto", trigger_source="AS01_SESSION", fn=run)
+
     def register_scheduled_jobs(self) -> BackgroundScheduler:
         """Register all production worker jobs on `self._scheduler` (explicitly testable without blocking)."""
         interval_min = int(self.ledger.get_webhook_config().get("scan_interval_minutes", 60))
@@ -1341,6 +1353,11 @@ class QuantBackgroundWorker:
             timezone="Asia/Shanghai",
             id="battle_report_1525",
             replace_existing=True,
+        )
+        self._scheduler.add_job(
+            self.run_credit_auto, "cron", day_of_week="mon-fri", hour="9-11,13-14",
+            minute="1-56/5", timezone="Asia/Shanghai", id="credit_auto",
+            max_instances=1, coalesce=True, replace_existing=True,
         )
         self._scheduler.add_job(self.write_heartbeat, "interval", seconds=25, id="worker_heartbeat", replace_existing=True)
         return self._scheduler

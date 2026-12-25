@@ -7,7 +7,6 @@ import math
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException
@@ -15,52 +14,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from quant_system._vendor.ptrade import core, service, store
 from quant_system._vendor.ptrade.config import AccountConfig, load_config
-from quant_system._vendor.ptrade.datasource import DataSource, DataUnavailable
+from quant_system._vendor.ptrade.datasource import DataUnavailable
 from quant_system._vendor.ptrade.engine import Engine, OrderRequest
+from quant_system.core.models import Market
+from quant_system.execution.credit_quotes import CreditQuotes
 
 log = logging.getLogger(__name__)
 
 
-class _AkNames:
-    """AKShare 1.20.44–46 renamed these providers. Keep the upstream engine intact."""
-
-    aliases: ClassVar = {
-        "tool_trade_date_hist_sina": "calendar_trade_date_hist_sina",
-        "stock_zh_a_daily": "stock_zh_a_hist_sina",
-        "stock_zh_a_hist": "stock_zh_a_hist_em",
-        "stock_zh_a_spot": "stock_zh_a_spot_sina",
-        "stock_zh_index_daily": "index_zh_daily_sina",
-        "stock_zh_index_daily_em": "index_zh_daily_em",
-    }
-
-    def __init__(self, module):
-        self.module = module
-
-    def __getattr__(self, name):
-        if name in self.aliases:
-            provider = getattr(self.module, self.aliases[name], None)
-            if provider is not None:
-                return provider
-        return getattr(self.module, name)
-
-
-class CreditQuotes(DataSource):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.enriched = {}
-
-    def spot(self, codes=None):
-        # A new instance is used for each request. Sina enrichment is network-only
-        # upstream, so retain its result for the locked source-limit check.
-        if not codes:
-            return super().spot(codes)
-        key = tuple(codes)
-        if key not in self.enriched:
-            self.enriched[key] = super().spot(codes)
-        return self.enriched[key]
-
-    def _ak(self):
-        return _AkNames(super()._ak())
+class Automation(BaseModel):
+    enabled: bool
 
 
 class Revision(BaseModel):
@@ -74,12 +37,37 @@ class PaperOrder(Revision):
     qty: int = Field(strict=True, gt=0, le=10_000_000)
 
 
-def build_credit_router(data_dir: Path, cash: float, kill_switch):
+def build_credit_router(data_dir: Path, cash: float, kill_switch, ledger=None):
     router = APIRouter(prefix="/api/credit-paper")
     cfg = replace(
         load_config(str(data_dir / "credit_paper")),
         account=AccountConfig(initial_cash=cash),
     )
+
+    @router.get("/automation")
+    def automation():
+        return {"enabled": ledger.credit_enabled(), "records": ledger.paper_records()}
+
+    @router.put("/automation")
+    def configure(req: Automation):
+        with store.state_lock(cfg):
+            if req.enabled:
+                if (
+                    ledger.config.system.environment != "paper"
+                    or kill_switch().get("active")
+                    or ledger.get_safe_mode().get("safe_mode")
+                    or ledger.get_scan_drain().get("active")
+                    or not ledger.config.markets[Market.A_SHARE].enabled
+                ):
+                    raise HTTPException(409, "当前环境或风险锁不允许开启 A 股自动模拟")
+                state = store.read_state(cfg)
+                if state is None:
+                    raise HTTPException(409, "请先创建模拟账户")
+                check(state)
+                if ledger.credit_in_doubt():
+                    raise HTTPException(409, "存在待核对的模拟委托")
+            ledger.set_credit_enabled(req.enabled)
+            return automation()
 
     def check(state, expected=None):
         audit = service.consistency(cfg)
@@ -125,6 +113,19 @@ def build_credit_router(data_dir: Path, cash: float, kill_switch):
         if state is None:
             raise HTTPException(409, "请先创建模拟账户")
         check(state, req.revision)
+        if (
+            ledger
+            and isinstance(req, PaperOrder)
+            and (
+                ledger.credit_in_doubt()
+                or any(
+                    p["symbol"].split(".")[0] == req.code
+                    and p["plan"].get("credit_order_id")
+                    for p in ledger.list_positions(status="OPEN", market=Market.A_SHARE)
+                )
+            )
+        ):
+            raise HTTPException(409, "该仓位由策略管理或正在对账，禁止混入手工委托")
         if (
             isinstance(req, PaperOrder)
             and req.side in (core.Side.BUY, core.Side.MARGIN_BUY, core.Side.SHORT_SELL)

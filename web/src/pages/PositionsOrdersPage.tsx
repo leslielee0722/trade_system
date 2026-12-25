@@ -237,6 +237,7 @@ export function PositionsOrdersPage({
           (!state.focusDirection || r.direction === state.focusDirection)
       );
       if (byInstAndDir) return byInstAndDir;
+      if (navContext?.expectedRecordKey?.startsWith("cov:")) return null;
     }
     const withGap = okxRows.find(
       (r) =>
@@ -244,7 +245,7 @@ export function PositionsOrdersPage({
         (r.covRow.protected == null || !r.covRow.verified || r.covRow.protected < r.covRow.contracts)
     );
     return withGap || okxRows[0] || null;
-  }, [okxRows, state.focusInstId, state.focusDirection]);
+  }, [okxRows, state.focusInstId, state.focusDirection, navContext?.expectedRecordKey]);
 
   // Detect if target record disappeared since navigation ("原记录已变化")
   const recordChangedNotice = useMemo(() => {
@@ -274,6 +275,10 @@ export function PositionsOrdersPage({
     return null;
   }, [navContext?.expectedRecordKey, isLost, okxRows, data.position_monitors, omsOrders]);
 
+  const protectionUnknown = !okxConnected || reconcileStaleOrUnverified ||
+    data.last_reconcile?.status !== "MATCHED" || discrepancies.length > 0 ||
+    okxRows.some((row) => !row.covRow || (row.exPos && row.exPos.quantity !== row.covRow.contracts));
+
   const protectionGapCount = useMemo(
     () =>
       okxRows.filter((r) => {
@@ -292,7 +297,7 @@ export function PositionsOrdersPage({
 
   // Filter OMS orders matching the focused contract (or show latest orders if no specific contract)
   const timelineOrders = useMemo(() => {
-    const targetInst = state.focusInstId || activeContractRow?.instId;
+    const targetInst = activeContractRow?.instId || state.focusInstId;
     if (!targetInst) return omsOrders.slice(0, 6);
     const matched = omsOrders.filter(
       (o) =>
@@ -344,7 +349,7 @@ export function PositionsOrdersPage({
           note: "对账记录超过 5 分钟或时间待核验",
         };
       }
-      if (!cov.verified || gap > 0) {
+      if (!cov.verified || gap > 0 || !okxConnected || (row.exPos && row.exPos.quantity !== cov.contracts)) {
         return {
           qtyText: `${cov.protected} / ${cov.contracts} 张`,
           chipText: gap > 0 ? `缺 ${gap} 张` : "保护待复核",
@@ -518,9 +523,9 @@ export function PositionsOrdersPage({
       <section className="panel" aria-label="持仓与委托总览">
         <div className="between" style={{ marginBottom: 14 }}>
           <div className="row" style={{ gap: 10 }}>
-            <h2>本地与交易所数量、保护缺口及未确认委托</h2>
-            <span className={`chip ${protectionGapCount > 0 ? "red" : isLost ? "amber" : "green"}`}>
-              {isLost ? "保护待核验" : protectionGapCount > 0 ? `${protectionGapCount} 项保护缺口/差异` : "保护核对正常"}
+            <h2>持仓与保护</h2>
+            <span className={`chip ${protectionGapCount > 0 ? "red" : protectionUnknown ? "amber" : "green"}`}>
+              {isLost ? "保护待核验" : protectionGapCount > 0 ? `${protectionGapCount} 项保护缺口/差异` : protectionUnknown ? "保护待核验" : "保护核对正常"}
             </span>
             <span className={`chip ${pendingOms.length > 0 ? "amber" : ""}`}>
               未确认委托 {isLost ? "—" : pendingOms.length} 笔
@@ -796,11 +801,12 @@ export function PositionsOrdersPage({
 
       {/* 2.5 Position Cost / Accrued Funding / Slippage / MA Safety Cushion Attribution */}
       {!isLost && posAttr && (
-        <section
+        <details
           className="panel"
           aria-label="持仓三元净损益、累计资金费与滑点安全垫归因"
           data-testid="positions-cost-funding-attribution"
         >
+          <summary>损益和费用明细 · 在途 {posAttr.open_positions?.length ?? 0} 笔</summary>
           <div className="between" style={{ marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
             <div>
               <h2>持仓三元损益拆解（价差 vs 费用税费 vs 累计资金费）与 {posAttr.trailing_ma_label || "MA30"} 安全垫</h2>
@@ -891,7 +897,7 @@ export function PositionsOrdersPage({
               </table>
             </div>
           )}
-        </section>
+        </details>
       )}
 
       {/* 3. Full OKX Hosted Side-by-Side Table with Partitioned Actions */}
@@ -899,7 +905,7 @@ export function PositionsOrdersPage({
         <section className="panel" aria-label="OKX 托管持仓并列核对表">
           <div className="between" style={{ marginBottom: 12 }}>
             <div>
-              <h2>OKX 托管标的并列核对与分区操作 ({okxRows.length})</h2>
+              <h2>OKX 持仓 ({okxRows.length})</h2>
               <small>按合约与方向逐行定位；严格分区「OKX 交易所操作」与「本地账本记录」</small>
             </div>
             <button
@@ -1187,6 +1193,9 @@ export function PositionsOrdersPage({
                     <span>有效止损保护</span>
                     <span className="mono">{prot.qtyText}</span>
                   </div>
+                  {lp && <div className="metric-row">
+                    <span>本地止损记录</span><span>{fmtPrice(lp.current_stop_price)}</span>
+                  </div>}
                   {pyr && (
                     <div className="metric-row">
                       <span>加仓进度</span>
@@ -1374,7 +1383,9 @@ export function PositionsOrdersPage({
 
       {/* 5. OMS Orders Table (Unconfirmed / Partial Fill / Canceled Breakdown) */}
       {!isLost && (
-        <section className="panel" aria-label="OMS 委托列表">
+        <details className="panel" aria-label="OMS 委托列表"
+          open={pendingOms.length > 0 || Boolean(state.focusClOrdId)}>
+          <summary>委托记录 ({omsOrders.length}) · 未确认 {pendingOms.length} 笔</summary>
           <div className="between" style={{ marginBottom: 12 }}>
             <div>
               <h2>OMS 委托、部分成交与撤余记录 ({omsOrders.length})</h2>
@@ -1435,14 +1446,14 @@ export function PositionsOrdersPage({
               </tbody>
             </table>
           )}
-        </section>
+        </details>
       )}
 
       {/* 6. Historical Closed Trades Review */}
       {!isLost && (
         <section className="panel">
           <div className="between" style={{ marginBottom: state.showClosed ? 12 : 0 }}>
-            <h2>历史已平仓退出与执行复盘</h2>
+            <h2>已平仓复盘</h2>
             <button
               type="button"
               className="btn btn-sm"

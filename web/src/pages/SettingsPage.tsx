@@ -625,6 +625,8 @@ export function SettingsPage({
       )}
 
       {/* 1. First-Screen Overview: Environment, Permissions, Switches & Configuration Scope */}
+      <details className="panel-disclosure" open={isLost || Boolean(data.worker_health?.present && !data.worker_health.healthy)}>
+        <summary>账户权限、后台运行与配置说明 · {isLost ? "待核验" : data.okx_auto?.enabled ? "自动交易开启" : "自动交易关闭"}</summary>
       <div className="grid-2">
         <section className="panel" aria-label="账户与权限概览">
           <h2 style={{ marginBottom: 10 }}>账户环境、权限与开关状态</h2>
@@ -794,8 +796,11 @@ export function SettingsPage({
         </section>
       </div>
 
+      </details>
+
       {/* 2. Temporary Session Parameters Box (Explicitly separated from persistent server configs!) */}
-      <section className="panel" aria-label="临时会话参数">
+      <details className="panel-disclosure" aria-label="临时会话参数">
+        <summary>界面与扫描偏好 · {tz === "Asia/Shanghai" ? "北京时间" : "UTC"} · {pushOnScan ? "手动扫描推送" : "手动扫描不推送"}</summary>
         <div className="between" style={{ marginBottom: 10 }}>
           <div>
             <h2>临时会话参数</h2>
@@ -847,7 +852,7 @@ export function SettingsPage({
             </div>
           </div>
         </div>
-      </section>
+      </details>
 
       {/* 3. Persistent Server Configuration Sub-Navigation */}
       <div className="segment" role="group" aria-label="持久配置分区">
@@ -856,28 +861,28 @@ export function SettingsPage({
           aria-pressed={state.subTab === "connection"}
           onClick={() => setState({ subTab: "connection" })}
         >
-          <KeyRound size={14} /> 账户连接与密钥 (.env)
+          <KeyRound size={14} /> 账户连接
         </button>
         <button
           type="button"
           aria-pressed={state.subTab === "automation"}
           onClick={() => setState({ subTab: "automation" })}
         >
-          <Sliders size={14} /> 自动交易与策略参数
+          <Sliders size={14} /> 自动交易
         </button>
         <button
           type="button"
           aria-pressed={state.subTab === "notifications"}
           onClick={() => setState({ subTab: "notifications" })}
         >
-          <Bell size={14} /> 外部通知与扫描间隔
+          <Bell size={14} /> 通知与扫描
         </button>
         <button
           type="button"
           aria-pressed={state.subTab === "audit_rules"}
           onClick={() => setState({ subTab: "audit_rules" })}
         >
-          <BookOpen size={14} /> 服务端变更历史与规则
+          <BookOpen size={14} /> 变更记录
         </button>
       </div>
 
@@ -977,7 +982,8 @@ export function SettingsPage({
             </div>
           </section>
 
-          <section className="panel">
+          <details className="panel">
+            <summary>高级设置 · 版本与冷静期工具</summary>
             <h2 style={{ marginBottom: 10 }}>部署版本与市场冷静期工具</h2>
             {isLost ? (
               <div className="warn-box">快照失联，无法核验当前部署版本与配置哈希。</div>
@@ -1042,7 +1048,7 @@ export function SettingsPage({
                 ))}
               </div>
             </div>
-          </section>
+          </details>
         </div>
       )}
 
@@ -1175,7 +1181,8 @@ export function SettingsPage({
             )}
           </section>
 
-          <section className="panel">
+          <details className="panel">
+            <summary>高级设置 · 策略参数与持仓限制</summary>
             <div className="between" style={{ marginBottom: 10 }}>
               <h2>策略框架覆盖参数（SQLite 持久化 + 审计记录）</h2>
               <span className="chip blue">写入审计表</span>
@@ -1254,7 +1261,7 @@ export function SettingsPage({
                 <Save size={13} /> 保存并回读确认
               </button>
             </div>
-          </section>
+          </details>
         </div>
       )}
 

@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Eye,
   Gauge,
-  Play,
   Shield,
   TrendingDown,
   TrendingUp,
@@ -49,8 +48,6 @@ interface Props {
   onNavigate: (page: PrimaryPage, ctx?: CrossPageContext) => void;
   onOpenOrder: (seed: OrderDrawerSeed) => void;
   onRetrySnapshot: () => void;
-  onRunScan: () => void;
-  scanning: boolean;
   retryingSnapshot?: boolean;
   onRefresh?: () => void;
   onToast?: (msg: string, isError?: boolean) => void;
@@ -80,8 +77,6 @@ export function WorkbenchPage({
   onNavigate,
   onOpenOrder,
   onRetrySnapshot,
-  onRunScan,
-  scanning,
   retryingSnapshot = false,
   onRefresh,
   onToast,
@@ -106,6 +101,17 @@ export function WorkbenchPage({
   const availablePct = pr?.available_risk_pct ?? Math.max(0, maxBaseCapPct - reservedTotalPct);
 
   const approvedSignals = (data.entry_signals || []).filter((s) => s.approved);
+  const connected = okxStatus.startsWith("CONNECTED");
+  const localOnly = !data.okx_config?.configured && okxStatus === "DISCONNECTED";
+  const fundsFallback = "待核验";
+  const notification = events.fiveStatuses.find((item) => item.key === "notify");
+  // Scan issues have their own market buttons. Keep other unresolved items visible.
+  const urgent = events.priorityQueue.filter((item) =>
+    !item.id.startsWith("q-scan-") &&
+    !(events.banner.id === "RECONCILE_PROTECTION_GAP" && item.id.startsWith("q-cov-") &&
+      item.context.instId === events.banner.context?.instId && item.context.direction === events.banner.context?.direction) &&
+    (item.chipTone === "red" || item.chipTone === "amber")
+  );
   const marketRows: Market[] = ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"];
   const monitorDd = data.operations?.monitor?.drawdown_pct;
 
@@ -135,46 +141,14 @@ export function WorkbenchPage({
         retrying={retryingSnapshot}
       />
 
-      {/* 2. Five-Item Operational Status Strip (Answers: What is currently allowed?) */}
-      <section className="panel status-strip" aria-label="五项运行状态">
-        {events.fiveStatuses.map((st) => (
-          <div key={st.key}>
-            <small>{st.label}</small>
-            <strong className={st.tone === "neutral" ? "" : st.tone}>
-              <i className="dot" aria-hidden="true" />
-              {st.value}
-            </strong>
-          </div>
-        ))}
-      </section>
-
-      {/* 2.5 Morning Action Playbook: Must-Exit / +2.5R Breakeven / Top New Candidates with Max Chase & Lot Size */}
-      <ActionPlaybookPanel
-        isLost={isLost}
-        refreshTrigger={data.scanned_at}
-        onNavigate={onNavigate}
-        onRefresh={onRefresh}
-        onToast={onToast}
-      />
-
-      {/* 3. First-Screen Core Inspection Grid: 4-Market Scan Coverage + Priority Inspection Queue */}
-      <div className="workbench-grid">
-        <ScanCoveragePanel
-          rows={events.scanRows}
-          scanCoverage={data.scan_coverage}
-          dataGaps={data.data_gaps}
-          isLost={isLost}
-          currentPage="workbench"
-          onNavigate={onNavigate}
-        />
-
+      {urgent.length > 0 && (
         <section className="panel" aria-label="优先核查">
           <div className="between" style={{ marginBottom: 10 }}>
             <h2>优先核查</h2>
-            <small>{isLost ? "待恢复快照" : `${events.priorityQueue.length} 项`}</small>
+            <small>{isLost ? "待恢复快照" : `${urgent.length} 项`}</small>
           </div>
           <div className="queue-list">
-            {events.priorityQueue.map((q) => (
+            {urgent.map((q) => (
               <button
                 key={q.id}
                 type="button"
@@ -196,7 +170,86 @@ export function WorkbenchPage({
             ))}
           </div>
         </section>
+      )}
+
+      {!isLost && (
+        <section aria-label="账户概况" className="panel daily-metrics">
+          {localOnly ? (
+            <>
+              <button className="daily-link" onClick={() => onNavigate("positions")}>
+                <small>本地持仓 ›</small>
+                <strong>{data.position_monitors?.length ?? "—"} 笔</strong>
+              </button>
+              <button className="daily-link" onClick={() => onNavigate("signals", { section: "signals" })}>
+                <small>已发现候选 ›</small>
+                <strong>{data.has_scan ? approvedSignals.length + " 条" : "待扫描"}</strong>
+              </button>
+              <div>
+                <small>OKX 交易通道</small>
+                <strong>未接入</strong>
+              </div>
+            </>
+          ) : (
+            <>
+          <div>
+            <small>OKX 权益 · USD</small>
+            <strong>{connected && data.global.okx_demo_total_eq_usd != null
+              ? fmtNum(data.global.okx_demo_total_eq_usd) : fundsFallback}</strong>
+          </div>
+          <div>
+            <small>未实现盈亏 · USD</small>
+            <strong>{connected && data.global.okx_demo_unrealized_pnl_usd != null
+              ? fmtSignedNum(data.global.okx_demo_unrealized_pnl_usd) : fundsFallback}</strong>
+          </div>
+          <button className="daily-link" onClick={() => onNavigate("positions")}>
+            <small>OKX 持仓 ›</small>
+            <strong>{connected && data.global.okx_positions
+              ? data.global.okx_positions.length + " 笔" : fundsFallback}</strong>
+          </button>
+            </>
+          )}
+          <div>
+            <small>本地组合回撤</small>
+            <strong className={ddTier === "NORMAL" ? "" : "amber"}>
+              {pr?.current_drawdown_pct == null ? "待核算" : fmtPct(-Math.abs(pr.current_drawdown_pct))}
+            </strong>
+          </div>
+        </section>
+      )}
+
+      <div className="daily-grid">
+      <ActionPlaybookPanel
+        isLost={isLost}
+        refreshTrigger={JSON.stringify([data.scanned_at, data.position_monitors?.map((p) => [p.position_id, p.current_stop_price, p.quantity])])}
+        onNavigate={onNavigate}
+        onRefresh={onRefresh}
+        onToast={onToast}
+      />
+
+        <ScanCoveragePanel
+          rows={events.scanRows}
+          scanCoverage={data.scan_coverage}
+          dataGaps={data.data_gaps}
+          isLost={isLost}
+          currentPage="workbench"
+          onNavigate={onNavigate}
+        />
+
       </div>
+
+      <details className="panel-disclosure">
+        <summary>运行状态与风险预算 · {isLost ? "待核验" : data.okx_auto?.enabled ? "自动交易开启" : "自动交易关闭"} · 外部通知{notification?.value ?? "待核验"}</summary>
+      <section className="panel status-strip" aria-label="五项运行状态">
+        {events.fiveStatuses.map((st) => (
+          <div key={st.key}>
+            <small>{st.label}</small>
+            <strong className={st.tone === "neutral" ? "" : st.tone}>
+              <i className="dot" aria-hidden="true" />
+              {st.value}
+            </strong>
+          </div>
+        ))}
+      </section>
 
       {/* 4. Funds, Portfolio Drawdown & Risk Budget (Hidden during snapshot loss to prevent stale balance illusion!) */}
       {!isLost && (
@@ -349,11 +402,13 @@ export function WorkbenchPage({
         </div>
       )}
 
+      </details>
+
       {/* 5. Secondary Explanations & Quick Tables Collapsed Below the Fold (Preserves 100% Detail Without First-Screen Clutter!) */}
       {!isLost && (
         <details className="panel-disclosure">
           <summary>
-            展开候选快览、各市场持仓名额、观察池、方向过滤与最近执行摘要
+            观察池与策略详情
             <span className="muted" style={{ fontWeight: 400, marginLeft: 8, fontSize: 12.5 }}>
               （候选 {approvedSignals.length} · 在途持仓 {(data.position_monitors || []).length} · 观察池{" "}
               {data.watchlist?.length ?? 0}）
@@ -378,13 +433,8 @@ export function WorkbenchPage({
                   <div className="empty-state">
                     尚未运行本轮扫描。
                     <div style={{ marginTop: 8 }}>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={onRunScan}
-                        disabled={scanning}
-                      >
-                        <Play size={12} /> 立即刷新行情并扫描
+                      <button className="btn btn-sm" onClick={() => onNavigate("signals", { section: "signals" })}>
+                        前往信号页扫描
                       </button>
                     </div>
                   </div>
@@ -446,7 +496,7 @@ export function WorkbenchPage({
               <div className="card" style={{ background: "var(--bg-inset)" }}>
                 <div className="card-header">
                   <div className="card-title">
-                    <TrendingUp size={15} /> 三市场日线方向与执行摘要
+                    <TrendingUp size={15} /> 四市场日线方向与执行摘要
                   </div>
                   <button type="button" className="btn btn-sm" onClick={() => onNavigate("risk")}>
                     进入风控页

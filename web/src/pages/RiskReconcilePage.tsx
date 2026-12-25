@@ -632,8 +632,37 @@ export function RiskReconcilePage({
 
         {/* Right: Verification Steps + Complete Blocking Reasons & Unlock Conditions */}
         <section className="panel" aria-label="核查步骤与全部阻断原因">
-          <h2 style={{ marginBottom: 10 }}>核查步骤与阻断解除条件</h2>
+          <h2 style={{ marginBottom: 10 }}>当前限制与处理方法</h2>
 
+          {/* Complete Blocking Reasons & Unlock Conditions */}
+          <div style={{ marginTop: 14 }}>
+            <strong style={{ fontSize: 13.5 }}>
+              当前全部阻断原因与解除条件 ({isLost ? "待核验" : allBlockingReasons.length})
+            </strong>
+            {isLost ? (
+              <div className="warn-box" style={{ marginTop: 8 }}>
+                快照失联期间无法确认最新阻断列表；恢复只读快照后展示服务端实时计算的阻断原因。
+              </div>
+            ) : allBlockingReasons.length === 0 ? (
+              <div className="ok-box" style={{ marginTop: 8 }}>
+                当前无账户级阻断项。单笔下单仍需通过实时报价、张数步长与必填计划预检。
+              </div>
+            ) : (
+              <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
+                {allBlockingReasons.map((reason, idx) => (
+                  <div key={idx} className="blocker-box">
+                    <div style={{ fontWeight: 600 }}>• 阻断原因：{reason}</div>
+                    <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 3 }}>
+                      解除条件：{inferUnlockCondition(reason)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <details open={isLost || staleOrUnverified || allBlockingReasons.length > 0}>
+            <summary>如何核对持仓和恢复交易许可</summary>
           <div className="queue-list">
             <div className="queue-item">
               <div className="queue-item-main">
@@ -666,7 +695,7 @@ export function RiskReconcilePage({
                 <small>
                   {primaryCoverageRow
                     ? `进入 ${primaryCoverageRow.inst_id} (${primaryCoverageRow.direction}) 持仓核对与委托时间线`
-                    : "进入持仓与订单页比对本地账本、OKX 仓位及 OMS 时间线"}
+                    : "比对本地账本、OKX 持仓和委托记录"}
                 </small>
               </div>
               <ChevronRight size={16} className="muted" />
@@ -683,32 +712,7 @@ export function RiskReconcilePage({
             </div>
           </div>
 
-          {/* Complete Blocking Reasons & Unlock Conditions */}
-          <div style={{ marginTop: 14 }}>
-            <strong style={{ fontSize: 13.5 }}>
-              当前全部阻断原因与解除条件 ({isLost ? "待核验" : allBlockingReasons.length})
-            </strong>
-            {isLost ? (
-              <div className="warn-box" style={{ marginTop: 8 }}>
-                快照失联期间无法确认最新阻断列表；恢复只读快照后展示服务端实时计算的阻断原因。
-              </div>
-            ) : allBlockingReasons.length === 0 ? (
-              <div className="ok-box" style={{ marginTop: 8 }}>
-                当前无账户级阻断项。单笔下单仍需通过实时报价、张数步长与必填计划预检。
-              </div>
-            ) : (
-              <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
-                {allBlockingReasons.map((reason, idx) => (
-                  <div key={idx} className="blocker-box">
-                    <div style={{ fontWeight: 600 }}>• 阻断原因：{reason}</div>
-                    <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 3 }}>
-                      解除条件：{inferUnlockCondition(reason)}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          </details>
         </section>
       </div>
 
@@ -856,12 +860,12 @@ export function RiskReconcilePage({
 
       {/* 6. Pinned Critical & Merged Event Timeline */}
       {!isLost && (
-        <section className="panel" aria-label="事件记录与合并通知中心">
+        <section className="panel" aria-label="事件与通知">
           <div className="between" style={{ marginBottom: 12 }}>
             <div>
               <div className="row" style={{ gap: 8 }}>
                 {pinnedCritical.length > 0 && <AlertOctagon size={16} className="red" />}
-                <h2>事件记录与合并通知中心 ({visibleAlerts.length})</h2>
+                <h2>事件与通知 ({visibleAlerts.length})</h2>
               </div>
               <small>同市场、标的与事件自动合并计数；严格区分「已读」与「已解决」</small>
             </div>

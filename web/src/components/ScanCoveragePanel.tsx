@@ -40,6 +40,7 @@ export function ScanCoveragePanel({
     });
   };
 
+  const compact = currentPage === "workbench";
   return (
     <section className="panel" aria-label="四市场扫描覆盖">
       <div className="between" style={{ marginBottom: 12 }}>
@@ -66,6 +67,19 @@ export function ScanCoveragePanel({
         )}
       </div>
 
+      {compact && (
+        <div className="market-summary">
+          {rows.map((r) => (
+            <button key={r.market} disabled={isLost} onClick={() => handleInspectRow(r)}
+              title={r.detailText}>
+              <strong>{({ A_SHARE: "A 股", US_STOCK: "美股", COMMODITY: "商品", BTC: "BTC" })[r.market]}</strong>
+              <small className={r.tone}>{isLost ? "待核验" : r.statusLabel}</small>
+            </button>
+          ))}
+        </div>
+      )}
+      <details open={!compact}>
+        <summary>查看覆盖数量与交易日</summary>
       <table className="resp-table">
         <thead>
           <tr>
@@ -116,6 +130,7 @@ export function ScanCoveragePanel({
           ))}
         </tbody>
       </table>
+      </details>
 
       <details>
         <summary>查看收盘日口径与任务详情</summary>

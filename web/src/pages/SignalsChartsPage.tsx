@@ -1,3 +1,4 @@
+import { selectMarket } from "../types/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Newspaper, RefreshCw, ShieldAlert } from "lucide-react";
 import {
@@ -44,6 +45,8 @@ interface Props {
   onNavigate: (page: PrimaryPage, ctx?: CrossPageContext) => void;
   onOpenOrder: (seed: OrderDrawerSeed) => void;
   onRetrySnapshot: () => void;
+  pushOnScan: boolean;
+  onChangePushOnScan: (checked: boolean) => void;
   onRunScan: () => void;
   scanning: boolean;
 }
@@ -69,13 +72,17 @@ export function SignalsChartsPage({
   onNavigate,
   onOpenOrder,
   onRetrySnapshot,
+  pushOnScan,
+  onChangePushOnScan,
   onRunScan,
   scanning,
 }: Props) {
   const isLost = snapshotState === "STALE_LOST";
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const [chart, setChart] = useState<ChartPayload | null>(null);
+  const [loadedChart, setChart] = useState<ChartPayload | null>(null);
+  const chart = loadedChart?.market === state.selectedMarket && loadedChart.symbol === state.selectedSymbol
+    ? loadedChart : null;
   const [chartLoading, setChartLoading] = useState(false);
   const [chartErr, setChartErr] = useState("");
   const chartSeqRef = useRef(0);
@@ -195,14 +202,20 @@ export function SignalsChartsPage({
 
   // Fetch K-line chart for selected symbol (discards out-of-order late responses)
   useEffect(() => {
-    if (isLost) return;
     const seq = ++chartSeqRef.current;
-    setChartLoading(true);
+    setChart(null);
     setChartErr("");
+    setChartLoading(false);
+    if (isLost || !state.selectedSymbol || state.viewMode !== "signals") return;
+    setChartLoading(true);
     api
       .getChart(state.selectedMarket, state.selectedSymbol, 360)
       .then((res) => {
-        if (seq === chartSeqRef.current) setChart(res);
+        if (seq !== chartSeqRef.current) return;
+        if (res.market !== state.selectedMarket || res.symbol !== state.selectedSymbol) {
+          throw new Error("行情与所选标的不一致，请重新选择");
+        }
+        setChart(res);
       })
       .catch((e: any) => {
         if (seq === chartSeqRef.current) {
@@ -213,7 +226,7 @@ export function SignalsChartsPage({
       .finally(() => {
         if (seq === chartSeqRef.current) setChartLoading(false);
       });
-  }, [state.selectedMarket, state.selectedSymbol, isLost]);
+  }, [state.selectedMarket, state.selectedSymbol, state.viewMode, isLost]);
 
   const loadPolicy = async (refresh = false) => {
     setPolicyLoading(true);
@@ -264,22 +277,19 @@ export function SignalsChartsPage({
     [allSignals, state.marketFilter, state.showBlocked]
   );
 
-  // Match active signal by (market, symbol, direction, signalDate) when available, else (market, symbol)
-  const activeSignal = useMemo(() => {
-    const exact = allSignals.find(
-      (s) =>
-        s.market === state.selectedMarket &&
-        s.symbol === state.selectedSymbol &&
-        (!state.selectedDirection || s.direction === state.selectedDirection) &&
-        (!state.selectedSignalDate || s.signal_date === state.selectedSignalDate)
-    );
-    if (exact) return exact;
-    return (
-      allSignals.find(
-        (s) => s.market === state.selectedMarket && s.symbol === state.selectedSymbol
-      ) || null
-    );
-  }, [allSignals, state.selectedMarket, state.selectedSymbol, state.selectedDirection, state.selectedSignalDate]);
+  // Never silently substitute a different direction or trading day.
+  const activeSignal = allSignals.find((s) =>
+    s.market === state.selectedMarket && s.symbol === state.selectedSymbol &&
+    (!state.selectedDirection || s.direction === state.selectedDirection) &&
+    (!state.selectedSignalDate || s.signal_date === state.selectedSignalDate)
+  ) ?? null;
+  const expiredSelection = Boolean(state.selectedSignalDate && !activeSignal);
+
+  const changeMarket = (market: SignalsPageState["marketFilter"]) => {
+    onClearContext();
+    setAShareQuery("");
+    setState((prev) => selectMarket({ ...prev, viewMode: "signals" }, market, allSignals));
+  };
 
   const approvedRankIndex = activeSignal
     ? approvedSignals.findIndex(
@@ -305,7 +315,8 @@ export function SignalsChartsPage({
         return `原扫描批次 (${expJobId}) 已不在当前快照中。`;
       }
     } else if (exp.startsWith("sig:")) {
-      const [, m, sym, dir, dt] = exp.split(":");
+      const [, m, sym, dir, ...dateParts] = exp.split(":");
+      const dt = dateParts.join(":");
       const found = allSignals.some(
         (s) => s.market === m && s.symbol === sym && s.direction === dir && s.signal_date === dt
       );
@@ -330,9 +341,11 @@ export function SignalsChartsPage({
 
   const switchSymbolOnly = (market: Market, symbol: string) => {
     onClearContext();
-    const matchingSig = allSignals.find((s) => s.market === market && s.symbol === symbol);
+    const matches = allSignals.filter((s) => s.market === market && s.symbol === symbol);
+    const matchingSig = matches.find((s) => s.approved) ?? matches[0];
     setState((prev) => ({
       ...prev,
+      marketFilter: prev.marketFilter === "ALL" ? "ALL" : market,
       selectedMarket: market,
       selectedSymbol: symbol,
       selectedDirection: matchingSig?.direction,
@@ -355,20 +368,14 @@ export function SignalsChartsPage({
     });
   };
 
-  // Candidate quick-switch tabs (allows 1-click NVDA / MSFT switching right in chart header!)
-  const quickSwitchSignals = useMemo(() => {
-    const sameMarketApproved = approvedSignals.filter((s) => s.market === state.selectedMarket);
-    if (sameMarketApproved.length >= 2) return sameMarketApproved.slice(0, 6);
-    if (approvedSignals.length >= 2) return approvedSignals.slice(0, 6);
-    return filteredSignals.slice(0, 5);
-  }, [approvedSignals, filteredSignals, state.selectedMarket]);
+  const quickSwitchSignals = filteredSignals.slice(0, 6);
 
   const symbolsInMarket = Array.from(
     new Set([
       ...(universe[state.selectedMarket]?.symbols || []),
       ...allSignals.filter((s) => s.market === state.selectedMarket).map((s) => s.symbol),
       state.selectedSymbol,
-    ])
+    ].filter(Boolean))
   );
 
   // Snapshot lost state view
@@ -479,7 +486,7 @@ export function SignalsChartsPage({
                         const nextJob = data.scan_coverage?.markets?.[m]?.latest_job?.job_id || null;
                         setState((p) => ({ ...p, inspectMarket: m, inspectJobId: nextJob }));
                       } else {
-                        setState((p) => ({ ...p, marketFilter: m }));
+                        changeMarket(m);
                       }
                     }}
                   >
@@ -505,11 +512,23 @@ export function SignalsChartsPage({
                 <input
                   type="checkbox"
                   checked={state.showBlocked}
-                  onChange={(e) => setState((p) => ({ ...p, showBlocked: e.target.checked }))}
+                  onChange={(e) => {
+                    const showBlocked = e.target.checked;
+                    setState((p) => {
+                      const next = { ...p, showBlocked };
+                      return (!showBlocked && activeSignal && !activeSignal.approved) || !p.selectedSymbol
+                        ? selectMarket(next, p.marketFilter, allSignals) : next;
+                    });
+                  }}
                 />
                 包含被拒信号
               </label>
             )}
+            <label className="row">
+              <input type="checkbox" checked={pushOnScan} disabled={scanning}
+                onChange={(e) => onChangePushOnScan(e.target.checked)} />
+              扫描时推送新预警
+            </label>
             <button type="button" className="btn btn-sm" onClick={onRunScan} disabled={scanning}>
               <RefreshCw size={12} /> {scanning ? "扫描中..." : "刷新行情并扫描"}
             </button>
@@ -697,17 +716,9 @@ export function SignalsChartsPage({
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() =>
-                  setState((p) => ({
-                    ...p,
-                    viewMode: "signals",
-                    marketFilter: approvedSignals.some((s) => s.market === state.inspectMarket)
-                      ? state.inspectMarket
-                      : "ALL",
-                  }))
-                }
+                onClick={() => changeMarket(state.inspectMarket)}
               >
-                查看候选信号 ({approvedSignals.length})
+                查看本市场候选 ({approvedSignals.filter((s) => s.market === state.inspectMarket).length})
               </button>
               {jobLoading && <small>正在同步任务明细...</small>}
             </div>
@@ -729,7 +740,7 @@ export function SignalsChartsPage({
         /* VIEW B: Candidate & Blocked Signals + Chart + Signal Review */
         <>
           {/* A-Share Screener Strip (when enabled) */}
-          {aUni?.enabled && (
+          {aUni?.enabled && (state.marketFilter === "ALL" || state.marketFilter === "A_SHARE") && (
             <section className="panel" style={{ padding: "12px 18px" }}>
               <div className="between">
                 <div className="row" style={{ gap: 8, fontSize: 13 }}>
@@ -769,7 +780,7 @@ export function SignalsChartsPage({
               <div className="between" style={{ marginBottom: 12 }}>
                 <div className="row" style={{ gap: 8 }}>
                   <h2>
-                    {state.selectedSymbol} · {MARKET_LABELS[state.selectedMarket]}
+                    {state.selectedSymbol || "选择标的"} · {MARKET_LABELS[state.selectedMarket]}
                   </h2>
                   {chart && (
                     <span
@@ -791,10 +802,10 @@ export function SignalsChartsPage({
                   <div className="segment" role="group" aria-label="快速切换候选标的">
                     {quickSwitchSignals.map((qs) => {
                       const pressed =
-                        qs.market === state.selectedMarket && qs.symbol === state.selectedSymbol;
+                        qs === activeSignal;
                       return (
                         <button
-                          key={`${qs.market}-${qs.symbol}-${qs.direction}`}
+                          key={`${qs.market}-${qs.symbol}-${qs.direction}-${qs.signal_date}`}
                           type="button"
                           aria-pressed={pressed}
                           onClick={() => selectSymbolAndSignal(qs)}
@@ -815,20 +826,7 @@ export function SignalsChartsPage({
                     className="control-input"
                     style={{ width: "auto" }}
                     value={state.selectedMarket}
-                    onChange={(e) => {
-                      const m = e.target.value as Market;
-                      const firstSym =
-                        approvedSignals.find((s) => s.market === m)?.symbol ||
-                        universe[m]?.symbols?.[0] ||
-                        (m === "BTC"
-                          ? "BTC/USDT"
-                          : m === "COMMODITY"
-                          ? "XAU"
-                          : m === "US_STOCK"
-                          ? "NVDA"
-                          : "510300.SH");
-                      switchSymbolOnly(m, firstSym);
-                    }}
+                    onChange={(e) => changeMarket(e.target.value as Market)}
                   >
                     <option value="BTC">{MARKET_LABELS.BTC}</option>
                     <option value="COMMODITY">{MARKET_LABELS.COMMODITY}</option>
@@ -843,6 +841,7 @@ export function SignalsChartsPage({
                     value={state.selectedSymbol}
                     onChange={(e) => switchSymbolOnly(state.selectedMarket, e.target.value)}
                   >
+                    {!state.selectedSymbol && <option value="" disabled>请选择标的</option>}
                     {symbolsInMarket.map((sym) => (
                       <option key={sym} value={sym}>
                         {sym}
@@ -918,7 +917,9 @@ export function SignalsChartsPage({
                 </div>
               </div>
 
-              {chartLoading ? (
+              {!state.selectedSymbol ? (
+                <div className="empty-state">暂无选中的候选，可手动选择标的查看行情。</div>
+              ) : chartLoading ? (
                 <div className="empty-state">正在加载 {state.selectedSymbol} K 线与均线数据...</div>
               ) : chartErr ? (
                 <div className="warn-box">
@@ -942,13 +943,15 @@ export function SignalsChartsPage({
             </section>
 
             {/* Right: Signal Review Panel (Strictly distinguishes Signal Ref Price vs Precheck Quote vs Block Reason vs Strategy Diff) */}
+            {state.selectedSymbol && (
             <section className="panel" aria-label="信号复核">
+              {expiredSelection && <p role="alert" className="warn-box">原信号已变化，请从列表重新选择。</p>}
               <div className="between" style={{ marginBottom: 10 }}>
                 <h2>信号复核 · {state.selectedSymbol}</h2>
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={Boolean(activeSignal && !activeSignal.approved)}
+                  disabled={expiredSelection || Boolean(activeSignal && !activeSignal.approved)}
                   onClick={() =>
                     onOpenOrder({
                       channel: state.selectedMarket === "A_SHARE" ? "LOCAL" : "OKX",
@@ -967,7 +970,7 @@ export function SignalsChartsPage({
                     })
                   }
                 >
-                  打开预检与下单抽屉
+                  预检与下单
                 </button>
               </div>
 
@@ -1139,13 +1142,14 @@ export function SignalsChartsPage({
                 )}
               </details>
             </section>
+            )}
           </div>
 
           {/* Full Candidate & Rejected Signals List (Preserves scroll position in App memory) */}
           <section className="panel" aria-label="候选与被拒信号列表">
             <div className="between" style={{ marginBottom: 12 }}>
               <div>
-                <h2>候选与被拒信号列表 ({filteredSignals.length})</h2>
+                <h2>{state.showBlocked ? "全部信号" : "候选信号"} ({filteredSignals.length})</h2>
                 <small>点击任意行同步更新上方 K 线图、排名与信号复核面板，同时清除上个标的的单笔报价</small>
               </div>
             </div>
@@ -1167,7 +1171,8 @@ export function SignalsChartsPage({
                   const isSelected =
                     state.selectedMarket === sig.market &&
                     state.selectedSymbol === sig.symbol &&
-                    (!state.selectedDirection || state.selectedDirection === sig.direction);
+                    (!state.selectedDirection || state.selectedDirection === sig.direction) &&
+                    (!state.selectedSignalDate || state.selectedSignalDate === sig.signal_date);
                   const accountBlocked = sig.market !== "A_SHARE" && !events.effectiveOkxAllowed;
                   return (
                     <div
@@ -1221,7 +1226,8 @@ export function SignalsChartsPage({
             )}
           </section>
 
-          {/* Shared 3-Market Scan Coverage Table */}
+          <details className="panel-disclosure">
+            <summary>扫描详情 · {events.scanGapCount ? events.scanGapCount + " 个市场待核查" : "查看四市场覆盖"}</summary>
           <ScanCoveragePanel
             rows={events.scanRows}
             scanCoverage={data.scan_coverage}
@@ -1233,6 +1239,8 @@ export function SignalsChartsPage({
               setState((p) => ({ ...p, viewMode: "scan_job", inspectMarket: m, inspectJobId: jid }))
             }
           />
+
+          </details>
 
           {/* Collapsible Reference-Only Macro & Policy Intelligence */}
           <section className="panel">

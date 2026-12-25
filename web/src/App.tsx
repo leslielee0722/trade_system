@@ -6,6 +6,7 @@ import {
   FlaskConical,
   LayoutGrid,
   LogOut,
+  MoreHorizontal,
   RefreshCw,
   Shield,
   ShieldOff,
@@ -24,6 +25,7 @@ import {
   type CrossPageContext,
   type DisplayTimezone,
   PAGE_LABELS,
+  selectMarket,
   type PositionsPageState,
   type PrimaryPage,
   type ResearchPageState,
@@ -33,15 +35,14 @@ import {
   type SnapshotLoadState,
 } from "./types/navigation";
 import { deriveOperationalEvents } from "./utils/events";
-import { instIdToMarketSymbol } from "./utils/format";
+import { resolveDefaultInstId } from "./utils/format";
 
 const NAV_ITEMS: { id: PrimaryPage; icon: typeof LayoutGrid }[] = [
   { id: "workbench", icon: LayoutGrid },
   { id: "signals", icon: CandlestickChart },
   { id: "positions", icon: Briefcase },
   { id: "risk", icon: Shield },
-  { id: "research", icon: FlaskConical },
-  { id: "settings", icon: SlidersHorizontal },
+  { id: "more", icon: MoreHorizontal },
 ];
 
 const VALID_PAGES = new Set<PrimaryPage>([
@@ -51,6 +52,7 @@ const VALID_PAGES = new Set<PrimaryPage>([
   "risk",
   "research",
   "settings",
+  "more",
 ]);
 const VALID_MARKETS = new Set<Market>(["A_SHARE", "US_STOCK", "COMMODITY", "BTC"]);
 
@@ -131,16 +133,9 @@ export default function App() {
   // Per-page in-memory persistent state (survives page switching!)
   const [signalsState, setSignalsState] = useState<SignalsPageState>({
     marketFilter: initialUrl.marketFilter,
-    showBlocked: true,
+    showBlocked: false,
     selectedMarket: initialUrl.marketFilter !== "ALL" ? initialUrl.marketFilter : "BTC",
-    selectedSymbol:
-      initialUrl.marketFilter === "US_STOCK"
-        ? "NVDA"
-        : initialUrl.marketFilter === "COMMODITY"
-        ? "XAU"
-        : initialUrl.marketFilter === "A_SHARE"
-        ? "510300.SH"
-        : "BTC/USDT",
+    selectedSymbol: "",
     viewMode: "signals",
     inspectMarket: "A_SHARE",
     inspectJobId: null,
@@ -175,7 +170,7 @@ export default function App() {
   });
 
   const [settingsState, setSettingsState] = useState<SettingsPageState>({
-    subTab: "connection",
+    subTab: "notifications",
   });
 
   const [orderSeed, setOrderSeed] = useState<OrderDrawerSeed | null>(null);
@@ -223,6 +218,7 @@ export default function App() {
       if (seq !== snapshotReqSeqRef.current) return null;
       const errMsg = e?.message || "无法获取只读状态快照";
       setSnapshotError(errMsg);
+      setOrderSeed(null);
       if (!hasLoadedDataRef.current) {
         setSnapshotState("INITIAL_ERROR");
       } else {
@@ -264,8 +260,11 @@ export default function App() {
       const next = readSafeUrlState();
       setPage(next.page);
       setTz(next.tz);
-      if (next.marketFilter !== "ALL") {
-        setSignalsState((p) => ({ ...p, marketFilter: next.marketFilter }));
+      setNavContext(null);
+      setOrderSeed(null);
+      if (next.page === "signals") {
+        setSignalsState((prev) => prev.marketFilter === next.marketFilter ? prev :
+          selectMarket(prev, next.marketFilter, data?.entry_signals ?? []));
       }
       const saved = scrollAndFocusMemRef.current[next.page];
       window.requestAnimationFrame(() => {
@@ -274,7 +273,7 @@ export default function App() {
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+  }, [data]);
 
   // Unified Navigate with Cross-Page Context, Scroll Memory & Focus Move
   const handleNavigate = useCallback(
@@ -307,24 +306,27 @@ export default function App() {
             inspectJobId: ctx.jobId || null,
           }));
         } else {
-          setSignalsState((prev) => ({
-            ...prev,
-            viewMode: "signals",
-            marketFilter:
-              ctx.market && prev.marketFilter !== "ALL" && prev.marketFilter !== ctx.market
-                ? "ALL"
-                : prev.marketFilter,
-            selectedMarket: ctx.market || prev.selectedMarket,
-            selectedSymbol: ctx.symbol || prev.selectedSymbol,
-            selectedDirection: ctx.direction,
-            selectedSignalDate: ctx.signalDate,
-          }));
+          setSignalsState((prev) => {
+            const next = { ...prev, viewMode: "signals" as const };
+            if (!ctx.symbol || !ctx.market) {
+              return selectMarket(next, ctx.market ?? "ALL", data?.entry_signals ?? []);
+            }
+            return {
+              ...next,
+              marketFilter: ctx.market,
+              selectedMarket: ctx.market,
+              selectedSymbol: ctx.symbol,
+              selectedDirection: ctx.direction,
+              selectedSignalDate: ctx.signalDate,
+            };
+          });
         }
       } else if (nextPage === "positions" && ctx) {
         setPositionsState((prev) => ({
           ...prev,
-          focusInstId: ctx.instId || prev.focusInstId,
-          focusDirection: ctx.direction || prev.focusDirection,
+          focusInstId: ctx.instId || (ctx.market && ctx.market !== "A_SHARE" && ctx.symbol
+            ? resolveDefaultInstId(ctx.market, ctx.symbol) : null),
+          focusDirection: ctx.direction || null,
           focusClOrdId: ctx.clOrdId || null,
         }));
       } else if (nextPage === "risk" && ctx) {
@@ -346,7 +348,7 @@ export default function App() {
         pageTitleRef.current?.focus({ preventScroll: true });
       });
     },
-    [page, signalsState.marketFilter, tz]
+    [page, signalsState.marketFilter, tz, data]
   );
 
   // Return to origin page and restore exact scroll position + trigger button focus!
@@ -423,32 +425,12 @@ export default function App() {
     [data, snapshotState, lastSuccessAt, snapshotError, tz, clockNow]
   );
 
-  // Auto-seed default Signals selection from first candidate once initial snapshot loads
-  const seededDefaultSignalRef = useRef(false);
+  // Seed a newly populated market without replacing a symbol the user is reviewing.
   useEffect(() => {
-    if (!data || seededDefaultSignalRef.current) return;
-    seededDefaultSignalRef.current = true;
-    const firstApproved = (data.entry_signals || []).find((s) => s.approved);
-    if (firstApproved && initialUrl.marketFilter === "ALL") {
-      setSignalsState((prev) => ({
-        ...prev,
-        selectedMarket: firstApproved.market,
-        selectedSymbol: firstApproved.symbol,
-        selectedDirection: firstApproved.direction,
-        selectedSignalDate: firstApproved.signal_date,
-      }));
-    }
-    const firstCov = data.last_reconcile?.coverage?.[0];
-    if (firstCov) {
-      const parsed = instIdToMarketSymbol(firstCov.inst_id);
-      setPositionsState((prev) => ({
-        ...prev,
-        focusInstId: prev.focusInstId || firstCov.inst_id,
-        focusDirection: prev.focusDirection || ((firstCov.direction as any) ?? "LONG"),
-      }));
-      void parsed;
-    }
-  }, [data, initialUrl.marketFilter]);
+    if (!data?.entry_signals?.length) return;
+    setSignalsState((prev) => prev.selectedSymbol ? prev :
+      selectMarket(prev, prev.marketFilter, data.entry_signals));
+  }, [data]);
 
   const isLost = snapshotState === "STALE_LOST" || snapshotState === "INITIAL_ERROR";
   const isDemo = data?.okx_config?.simulated ?? true;
@@ -459,7 +441,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      {/* Top Header with 6-Page Navigation (Converts to Fixed Bottom Safe-Area Bar on <=760px) */}
+      {/* Top Header with 5-Item Navigation (Converts to Fixed Bottom Safe-Area Bar on <=760px) */}
       <header className="top-header">
         <div className="wrap top-header-inner">
           <button
@@ -483,7 +465,7 @@ export default function App() {
           <nav className="primary-nav" aria-label="主导航">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
-              const active = page === item.id;
+              const active = page === item.id || (item.id === "more" && (page === "settings" || page === "research"));
               const labels = PAGE_LABELS[item.id];
               const badgeCount =
                 item.id === "risk" && data
@@ -586,57 +568,11 @@ export default function App() {
             )}
           </div>
 
-          <div className="page-heading-actions">
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => setTz((prev) => (prev === "Asia/Shanghai" ? "UTC" : "Asia/Shanghai"))}
-              title="切换界面操作时间显示时区（纯收盘日期保持各自市场日历不变）"
-            >
-              {tz === "Asia/Shanghai" ? "北京时间" : "UTC 时区"}
+          {page === "workbench" && snapshotState === "READY" && (
+            <button className="btn btn-sm" disabled={retryingSnapshot} onClick={() => void loadSnapshot(false, true)}>
+              <RefreshCw size={14} /> {retryingSnapshot ? "更新中…" : "更新状态"}
             </button>
-
-            <label
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                fontSize: 12.5,
-                color: "var(--muted)",
-                cursor: "pointer",
-              }}
-              title="默认不勾选：普通查看、轮询与刷新绝不触发外部微信推送"
-            >
-              <input
-                type="checkbox"
-                checked={pushOnScan}
-                onChange={(e) => setPushOnScan(e.target.checked)}
-              />
-              同时推送新预警
-            </label>
-
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={scanning || snapshotState === "LOADING"}
-              onClick={() => void handleRefreshAndScan()}
-            >
-              <RefreshCw size={12} /> {scanning ? "扫描中..." : "刷新行情并扫描"}
-            </button>
-
-            {authInfo.auth_enabled && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={async () => {
-                  await api.logout();
-                  window.location.replace("/login");
-                }}
-              >
-                <LogOut size={12} /> 退出 ({authInfo.username})
-              </button>
-            )}
-          </div>
+          )}
         </div>
 
         {/* 4-State Snapshot Rendering Branch */}
@@ -667,6 +603,25 @@ export default function App() {
           </section>
         ) : data ? (
           <>
+            {page === "more" && (
+              <section className="panel queue-list" aria-label="研究和系统管理">
+                <button className="queue-item" onClick={() => handleNavigate("research")}>
+                  <FlaskConical size={18} />
+                  <span className="queue-item-main"><b>回测与研究</b><small>收益、风险、交易样本与策略总账</small></span>
+                </button>
+                <button className="queue-item" onClick={() => handleNavigate("settings")}>
+                  <SlidersHorizontal size={18} />
+                  <span className="queue-item-main"><b>设置</b><small>时区、通知、账户连接与自动交易</small></span>
+                </button>
+                <button className="queue-item" onClick={() => {
+                  setSettingsState({ subTab: "audit_rules" });
+                  handleNavigate("settings");
+                }}>
+                  <Shield size={18} />
+                  <span className="queue-item-main"><b>变更记录与规则</b><small>查看配置历史和交易规则</small></span>
+                </button>
+              </section>
+            )}
             {page === "workbench" && (
               <WorkbenchPage
                 data={data}
@@ -676,8 +631,6 @@ export default function App() {
                 onNavigate={handleNavigate}
                 onOpenOrder={setOrderSeed}
                 onRetrySnapshot={() => void loadSnapshot(false, true)}
-                onRunScan={() => void handleRefreshAndScan()}
-                scanning={scanning}
                 retryingSnapshot={retryingSnapshot}
                 onRefresh={() => void loadSnapshot(false, false)}
                 onToast={showToast}
@@ -698,6 +651,8 @@ export default function App() {
                 onNavigate={handleNavigate}
                 onOpenOrder={setOrderSeed}
                 onRetrySnapshot={() => void loadSnapshot(false, true)}
+                pushOnScan={pushOnScan}
+                onChangePushOnScan={setPushOnScan}
                 onRunScan={() => void handleRefreshAndScan()}
                 scanning={scanning}
               />
@@ -776,7 +731,15 @@ export default function App() {
           <span>
             YC Trading · {data?.runtime_meta?.rule_version || "版本待核验"} · 禁止新开仓保留已有持仓，紧急全平仅在风控页单独确认
           </span>
-          <span>只读快照 30s 轮询 · 打开、切页与重试绝不触发扫描或交易写入</span>
+          <span>每 30 秒只读更新</span>
+          {authInfo.auth_enabled && (
+            <button className="btn btn-sm" onClick={async () => {
+              await api.logout();
+              window.location.replace("/login");
+            }}>
+              <LogOut size={12} /> 退出 ({authInfo.username})
+            </button>
+          )}
         </footer>
       </main>
 

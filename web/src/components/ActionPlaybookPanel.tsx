@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, ClipboardList, ShieldAlert, TrendingUp } from "lucide-react";
 import { api, type Market } from "../api";
 import type { CrossPageContext, PrimaryPage } from "../types/navigation";
@@ -12,6 +12,12 @@ interface Props {
   onToast?: (msg: string, isError?: boolean) => void;
 }
 
+function entryLimit(direction: string, price: number) {
+  if (direction === "LONG") return "做多最高价 " + fmtPrice(price);
+  if (direction === "SHORT") return "做空最低价 " + fmtPrice(price);
+  return "方向待核验";
+}
+
 export function ActionPlaybookPanel({
   isLost,
   refreshTrigger,
@@ -20,7 +26,8 @@ export function ActionPlaybookPanel({
   onToast,
 }: Props) {
   const [playbook, setPlaybook] = useState<any | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const requestId = useRef(0);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [fillDraft, setFillDraft] = useState<{
     cand: any;
@@ -30,19 +37,27 @@ export function ActionPlaybookPanel({
 
   const loadPlaybook = async () => {
     if (isLost) return;
+    const id = ++requestId.current;
     setLoading(true);
+    setFillDraft(null);
     try {
       const res = await api.getTodayPlaybook(8);
-      setPlaybook(res);
+      if (id !== requestId.current) return;
+      const groups = ["must_exit", "move_to_breakeven", "pyramid_addons", "top_new_candidates"];
+      const complete = groups.every((key) =>
+        Array.isArray(res?.[key]) && res.counts?.[key] === res[key].length
+      );
+      setPlaybook(complete ? res : null);
     } catch {
-      // Non-blocking diagnostic panel
+      if (id === requestId.current) setPlaybook(null);
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   };
 
   useEffect(() => {
     void loadPlaybook();
+    return () => { requestId.current += 1; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLost, refreshTrigger]);
 
@@ -52,19 +67,20 @@ export function ActionPlaybookPanel({
   const moveBe: any[] = playbook?.move_to_breakeven || [];
   const pyramidAddons: any[] = playbook?.pyramid_addons || [];
   const topCands: any[] = playbook?.top_new_candidates || [];
-  const beTriggerR = playbook?.breakeven_trigger_r ?? 2.5;
-  const maLabel = playbook?.trailing_ma_label || "MA30";
-  const indCap = playbook?.max_positions_per_industry || 3;
+  const candidatesUnknown = playbook?.candidates_available === false;
+  const adjustments = moveBe.length + pyramidAddons.length;
+  const empty = !mustExit.length && !adjustments && !topCands.length;
 
   const handleApplyBreakeven = async (item: any) => {
     if (!item?.position_id || busyKey) return;
+    if (!window.confirm(`仅将 ${item.symbol} 本地止损记为 ${fmtPrice(item.recommended_stop)}？不会修改交易所保护单。`)) return;
     setBusyKey(`be:${item.position_id}`);
     try {
       await api.updateStop(item.position_id, {
         new_stop_price: Number(item.recommended_stop),
         mark_breakeven: true,
       });
-      onToast?.(`已将 ${item.symbol} 保护止损上移至含费保本位 ${fmtPrice(item.recommended_stop)}`);
+      onToast?.(`${item.symbol} 本地止损已记录为 ${fmtPrice(item.recommended_stop)}，未修改交易所保护单`);
       await loadPlaybook();
       onRefresh?.();
     } catch (e: any) {
@@ -97,7 +113,7 @@ export function ActionPlaybookPanel({
       await loadPlaybook();
       onRefresh?.();
     } catch (e: any) {
-      onToast?.(e?.message || "一键转持仓被风控拦截", true);
+      onToast?.(e?.message || "登记本地成交失败", true);
     } finally {
       setBusyKey(null);
     }
@@ -105,40 +121,30 @@ export function ActionPlaybookPanel({
 
   return (
     <section
-      className="panel"
+      className={empty ? "panel quiet-playbook" : "panel"}
       aria-label="今日待执行动作清单"
       data-testid="morning-action-playbook"
+      aria-busy={loading}
     >
-      <div className="between" style={{ marginBottom: 12, flexWrap: "wrap", gap: 8 }}>
-        <div>
-          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            <ClipboardList size={18} />
-            <h2>今日待执行动作清单（早盘作战卡）</h2>
-            <span className="chip blue" style={{ whiteSpace: "normal" }}>
-              {maLabel} 趋势跟踪 · +{beTriggerR}R 含费保本 · OKX 4:2:1 浮盈滚仓 · A股同行业≤{indCap}席
-            </span>
-          </div>
-          <small>
-            直接汇总「必卖离场」「+{beTriggerR}R 推保本 / +1.25R·+2.50R 浮盈滚仓」与「新开仓最高允许追高价 / 整手张数」
-          </small>
-        </div>
-        <small className="muted">{loading ? "同步中..." : `在途健康持有 ${playbook?.counts?.healthy_holds ?? 0} 笔`}</small>
+      <div className="between">
+        <h2 className="row"><ClipboardList size={17} /> 今日待办</h2>
+        {loading ? <small role="status">正在核对…</small> : !playbook || candidatesUnknown ? (
+          <button className="btn btn-sm" disabled={Boolean(busyKey)} onClick={() => void loadPlaybook()}>重试读取</button>
+        ) : empty ? <small>暂无待办或新候选</small> : null}
       </div>
-
-      <div className="grid-3">
-        {/* Column 1: Must Exit */}
-        <div className="record-card">
+      {!loading && !playbook && <p role="alert" className="amber">清单读取失败或不完整，待办数量未知。</p>}
+      {!loading && candidatesUnknown && <p role="alert" className="amber">候选读取失败，请重试。持仓提醒仍可查看。</p>}
+      {!loading && playbook && !empty && (
+      <div className="task-grid">
+        {mustExit.length > 0 && <div className="record-card">
           <div className="between" style={{ marginBottom: 8 }}>
             <strong className="row" style={{ gap: 6 }}>
-              <ShieldAlert size={15} /> ① 今日必卖 / 离场
+              <ShieldAlert size={15} /> 待核对离场
             </strong>
-            <span className={`chip ${mustExit.length > 0 ? "red" : "green"}`}>
+            <span className="chip red">
               {mustExit.length} 笔
             </span>
           </div>
-          {mustExit.length === 0 ? (
-            <small className="muted">当前无破位 {maLabel} 或大势转向的待平仓标的。</small>
-          ) : (
             <div style={{ display: "grid", gap: 8 }}>
               {mustExit.map((item) => (
                 <div key={item.position_id} className="warn-box" style={{ padding: 8 }}>
@@ -154,7 +160,7 @@ export function ActionPlaybookPanel({
                     className="btn btn-sm"
                     style={{ marginTop: 6 }}
                     onClick={() =>
-                      onNavigate("positions", { market: item.market, symbol: item.symbol })
+                      onNavigate("positions", { market: item.market, symbol: item.symbol, direction: item.direction })
                     }
                   >
                     前往登记平仓
@@ -162,24 +168,17 @@ export function ActionPlaybookPanel({
                 </div>
               ))}
             </div>
-          )}
-        </div>
+        </div>}
 
-        {/* Column 2: Move Stop to +2.5R Cost-Buffered Breakeven & PYR2 4:2:1 Rolling Add-ons */}
-        <div className="record-card">
+        {adjustments > 0 && <div className="record-card">
           <div className="between" style={{ marginBottom: 8 }}>
             <strong className="row" style={{ gap: 6 }}>
-              <CheckCircle2 size={15} /> ② 待推 +{beTriggerR}R 保本 / 4:2:1 滚仓
+              <CheckCircle2 size={15} /> 保本与加仓提醒
             </strong>
-            <span className={`chip ${moveBe.length + pyramidAddons.length > 0 ? "amber" : ""}`}>
-              {moveBe.length + pyramidAddons.length} 笔
+            <span className="chip amber">
+              {adjustments} 项
             </span>
           </div>
-          {moveBe.length === 0 && pyramidAddons.length === 0 ? (
-            <small className="muted">
-              当前无新触达 +{beTriggerR}R 待推保本或 +1.25R/+2.50R 待浮盈加仓的持仓（未达门槛严禁提前推保本防震出）。
-            </small>
-          ) : (
             <div style={{ display: "grid", gap: 8 }}>
               {pyramidAddons.map((item) => (
                 <div key={`pyr:${item.position_id}`} className="info-box" style={{ padding: 8 }}>
@@ -191,7 +190,7 @@ export function ActionPlaybookPanel({
                   </div>
                   <div className="mono" style={{ fontSize: 12, marginTop: 4 }}>
                     首仓 +{item.pyramid_plan?.current_initial_r}R · 建议加{" "}
-                    <strong>{item.pyramid_plan?.suggested_add_qty}</strong> · 全仓止损同步上移至{" "}
+                    <strong>{item.pyramid_plan?.suggested_add_qty}</strong> · 建议全仓止损价{" "}
                     <strong>{fmtPrice(item.pyramid_plan?.suggested_lifted_stop)}</strong>
                   </div>
                   <button
@@ -199,7 +198,7 @@ export function ActionPlaybookPanel({
                     className="btn btn-sm btn-primary"
                     style={{ marginTop: 6 }}
                     onClick={() =>
-                      onNavigate("positions", { market: item.market, symbol: item.symbol })
+                      onNavigate("positions", { market: item.market, symbol: item.symbol, direction: item.direction })
                     }
                   >
                     前往核对滚仓加仓
@@ -222,34 +221,29 @@ export function ActionPlaybookPanel({
                     type="button"
                     className="btn btn-sm btn-primary"
                     style={{ marginTop: 6 }}
-                    disabled={busyKey === `be:${item.position_id}`}
+                    disabled={Boolean(busyKey)}
                     onClick={() => void handleApplyBreakeven(item)}
                   >
-                    一键更新本地保本止损
+                    仅记本地止损
                   </button>
                 </div>
               ))}
             </div>
-          )}
-        </div>
+        </div>}
 
-        {/* Column 3: Top New Candidates with Max Chase Price & Board Lot Shares */}
-        <div className="record-card">
+        {topCands.length > 0 && <div className="record-card">
           <div className="between" style={{ marginBottom: 8 }}>
             <strong className="row" style={{ gap: 6 }}>
-              <TrendingUp size={15} /> ③ 今日新开仓候选 Top N
+              <TrendingUp size={15} /> 新候选
             </strong>
-            <span className={`chip ${topCands.length > 0 ? "blue" : ""}`}>
+            <span className="chip blue">
               {topCands.length} 个
             </span>
           </div>
-          {topCands.length === 0 ? (
-            <small className="muted">今日无规则通过的新开仓信号，按纪律耐心等待趋势突破。</small>
-          ) : (
             <div style={{ display: "grid", gap: 8, maxHeight: 280, overflowY: "auto" }}>
-              {topCands.slice(0, 5).map((cand) => (
+              {topCands.map((cand) => (
                 <div
-                  key={`${cand.market}:${cand.symbol}`}
+                  key={`${cand.market}:${cand.symbol}:${cand.direction}:${cand.signal_date}`}
                   style={{
                     border: "1px solid var(--line, rgba(148,163,184,0.2))",
                     borderRadius: 8,
@@ -272,7 +266,7 @@ export function ActionPlaybookPanel({
                   <div className="mono" style={{ marginTop: 4 }}>
                     参考价 {fmtPrice(cand.planned_entry_price)} ·{" "}
                     <span className="amber">
-                      限追≤{fmtPrice(cand.max_chase_open_price)}
+                      {entryLimit(cand.direction, cand.max_chase_open_price)}
                     </span>{" "}
                     · 止损 {fmtPrice(cand.initial_stop_price)}
                   </div>
@@ -293,7 +287,7 @@ export function ActionPlaybookPanel({
                           })
                         }
                       >
-                        按计划一键转持仓
+                        登记本地成交
                       </button>
                     )}
                     <button
@@ -304,6 +298,8 @@ export function ActionPlaybookPanel({
                           section: "signals",
                           market: cand.market,
                           symbol: cand.symbol,
+                          direction: cand.direction,
+                          signalDate: cand.signal_date,
                         })
                       }
                     >
@@ -313,16 +309,15 @@ export function ActionPlaybookPanel({
                 </div>
               ))}
             </div>
-          )}
-        </div>
+        </div>}
       </div>
+      )}
 
       {fillDraft && (
         <div className="info-box" style={{ marginTop: 12 }}>
           <div className="between" style={{ marginBottom: 8, flexWrap: "wrap", gap: 6 }}>
             <strong>
-              一键转入本地持仓：{fillDraft.cand.symbol} {fillDraft.cand.name}（限追上限{" "}
-              {fmtPrice(fillDraft.cand.max_chase_open_price)} · 初始止损{" "}
+              登记本地成交 · {fillDraft.cand.symbol} {fillDraft.cand.name}（{entryLimit(fillDraft.cand.direction, fillDraft.cand.max_chase_open_price)} · 初始止损{" "}
               {fmtPrice(fillDraft.cand.initial_stop_price)}）
             </strong>
             <button type="button" className="btn btn-sm" onClick={() => setFillDraft(null)}>

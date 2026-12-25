@@ -282,7 +282,7 @@ class ExternalWatchdog:
         now_dt: datetime | None = None,
         webhook_url: str | None = None,
         enforce_block_on_stale_protection: bool = True,
-        record_storage_alerts: bool = False,
+        record_operational_alerts: bool = False,
     ) -> dict[str, Any]:
         now = now_dt or _utc_now()
         now_s = _iso(now)
@@ -334,20 +334,47 @@ class ExternalWatchdog:
             self.alerts.record_recovery(fault_key="WATCHDOG:PROTECTION_STALE", webhook_url=webhook_url, now_dt=now)
 
         # 3. Scan coverage / market data freshness
-        cov = self.ledger.get_scan_coverage_summary()
-        unfinished_cnt = sum(len(m.get("unfinished_jobs", [])) for m in cov.get("markets", {}).values())
-        market_data_fresh = unfinished_cnt == 0 and bool(cov.get("markets"))
+        # The worker also imports this module for AlertLifecycleManager.
+        from quant_system.live.worker import evaluate_calendar_scan_obligations
+
+        enabled = self.ledger.config.enabled_markets_list()
+        due = evaluate_calendar_scan_obligations(self.ledger, enabled, now_utc=now)
+        current = due["markets"]
+        coverage_verified = bool(enabled) and due["coverage_verified"] and set(current) == set(enabled)
+        market_data_fresh = coverage_verified and not due["gaps"] and all(
+            m["obligation_state"] == "COMPLETE" for m in current.values()
+        )
+        # Keep old incomplete jobs visible even after the next session succeeds.
+        unfinished_cnt = None
+        historical = None
+        if coverage_verified:
+            with self.ledger._connect() as conn:
+                unfinished = [
+                    dict(row) for row in conn.execute(
+                        "SELECT market, target_close_date, status FROM scan_jobs "
+                        "WHERE status != 'COMPLETED' OR is_complete_coverage != 1 "
+                        "ORDER BY target_close_date DESC, market"
+                    ) if row["market"] in current
+                ]
+            unfinished_cnt = len(unfinished)
+            historical = [
+                j for j in unfinished
+                if j["target_close_date"] < (current[j["market"]].get("expected_close_date") or "")
+            ]
 
         # 4. Disk & backup freshness
         disk_usage = shutil.disk_usage(self.ledger.db_path.parent)
         # Match df's denominator, excluding blocks reserved for the host administrator.
         disk_pct = round(disk_usage.used / max(disk_usage.used + disk_usage.free, 1) * 100.0, 2)
         backup_age_hours, backup_status = self._backup_health(now)
-        if record_storage_alerts:
+        if record_operational_alerts:
             checks = [("DISK", disk_pct >= self.disk_warn_pct, "交易系统磁盘空间不足",
                        f"已使用 {disk_pct}%，剩余 {disk_usage.free / 2**30:.1f} GiB")]
             if backup_status != "NOT_MONITORED":
                 checks.append(("BACKUP", backup_status != "OK", "账本备份巡检异常", backup_status))
+            if enabled and (market_data_fresh or not coverage_verified or due["gaps"]):
+                checks.append(("SCAN_COVERAGE", not market_data_fresh, "当前市场扫描未完成",
+                               "、".join(due["gaps"]) or "扫描覆盖暂无法核实"))
             for kind, failed, title, message in checks:
                 key = f"WATCHDOG:{kind}"
                 if failed:
@@ -536,6 +563,11 @@ class ExternalWatchdog:
                 "blocks_new_risk": blocks_new_risk,
             },
             "scan_unfinished_count": unfinished_cnt,
+            "scan_current": current,
+            "scan_gaps": due["gaps"],
+            "scan_coverage_verified": coverage_verified,
+            "scan_history_incomplete_count": len(historical) if historical is not None else None,
+            "scan_history_incomplete_recent": historical[:10] if historical is not None else None,
             "calendar_coverage": cal_statuses,
             "calendar_warning": cal_warning,
             "shadow_parity": shadow_parity_mon,

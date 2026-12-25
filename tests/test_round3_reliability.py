@@ -212,7 +212,7 @@ def test_watchdog_storage_faults_coalesce_and_clear(backup_worker, monkeypatch):
     disk = SimpleNamespace(used=81, free=9, total=100)
     monkeypatch.setattr("quant_system.live.watchdog.shutil.disk_usage", lambda _: disk)
     def check(record=True):
-        return wd.inspect(enforce_block_on_stale_protection=False, record_storage_alerts=record)
+        return wd.inspect(enforce_block_on_stale_protection=False, record_operational_alerts=record)
 
     def alerts():
         with wd.ledger._connect() as db:
@@ -231,6 +231,47 @@ def test_watchdog_storage_faults_coalesce_and_clear(backup_worker, monkeypatch):
     assert backup_worker.run_backup_job()["status"] == "COMPLETED"
     assert check()["backup_status"] == "OK"
     assert alerts() == [("WATCHDOG:BACKUP", 2, 1), ("WATCHDOG:DISK", 2, 1)]
+
+
+def test_watchdog_distinguishes_history_from_missing_current_scans(backup_worker, monkeypatch):
+    ledger = backup_worker.ledger
+    cfg = ledger.config
+    wd = ExternalWatchdog(ledger)
+    now = datetime(2026, 12, 25, 9, 30, tzinfo=timezone.utc)
+
+    def inspect():
+        return wd.inspect(now_dt=now, enforce_block_on_stale_protection=False, record_operational_alerts=True)
+
+    def seed(market, day, complete):
+        with ledger._connect() as db:
+            db.execute(
+                "INSERT INTO scan_jobs(job_id,market,target_close_date,scheduled_at,rule_version,"
+                "config_hash,trigger_type,status,is_complete_coverage,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (market + day, market, day, now.isoformat(), cfg.framework.rule_version, cfg.config_hash(),
+                 "SCHEDULED", "COMPLETED" if complete else "DEGRADED", int(complete), now.isoformat()),
+            )
+
+    missing = inspect()
+    assert not missing["axes"]["market_data_fresh"]
+    assert missing["scan_unfinished_count"] == 0
+    assert "A_SHARE:2026-12-25:OVERDUE_NO_JOB" in missing["scan_gaps"]
+    seed("A_SHARE", "2026-12-23", False)
+    for market, info in missing["scan_current"].items():
+        seed(market, info["expected_close_date"], True)
+    recovered = inspect()
+    assert recovered["axes"]["market_data_fresh"]
+    assert recovered["scan_history_incomplete_count"] == 1
+    assert recovered["scan_history_incomplete_recent"][0]["target_close_date"] == "2026-12-23"
+    with ledger._connect() as db:
+        assert db.execute("SELECT resolved FROM alerts WHERE dedup_key='WATCHDOG:SCAN_COVERAGE'").fetchone()[0] == 1
+        db.execute("UPDATE scan_jobs SET is_complete_coverage=0 WHERE job_id='A_SHARE2026-12-25'")
+    incomplete = inspect()
+    assert not incomplete["axes"]["market_data_fresh"] and incomplete["scan_gaps"]
+    assert incomplete["scan_history_incomplete_count"] == 1
+    monkeypatch.setattr(ledger, "get_scan_coverage_summary", lambda **kw: 1 / 0)
+    failed = inspect()
+    assert not failed["scan_coverage_verified"] and not failed["axes"]["market_data_fresh"]
+    assert failed["scan_history_incomplete_count"] is None
 
 
 def test_watchdog_legacy_snapshot_excludes_wal(backup_worker, tmp_path, monkeypatch):

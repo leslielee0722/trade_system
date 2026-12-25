@@ -42,7 +42,7 @@ from quant_system.execution.okx_auto_trader import OKXDemoAutoTrader
 from quant_system.execution.okx_ws_monitor import OKXPrivateWSMonitor
 from quant_system.execution.oms import PositionReconciler
 from quant_system.live.daily_digest import DailyDigestReporter
-from quant_system.live.ledger import PortfolioLedger
+from quant_system.live.ledger import CRITICAL_WORKER_JOBS, PortfolioLedger
 from quant_system.live.market_clock import expected_sessions, session_close_utc, try_latest_bar
 from quant_system.live.operations import Operations
 from quant_system.live.playbook import build_action_playbook
@@ -53,7 +53,6 @@ from quant_system.ops.offsite_backup import create_encrypted_state_bundle
 
 logger = logging.getLogger(__name__)
 WORKER_HEARTBEAT_KEY = "worker_heartbeat"
-CRITICAL_WORKER_JOBS = ("startup_recovery", "protect", "live_scan", "a_share_post_close_sync")
 SCAN_FAMILY_JOBS = ("startup_recovery", "live_scan", "a_share_post_close_sync")
 
 
@@ -601,7 +600,8 @@ def read_worker_heartbeat(
         elif scan_gap_markets:
             reasons.append(f"SCAN_COVERAGE_GAPS:{','.join(scan_gap_markets)}")
 
-        healthy = process_running and config_ok and commit_ok and protect_gate_ok and scan_jobs_healthy
+        credit_fault = "credit_auto" in (failed_critical_jobs + degraded_critical_jobs + timed_out_lease_jobs)
+        healthy = process_running and config_ok and commit_ok and protect_gate_ok and scan_jobs_healthy and not credit_fault
         if healthy:
             health_grade = "TRANSIENT_LEASE_BUSY" if deferred_lease_jobs else "HEALTHY"
         elif not process_running or not config_ok or not commit_ok or failed_critical_jobs or not coverage_verified:
@@ -1254,8 +1254,14 @@ class QuantBackgroundWorker:
 
     def run_backup_job(self) -> dict[str, Any]:
         def _inner() -> tuple[str, str | None, dict[str, Any]]:
-            res = create_encrypted_state_bundle(data_dir=self.cfg.system.data_dir)
-            return "COMPLETED", None, {"bundle_path": res.get("bundle_path"), "sha256": res.get("sha256")}
+            key = os.environ.get("QUANT_BACKUP_FERNET_KEY") or self.env_store._read_map().get("QUANT_BACKUP_FERNET_KEY")
+            res = create_encrypted_state_bundle(data_dir=self.cfg.system.data_dir, encrypt_key=key)
+            detail = {k: res[k] for k in (
+                "encrypted_file", "encrypted_sha256", "credit_paper_included", "offsite_status"
+            )}
+            if res["offsite_status"] == "OFFSITE_SYNC_FAILED":
+                return "DEGRADED", None, {**detail, "degraded_reason": "异地同步失败"}
+            return "COMPLETED", None, detail
 
         return self._execute_tracked_job(job_name="daily_encrypted_backup", trigger_source="CRON_0035_UTC", fn=_inner)
 

@@ -160,6 +160,11 @@ def test_okx_demo_auto_trader_blocks_live_and_deduplicates_demo(tmp_path: Path) 
     scanner = LiveSignalScanner(cfg, wh, ledger)
 
     fake_scan = {
+        "persisted_jobs": {"BTC": {
+            "market": "BTC", "status": "COMPLETED", "is_complete_coverage": True,
+            "recovery_only": False, "config_hash": cfg.config_hash(),
+            "rule_version": cfg.framework.rule_version,
+        }},
         "entry_signals": [
             {
                 "market": "BTC",

@@ -157,15 +157,19 @@ export function SettingsPage({
 
   useEffect(() => {
     if (isLost) return;
-    Promise.all([
+    let active = true;
+    const refresh = () => Promise.all([
       api.getWorkerStatus().catch(() => null),
       api.getFundingStatus().catch(() => null),
       api.getFXStatus().catch(() => null),
       api.getBackupStatus().catch(() => null),
       api.getUSCashBrokerStatus().catch(() => null),
     ]).then(([worker, funding, fx, backup, usCash]) => {
-      setInfraStatus({ worker, funding, fx, backup, usCash });
+      if (active) setInfraStatus({ worker, funding, fx, backup, usCash });
     });
+    void refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    return () => { active = false; window.clearInterval(timer); };
   }, [isLost]);
 
   const loadConfigAudit = async () => {
@@ -612,6 +616,16 @@ export function SettingsPage({
   );
 
   const perm = data.execution_permission;
+  const backup = infraStatus.backup;
+  const backupIssue = isLost || backup === null ? "备份状态暂无法核实"
+    : !backup ? ""
+    : !backup.encryption_configured ? "未配置加密密钥，定时备份无法运行"
+    : backup.last_job_status === "FAILED" ? "最近一次定时备份失败，请检查后台任务"
+    : !backup.encrypted_file_present ? "尚未找到加密备份文件"
+    : !backup.fresh ? "加密备份已超过 26 小时或时间异常"
+    : backup.credit_account_present && !backup.latest_bundle?.credit_paper_included ? "最近备份未包含 A 股模拟账户"
+    : backup.last_job_status === "DEGRADED" ? "本地备份已保存，异地同步失败"
+    : "";
 
   return (
     <div className="stack">
@@ -625,6 +639,11 @@ export function SettingsPage({
       )}
 
       {/* 1. First-Screen Overview: Environment, Permissions, Switches & Configuration Scope */}
+      {backupIssue && (
+        <div className="blocker-box" role="alert">
+          <strong>账本备份</strong>　{backupIssue}
+        </div>
+      )}
       <details className="panel-disclosure" open={isLost || Boolean(data.worker_health?.present && !data.worker_health.healthy)}>
         <summary>账户权限、后台运行与配置说明 · {isLost ? "待核验" : data.okx_auto?.enabled ? "自动交易开启" : "自动交易关闭"}</summary>
       <div className="grid-2">
@@ -691,6 +710,18 @@ export function SettingsPage({
               </div>
             </div>
 
+            {!backupIssue && backup?.latest_bundle && (
+              <div className="queue-item">
+                <div className="queue-item-main">
+                  <b>最近加密备份</b>
+                  <small>
+                    <TimeText value={backup.latest_bundle.created_at_utc} tz={tz} />
+                    {backup.latest_bundle.credit_paper_included && " · 含 A 股模拟账户"}
+                    {backup.latest_bundle.offsite_status === "OFFSITE_SYNCED" ? " · 已异地同步" : " · 仅本地"}
+                  </small>
+                </div>
+              </div>
+            )}
             {(() => {
               const dw = infraStatus.worker?.dedicated_worker || data.worker_health;
               const axes = dw?.axes;

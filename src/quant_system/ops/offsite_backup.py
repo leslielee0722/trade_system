@@ -13,9 +13,56 @@ import sqlite3
 import subprocess
 import tarfile
 import tempfile
+from uuid import uuid4
 from typing import Any
 
 import requests
+
+from quant_system._vendor.ptrade import store as paper_store
+from quant_system._vendor.ptrade.config import load_config as load_paper_config
+
+
+def _bundle_dir(override=None) -> Path:
+    return Path(override or os.environ.get("QUANT_BACKUP_DIR") or Path.home() / "backups" / "quant_bundles")
+
+
+def _credit_snapshot(root: Path) -> dict[str, str]:
+    """Validate the ptrade checkpoint under its account lock. Never include lock or temp files."""
+    cfg = load_paper_config(str(root))
+    files = [Path(fn(cfg)) for fn in (paper_store.state_path, paper_store.ledger_path, paper_store.audit_path)]
+    if not any(p.exists() for p in files):
+        return {}
+    if any(p.is_symlink() for p in files) or not paper_store.check_ledger_state_consistency(cfg)["consistent"]:
+        raise ValueError("A 股模拟账户与流水不一致，禁止将备份标为成功")
+    if paper_store.read_state(cfg) is None:
+        raise ValueError("A 股模拟账户快照缺失")
+    return {str(p.relative_to(root)): _sha256_file(p) for p in files if p.is_file()}
+
+
+def _credit_required(db_path: Path) -> bool:
+    """Missing account files cannot count as an unused account after AS01 activation."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "app_kv" in tables:
+            row = db.execute("SELECT value_json FROM app_kv WHERE key='credit_auto'").fetchone()
+            if row and json.loads(row[0]).get("enabled") is True:
+                return True
+        return "paper_decisions" in tables and db.execute(
+            "SELECT 1 FROM paper_decisions WHERE venue='AS01' AND status='filled' LIMIT 1"
+        ).fetchone() is not None
+
+
+def _publish(path: Path, payload: bytes) -> None:
+    """Only expose complete private files, even on disk-full errors."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _sha256_file(path: Path) -> str:
@@ -50,11 +97,16 @@ def create_encrypted_state_bundle(
     offsite_put_url: str | None = None,
     offsite_rclone_target: str | None = None,
 ) -> dict[str, Any]:
-    """Snapshot `ledger.db`, `shadow_ledger.db`, `okx_funding/`, and `pit_revisions.jsonl`, optionally encrypt & sync offsite."""
+    """Snapshot `ledger.db`, `shadow_ledger.db`, `okx_funding/`, and `pit_revisions.jsonl`, encrypt before publication and optionally sync offsite."""
     d_dir = Path(data_dir)
-    b_dir = Path(backup_dir) if backup_dir is not None else (Path.home() / "backups" / "quant_bundles")
+    b_dir = _bundle_dir(backup_dir)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:10]
+    eff_key = (encrypt_key or os.environ.get("QUANT_BACKUP_FERNET_KEY") or "").strip()
+    if not eff_key:
+        raise ValueError("缺少 QUANT_BACKUP_FERNET_KEY，未生成明文备份")
+    from cryptography.fernet import Fernet
+    cipher = Fernet(eff_key.encode("utf-8"))
     b_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
     with tempfile.TemporaryDirectory(dir=b_dir, prefix=".stage-") as stg_raw:
         stg = Path(stg_raw)
@@ -63,9 +115,22 @@ def create_encrypted_state_bundle(
         shadow_windows_count = 0
 
         ledger_src = d_dir / "ledger.db"
-        if ledger_src.exists():
+        if not ledger_src.is_file():
+            raise FileNotFoundError("未找到主账本 ledger.db")
+        # AS01 holds this same lock from the intent through both account commits.
+        paper_root = d_dir / "credit_paper"
+        with paper_store.state_lock(str(paper_root)):
+            credit_hashes = _credit_snapshot(paper_root)
             positions_count = _safe_sqlite_copy(ledger_src, stg / "ledger.db")
+            if not credit_hashes and _credit_required(stg / "ledger.db"):
+                raise ValueError("主账本已启用或使用 AS01，但 A 股模拟账户文件缺失")
             included.append("ledger.db")
+            for rel in credit_hashes:
+                target = stg / "credit_paper" / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(paper_root / rel, target)
+                included.append("credit_paper/" + rel)
+        (stg / "credit_manifest.json").write_text(json.dumps(credit_hashes), encoding="utf-8")
 
         shadow_src = d_dir / "shadow_ledger.db"
         if shadow_src.exists():
@@ -82,29 +147,16 @@ def create_encrypted_state_bundle(
             shutil.copy2(pit_src, stg / "pit_revisions.jsonl")
             included.append("pit_revisions.jsonl")
 
-        tar_path = b_dir / f"quant-state-{stamp}.tar.gz"
+        tar_path = stg / f"quant-state-{stamp}.tar.gz"
+        entries = sorted(stg.iterdir())
         with tarfile.open(tar_path, "w:gz") as tf:
-            for item in sorted(stg.iterdir()):
+            for item in entries:
                 tf.add(item, arcname=item.name)
-
-    tar_sha = _sha256_file(tar_path)
-    eff_key = (encrypt_key or os.environ.get("QUANT_BACKUP_FERNET_KEY") or "").strip()
-    upload_artifact = tar_path
-    encrypted_name: str | None = None
-    encrypted_sha: str | None = None
-
-    if eff_key:
-        from cryptography.fernet import Fernet
-
-        enc_path = Path(str(tar_path) + ".enc")
-        enc_path.write_bytes(Fernet(eff_key.encode("utf-8")).encrypt(tar_path.read_bytes()))
-        try:
-            os.chmod(enc_path, 0o600)
-        except OSError:
-            pass
-        encrypted_name = enc_path.name
-        encrypted_sha = _sha256_file(enc_path)
-        upload_artifact = enc_path
+        tar_sha = _sha256_file(tar_path)
+        upload_artifact = b_dir / (tar_path.name + ".enc")
+        _publish(upload_artifact, cipher.encrypt(tar_path.read_bytes()))
+        encrypted_name = upload_artifact.name
+        encrypted_sha = _sha256_file(upload_artifact)
 
     # Offsite synchronization hooks (COS/S3 presigned PUT, rclone remote, or mounted offsite directory)
     eff_copy_dir = offsite_copy_dir or os.environ.get("QUANT_OFFSITE_BACKUP_DIR")
@@ -137,13 +189,15 @@ def create_encrypted_state_bundle(
             offsite_target_desc = f"rclone:{eff_rclone}"
     except Exception as exc:
         offsite_status = "OFFSITE_SYNC_FAILED"
-        offsite_error = f"{type(exc).__name__}: {exc}"
+        offsite_error = type(exc).__name__
 
     entry = {
         "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "bundle_file": tar_path.name,
-        "bundle_size_bytes": tar_path.stat().st_size,
-        "bundle_sha256": tar_sha,
+        "bundle_file": encrypted_name,
+        "bundle_size_bytes": upload_artifact.stat().st_size,
+        "credit_paper_included": bool(credit_hashes),
+        "bundle_sha256": encrypted_sha,
+        "plaintext_sha256": tar_sha,
         "included": included,
         "positions_count": positions_count,
         "shadow_windows_count": shadow_windows_count,
@@ -162,13 +216,13 @@ def create_encrypted_state_bundle(
         except Exception:
             history = []
     history.insert(0, entry)
-    manifest_path.write_text(json.dumps(history[:60], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _publish(manifest_path, (json.dumps(history[:60], ensure_ascii=False, indent=2) + "\n").encode())
     return entry
 
 
 def get_backup_status(backup_dir: str | Path | None = None) -> dict[str, Any]:
     """Read-only inspection of local & offsite encrypted bundle backup status."""
-    b_dir = Path(backup_dir) if backup_dir is not None else (Path.home() / "backups" / "quant_bundles")
+    b_dir = _bundle_dir(backup_dir)
     mpath = b_dir / "bundle_manifest.json"
     legacy_mpath = Path.home() / "backups" / "manifest.json"
     latest_bundle = None
@@ -187,7 +241,22 @@ def get_backup_status(backup_dir: str | Path | None = None) -> dict[str, Any]:
                 latest_legacy = items_l[0]
         except Exception:
             latest_legacy = None
+    available = False
+    fresh = False
+    if isinstance(latest_bundle, dict):
+        try:
+            name = latest_bundle["encrypted_file"]
+            stamp = datetime.fromisoformat(latest_bundle["created_at_utc"].replace("Z", "+00:00"))
+            fresh = 0 <= (datetime.now(timezone.utc) - stamp).total_seconds() <= 26 * 3600
+            available = (
+                isinstance(name, str) and Path(name).name == name and name.endswith(".enc")
+                and (b_dir / name).is_file() and (b_dir / name).stat().st_size > 0
+            )
+        except (OSError, KeyError, ValueError, TypeError, AttributeError):
+            pass
     return {
+        "encrypted_file_present": available,
+        "fresh": fresh,
         "bundle_backup_dir": str(b_dir),
         "latest_bundle": latest_bundle,
         "latest_pre_release_snapshot": latest_legacy,
@@ -236,16 +305,30 @@ def verify_encrypted_backup_restore(
         with tarfile.open(tar_target, "r:gz") as tf:
             for member in tf.getmembers():
                 member_dest = (extract_dir / member.name).resolve()
-                if not str(member_dest).startswith(str(extract_dir.resolve())):
+                if not member_dest.is_relative_to(extract_dir.resolve()) or not (member.isdir() or member.isfile()):
                     raise ValueError(f"Unsafe tar member path rejected: {member.name}")
             tf.extractall(extract_dir, filter="data")
+
+        credit_manifest = extract_dir / "credit_manifest.json"
+        credit_hashes = json.loads(credit_manifest.read_text()) if credit_manifest.exists() else {}
+        credit_restored = _credit_snapshot(extract_dir / "credit_paper")
+        credit_ok = credit_restored == credit_hashes
+        if not credit_restored and (extract_dir / "ledger.db").is_file():
+            credit_ok = credit_ok and not _credit_required(extract_dir / "ledger.db")
+        if source_data_dir is not None:
+            paper_root = Path(source_data_dir) / "credit_paper"
+            if paper_root.is_dir():
+                with paper_store.state_lock(str(paper_root)):
+                    credit_ok = credit_ok and _credit_snapshot(paper_root) == credit_restored
+            elif credit_restored:
+                credit_ok = False
 
         restored_files = sorted(p.name for p in extract_dir.iterdir())
         sqlite_checks: dict[str, Any] = {}
         row_parity: dict[str, dict[str, Any]] = {}
 
         for db_name, tables in (
-            ("ledger.db", ("positions", "oms_orders", "strategy_intents", "worker_job_runs")),
+            ("ledger.db", ("positions", "oms_orders", "strategy_intents", "worker_job_runs", "paper_decisions", "order_fills")),
             ("shadow_ledger.db", ("shadow_windows", "shadow_batches")),
         ):
             r_db = extract_dir / db_name
@@ -321,7 +404,7 @@ def verify_encrypted_backup_restore(
             and funding_schema_ok
             and funding_parity_ok
         )
-        all_sqlite_ok = bool(sqlite_checks) and all(v["integrity_ok"] for v in sqlite_checks.values())
+        all_sqlite_ok = "ledger.db" in sqlite_checks and credit_ok and all(v["integrity_ok"] for v in sqlite_checks.values())
         all_parity_ok = (all(v["exact_match"] for v in row_parity.values()) if row_parity else True) and funding_parity_ok
 
         return {
@@ -329,6 +412,7 @@ def verify_encrypted_backup_restore(
             "bundle_file": b_path.name,
             "bundle_sha256": _sha256_file(b_path),
             "decrypted_fernet": decrypted,
+            "credit_paper_verified": bool(credit_restored) and credit_ok,
             "restored_entries": restored_files,
             "sqlite_integrity": sqlite_checks,
             "row_parity": row_parity,

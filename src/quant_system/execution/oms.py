@@ -764,10 +764,49 @@ class PositionReconciler:
         self.adapter = adapter
         self.assets = AssetMasterRegistry(config)
 
+    def _settle_pending_entry(self, oms, order, detail, target):
+        """Keep delayed strategy fills, intent state and the position in one commit."""
+        client_id = order["cl_ord_id"]
+        exchange_id = detail.get("ord_id") or detail.get("order_id") or order["exchange_ord_id"]
+        if order["exchange_ord_id"] and exchange_id != order["exchange_ord_id"]:
+            raise ValueError("交易所委托编号不一致")
+        env, account = oms._account_env_id()
+        with self.ledger._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute(
+                "SELECT * FROM strategy_intents WHERE cl_ord_id=?", (client_id,)
+            ).fetchone()
+            if intent and (intent["environment"], intent["account_id"]) != (env, account):
+                raise ValueError("委托与对账账户不一致")
+            settled = self.ledger.settle_entry(
+                client_id, target, float(detail["acc_fill_sz"]), float(detail["avg_px"]),
+                float(detail["fee"]), _transaction=conn,
+            )
+            if not intent:
+                return  # Legacy orders have no stable strategy account binding.
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if settled["filled_sz"] > 0:
+                oms.event_ledger.record_cumulative_fill_snapshot(
+                    environment=env, account_id=account, market=settled["market"],
+                    symbol=settled["symbol"], inst_id=settled["inst_id"],
+                    cycle_id=f"CYC-{settled['inst_id']}-{client_id[:8]}",
+                    direction=settled["direction"],
+                    side="buy" if settled["direction"] == "LONG" else "sell",
+                    cum_qty=settled["filled_sz"], avg_price=settled["avg_fill_price"],
+                    cum_fee=settled["fee_paid"], event_time_utc=now,
+                    intent_id=intent["intent_id"], cl_ord_id=client_id,
+                    exchange_ord_id=exchange_id, ct_val=settled["ct_val"], _transaction=conn,
+                )
+            conn.execute(
+                "UPDATE strategy_intents SET state=?, frozen_reason='', updated_at=? WHERE cl_ord_id=?",
+                (settled["state"], now, client_id),
+            )
+
     def recover_pending_entries(self) -> None:
         """Re-query cumulative quantities. Never resubmit, guess an exit or replay a pyramid fill."""
+        oms = OrderManagementSystem(self.config, self.ledger, self.adapter)
         try:
-            OrderManagementSystem(self.config, self.ledger, self.adapter).recover_frozen_intents()
+            oms.recover_frozen_intents()
         except Exception as exc:
             logger.warning("冻结意图恢复检查异常（保留冻结态）: %s", exc)
         for order in self.ledger.list_pending_oms_orders():
@@ -791,7 +830,7 @@ class PositionReconciler:
                     target = "PARTIALLY_FILLED"
                 else:
                     continue
-                self.ledger.settle_entry(order["cl_ord_id"], target, size, float(detail["avg_px"]), float(detail["fee"]))
+                self._settle_pending_entry(oms, order, detail, target)
             except Exception as exc:
                 logger.warning("保留委托冻结，成交回报暂不可用 %s: %s", order["cl_ord_id"], exc)
 

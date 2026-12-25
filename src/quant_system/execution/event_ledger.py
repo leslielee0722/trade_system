@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import sqlite3
 from typing import Any
 import uuid
 
@@ -331,6 +332,7 @@ class ReplayableExecutionLedger:
         cl_ord_id: str,
         exchange_ord_id: str | None = None,
         ct_val: Any = "1",
+        _transaction: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         """Convert cumulative exchange `accFillSz` snapshots (e.g. 2 -> 5 -> 5 -> late 2) into
         strictly monotonic positive fill deltas (+2, +3, +0, +0) so out-of-order or repeated
@@ -342,9 +344,10 @@ class ReplayableExecutionLedger:
         if new_cum <= Decimal("0") or px <= Decimal("0"):
             return {"inserted": False, "delta_qty": "0", "cum_qty": str(new_cum)}
 
-        conn = self.ledger._connect_immediate()
+        conn = _transaction if _transaction is not None else self.ledger._connect_immediate()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            if _transaction is None:
+                conn.execute("BEGIN IMMEDIATE")
             self._ensure_fill_cursor_table(conn)
             cur_row = conn.execute(
                 """
@@ -359,9 +362,24 @@ class ReplayableExecutionLedger:
             delta_qty = new_cum - prev_cum
             if delta_qty <= Decimal("0"):
                 # Duplicate or out-of-order stale cumulative snapshot -> ignore safely!
-                conn.commit()
+                if _transaction is None:
+                    conn.commit()
                 return {"inserted": False, "delta_qty": "0", "cum_qty": str(prev_cum)}
 
+            # avgPx describes the whole order. Subtract the previously booked
+            # notional before pricing the new contracts, including after restart.
+            if prev_cum:
+                prior = conn.execute(
+                    """SELECT qty_dec, price_dec FROM order_fills
+                       WHERE environment=? AND account_id=? AND cl_ord_id=?""",
+                    (environment, account_id, cl_ord_id),
+                ).fetchall()
+                if sum(_dec(r["qty_dec"]) for r in prior) != prev_cum:
+                    raise ValueError("累计成交量与历史流水不一致，需核对")
+                booked = sum(_dec(r["qty_dec"]) * _dec(r["price_dec"]) for r in prior)
+                px = (new_cum * px - booked) / delta_qty
+                if px <= 0:
+                    raise ValueError("累计成交金额异常，需核对")
             delta_fee = new_fee - prev_fee
             ev_id = f"{exchange_ord_id or cl_ord_id}:cum:{prev_cum}->{new_cum}"
             fill_id = f"fill_{uuid.uuid4().hex[:14]}"
@@ -401,14 +419,16 @@ class ReplayableExecutionLedger:
                 ct_val=_dec(ct_val),
                 now_iso=now,
             )
-            conn.commit()
+            if _transaction is None:
+                conn.commit()
             return {"inserted": inserted, "delta_qty": str(delta_qty), "cum_qty": str(new_cum)}
         except Exception:
-            if conn.in_transaction:
+            if _transaction is None and conn.in_transaction:
                 conn.rollback()
             raise
         finally:
-            conn.close()
+            if _transaction is None:
+                conn.close()
 
     def record_fill_event(
         self,

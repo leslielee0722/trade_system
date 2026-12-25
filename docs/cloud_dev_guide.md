@@ -59,5 +59,15 @@ git push origin main
 
 ## 安全与备份护栏
 - 云端 `.env`（权限 `600`）、`data_store/ledger.db` 与 `reports/` 均被 `.gitignore` 严格隔离，**永不进入 Git**。
-- 云端服务器每日 `03:15` 自动备份 `ledger.db` 至 `~/backups/`（滚动保留 14 天）。
+- 发布前数据库快照、宿主机计划任务与 Worker 日备份分开核验。容器的成功记录不能证明宿主机任务正常，反之亦然。
 - 生产服务通过 Caddy 自动签发并续期 Let's Encrypt HTTPS 证书，访问地址：`https://yuchi-quant.duckdns.org`。
+
+### Worker 加密备份的配置与恢复
+
+以下适用于包含[第三轮修复](e2e_sol_round3.md)的版本。Worker 每日北京时间 08:35 运行。Compose 将 Web 和 Worker 的 `QUANT_BACKUP_DIR` 指向 `/app/data_store/backups/quant_bundles`，对应宿主机项目目录下的 `data_store/backups/quant_bundles`。部署后核对运行用户的写入权限、可用空间和备份保留策略。目录清单只展示最近 60 批，不自动删除旧密文。
+
+1. 配置专用 Fernet 密钥 `QUANT_BACKUP_FERNET_KEY`，可通过进程环境或挂载的项目 `.env` 提供。优先使用非空进程变量。密钥需要另行保管，轮换后仍需保存对应旧批次的密钥。不要把密钥写入 Git、工单或备份目录。缺少密钥会使任务失败。
+2. 系统在 A 股模拟账户写锁内复制主账本和 ptrade 账户文件，并在私有临时目录生成归档。临时文件在正常退出时清理。发布文件为 `.tar.gz.enc` 和批次清单。影子账本、资金费目录和修订日志存在时随包保存。加密只覆盖这条日备份流程，发布前快照和宿主机独立备份仍需各自检查。
+3. 在设置页查看最近任务、文件时间、账户覆盖及异地同步状态。超过 26 小时、缺密钥、缺密文、漏 A 股账本或任务异常时会显示提醒。时间和文件存在性仅用于巡检，不能证明可以解密恢复。
+4. 在独立临时环境中把 `verify_encrypted_backup_restore` 的 `bundle_path` 指向密文，使用对应批次密钥。核对 SQLite 完整性、资金费内容和 `credit_paper_verified`。如需比较源数据，`source_data_dir` 应指向同一时点的只读副本。运行中的账本在备份后会继续变化。空仓也需确认 A 股账户、委托、冻结资金与流水一致。
+5. 只有独立主机真实恢复并完成比对后才能认定异机恢复通过。异地同步失败时保留本地密文并标记降级。没有有效的异地副本前，主机或本地磁盘故障仍会影响恢复。

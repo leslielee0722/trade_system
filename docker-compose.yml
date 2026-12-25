@@ -16,6 +16,7 @@ services:
       - REQUIRE_DASHBOARD_AUTH=1
       - QUANT_ENV_FILE=/app/.env
       - QUANT_ENABLE_SCHEDULER=0
+      - QUANT_BACKUP_DIR=/app/data_store/backups/quant_bundles
     volumes:
       - ./.env:/app/.env
       - ./config:/app/config
@@ -45,6 +46,7 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - QUANT_ENV_FILE=/app/.env
+      - QUANT_BACKUP_DIR=/app/data_store/backups/quant_bundles
     volumes:
       - ./.env:/app/.env
       - ./config:/app/config

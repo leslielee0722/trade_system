@@ -33,6 +33,10 @@ try {
       return route.fulfill({ path: fileURLToPath(new URL("../dist" + asset, import.meta.url)) });
     }
     if (req.method() !== "GET") writes.push([req.method(), pathname]);
+    if (pathname === "/api/ops/backup-status") return route.fulfill({ json: {
+      encryption_configured: true, last_job_status: "FAILED",
+      encrypted_file_present: true, fresh: true,
+    } });
     if (pathname === "/api/credit-paper") return route.fulfill({ json: {
       initialized: true, revision: ":0", trade_date: "", positions: [], orders: [],
       net_assets: 200000, available_cash: 200000, total_pnl: 0, financing_debt: 0,
@@ -124,6 +128,7 @@ try {
   await tab("更多");
   await page.getByText("设置", { exact: true }).click();
   await visible("通知与扫描");
+  await visible("最近一次定时备份失败");
   await tab("更多");
   await page.getByText("回测与研究", { exact: true }).click();
   await visible("回测参数");

@@ -567,11 +567,18 @@ class OKXDemoAutoTrader:
         start_dt = end_dt - pd.Timedelta(days=260)
 
         def complete(market):
-            if "persisted_jobs" not in scan:
-                return True
-            job = scan["persisted_jobs"].get(market, {})
-            return (job.get("status") == "COMPLETED" and job.get("is_complete_coverage")
-                    and not job.get("recovery_only") and job.get("config_hash") == self.config.config_hash())
+            # Missing scan evidence blocks new exposure, never protective exits.
+            jobs = scan.get("persisted_jobs")
+            job = jobs.get(market) if isinstance(jobs, dict) else None
+            return (
+                isinstance(job, dict)
+                and job.get("market") == market
+                and job.get("status") == "COMPLETED"
+                and job.get("is_complete_coverage") is True
+                and job.get("recovery_only") is False
+                and job.get("config_hash") == self.config.config_hash()
+                and job.get("rule_version") == self.fw.rule_version
+            )
 
         exit_required=bool(self.ledger.pending_exits())
         for inst_id, pos in open_inst_map.items():
@@ -1041,6 +1048,7 @@ class OKXDemoAutoTrader:
                 actions.append(
                     {
                         "action": "DEMO_VENUE_UNLISTED",
+                        "status": "skipped",
                         "inst_id": inst_id,
                         "symbol": sig["symbol"],
                         "reason": "当前 OKX 模拟盘未上架该永续合约，已自动隔离跳过",

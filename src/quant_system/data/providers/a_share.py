@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
+import requests
 
 from quant_system.core.models import Market, Timeframe
 from quant_system.core.registry import provider_registry
@@ -16,6 +18,56 @@ logger = logging.getLogger(__name__)
 
 A_SHARE_INDEX_PREFIXES = ("000300", "000001", "000905", "399001", "399006")
 A_SHARE_ETF_PREFIXES = ("51", "56", "58", "15", "16")
+ETF_RECENT_URL = "https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get"
+
+
+def _extend_etf_tail(frame, symbol, end_dt, *, now=None):
+    """Append one closed ETF session when the long Tencent QFQ query lags."""
+    from quant_system.live.market_clock import latest_bar
+
+    if frame.empty:
+        return frame
+    try:
+        now = pd.Timestamp.now(tz="UTC") if now is None else now
+        target = latest_bar(Market.A_SHARE, Timeframe.D1, now)
+        if target > pd.Timestamp(end_dt) or frame.index[-1] >= target:
+            return frame
+        previous = latest_bar(Market.A_SHARE, Timeframe.D1, target.tz_localize("Asia/Shanghai"))
+        if frame.index[-1] != previous:
+            return frame
+        response = requests.get(
+            ETF_RECENT_URL, params={"param": f"{symbol},day,,,10,qfq"}, timeout=(3, 6)
+        )
+        response.raise_for_status()
+        rows = response.json()["data"][symbol]["qfqday"]
+        # Ignore an in-progress session. Never splice raw prices into adjusted history.
+        matches = [r for r in rows if r[0] == str(target.date())]
+        overlap = [r for r in rows if r[0] == str(previous.date())]
+        if len(matches) != 1 or len(overlap) != 1:
+            return frame
+        if not math.isclose(float(overlap[0][2]), float(frame["close"].iloc[-1]), abs_tol=1e-8):
+            logger.warning("ETF %s 前复权重叠日不一致，保留原序列", symbol)
+            return frame
+        bar = matches[0]
+        op, close, high, low, lots = map(float, bar[1:6])
+        if not all(math.isfinite(v) and v > 0 for v in (op, close, high, low, lots)):
+            return frame
+        if not (low <= min(op, close) <= max(op, close) <= high):
+            return frame
+        volume = lots * 100
+        # Tencent reports turnover in ten-thousand yuan, rounded at source.
+        amount = float(bar[8]) * 10000
+        if not (math.isfinite(amount) and amount > 0
+                and low * volume - 10000 <= amount <= high * volume + 10000):
+            return frame
+        row = pd.DataFrame([{
+            "open": op, "close": close, "high": high, "low": low, "volume": volume,
+            "turnover": amount, "bar_source": "etf:tencent:qfq:recent",
+        }], index=pd.DatetimeIndex([target], name=frame.index.name, dtype=frame.index.dtype))
+        return pd.concat([frame, row])
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, RuntimeError) as exc:
+        logger.warning("ETF %s 短窗口校验失败 (%s)，保留原序列", symbol, type(exc).__name__)
+        return frame
 
 
 def _split_cn_symbol(symbol: str) -> tuple[str, str]:
@@ -83,6 +135,8 @@ class AShareAkShareProvider(DataProvider):
                             ]
                             if sliced.empty:
                                 continue
+                            if source == "etf:tencent:qfq" and sliced.index[-1] < fresh_target:
+                                sliced = _extend_etf_tail(sliced, prefixed, end_dt)
                             cur_max = pd.Timestamp(sliced.index.max()).normalize()
                             if best_max is None or cur_max > best_max:
                                 best_df = sliced

@@ -211,7 +211,18 @@ def test_okx_sl_replace_failure_freezes_auto_trading_and_triggers_kill_switch(tm
 
     scanner = LiveSignalScanner(cfg, wh, ledger)
     trader = OKXDemoAutoTrader(cfg, wh, ledger, scanner, _FailingSLOKXAdapter())
-    res = trader.run_cycle(scan_result={"entry_signals": [], "portfolio_risk": {}}, push_webhooks=False)
+    scan = {"entry_signals": [], "portfolio_risk": {}}
+    blocked = trader.run_cycle(scan_result=scan, push_webhooks=False)
+    assert blocked["orders_sent"] == 0
+    assert not ledger.get_kill_switch()["active"]
+    assert ledger.get_position(pos["position_id"])["adds_count"] == 0
+
+    scan["persisted_jobs"] = {"BTC": {
+        "market": "BTC", "status": "COMPLETED", "is_complete_coverage": True,
+        "recovery_only": False, "config_hash": cfg.config_hash(),
+        "rule_version": cfg.framework.rule_version,
+    }}
+    res = trader.run_cycle(scan_result=scan, push_webhooks=False)
 
     assert res["status"] == "EXECUTION_ERROR_HALTED"
     assert ledger.get_okx_auto_config()["enabled"] is False

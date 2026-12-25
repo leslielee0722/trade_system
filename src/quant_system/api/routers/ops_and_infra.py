@@ -72,7 +72,14 @@ def build_ops_and_infra_router(
 
     @router.get("/api/ops/backup-status")
     def get_encrypted_backup_status() -> dict[str, Any]:
-        return get_backup_status()
+        status = get_backup_status()
+        status["encryption_configured"] = status["encryption_configured"] or bool(
+            env_store._read_map().get("QUANT_BACKUP_FERNET_KEY")
+        )
+        runs = ledger.list_worker_job_runs(job_name="daily_encrypted_backup", limit=1)
+        status["last_job_status"] = runs[0]["status"] if runs else None
+        status["credit_account_present"] = (Path(cfg.system.data_dir) / "credit_paper/data/state.json").is_file()
+        return status
 
     @router.get("/api/brokers/us-cash/status")
     def get_us_cash_broker_status() -> dict[str, Any]:

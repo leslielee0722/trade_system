@@ -24,6 +24,7 @@ def _utc_now_iso() -> str:
 
 
 SCHEMA_VERSION = 7
+CRITICAL_WORKER_JOBS = ("startup_recovery", "protect", "live_scan", "a_share_post_close_sync", "credit_auto")
 
 
 class ScanLeaseBusyError(RuntimeError):
@@ -1485,7 +1486,7 @@ class PortfolioLedger:
         resolved: bool | None = None,
         resolves_fault_keys: list[str] | None = None,
     ) -> dict[str, Any]:
-        critical_jobs = {"startup_recovery", "protect", "live_scan", "a_share_post_close_sync"}
+        critical_jobs = CRITICAL_WORKER_JOBS
         st_up = str(status or "UNKNOWN").upper()
         if fault_key is None:
             if st_up == "COMPLETED":
@@ -1751,10 +1752,12 @@ class PortfolioLedger:
 
     def settle_entry(self, cl_ord_id: str, state: str, filled: float, price: float, fee: float,
                      *, strategy_name: str = "okx_oms", conviction_tier: ConvictionTier = ConvictionTier.MEDIUM,
-                     conviction_score: float = 70.0) -> dict[str, Any]:
+                     conviction_score: float = 70.0,
+                     _transaction: sqlite3.Connection | None = None) -> dict[str, Any]:
         """Apply cumulative exchange fills and ledger updates atomically, including after restart."""
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with (nullcontext(_transaction) if _transaction else self._connect()) as conn:
+            if _transaction is None:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM oms_orders WHERE cl_ord_id=?", (cl_ord_id,)).fetchone()
             if not row or not row["mirror_entry"]:
                 raise ValueError("委托未关联首仓")

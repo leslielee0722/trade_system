@@ -373,7 +373,13 @@ def test_t32_addon_total_position_protection_gap_stale_reconcile_and_partial_fla
     scanner = LiveSignalScanner(cfg, wh, ledger)
     trader = OKXDemoAutoTrader(cfg, wh, ledger, scanner, adapter)
 
-    res = trader.run_cycle(scan_result={"entry_signals": [], "portfolio_risk": {}}, push_webhooks=False)
+    btc_job = {
+        "market": "BTC", "status": "COMPLETED", "is_complete_coverage": True,
+        "recovery_only": False, "config_hash": cfg.config_hash(),
+        "rule_version": cfg.framework.rule_version,
+    }
+    res = trader.run_cycle(scan_result={"entry_signals": [], "portfolio_risk": {},
+                                        "persisted_jobs": {"BTC": btc_job}}, push_webhooks=False)
     assert res["status"] == "EXECUTION_ERROR_HALTED"
     assert ledger.get_okx_auto_config()["enabled"] is False
     assert ledger.get_kill_switch()["active"] is True

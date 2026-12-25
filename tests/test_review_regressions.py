@@ -153,7 +153,13 @@ def test_v23_safe_trial_risk_cap_is_strictly_respected(trader_env: OKXDemoAutoTr
         "signal_atr": 1000.0,
     }
     trader_env.adapter.get_order_detail.return_value = {"state": "live", "avg_px": 0.0, "acc_fill_sz": 0.0, "fee": 0.0}
-    trader_env.run_cycle({"entry_signals": [sig], "portfolio_risk": {}}, push_webhooks=False)
+    btc_job = {
+        "market": "BTC", "status": "COMPLETED", "is_complete_coverage": True,
+        "recovery_only": False, "config_hash": trader_env.config.config_hash(),
+        "rule_version": trader_env.config.framework.rule_version,
+    }
+    trader_env.run_cycle({"entry_signals": [sig], "portfolio_risk": {},
+                          "persisted_jobs": {"BTC": btc_job}}, push_webhooks=False)
     submitted = trader_env.adapter.place_confirmed_order.call_args
     assert submitted is not None
     assert submitted.kwargs["size"] * 0.01 * 2000.0 <= 10000.0 * 0.0045 + 1e-6

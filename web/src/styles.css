@@ -1535,3 +1535,12 @@ details.panel-disclosure[open] > summary {
   .page-heading-left { flex: 1; gap: 3px; flex-direction: column; }
   .page-heading { align-items: center; }
 }
+
+.credit-paper summary { cursor: pointer; font-weight: 650; }
+.credit-paper summary small { margin-left: 10px; font-weight: 400; }
+.credit-paper p, .credit-actions { font-size: 13px; line-height: 1.7; margin: 12px 0; }
+.credit-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.credit-actions input, .credit-actions select { width: 145px; max-width: 100%; padding: 8px; }
+.credit-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px,1fr)); gap: 14px; }
+.credit-stats strong { display: block; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.credit-paper [role=alert] { color: var(--red, #dc5656); }

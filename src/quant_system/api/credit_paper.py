@@ -1,0 +1,197 @@
+"""Manual A-share paper trades only. No broker credentials or live execution adapters."""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from typing import ClassVar
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+
+from quant_system._vendor.ptrade import core, service, store
+from quant_system._vendor.ptrade.config import AccountConfig, load_config
+from quant_system._vendor.ptrade.datasource import DataSource, DataUnavailable
+from quant_system._vendor.ptrade.engine import Engine, OrderRequest
+
+log = logging.getLogger(__name__)
+
+
+class _AkNames:
+    """AKShare 1.20.44–46 renamed these providers. Keep the upstream engine intact."""
+
+    aliases: ClassVar = {
+        "tool_trade_date_hist_sina": "calendar_trade_date_hist_sina",
+        "stock_zh_a_daily": "stock_zh_a_hist_sina",
+        "stock_zh_a_hist": "stock_zh_a_hist_em",
+        "stock_zh_a_spot": "stock_zh_a_spot_sina",
+        "stock_zh_index_daily": "index_zh_daily_sina",
+        "stock_zh_index_daily_em": "index_zh_daily_em",
+    }
+
+    def __init__(self, module):
+        self.module = module
+
+    def __getattr__(self, name):
+        if name in self.aliases:
+            provider = getattr(self.module, self.aliases[name], None)
+            if provider is not None:
+                return provider
+        return getattr(self.module, name)
+
+
+class CreditQuotes(DataSource):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.enriched = {}
+
+    def spot(self, codes=None):
+        # A new instance is used for each request. Sina enrichment is network-only
+        # upstream, so retain its result for the locked source-limit check.
+        if not codes:
+            return super().spot(codes)
+        key = tuple(codes)
+        if key not in self.enriched:
+            self.enriched[key] = super().spot(codes)
+        return self.enriched[key]
+
+    def _ak(self):
+        return _AkNames(super()._ak())
+
+
+class Revision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: str = Field(max_length=64)
+
+
+class PaperOrder(Revision):
+    code: str = Field(pattern=r"^[01356][0-9]{5}$")
+    side: core.Side
+    qty: int = Field(strict=True, gt=0, le=10_000_000)
+
+
+def build_credit_router(data_dir: Path, cash: float, kill_switch):
+    router = APIRouter(prefix="/api/credit-paper")
+    cfg = replace(
+        load_config(str(data_dir / "credit_paper")),
+        account=AccountConfig(initial_cash=cash),
+    )
+
+    def check(state, expected=None):
+        audit = service.consistency(cfg)
+        if not audit["consistent"]:
+            raise HTTPException(409, "模拟账户与流水不一致，已暂停操作，请核对账本")
+        revision = f"{state.trade_date}:{audit['ledger_lines']}"
+        if expected is not None and expected != revision:
+            raise HTTPException(409, "账户已更新，请刷新后核对，勿重复提交")
+        return revision
+
+    def snapshot(state):
+        return {
+            **service.state_summary(state),
+            "initialized": True,
+            "revision": check(state),
+            "orders": service.read_ledger_rows(cfg)[-15:][::-1],
+            "blocked": bool(kill_switch().get("active")),
+        }
+
+    @router.get("")
+    def status():
+        with store.state_lock(cfg):
+            state = store.read_state(cfg)
+            if state is None:
+                if Path(store.ledger_path(cfg)).exists():
+                    raise HTTPException(409, "模拟账户文件缺失，已保留原流水")
+                return {"initialized": False, "cash": cfg.account.initial_cash}
+            return snapshot(state)
+
+    @router.post("/init")
+    def initialize():
+        with store.state_lock(cfg):
+            if (
+                store.read_state(cfg) is not None
+                or Path(store.ledger_path(cfg)).exists()
+            ):
+                raise HTTPException(409, "已有模拟账户或流水，禁止覆盖")
+            state = core.new_state(cfg)
+            store.save_state(cfg, state, source="quant-paper")
+            return snapshot(state)
+
+    def guard(state, req):
+        if state is None:
+            raise HTTPException(409, "请先创建模拟账户")
+        check(state, req.revision)
+        if (
+            isinstance(req, PaperOrder)
+            and req.side in (core.Side.BUY, core.Side.MARGIN_BUY, core.Side.SHORT_SELL)
+            and kill_switch().get("active")
+        ):
+            raise HTTPException(409, "系统已熔断，仅允许减仓或偿还")
+
+    def execute(req):
+        with store.state_lock(cfg):
+            guard(store.read_state(cfg), req)
+        order = req if isinstance(req, PaperOrder) else None
+        ds = CreditQuotes(cfg, offline=False)
+        try:
+            today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+            day = today if order else ds.latest_trade_date()
+            if not day or day > today or not ds.is_trade_date(day):
+                raise HTTPException(409, "当前没有可用的交易日")
+            service.prewarm_before_write(
+                cfg,
+                ds,
+                day,
+                (order.code,) if order else (),
+                side=order.side.value if order else None,
+            )
+
+            if order:
+                quote = ds.live_quote(order.code, require_today=True)
+                if quote["asof"] != today or quote["stale"]:
+                    raise HTTPException(409, "行情已过期，无法模拟成交")
+
+                if order.side == core.Side.SHORT_SELL:
+                    rows = ds.spot([order.code])
+                    mv = rows.iloc[0].get("float_mv") if len(rows) == 1 else None
+                    if mv is None or not math.isfinite(float(mv)) or float(mv) <= 0:
+                        raise HTTPException(409, "缺少流通市值，无法核验模拟券源上限")
+
+            def update(state):
+                guard(state, req)
+                if day < state.trade_date:
+                    raise HTTPException(409, "账户日期已超过最近收盘日，请在收盘后结算")
+                engine = Engine(cfg, ds, state)
+                engine.roll_to(day)
+                if order:
+                    engine.submit(
+                        OrderRequest(
+                            order.code, order.side.value, order.qty, "live", day
+                        )
+                    )
+                return engine.state
+
+            with store.state_lock(cfg):
+                state = store.locked_update(cfg, update, source="quant-paper")
+                return snapshot(state)
+        except HTTPException:
+            raise
+        except (DataUnavailable, ValueError, OSError, RuntimeError) as exc:
+            log.warning("Credit paper operation failed: %s", type(exc).__name__)
+            raise HTTPException(
+                503, "模拟处理未完成，请刷新核对流水和行情后再操作"
+            ) from exc
+
+    @router.post("/order")
+    def submit(req: PaperOrder):
+        return execute(req)
+
+    @router.post("/settle")
+    def settle(req: Revision):
+        return execute(req)
+
+    return router

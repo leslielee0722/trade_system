@@ -33,6 +33,11 @@ try {
       return route.fulfill({ path: fileURLToPath(new URL("../dist" + asset, import.meta.url)) });
     }
     if (req.method() !== "GET") writes.push([req.method(), pathname]);
+    if (pathname === "/api/credit-paper") return route.fulfill({ json: {
+      initialized: true, revision: ":0", trade_date: "", positions: [], orders: [],
+      net_assets: 200000, available_cash: 200000, total_pnl: 0, financing_debt: 0,
+      short_market_value: 0, interest_accrued: 0, margin_available: 200000, maintenance_ratio: null,
+    } });
     if (pathname === "/api/snapshot") return route.fulfill({ status: lost ? 503 : 200, json: snapshot });
     if (pathname === "/api/playbook/today") return route.fulfill({ status: failTasks ? 503 : 200, json: tasks });
     if (pathname.startsWith("/api/chart/")) {
@@ -102,6 +107,15 @@ try {
   assert.equal(await page.getByText("预检与下单", { exact: true }).count(), 0);
   await tab("持仓与订单");
   await visible("持仓与保护");
+  await page.locator(".credit-paper summary").click();
+  await page.locator(".credit-paper").getByText("510300.SH", {exact: false}).click();
+  assert.equal(await page.getByLabel("模拟证券代码").inputValue(), "510300");
+  assert.equal(await page.getByLabel("模拟交易方向").inputValue(), "buy");
+  assert.equal(await page.locator(".credit-paper").getByText("600519.SH", {exact:false}).count(), 0);
+  page.once("dialog", dialog => dialog.dismiss());
+  await page.getByRole("button", {name:"按快照价模拟"}).click();
+  assert.equal(writes.length, 1);
+  assert(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
   await page.goBack();
   await visible("暂无选中的候选");
   assert.equal(await page.getByLabel("选择图表市场").inputValue(), "COMMODITY");

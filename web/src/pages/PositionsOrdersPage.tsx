@@ -1,3 +1,4 @@
+import { CreditPaperPanel } from "../components/CreditPaperPanel";
 import { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
@@ -1277,6 +1278,7 @@ export function PositionsOrdersPage({
         </section>
       )}
 
+      <CreditPaperPanel signals={isLost ? [] : data.entry_signals || []} />
       {/* 4. A-Share Local Ledger Partition (Strictly separated from OKX account!) */}
       <section className="panel" aria-label="A 股本地账本">
         <div className="between" style={{ marginBottom: ashareRows.length > 0 ? 12 : 4 }}>

@@ -2938,6 +2938,16 @@ def create_app(
         temp.replace(research_cache_path)
         return payload
 
+    from quant_system.api.credit_paper import build_credit_router
+
+    app.include_router(
+        build_credit_router(
+            Path(cfg.system.data_dir),
+            cfg.markets[Market.A_SHARE].initial_capital,
+            ledger.get_kill_switch,
+        )
+    )
+
     # Mount domain-modularized routers (Playbook, Attribution, Strategy Ledger, Worker/Funding/FX/Backup Infra)
     def _latest_scan_for_playbook() -> dict[str, Any] | None:
         return state.get("last_scan")

@@ -923,7 +923,20 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export type PaperSide = "buy" | "sell" | "margin_buy" | "short_sell" | "buy_to_cover" | "repay_margin";
+export type CreditPaper = { initialized: false; cash: number } | {
+  initialized: true; revision: string; trade_date: string; blocked: boolean;
+  net_assets: number; available_cash: number; total_pnl: number; financing_debt: number;
+  short_market_value: number; interest_accrued: number; margin_available: number;
+  maintenance_ratio: number | null; margin_call: boolean; forced_liquidation: boolean;
+  positions: {code: string; name: string; long_qty: number; long_available: number; short_qty: number; last_price: number}[];
+  orders: {order_id: string; trade_date: string; code: string; side: PaperSide; price: number; qty: number; status: string; reason: string}[];
+};
+
 export const api = {
+  creditPaper: () => request<CreditPaper>("/api/credit-paper"),
+  paperAction: (action: "init" | "order" | "settle", body: {revision?: string; code?: string; side?: PaperSide; qty?: number}) =>
+    request<CreditPaper>(`/api/credit-paper/${action}`, {method: "POST", body: JSON.stringify(body)}),
   getAuthStatus: () => request<{ auth_enabled: boolean; authenticated: boolean; username: string | null }>("/api/auth/status"),
   logout: () => request<{ status: string }>("/api/auth/logout", { method: "POST" }),
   logoutAll: () => request<{ status: string }>("/api/auth/logout-all", { method: "POST" }),

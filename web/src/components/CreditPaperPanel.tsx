@@ -1,0 +1,84 @@
+import { useState } from "react";
+import { api, type CreditPaper, type EntrySignal, type PaperSide } from "../api";
+
+const sides: Record<PaperSide, string> = {
+  buy: "普通买入", sell: "普通卖出", margin_buy: "融资买入",
+  repay_margin: "卖券还款", short_sell: "融券卖出", buy_to_cover: "买券还券",
+};
+const money = (n: number) => n.toLocaleString("zh-CN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+
+export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
+  const [account, setAccount] = useState<CreditPaper>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [code, setCode] = useState("");
+  const [qty, setQty] = useState("");
+  const [side, setSide] = useState<PaperSide>("buy");
+  const approved = signals.filter(s => s.market === "A_SHARE" && s.approved);
+  const opening = ["buy", "margin_buy", "short_sell"].includes(side);
+
+  async function run(action: "refresh" | "init" | "settle" | "order") {
+    if (busy) return;
+    if (action === "order" && !window.confirm("仅模拟 · " + sides[side] + " " + code + " × " + qty + " 股，按当日行情快照撮合。确认提交？")) return;
+    setBusy(true);
+    setError("");
+    try {
+      const revision = account?.initialized ? account.revision : undefined;
+      const next = action === "refresh" ? await api.creditPaper() : await api.paperAction(action,
+        action === "order" ? {revision, code, side, qty: Number(qty)} : {revision});
+      setAccount(next);
+      if (action === "order") setQty("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "读取失败，请刷新核对模拟流水");
+      setAccount(undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <details className="panel credit-paper" onToggle={e => {
+    if (e.currentTarget.open) void run("refresh");
+  }}>
+    <summary>A 股两融模拟盘 <small>独立账本 · 仅模拟</small></summary>
+    <p>使用 ptrade 模拟成交，独立计算利息与担保比例。不会同步到普通账本或券商。触及强平线只提示风险，不会自动平仓。</p>
+    <div className="credit-actions">
+      <button className="btn btn-sm" disabled={busy} onClick={() => run("refresh")}>刷新账本</button>
+      {busy && <span role="status">处理中，请等待结果…</span>}
+      {account?.initialized === false && <button className="btn btn-primary" disabled={busy}
+        onClick={() => run("init")}>创建模拟账户 · ¥{money(account.cash)}</button>}
+      {account?.initialized && <button className="btn btn-sm" disabled={busy} onClick={() => run("settle")}>结算至最近收盘日</button>}
+    </div>
+    {error && <p role="alert">{error}</p>}
+    {account?.initialized && <>
+      <p>账本日期 {account.trade_date || "尚未结算"} · 金额单位为元 · 估值随交易或跨日结算更新</p>
+      {account.blocked && <p role="alert">系统熔断中，禁止新增风险。</p>}
+      {(account.margin_call || account.forced_liquidation) && <p role="alert">{account.forced_liquidation ? "已触及强平线" : "已触及追保线"}，请检查负债。</p>}
+      <div className="credit-stats">
+        {Object.entries({"净资产": money(account.net_assets), "累计盈亏": money(account.total_pnl),
+          "可用现金": money(account.available_cash), "可用保证金": money(account.margin_available),
+          "融资负债": money(account.financing_debt), "融券市值": money(account.short_market_value),
+          "累计利息": money(account.interest_accrued), "维持担保比例": account.maintenance_ratio === null ? "无负债" : (account.maintenance_ratio * 100).toFixed(1) + "%",
+        }).map(([label,value]) => <div key={label}><small>{label}</small><strong>{value}</strong></div>)}
+      </div>
+      <h3>模拟委托</h3>
+      {approved.length > 0 && <div className="credit-actions">带入已通过的信号
+        {approved.map(s => <button className="btn btn-sm" disabled={busy} key={s.symbol + s.signal_date + s.direction}
+          onClick={() => {setCode(s.symbol.split(".")[0]); setQty(String(s.suggested_qty)); setSide(s.direction === "LONG" ? "buy" : "short_sell");}}>
+          {s.symbol} · {s.signal_date}</button>)}
+      </div>}
+      <form className="credit-actions" onSubmit={e => {e.preventDefault(); void run("order");}}>
+        <input placeholder="沪深六位代码" aria-label="模拟证券代码" pattern="[01356][0-9]{5}" required maxLength={6} value={code} onChange={e => setCode(e.target.value)} />
+        <select aria-label="模拟交易方向" value={side} onChange={e => setSide(e.target.value as PaperSide)}>
+          {Object.entries(sides).map(([k,v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <input placeholder="股数" aria-label="模拟股数" required type="number" min={1} max={10000000} value={qty} onChange={e => setQty(e.target.value)} />
+        <button className="btn btn-primary" disabled={busy || (account.blocked && opening)}>按快照价模拟</button>
+      </form>
+      <h3>模拟持仓 · {account.positions.length}</h3>
+      {account.positions.map(p => <p key={p.code}>{p.code} {p.name}　持有 {p.long_qty} 股　可卖 {p.long_available} 股　融券 {p.short_qty} 股　估值价 {p.last_price}</p>)}
+      <h3>最近委托</h3>
+      {!account.orders.length && <small>尚无模拟委托</small>}
+      {account.orders.map(o => <p key={o.order_id}>{o.trade_date}　{o.code}　{sides[o.side]} {o.qty} 股　{o.status === "filled" ? "成交 ¥" + o.price : "拒单 · " + o.reason}</p>)}
+    </>}
+  </details>;
+}

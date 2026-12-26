@@ -1,7 +1,10 @@
+import { OrderRecords } from "../components/OrderRecords";
+import { Dialog } from "../components/Dialog";
+import { isPositive, isFraction } from "../utils/inputs";
 import { PaperActivity } from "../components/PaperActivity";
 import { displayCode } from "../utils/labels";
 import { CreditPaperPanel } from "../components/CreditPaperPanel";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -9,7 +12,6 @@ import {
   ChevronRight,
   Plus,
   RefreshCw,
-  ShieldAlert,
 } from "lucide-react";
 import {
   api,
@@ -40,7 +42,6 @@ import {
   instIdToMarketSymbol,
   MARKET_LABELS,
   OMS_STATE_META,
-  orderEnvironment,
   resolveDefaultInstId,
   snapshotOrders,
 } from "../utils/format";
@@ -59,6 +60,7 @@ interface Props {
   onNavigate: (page: PrimaryPage, ctx?: CrossPageContext) => void;
   onOpenOrder: (seed: OrderDrawerSeed) => void;
   onRefresh: () => void;
+  updating: boolean;
   onRetrySnapshot: () => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
@@ -90,6 +92,7 @@ export function PositionsOrdersPage({
   onOpenOrder,
   onRefresh,
   onRetrySnapshot,
+  updating,
   onToast,
 }: Props) {
   const isLost = snapshotState === "STALE_LOST";
@@ -127,27 +130,72 @@ export function PositionsOrdersPage({
     reason: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const actionLock = useRef(false);
+  const editingLocal = localStopModal?.pos ?? addModal?.pos ?? closeModal?.pos;
+  const localChanged = Boolean(editingLocal && !data.position_monitors?.some(pos =>
+    pos.position_id === editingLocal.position_id && pos.direction === editingLocal.direction &&
+    pos.symbol === editingLocal.symbol && pos.quantity === editingLocal.quantity &&
+    pos.current_stop_price === editingLocal.current_stop_price && pos.adds_count === editingLocal.adds_count
+  ));
+  const exChanged = Boolean(exStopModal && (
+    data.okx_config?.simulated !== exStopModal.simulated ||
+    !data.global.okx_positions?.some(pos => pos.inst_id === exStopModal.instId &&
+      pos.direction === exStopModal.direction && pos.quantity === exStopModal.size &&
+      (pos.mgn_mode || "cross") === exStopModal.mgnMode && (pos.pos_side || undefined) === exStopModal.posSide)
+  ));
+  const validStop = Boolean(localStopModal && isPositive(localStopModal.price));
+  const validExchangeStop = Boolean(exStopModal && isPositive(exStopModal.price) && !exChanged);
+  const validAdd = Boolean(addModal && isPositive(addModal.price) && isPositive(addModal.qty) &&
+    (!addModal.newStop || isPositive(addModal.newStop)));
+  const validClose = Boolean(closeModal && isPositive(closeModal.price) && isFraction(closeModal.ratio));
 
+  // A stale form must never be revived by a later successful poll.
   useEffect(() => {
-    if (view !== "positions" || isLost) {
-      setLocalStopModal(null);
-      setExStopModal(null);
-      setAddModal(null);
-      setCloseModal(null);
-      setReviewId("");
+    if (view === "positions" && !isLost && !localChanged && !exChanged) return;
+    setLocalStopModal(null);
+    setExStopModal(null);
+    setAddModal(null);
+    setCloseModal(null);
+    setReviewId("");
+    if (view === "positions" && !isLost && !busy) onToast("仓位或账户已变化，请重新选择持仓并核对数量。", true);
+  }, [view, isLost, localChanged, exChanged, busy, onToast]);
+
+
+  const [executionError, setExecutionError] = useState(false);
+  const [positionError, setPositionError] = useState(false);
+  const [closedState, setClosedState] = useState<"loading" | "ready" | "error">("loading");
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let current = true;
+    if (isLost || view !== "positions") {
+      setExecSummary(null);
+      setPosAttr(null);
       return;
     }
-    let active = true;
-    api.getExecutionCycles().then(result => { if (active) setExecSummary(result); }).catch(() => { if (active) setExecSummary(null); });
-    api.getPositionsAttribution(true).then(result => { if (active) setPosAttr(result); }).catch(() => { if (active) setPosAttr(null); });
-    return () => { active = false; };
-  }, [view, isLost, data.last_reconcile?.checked_at, data.position_monitors?.length]);
+    api.getExecutionCycles().then(result => {
+      if (current) { setExecSummary(result); setExecutionError(false); }
+    }).catch(() => {
+      if (current) { setExecSummary(null); setExecutionError(true); }
+    });
+    api.getPositionsAttribution(true).then(result => {
+      if (current) { setPosAttr(result); setPositionError(false); }
+    }).catch(() => {
+      if (current) { setPosAttr(null); setPositionError(true); }
+    });
+    return () => { current = false; };
+  }, [view, isLost, data.last_reconcile?.checked_at, data.position_monitors?.length, retry]);
 
   useEffect(() => {
-    if (view === "positions" && state.showClosed && !isLost) {
-      api.listPositions("CLOSED").then(setClosedPositions).catch(() => {});
-    }
-  }, [view, state.showClosed, isLost]);
+    if (view !== "positions" || !state.showClosed || isLost) return;
+    let current = true;
+    setClosedState("loading");
+    api.listPositions("CLOSED").then(rows => {
+      if (current) { setClosedPositions(rows); setClosedState("ready"); }
+    }).catch(() => {
+      if (current) { setClosedPositions([]); setClosedState("error"); }
+    });
+    return () => { current = false; };
+  }, [view, state.showClosed, isLost, retry]);
 
   const okxStatus =
     data.global.okx_status || (data.global.okx_demo_connected ? "CONNECTED_DEMO" : "DISCONNECTED");
@@ -168,8 +216,15 @@ export function PositionsOrdersPage({
     const localPositions = data.position_monitors || [];
     const exchangePositions = okxConnected ? data.global.okx_positions || [] : [];
 
+    const exchangeCodes = new Set([...exchangePositions, ...coverageList].map(p => p.inst_id));
+    const localCodes = new Set(localPositions.map(p => resolveDefaultInstId(p.market, p.symbol)));
     for (const lp of localPositions) {
-      const instId = resolveDefaultInstId(lp.market, lp.symbol);
+      const direct = resolveDefaultInstId(lp.market, lp.symbol);
+      const alias = "X" + direct;
+      const useAlias = lp.market === "US_STOCK" && !exchangeCodes.has(direct) &&
+        !localCodes.has(alias) && exchangeCodes.has(alias) &&
+        instIdToMarketSymbol(alias, data).symbol === direct.split("-")[0];
+      const instId = useAlias ? alias : direct;
       const key = `${lp.market}|${instId}|${lp.direction}`;
       map.set(key, {
         key,
@@ -186,7 +241,7 @@ export function PositionsOrdersPage({
 
     for (const ep of exchangePositions) {
       const inst = String(ep.inst_id).toUpperCase();
-      const parsed = instIdToMarketSymbol(inst);
+      const parsed = instIdToMarketSymbol(inst, data);
       const dir = ep.direction;
       const key = `${parsed.market}|${inst}|${dir}`;
       const existing = map.get(key);
@@ -209,7 +264,7 @@ export function PositionsOrdersPage({
 
     for (const cov of coverageList) {
       const inst = String(cov.inst_id).toUpperCase();
-      const parsed = instIdToMarketSymbol(inst);
+      const parsed = instIdToMarketSymbol(inst, data);
       const dir = (cov.direction === "SHORT" ? "SHORT" : "LONG") as Direction;
       const key = `${parsed.market}|${inst}|${dir}`;
       const existing = map.get(key);
@@ -231,18 +286,12 @@ export function PositionsOrdersPage({
     }
 
     return Array.from(map.values());
-  }, [data.position_monitors, data.global.okx_positions, coverageList, okxConnected]);
+  }, [data, coverageList, okxConnected]);
 
   const okxRows = useMemo(() => allRows.filter((r) => r.isExchangeHosted), [allRows]);
   const ashareRows = useMemo(() => allRows.filter((r) => !r.isExchangeHosted), [allRows]);
   const omsOrders = useMemo(() => snapshotOrders(data), [data]);
-  const pendingOms =
-    data.pending_oms ??
-    omsOrders.filter((o) =>
-      ["CREATED", "UNKNOWN_NEED_CHECK", "PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"].includes(
-        o.state
-      )
-    );
+  const { pendingOmsList: pendingOms, pendingOmsCount } = events;
 
   const pendingIds = new Set(pendingOms.map(o => o.cl_ord_id));
   const priority = (o: OMSOrderItem) => o.cl_ord_id === state.focusClOrdId ? 0 : pendingIds.has(o.cl_ord_id) ? 1 : 2;
@@ -256,7 +305,7 @@ export function PositionsOrdersPage({
           (!state.focusDirection || r.direction === state.focusDirection)
       );
       if (byInstAndDir) return byInstAndDir;
-      if (navContext?.expectedRecordKey?.match(/^(cov|pos):/)) return null;
+      if (/^(cov|pos):/.test(navContext?.expectedRecordKey ?? "")) return null;
     }
     const withGap = okxRows.find(
       (r) =>
@@ -294,7 +343,7 @@ export function PositionsOrdersPage({
     return null;
   }, [navContext?.expectedRecordKey, isLost, okxRows, data.position_monitors, omsOrders]);
 
-  const protectionUnknown = !okxConnected || reconcileStaleOrUnverified ||
+  const protectionUnknown = !okxConnected || reconcileStaleOrUnverified || events.effectiveRecStatus !== "MATCHED" ||
     data.last_reconcile?.status !== "MATCHED" || discrepancies.length > 0 ||
     okxRows.some((row) => !row.covRow || (row.exPos && row.exPos.quantity !== row.covRow.contracts));
 
@@ -369,7 +418,7 @@ export function PositionsOrdersPage({
           note: "对账记录超过 5 分钟或时间待核验",
         };
       }
-      if (!cov.verified || gap > 0 || !okxConnected || (row.exPos && row.exPos.quantity !== cov.contracts)) {
+      if (diffs.length || !cov.verified || gap > 0 || !okxConnected || (row.exPos && row.exPos.quantity !== cov.contracts)) {
         return {
           qtyText: `${cov.protected} / ${cov.contracts} 张`,
           chipText: gap > 0 ? `缺 ${gap} 张` : "保护待复核",
@@ -402,7 +451,8 @@ export function PositionsOrdersPage({
 
   // Submit handlers (strictly separated Local vs OKX!)
   const submitLocalStop = async () => {
-    if (!localStopModal) return;
+    if (!localStopModal || !validStop || localChanged || isLost || actionLock.current) return;
+    actionLock.current = true;
     setBusy(true);
     try {
       await api.updateStop(localStopModal.pos.position_id, {
@@ -415,12 +465,14 @@ export function PositionsOrdersPage({
     } catch (e: any) {
       onToast(e?.message || "更新本地止损失败", true);
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
 
   const submitExchangeStop = async () => {
-    if (!exStopModal) return;
+    if (!exStopModal || !validExchangeStop || localChanged || isLost || actionLock.current) return;
+    actionLock.current = true;
     setBusy(true);
     try {
       const updated = await api.updateOKXExchangeStop({
@@ -439,12 +491,14 @@ export function PositionsOrdersPage({
       onToast(e?.message || "修改交易所保护止损失败", true);
       onRefresh();
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
 
   const submitPyramidAdd = async () => {
-    if (!addModal) return;
+    if (!addModal || !validAdd || localChanged || isLost || actionLock.current) return;
+    actionLock.current = true;
     setBusy(true);
     try {
       await api.pyramidAdd(addModal.pos.position_id, {
@@ -458,18 +512,20 @@ export function PositionsOrdersPage({
     } catch (e: any) {
       onToast(e?.message || "加仓被护栏拦截", true);
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
 
   const submitLocalClose = async () => {
-    if (!closeModal) return;
+    if (!closeModal || !validClose || localChanged || isLost || actionLock.current) return;
+    actionLock.current = true;
     setBusy(true);
     try {
       await api.closePosition(closeModal.pos.position_id, {
         exit_price: Number(closeModal.price),
-        close_ratio: Number(closeModal.ratio) || 1,
-        exit_reason: closeModal.reason || "MANUAL_EXIT",
+        close_ratio: Number(closeModal.ratio),
+        exit_reason: closeModal.reason.trim() || "MANUAL_EXIT",
       });
       onToast(`已登记本地平仓：${closeModal.pos.symbol}`);
       setCloseModal(null);
@@ -477,13 +533,16 @@ export function PositionsOrdersPage({
     } catch (e: any) {
       onToast(e?.message || "登记平仓失败", true);
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
 
   const handleCloseExchangePos = async (exPos: NonNullable<UnifiedRow["exPos"]>) => {
-    if (!window.confirm(`确认向 OKX 提交市价平仓 ${exPos.inst_id} (${displayCode(exPos.direction)} ${exPos.quantity} 张)？`))
+    if (isLost || actionLock.current) return;
+    if (!window.confirm(`确认向 OKX ${data.okx_config?.simulated === false ? "实盘（真实资金）" : "模拟盘"}提交市价平仓 ${exPos.inst_id} (${displayCode(exPos.direction)} ${exPos.quantity} 张)？`))
       return;
+    actionLock.current = true;
     setBusy(true);
     try {
       await api.closeOKXPosition({
@@ -497,6 +556,7 @@ export function PositionsOrdersPage({
     } catch (e: any) {
       onToast(e?.message || "OKX 平仓失败", true);
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
@@ -510,6 +570,7 @@ export function PositionsOrdersPage({
           currentPage={view}
           onNavigate={onNavigate}
           onRetrySnapshot={onRetrySnapshot}
+          retrying={updating}
         />
       )}
 
@@ -534,7 +595,7 @@ export function PositionsOrdersPage({
         {([["positions", "持仓概况"], ["activity", "模拟执行"], ["orders", "OKX 委托"]] as const)
           .map(([id, label]) => (
             <button key={id} aria-pressed={view === id} onClick={() => { if (view !== id) onNavigate(id); }}>
-              {label}{id === "orders" && !isLost && pendingOms.length > 0 && " (" + pendingOms.length + ")"}
+              {label}{id === "orders" && !isLost && pendingOmsCount > 0 && " (" + pendingOmsCount + ")"}
             </button>
           ))}
       </div>
@@ -546,6 +607,12 @@ export function PositionsOrdersPage({
 
       {view === "positions" && <>
       {/* 2. First-Screen Summary Strip & Partitioned Entry Controls (Local Ledger vs OKX Operations Strictly Partitioned) */}
+      {!isLost && (executionError || positionError) && (
+        <div className="warn-box between" role="alert">
+          <span>{[executionError && "成交时间线", positionError && "损益明细"].filter(Boolean).join("、")}读取失败，数据待核验。</span>
+          <button type="button" className="btn btn-sm" onClick={() => setRetry(n => n + 1)}>重试读取</button>
+        </div>
+      )}
       <section className="panel" aria-label="持仓与委托总览">
         <div className="between" style={{ marginBottom: 14 }}>
           <div className="row" style={{ gap: 10 }}>
@@ -553,21 +620,28 @@ export function PositionsOrdersPage({
             <span className={`chip ${protectionGapCount > 0 ? "red" : protectionUnknown ? "amber" : "green"}`}>
               {isLost ? "保护待核验" : protectionGapCount > 0 ? `${protectionGapCount} 项保护缺口/差异` : protectionUnknown ? "保护待核验" : "保护核对正常"}
             </span>
-            <span className={`chip ${pendingOms.length > 0 ? "amber" : ""}`}>
-              未确认委托 {isLost ? "—" : pendingOms.length} 笔
-            </span>
+            <button className={`chip jump-orders ${pendingOmsCount > 0 ? "amber" : ""}`}
+              type="button" disabled={isLost} onClick={() => onNavigate("orders", {section:"oms"})}>
+              未确认委托 {isLost ? "—" : pendingOmsCount} 笔 <ChevronDown size={13} aria-hidden="true" />
+            </button>
           </div>
 
           <div className="row" style={{ gap: 8 }}>
-            <button type="button" className="btn btn-sm" onClick={isLost ? onRetrySnapshot : onRefresh}>
-              <RefreshCw size={12} /> 刷新只读快照
+            <button type="button" className="btn btn-sm" disabled={updating} onClick={onRetrySnapshot}>
+              <RefreshCw size={12} className={updating ? "spin" : ""} /> {updating ? "正在更新…" : "刷新只读快照"}
             </button>
+            {!isLost && data.okx_config?.configured && (
+              <button type="button" className="btn btn-sm" disabled={updating} onClick={onRefresh}
+                title="直接读取 OKX 余额和持仓，不执行扫描或下单">
+                同步 OKX 持仓
+              </button>
+            )}
           </div>
         </div>
         {!isLost && <details className="manual-entry">
           <summary>手工下单与本地录单</summary>
           <div className="row">
-            <button
+            <button aria-haspopup="dialog"
               type="button"
               className="btn btn-primary btn-sm"
               disabled={isLost}
@@ -584,7 +658,7 @@ export function PositionsOrdersPage({
             >
               <Plus size={13} /> OKX 预览下单
             </button>
-            <button
+            <button aria-haspopup="dialog"
               type="button"
               className="btn btn-sm"
               disabled={isLost}
@@ -604,7 +678,7 @@ export function PositionsOrdersPage({
         </details>}
 
         {/* Focused Contract Comparison + Chronological Order Timeline Side by Side */}
-        <div className="workbench-grid">
+        {!isLost && <div className="workbench-grid">
           {/* Left: Contract Position & Protection Verification Card */}
           <div className="record-card" style={{ padding: "14px 16px" }}>
             <div className="between">
@@ -618,7 +692,7 @@ export function PositionsOrdersPage({
                   最近对账：<TimeText value={lastVerifiedAt} tz={tz} />
                 </div>
               </div>
-              {okxRows.length > 1 && (
+              {(okxRows.length > 1 || (!activeContractRow && okxRows.length > 0)) && (
                 <div className="segment" role="group" aria-label="切换定位合约">
                   {okxRows.map((r) => (
                     <button
@@ -702,7 +776,7 @@ export function PositionsOrdersPage({
           </div>
 
           {/* Right: Chronological Contract Order & Lifecycle Timeline (Shows "未记录" for unrecorded events!) */}
-          <details className="record-card order-timeline" open={pendingOms.length > 0 || protectionGapCount > 0}>
+          <details className="record-card order-timeline" open={pendingOmsCount > 0 || protectionGapCount > 0}>
             <summary>委托时间线{activeContractRow ? " · " + activeContractRow.instId : ""}</summary>
             <div className="between">
               <div>
@@ -786,7 +860,7 @@ export function PositionsOrdersPage({
                           </div>
                           <div>
                             • <strong style={{ color: "var(--text-1)" }}>费用：</strong>
-                            {ord.fee_paid != null && Number(ord.fee_paid) > 0
+                            {ord.fee_paid != null && Number(ord.fee_paid) !== 0
                               ? `${fmtNum(ord.fee_paid, 4)} USD`
                               : "未记录"}
                           </div>
@@ -826,7 +900,7 @@ export function PositionsOrdersPage({
               </div>
             )}
           </details>
-        </div>
+        </div>}
       </section>
 
       {/* 2.5 Position Cost / Accrued Funding / Slippage / MA Safety Cushion Attribution */}
@@ -1064,7 +1138,7 @@ export function PositionsOrdersPage({
                         <td onClick={(e) => e.stopPropagation()}>
                           {ep ? (
                             <div className="row" style={{ gap: 6 }}>
-                              <button
+                              <button aria-haspopup="dialog"
                                 type="button"
                                 className="btn btn-warn btn-sm"
                                 onClick={() =>
@@ -1099,7 +1173,7 @@ export function PositionsOrdersPage({
                         <td onClick={(e) => e.stopPropagation()}>
                           {lp ? (
                             <div className="row" style={{ gap: 5 }}>
-                              <button
+                              <button aria-haspopup="dialog"
                                 type="button"
                                 className="btn btn-sm"
                                 onClick={() =>
@@ -1112,7 +1186,7 @@ export function PositionsOrdersPage({
                               >
                                 记本地止损
                               </button>
-                              <button
+                              <button aria-haspopup="dialog"
                                 type="button"
                                 className="btn btn-sm"
                                 disabled={pyr?.reachedCap}
@@ -1127,7 +1201,7 @@ export function PositionsOrdersPage({
                               >
                                 记加仓
                               </button>
-                              <button
+                              <button aria-haspopup="dialog"
                                 type="button"
                                 className="btn btn-sm"
                                 onClick={() =>
@@ -1135,7 +1209,7 @@ export function PositionsOrdersPage({
                                     pos: lp,
                                     price: String(lp.mark_price || lp.avg_entry_price),
                                     ratio: "1",
-                                    reason: "MANUAL_EXIT",
+                                    reason: "",
                                   })
                                 }
                               >
@@ -1235,7 +1309,7 @@ export function PositionsOrdersPage({
                   {ep && (
                     <div className="row" style={{ gap: 6, paddingTop: 4 }}>
                       <small style={{ width: "100%" }}>OKX 交易所操作：</small>
-                      <button
+                      <button aria-haspopup="dialog"
                         type="button"
                         className="btn btn-warn btn-sm"
                         onClick={(e) => {
@@ -1269,7 +1343,7 @@ export function PositionsOrdersPage({
                   {lp && (
                     <div className="row" style={{ gap: 6, paddingTop: 4 }}>
                       <small style={{ width: "100%" }}>本地账本记录：</small>
-                      <button
+                      <button aria-haspopup="dialog"
                         type="button"
                         className="btn btn-sm"
                         onClick={(e) => {
@@ -1283,7 +1357,7 @@ export function PositionsOrdersPage({
                       >
                         记本地止损
                       </button>
-                      <button
+                      <button aria-haspopup="dialog"
                         type="button"
                         className="btn btn-sm"
                         onClick={(e) => {
@@ -1292,7 +1366,7 @@ export function PositionsOrdersPage({
                             pos: lp,
                             price: String(lp.mark_price || lp.avg_entry_price),
                             ratio: "1",
-                            reason: "MANUAL_EXIT",
+                            reason: "",
                           });
                         }}
                       >
@@ -1360,7 +1434,7 @@ export function PositionsOrdersPage({
                     </td>
                     <td>
                       <div className="row" style={{ gap: 5, justifyContent: "flex-end" }}>
-                        <button
+                        <button aria-haspopup="dialog"
                           type="button"
                           className="btn btn-sm"
                           onClick={() =>
@@ -1373,7 +1447,7 @@ export function PositionsOrdersPage({
                         >
                           记止损
                         </button>
-                        <button
+                        <button aria-haspopup="dialog"
                           type="button"
                           className="btn btn-sm"
                           disabled={pyr.reachedCap}
@@ -1388,7 +1462,7 @@ export function PositionsOrdersPage({
                         >
                           记加仓
                         </button>
-                        <button
+                        <button aria-haspopup="dialog"
                           type="button"
                           className="btn btn-sm"
                           onClick={() =>
@@ -1396,7 +1470,7 @@ export function PositionsOrdersPage({
                               pos: lp,
                               price: String(lp.mark_price),
                               ratio: "1",
-                              reason: "MANUAL_EXIT",
+                              reason: "",
                             })
                           }
                         >
@@ -1426,7 +1500,12 @@ export function PositionsOrdersPage({
             </button>
           </div>
           {state.showClosed &&
-            (closedPositions.length === 0 ? (
+            (closedState === "loading" ? <div role="status" className="empty-state">正在读取历史平仓记录…</div>
+            : closedState === "error" ? <div role="alert" className="warn-box between">
+              <span>历史记录读取失败，请重试。</span>
+              <button type="button" className="btn btn-sm" onClick={() => setRetry(n => n + 1)}>重新读取记录</button>
+            </div>
+            : closedPositions.length === 0 ? (
               <div className="empty-state">暂无历史已平仓记录。</div>
             ) : (
               <table className="resp-table">
@@ -1461,7 +1540,7 @@ export function PositionsOrdersPage({
                         <TimeText value={c.exit_time} tz={tz} emptyLabel="未记录" />
                       </td>
                       <td>
-                        <button
+                        <button aria-haspopup="dialog"
                           type="button"
                           className="btn btn-sm"
                           onClick={() => setReviewId(c.position_id)}
@@ -1479,68 +1558,9 @@ export function PositionsOrdersPage({
 
       </>}
 
-      {/* Show unresolved orders even when they predate the recent order list. */}
       {view === "orders" && !isLost && (
-        <section className="panel order-list" aria-label="OMS 委托列表">
-          <div className="between" style={{ marginBottom: 12 }}>
-            <h2>委托与成交 ({omsOrders.length})</h2>
-            <small>未确认 {pendingOms.length} 笔</small>
-          </div>
-          {omsOrders.length === 0 ? (
-            <div className="empty-state">暂无 OKX 委托记录。</div>
-          ) : (
-            <table className="resp-table">
-              <thead>
-                <tr>
-                  <th>客户端单号 / 合约</th>
-                  <th>成交 / 委托 / 剩余</th>
-                  <th>成交均价 / 费用</th>
-                  <th>更新时间</th>
-                  <th style={{ textAlign: "right" }}>状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {[...omsOrders].sort((a, b) => priority(a) - priority(b)).map((o) => {
-                  const st = OMS_STATE_META[o.state] || { label: o.state, badgeClass: "badge-neutral" };
-                  const rem = Math.max(0, Number(o.requested_sz || 0) - Number(o.filled_sz || 0));
-                  const isTargetOms = state.focusClOrdId === o.cl_ord_id;
-                  return (
-                    <tr key={o.cl_ord_id} className={isTargetOms ? "row-target-highlight" : ""}>
-                      <td>
-                        <strong>{o.inst_id}</strong>{" "}
-                        <span className={`chip ${o.direction === "LONG" ? "green" : "red"}`}>
-                          {o.direction === "LONG" ? "多头" : o.direction === "SHORT" ? "空头" : o.direction}
-                        </span>
-                        <div className="mono muted" style={{ fontSize: 11.5 }}>
-                          <span className={o.simulated === 1 ? "" : "red"}>{orderEnvironment(o.simulated)}</span>
-                          {" · "}<span>{o.cl_ord_id}</span>
-                        </div>
-                      </td>
-                      <td data-label="成交 / 委托 / 剩余" className="mono">
-                        成 {o.filled_sz} / 委 {o.requested_sz} / 余 {rem}
-                      </td>
-                      <td data-label="均价 / 费用" className="mono">
-                        {o.avg_fill_price > 0 ? fmtPrice(o.avg_fill_price) : "未记录"} ·{" "}
-                        {o.fee_paid && Number(o.fee_paid) > 0 ? `${fmtNum(o.fee_paid, 4)} USD` : "费用未记录"}
-                      </td>
-                      <td data-label="更新时间">
-                        <TimeText value={o.updated_at} tz={tz} />
-                      </td>
-                      <td>
-                        <span className={`badge ${st.badgeClass}`}>{st.label}</span>
-                        {o.error_msg && (
-                          <div className="red" style={{ fontSize: 11 }}>
-                            {o.error_msg}
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-        </section>
+        <OrderRecords orders={[...omsOrders].sort((a, b) => priority(a) - priority(b))}
+          pending={pendingOms} pendingCount={pendingOmsCount} tz={tz} focusId={state.focusClOrdId} />
       )}
 
       {view === "positions" && !isLost && reviewing && (
@@ -1558,16 +1578,8 @@ export function PositionsOrdersPage({
       )}
 
       {/* Strictly Partitioned Action Modals */}
-      {view === "positions" && !isLost && localStopModal && (
-        <div className="drawer-overlay" onClick={() => setLocalStopModal(null)}>
-          <div
-            className="card"
-            role="dialog"
-            aria-modal="true"
-            aria-label="记录本地账本止损"
-            style={{ width: "min(430px, 94vw)", margin: "auto" }}
-            onClick={(e) => e.stopPropagation()}
-          >
+      {view === "positions" && !isLost && !localChanged && !exChanged && localStopModal && (
+        <Dialog label="记录本地账本止损" busy={busy} onDismiss={() => setLocalStopModal(null)}>
             <div className="card-header">
               <div className="card-title">记录本地止损（仅写本地账本）</div>
             </div>
@@ -1591,35 +1603,26 @@ export function PositionsOrdersPage({
                 checked={localStopModal.markBe}
                 onChange={(e) => setLocalStopModal({ ...localStopModal, markBe: e.target.checked })}
               />
-              标记已触发保本（breakeven_activated）
+              标记已触发保本
             </label>
             <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
-              <button type="button" className="btn" onClick={() => setLocalStopModal(null)}>
+              <button type="button" className="btn" disabled={busy} onClick={() => setLocalStopModal(null)}>
                 取消
               </button>
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busy}
+                disabled={busy || !validStop}
                 onClick={() => void submitLocalStop()}
               >
                 仅保存本地止损
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
-      {view === "positions" && !isLost && exStopModal && (
-        <div className="drawer-overlay" onClick={() => setExStopModal(null)}>
-          <div
-            className="card"
-            role="dialog"
-            aria-modal="true"
-            aria-label="修改 OKX 交易所保护止损单"
-            style={{ width: "min(450px, 94vw)", margin: "auto" }}
-            onClick={(e) => e.stopPropagation()}
-          >
+      {view === "positions" && !isLost && !localChanged && !exChanged && exStopModal && (
+        <Dialog label="修改 OKX 交易所保护止损单" busy={busy} onDismiss={() => setExStopModal(null)}>
             <div className="card-header">
               <div className="card-title">修改 OKX 交易所保护止损单</div>
             </div>
@@ -1639,34 +1642,23 @@ export function PositionsOrdersPage({
               />
             </div>
             <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
-              <button type="button" className="btn" onClick={() => setExStopModal(null)}>
+              <button type="button" className="btn" disabled={busy} onClick={() => setExStopModal(null)}>
                 取消
               </button>
               <button
                 type="button"
                 className="btn btn-warn"
-                disabled={
-                  busy || !(Number(exStopModal.price) > 0) || data.okx_config?.simulated !== exStopModal.simulated
-                }
+                disabled={busy || !validExchangeStop}
                 onClick={() => void submitExchangeStop()}
               >
                 提交修改交易所保护单
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
-      {view === "positions" && !isLost && addModal && (
-        <div className="drawer-overlay" onClick={() => setAddModal(null)}>
-          <div
-            className="card"
-            role="dialog"
-            aria-modal="true"
-            aria-label="记录正金字塔加仓"
-            style={{ width: "min(450px, 94vw)", margin: "auto" }}
-            onClick={(e) => e.stopPropagation()}
-          >
+      {view === "positions" && !isLost && !localChanged && !exChanged && addModal && (
+        <Dialog label="记录正金字塔加仓" busy={busy} onDismiss={() => setAddModal(null)}>
             <div className="card-header">
               <div className="card-title">
                 记录本地正金字塔加仓（{addModal.pos.symbol} {displayCode(addModal.pos.direction)}）
@@ -1706,32 +1698,23 @@ export function PositionsOrdersPage({
               </div>
             </div>
             <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
-              <button type="button" className="btn" onClick={() => setAddModal(null)}>
+              <button type="button" className="btn" disabled={busy} onClick={() => setAddModal(null)}>
                 取消
               </button>
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busy}
+                disabled={busy || !validAdd}
                 onClick={() => void submitPyramidAdd()}
               >
                 确认记录加仓
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
-      {view === "positions" && !isLost && closeModal && (
-        <div className="drawer-overlay" onClick={() => setCloseModal(null)}>
-          <div
-            className="card"
-            role="dialog"
-            aria-modal="true"
-            aria-label="登记本地平仓"
-            style={{ width: "min(430px, 94vw)", margin: "auto" }}
-            onClick={(e) => e.stopPropagation()}
-          >
+      {view === "positions" && !isLost && !localChanged && !exChanged && closeModal && (
+        <Dialog label="登记本地平仓" busy={busy} onDismiss={() => setCloseModal(null)}>
             <div className="card-header">
               <div className="card-title">登记本地平仓（{closeModal.pos.symbol}）</div>
             </div>
@@ -1746,12 +1729,14 @@ export function PositionsOrdersPage({
                 />
               </div>
               <div className="field">
-                <label htmlFor="position-close-fraction">平仓比例 (0 ~ 1)</label>
+                <label htmlFor="position-close-fraction">平仓比例（大于 0，最多 1）</label>
                 <input id="position-close-fraction"
                   type="number"
-                  step="0.1"
-                  min={0.1}
+                  step="any"
+                  min={0}
                   max={1}
+                  aria-invalid={!isFraction(closeModal.ratio)}
+                  aria-describedby="close-estimate"
                   value={closeModal.ratio}
                   onChange={(e) => setCloseModal({ ...closeModal, ratio: e.target.value })}
                 />
@@ -1759,26 +1744,30 @@ export function PositionsOrdersPage({
               <div className="field">
                 <label htmlFor="position-close-reason">平仓原因</label>
                 <input id="position-close-reason"
-                  value={closeModal.reason}
+                  value={closeModal.reason} placeholder="手动平仓（选填）"
                   onChange={(e) => setCloseModal({ ...closeModal, reason: e.target.value })}
                 />
               </div>
             </div>
+            <div id="close-estimate" role="status" className={validClose ? "info-box dialog-help" : "warn-box dialog-help"}>
+              {!isPositive(closeModal.price) ? "请输入大于 0 的成交价。"
+                : !isFraction(closeModal.ratio) ? "比例须大于 0 且不超过 1。输入 0.5 表示一半，1 表示全部。"
+                : `本地登记${Number(closeModal.ratio) === 1 ? "全部平仓" : "部分平仓"} · 原仓位 ${closeModal.pos.quantity} · 比例 ${fmtNum(Number(closeModal.ratio) * 100, 2)}%。不会向交易所发单。`}
+            </div>
             <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
-              <button type="button" className="btn" onClick={() => setCloseModal(null)}>
+              <button type="button" className="btn" disabled={busy} onClick={() => setCloseModal(null)}>
                 取消
               </button>
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busy}
+                disabled={busy || !validClose}
                 onClick={() => void submitLocalClose()}
               >
                 确认登记本地平仓
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

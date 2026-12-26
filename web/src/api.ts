@@ -900,28 +900,65 @@ export interface ResearchPayload {
   trades_sample?: Record<string, any>[];
 }
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
-  if (res.status === 401 && typeof window !== "undefined" && window.location.pathname !== "/login") {
-    window.location.replace("/login");
-    throw new Error("未登录或会话已失效，正在跳转登录页...");
+export class RequestError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
   }
-  if (!res.ok) {
-    const raw = await res.text();
-    let msg = raw || `HTTP ${res.status}`;
-    try {
-      const err = JSON.parse(raw);
-      msg = err.detail || JSON.stringify(err);
-    } catch {
-      // Keep raw plain-text body without reading stream twice
+}
+
+function requestError(status: number, raw: string): string {
+  const fallback: Record<number, string> = {
+    403: "当前账户没有操作权限", 404: "未找到对应记录", 409: "记录已变化，请刷新后重新核对",
+    422: "输入内容不符合要求，请检查后重试", 429: "请求过于频繁，请稍后重试",
+    500: "服务端处理失败", 502: "后台服务暂时不可用", 503: "服务暂时不可用", 504: "服务响应超时",
+  };
+  const generic = fallback[status] ?? "请求未完成";
+  try {
+    const error = JSON.parse(raw);
+    const detail = error?.detail ?? error?.message;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (typeof detail?.message === "string") return detail.message;
+    if (Array.isArray(detail)) {
+      // Validation errors can carry a copy of the input, including credentials. Only report field names.
+      const fields = detail.map(item => item?.loc?.slice(1).join(".")).filter(Boolean);
+      if (fields.length) return generic + "（" + fields.join("、") + "）";
     }
-    throw new Error(msg);
+  } catch {
+    if (raw.trim() && !raw.trim().startsWith("<") && raw.length < 260 && /[一-龥]/.test(raw)) return raw;
   }
-  return res.json() as Promise<T>;
+  return generic + "（" + status + "）";
+}
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  let res: Response;
+  // Limit background reads only. An in-flight write may have reached the server.
+  const readOnly = !options?.method || options.method === "GET";
+  const signal = options?.signal ?? (readOnly ? AbortSignal.timeout?.(60_000) : undefined);
+  try {
+    res = await fetch(url, {
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      ...options,
+      signal,
+    });
+  } catch (error) {
+    if (options?.signal?.aborted) throw error;
+    if (signal?.aborted) throw new RequestError(0, "读取超时，请重试。");
+    throw new RequestError(0, options?.method && options.method !== "GET"
+      ? "未收到操作回执，请先核对实际状态，避免重复提交。"
+      : "无法连接后台服务，请检查网络。");
+  }
+  if (res.status === 401 && window.location.pathname !== "/login") {
+    window.location.replace("/login");
+    throw new RequestError(401, "登录已失效，正在跳转登录页…");
+  }
+  if (!res.ok) throw new RequestError(res.status, requestError(res.status, await res.text()));
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new RequestError(res.status, "无法读取服务端回执，请核对状态后再操作。");
+  }
 }
 
 // Bound reads, including a stalled response body, before the next 30 s poll.
@@ -938,14 +975,14 @@ async function readStatus<T>(url: string, controller = new AbortController()): P
   }
 }
 
-async function getSnapshot(refresh_okx = false) {
-  const data = await readStatus<DashboardPayload>(`/api/snapshot?refresh_okx=${refresh_okx}`);
+async function getSnapshot(refresh_okx = false, signal?: AbortSignal) {
+  const data = await request<DashboardPayload>(`/api/snapshot?refresh_okx=${refresh_okx}`, {signal});
   const rows = (value: unknown) => Array.isArray(value) &&
     value.every(row => row && typeof row === "object" && !Array.isArray(row));
   if (!rows(data?.global?.accounts) || !rows(data.entry_signals) ||
       !rows(data.position_monitors) || !rows(data.alerts) ||
       typeof data.okx_config?.simulated !== "boolean" || typeof data.okx_config.configured !== "boolean" ||
-      [data.oms_orders, data.pending_oms, data.global.okx_positions, data.last_reconcile?.coverage,
+      [data.watchlist, data.oms_orders, data.pending_oms, data.global.okx_positions, data.last_reconcile?.coverage,
         data.last_reconcile?.discrepancies].some(list => list !== undefined && !rows(list))) {
     throw new Error("快照数据不完整，请重新核对账户和委托状态");
   }
@@ -1011,11 +1048,11 @@ export type LiveChoice = {
 };
 export type LiveTicket = LiveChoice & {
   ticket: string; expires: number; size: number; inst_id: string; price: number;
-  stop?: number; limit?: number; notional?: number; loss?: number; signal_date?: string;
+  stop?: number; limit?: number; notional?: number; loss?: number; signal_date?: string; position_id?: string;
 };
 export type LiveDesk = {
   configured: boolean; operator: boolean; blocked?: boolean; account?: string;
-  signals: (Omit<LiveChoice,"action"> & { signal_date:string; stop_price:number; reason:string })[];
+  signals: (Omit<LiveChoice,"action"> & { signal_date:string; stop_price:number; entry_price?: number; confirmed_at?: string; reason:string })[];
   positions: (Omit<LiveChoice,"action"> & {position_id:string; quantity:number; avg_entry_price:number; closing:boolean})[];
   confirmations: (LiveChoice & {inst_id:string; state:string; confirmed_at?:number})[];
   closures: {symbol:string; direction:Direction; exit_time:string; exit_price:number; exit_reason:string; realized_pnl:number}[];

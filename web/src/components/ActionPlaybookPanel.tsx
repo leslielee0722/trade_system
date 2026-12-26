@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, ClipboardList, ShieldAlert } from "lucide-react";
+import { Dialog } from "./Dialog";
+import { isPositive } from "../utils/inputs";
 import { api, type Market } from "../api";
 import type { CrossPageContext, PrimaryPage } from "../types/navigation";
 import { fmtNum, fmtPrice, MARKET_LABELS } from "../utils/format";
@@ -28,6 +30,7 @@ export function ActionPlaybookPanel({
   const [playbook, setPlaybook] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
   const requestId = useRef(0);
+  const actionLock = useRef(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [fillDraft, setFillDraft] = useState<{
     cand: any;
@@ -72,8 +75,9 @@ export function ActionPlaybookPanel({
   const empty = !mustExit.length && !adjustments && !topCands.length;
 
   const handleApplyBreakeven = async (item: any) => {
-    if (!item?.position_id || busyKey) return;
+    if (actionLock.current || !item?.position_id || busyKey) return;
     if (!window.confirm(`仅将 ${item.symbol} 本地止损记为 ${fmtPrice(item.recommended_stop)}？不会修改交易所保护单。`)) return;
+    actionLock.current = true;
     setBusyKey(`be:${item.position_id}`);
     try {
       await api.updateStop(item.position_id, {
@@ -86,12 +90,34 @@ export function ActionPlaybookPanel({
     } catch (e: any) {
       onToast?.(e?.message || "更新保本止损失败", true);
     } finally {
+      actionLock.current = false;
       setBusyKey(null);
     }
   };
 
+  // Match the server's lot rules and show any discrepancy before it can round the quantity down.
+  const fillProblem = (() => {
+    if (!fillDraft) return "";
+    const { cand, qty, fillPrice } = fillDraft;
+    if (cand.market !== "A_SHARE" || candidatesUnknown || !cand.is_manual_broker_market ||
+        ![cand.planned_entry_price, cand.initial_stop_price].every(v => Number.isFinite(v) && v > 0)) {
+      return "候选信息待核验，请重新读取。";
+    }
+    const minimum = /^(688|689)/.test(cand.symbol) ? 200 : 100;
+    if (!isPositive(fillPrice)) return "请输入大于 0 的实际成交价。";
+    if (!Number.isSafeInteger(Number(qty)) || Number(qty) < minimum || Number(qty) % 100 !== 0) {
+      return "本标的至少登记 " + minimum + " 股，股数须为 100 的整数倍。";
+    }
+    const limit = cand.max_chase_open_price;
+    if (limit > 0 && (cand.direction === "LONG" ? Number(fillPrice) > limit + 1e-6 : Number(fillPrice) < limit - 1e-6)) {
+      return "实际成交价超出允许范围，请核对原始成交记录。";
+    }
+    return "";
+  })();
+
   const handleConfirmRecordFill = async () => {
-    if (!fillDraft || busyKey) return;
+    if (!fillDraft || busyKey || actionLock.current || fillProblem) return;
+    actionLock.current = true;
     const { cand, fillPrice, qty } = fillDraft;
     setBusyKey(`fill:${cand.symbol}`);
     try {
@@ -115,6 +141,7 @@ export function ActionPlaybookPanel({
     } catch (e: any) {
       onToast?.(e?.message || "登记本地成交失败", true);
     } finally {
+      actionLock.current = false;
       setBusyKey(null);
     }
   };
@@ -256,9 +283,10 @@ export function ActionPlaybookPanel({
                 <div>
                   {cand.rank_index ? "排名 " + cand.rank_index + " · " : ""}
                   {cand.industry} {cand.industry_max_slots ? " (" + cand.industry_occupied_slots + "/" + cand.industry_max_slots + "席) · " : ""}
-                  建议 {cand.suggested_lot_qty} {cand.lot_unit_label} · 约 {fmtNum(cand.estimated_notional_ccy)} {cand.currency}
+                  建议 {cand.suggested_lot_qty} {cand.market === "A_SHARE" ? "股" : cand.lot_unit_label} · 约 {fmtNum(cand.estimated_notional_ccy)} {cand.currency}
                 </div>
-                {cand.is_manual_broker_market && <button type="button" className="btn btn-sm" onClick={() =>
+                {cand.is_manual_broker_market && <button aria-haspopup="dialog" type="button" className="btn btn-sm"
+                  disabled={Boolean(busyKey) || candidatesUnknown} onClick={() =>
                   setFillDraft({ cand, fillPrice: String(cand.planned_entry_price), qty: String(cand.suggested_lot_qty) })}>
                   登记本地成交
                 </button>}
@@ -270,49 +298,37 @@ export function ActionPlaybookPanel({
       )}
 
       {fillDraft && (
-        <div className="info-box" style={{ marginTop: 12 }}>
-          <div className="between" style={{ marginBottom: 8, flexWrap: "wrap", gap: 6 }}>
-            <strong>
-              登记本地成交 · {fillDraft.cand.symbol} {fillDraft.cand.name}（{entryLimit(fillDraft.cand.direction, fillDraft.cand.max_chase_open_price)} · 初始止损{" "}
-              {fmtPrice(fillDraft.cand.initial_stop_price)}）
-            </strong>
-            <button type="button" className="btn btn-sm" onClick={() => setFillDraft(null)}>
-              取消
+        <Dialog label="登记本地成交" busy={Boolean(busyKey)} onDismiss={() => setFillDraft(null)}>
+          <div className="card-header"><h2>登记本地成交 · {fillDraft.cand.symbol} {fillDraft.cand.name}</h2></div>
+          <p className="muted">
+            {entryLimit(fillDraft.cand.direction, fillDraft.cand.max_chase_open_price)} · 初始止损 {fmtPrice(fillDraft.cand.initial_stop_price)}
+          </p>
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="playbook-price">实际成交均价</label>
+              <input id="playbook-price" type="number" step="any" min={0} inputMode="decimal"
+                data-dialog-focus aria-describedby="fill-summary" value={fillDraft.fillPrice} disabled={Boolean(busyKey)}
+                onChange={(e) => setFillDraft({ ...fillDraft, fillPrice: e.target.value })} />
+            </div>
+            <div className="field">
+              <label htmlFor="playbook-qty">成交整手股数</label>
+              <input id="playbook-qty" type="number" min={100} step={100} inputMode="numeric"
+                aria-describedby="fill-summary" value={fillDraft.qty} disabled={Boolean(busyKey)}
+                onChange={(e) => setFillDraft({ ...fillDraft, qty: e.target.value })} />
+            </div>
+          </div>
+          <div id="fill-summary" className={fillProblem ? "warn-box dialog-help" : "info-box dialog-help"} role="status">
+            {fillProblem || "成交金额约 ¥" + fmtNum(Number(fillDraft.fillPrice) * Number(fillDraft.qty)) +
+              "，未计费用。只登记本地持仓，不向券商发单。"}
+          </div>
+          <div className="row" style={{ justifyContent: "flex-end", marginTop: 14 }}>
+            <button type="button" className="btn" disabled={Boolean(busyKey)} onClick={() => setFillDraft(null)}>取消</button>
+            <button type="button" className="btn btn-primary" disabled={Boolean(busyKey || fillProblem)}
+              onClick={() => void handleConfirmRecordFill()}>
+              {busyKey ? "正在核对…" : "确认登记本地成交"}
             </button>
           </div>
-          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            <label style={{ fontSize: 12.5 }}>
-              实际成交均价：
-              <input
-                type="number"
-                step="0.01"
-                className="control-input"
-                style={{ width: 120, marginLeft: 6 }}
-                value={fillDraft.fillPrice}
-                onChange={(e) => setFillDraft({ ...fillDraft, fillPrice: e.target.value })}
-              />
-            </label>
-            <label style={{ fontSize: 12.5 }}>
-              成交整手股数：
-              <input
-                type="number"
-                step="100"
-                className="control-input"
-                style={{ width: 120, marginLeft: 6 }}
-                value={fillDraft.qty}
-                onChange={(e) => setFillDraft({ ...fillDraft, qty: e.target.value })}
-              />
-            </label>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={busyKey === `fill:${fillDraft.cand.symbol}`}
-              onClick={() => void handleConfirmRecordFill()}
-            >
-              确认写入本地持仓（经统一事前风控）
-            </button>
-          </div>
-        </div>
+        </Dialog>
       )}
     </section>
   );

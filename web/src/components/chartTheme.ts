@@ -23,7 +23,7 @@ export const chartOptions: DeepPartial<ChartOptions> = {
     vertLines: { color: "#f0f3f8" },
     horzLines: { color: "#e7ecf3" },
   },
-  rightPriceScale: { borderColor: chartColors.line },
+  rightPriceScale: { borderColor: chartColors.line, entireTextOnly: true },
   timeScale: { borderColor: chartColors.line, lockVisibleTimeRangeOnResize: true },
   crosshair: {
     mode: 0,

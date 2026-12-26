@@ -1,3 +1,5 @@
+import { Dialog } from "./Dialog";
+import { isPositive } from "../utils/inputs";
 import { displayCode } from "../utils/labels";
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw, ShieldAlert, X } from "lucide-react";
@@ -10,7 +12,7 @@ import {
   type OrderPreviewResponse,
 } from "../api";
 import type { DisplayTimezone } from "../types/navigation";
-import { fmtNum, fmtPrice, fmtTimeShort, MARKET_LABELS, resolveDefaultInstId } from "../utils/format";
+import { fmtNum, fmtPrice, fmtTimeShort, MARKET_LABELS, matchesSwapInstrument, pendingOrders, resolveDefaultInstId } from "../utils/format";
 
 // Durable in-memory fallback when window.sessionStorage is disabled or throws SecurityError/QuotaExceededError.
 // Ensures cross-minute / post-timeout retries still reuse the exact same client intent_id.
@@ -70,7 +72,7 @@ export interface OrderDrawerSeed {
 }
 
 interface Props {
-  seed: OrderDrawerSeed | null;
+  seed: OrderDrawerSeed;
   snapshot: DashboardPayload;
   okxAllowed: boolean;
   tz?: DisplayTimezone;
@@ -81,23 +83,25 @@ interface Props {
 
 export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", onClose, onSubmitted, onError }: Props) {
   const isDemo = snapshot.okx_config?.simulated ?? true;
+  const initialEnv = useRef(isDemo);
+  const envChanged = initialEnv.current !== isDemo;
   const currentEnv: "demo" | "live" = isDemo ? "demo" : "live";
 
-  const [channel, setChannel] = useState<"OKX" | "LOCAL">("OKX");
-  const [market, setMarket] = useState<Market>("BTC");
-  const [symbol, setSymbol] = useState("BTC/USDT");
-  const [instId, setInstId] = useState("BTC-USDT-SWAP");
+  const [channel, setChannel] = useState<"OKX" | "LOCAL">(seed.market === "A_SHARE" ? "LOCAL" : seed.channel);
+  const [market, setMarket] = useState<Market>(seed.market);
+  const [symbol, setSymbol] = useState(seed.symbol);
+  const [instId, setInstId] = useState(() => seed.instId || resolveDefaultInstId(seed.market, seed.symbol));
   const [instType, setInstType] = useState<"SWAP">("SWAP");
-  const [direction, setDirection] = useState<Direction>("LONG");
+  const [direction, setDirection] = useState<Direction>(seed.direction);
   const [orderType, setOrderType] = useState<"market" | "limit">("market");
   const [limitPrice, setLimitPrice] = useState("");
-  const [stopPrice, setStopPrice] = useState("");
-  const [leverage, setLeverage] = useState("2");
+  const [stopPrice, setStopPrice] = useState(seed.stopPrice && seed.stopPrice > 0 ? String(seed.stopPrice) : "");
+  const [leverage, setLeverage] = useState(String(seed.market === "A_SHARE" ? 1 : (seed.leverage ?? 2)));
   const [sizeMode, setSizeMode] = useState<"BASE" | "CONTRACTS">("BASE");
-  const [baseQtyInput, setBaseQtyInput] = useState("");
+  const [baseQtyInput, setBaseQtyInput] = useState(seed.suggestedBaseQty && seed.suggestedBaseQty > 0 ? String(seed.suggestedBaseQty) : "");
   const [contractsInput, setContractsInput] = useState("");
-  const [localEntryPrice, setLocalEntryPrice] = useState("");
-  const [localNotes, setLocalNotes] = useState("");
+  const [localEntryPrice, setLocalEntryPrice] = useState(seed.entryPrice && seed.entryPrice > 0 ? String(seed.entryPrice) : "");
+  const [localNotes, setLocalNotes] = useState(seed.strategyName ? `源自信号 ${seed.strategyName}` : "");
   const [reason, setReason] = useState("");
   const [invalidation, setInvalidation] = useState("");
   const [exitRule, setExitRule] = useState("");
@@ -113,98 +117,36 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
 
   const submitLockRef = useRef(false);
   const reqSeqRef = useRef(0);
-  const triggerElRef = useRef<HTMLElement | null>(null);
-  const dialogHeadingRef = useRef<HTMLDivElement | null>(null);
-
-  const closeAndRestoreFocus = () => {
-    const prevEl = triggerElRef.current;
-    onClose();
-    window.requestAnimationFrame(() => {
-      if (prevEl && typeof prevEl.focus === "function" && document.contains(prevEl)) {
-        prevEl.focus({ preventScroll: true });
-      }
-    });
+  const [submissionError, setSubmissionError] = useState("");
+  const resetInstrumentDraft = () => {
+    setStopPrice("");
+    setLimitPrice("");
+    setBaseQtyInput("");
+    setContractsInput("");
+    setLocalEntryPrice("");
+    setLocalNotes("");
+    setLiveConfirmed(false);
+    setPreview(null);
+    setPreviewErr("");
+    setQuoteReverifyRequired(false);
+    setQuoteExpiredNotice("");
+    reqSeqRef.current += 1;
   };
 
-  // Capture trigger focus on open, move focus into drawer, and support Escape key
-  useEffect(() => {
-    if (!seed) return;
-    triggerElRef.current = document.activeElement as HTMLElement | null;
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const raf = window.requestAnimationFrame(() => {
-      dialogHeadingRef.current?.focus({ preventScroll: true });
-    });
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && !submitLockRef.current) {
-        ev.preventDefault();
-        closeAndRestoreFocus();
-      }
-      if (ev.key !== "Tab") return;
-      const drawer = dialogHeadingRef.current?.closest('[role="dialog"]');
-      if (!drawer) return;
-      // The precheck and channel can change which fields are available while the drawer is open.
-      const focusable = Array.from(drawer.querySelectorAll<HTMLElement>(
-        'button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], [tabindex="0"]',
-      )).filter((element) => element.tabIndex >= 0 && element.getClientRects().length > 0);
-      const index = focusable.findIndex((element) => element === document.activeElement);
-      if (index === -1 || (ev.shiftKey ? index === 0 : index === focusable.length - 1)) {
-        ev.preventDefault();
-        focusable[ev.shiftKey ? focusable.length - 1 : 0]?.focus();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.body.style.overflow = overflow;
-      window.cancelAnimationFrame(raf);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seed]);
-
-  // Re-initialize cleanly whenever seed changes
-  useEffect(() => {
-    if (!seed) return;
-    reqSeqRef.current += 1;
-    setPreview(null);
-    setPreviewErr("");
-    setLiveConfirmed(false);
-    setQuoteReverifyRequired(false);
-    setQuoteExpiredNotice("");
-
-    const effChannel: "OKX" | "LOCAL" = seed.market === "A_SHARE" ? "LOCAL" : seed.channel;
-    setChannel(effChannel);
-    setMarket(seed.market);
-    setSymbol(seed.symbol);
-    setInstId(seed.instId || resolveDefaultInstId(seed.market, seed.symbol));
-    setInstType("SWAP");
-    setDirection(seed.direction);
-    setOrderType("market");
-    setLimitPrice("");
-    setStopPrice(seed.stopPrice && seed.stopPrice > 0 ? String(seed.stopPrice) : "");
-    setLeverage(String(seed.leverage && seed.leverage >= 1 ? seed.leverage : seed.market === "A_SHARE" ? 1 : 2));
-    setSizeMode("BASE");
-    setBaseQtyInput(seed.suggestedBaseQty && seed.suggestedBaseQty > 0 ? String(seed.suggestedBaseQty) : "");
-    setContractsInput("");
-    setLocalEntryPrice(seed.entryPrice && seed.entryPrice > 0 ? String(seed.entryPrice) : "");
-    setLocalNotes(seed.strategyName ? `源自信号 ${seed.strategyName}` : "");
-  }, [seed]);
+  const handleSymbolChange = (value: string) => {
+    resetInstrumentDraft();
+    const next = value.trim().toUpperCase();
+    setSymbol(next);
+    setInstId(next ? resolveDefaultInstId(market, next) : "");
+  };
 
   const handleInstChange = (nextInst: string) => {
-    reqSeqRef.current += 1;
-    setPreview(null);
-    setPreviewErr("");
-    setQuoteReverifyRequired(false);
-    setQuoteExpiredNotice("");
-    setInstId(nextInst.toUpperCase());
+    resetInstrumentDraft();
+    setInstId(nextInst.trim().toUpperCase());
   };
 
   const handleMarketChange = (nextMarket: Market) => {
-    reqSeqRef.current += 1;
-    setPreview(null);
-    setPreviewErr("");
-    setQuoteReverifyRequired(false);
-    setQuoteExpiredNotice("");
+    resetInstrumentDraft();
     setMarket(nextMarket);
     if (nextMarket === "A_SHARE") {
       setChannel("LOCAL");
@@ -227,12 +169,14 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
     }
   };
 
+  const instrument = instId.trim().toUpperCase();
+  const instrumentMismatch = channel === "OKX" && !matchesSwapInstrument(market, symbol, instrument);
   const signal =
-    seed?.signal &&
+    seed.signal &&
     seed.market === market &&
     seed.symbol === symbol &&
     seed.direction === direction &&
-    (channel === "LOCAL" || (seed.instId || resolveDefaultInstId(market, symbol)) === instId)
+    !instrumentMismatch
       ? seed.signal
       : undefined;
   const trailMa = snapshot.framework_config?.pullback_ma_period ?? 30;
@@ -248,11 +192,21 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
 
   // Authoritative server-side preview for OKX orders (discards out-of-order late responses via seqRef)
   const runPreview = async (fromAutoExpiry = false) => {
-    if (!seed || channel !== "OKX") return;
+    if (channel !== "OKX" || envChanged || submitLockRef.current) return;
+    if (instrumentMismatch) {
+      setPreviewErr("标的代码与合约代码不一致，请先核对");
+      return;
+    }
     const slNum = Number(stopPrice);
-    if (!slNum || slNum <= 0) {
+    if (!isPositive(stopPrice)) {
       setPreview(null);
       setPreviewErr("请填写有效的止损价后自动核算合约张数与风险");
+      return;
+    }
+    const quantity = sizeMode === "BASE" ? baseQtyInput : contractsInput;
+    if (!isPositive(leverage) || (quantity && !isPositive(quantity)) ||
+        (orderType === "limit" && !isPositive(limitPrice))) {
+      setPreviewErr("请核对数量、杠杆与价格后再预检");
       return;
     }
     const seq = ++reqSeqRef.current;
@@ -307,7 +261,8 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
     setLiveConfirmed(false);
     setQuoteReverifyRequired(false);
     setQuoteExpiredNotice("");
-    if (!seed || channel !== "OKX") return;
+    setSubmissionError("");
+    if (channel !== "OKX" || envChanged || submitLockRef.current) return;
     const t = window.setTimeout(() => {
       void runPreview(false);
     }, 260);
@@ -315,6 +270,7 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     seed,
+    envChanged,
     channel,
     okxAllowed,
     currentEnv,
@@ -334,29 +290,31 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
 
   // Proactive 90-second quote expiration timer: refreshes preview & requires manual re-verification (NEVER auto-resends!)
   useEffect(() => {
-    if (!seed || channel !== "OKX" || !preview?.quoted_at) return;
+    if (channel !== "OKX" || !preview?.quoted_at) return;
     const quotedMs = Date.parse(preview.quoted_at);
-    if (Number.isNaN(quotedMs)) return;
-    const remainingMs = Math.max(250, QUOTE_TTL_MS - (Date.now() - quotedMs));
+    const age = Date.now() - quotedMs;
+    // A provider returning the same old quote must not cause a request loop.
+    if (!Number.isFinite(age) || age < -5_000 || age >= QUOTE_TTL_MS || envChanged) return;
+    const remainingMs = Math.max(1, QUOTE_TTL_MS - age);
     const timer = window.setTimeout(() => {
       setLiveConfirmed(false);
       setQuoteReverifyRequired(true);
-      setQuoteExpiredNotice("报价已满 90 秒，系统已自动刷新预检报价（未自动发单），请勾选复核确认后再提交。");
+      setQuoteExpiredNotice("报价已满 90 秒。请复核刷新后的报价再提交，系统不会自动发单。");
       void runPreview(true);
     }, remainingMs);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seed, channel, preview?.quoted_at]);
+  }, [seed, channel, preview?.quoted_at, envChanged]);
 
-  if (!seed) return null;
 
   const quoteMatched =
     preview !== null &&
     preview.inst_id === instId.trim().toUpperCase() &&
     preview.environment === currentEnv &&
-    preview.quote_price !== null &&
+    preview.quote_price !== null && Number.isFinite(preview.quote_price) &&
     preview.quote_price > 0 &&
     preview.quoted_at !== null &&
+    Date.now() - Date.parse(preview.quoted_at) >= -5_000 &&
     Date.now() - Date.parse(preview.quoted_at) < QUOTE_TTL_MS;
 
   const applyQuickStop = (pct: number) => {
@@ -370,17 +328,17 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
   const perm = snapshot.execution_permission;
   const localBlockers = [...(perm?.local_blocking_reasons || [])];
   if (channel === "LOCAL") {
+    if (!perm?.local_ledger_allowed && !localBlockers.length) localBlockers.push("账户暂不允许本地开仓，请核查风控限制");
     const account = snapshot.global.accounts.find((a) => a.market === market);
     if (account?.cooldown_until) localBlockers.push(`市场冷静期未解除 · ${account.cooldown_until}`);
-    if (snapshot.pending_oms?.some((o) => o.market === market && o.symbol === symbol)) {
+    if (pendingOrders(snapshot).some((o) => o.market === market && o.symbol === symbol)) {
       localBlockers.push("该标的有待确认委托，请先对账");
     }
     const ep = Number(localEntryPrice);
     const sl = Number(stopPrice);
-    const qty = Number(baseQtyInput);
-    if (!ep || ep <= 0) localBlockers.push("请输入有效的入场成交价");
-    if (!sl || sl <= 0) localBlockers.push("请输入有效的初始止损价");
-    if (!qty || qty <= 0) localBlockers.push("请输入大于 0 的数量");
+    if (!isPositive(localEntryPrice)) localBlockers.push("请输入有效的入场成交价");
+    if (!isPositive(stopPrice)) localBlockers.push("请输入有效的初始止损价");
+    if (!isPositive(baseQtyInput)) localBlockers.push("请输入大于 0 的数量");
     if (ep > 0 && sl > 0) {
       if (direction === "LONG" && sl >= ep) localBlockers.push("做多止损价必须低于入场价");
       if (direction === "SHORT" && sl <= ep) localBlockers.push("做空止损价必须高于入场价");
@@ -391,10 +349,16 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
     ? [...preview.blocking_reasons]
     : [...(perm?.blocking_reasons || []), previewErr || "正在等待合约规格与报价核算"];
 
-  // The latest account check can revoke a previously valid quote while this drawer is open.
-  if (channel === "OKX" && !okxAllowed) {
-    const blocker = perm?.blocking_reasons?.[0] || "账户增仓许可未通过，请先核对通道、委托与止损保护";
-    if (!okxServerBlockers.includes(blocker)) okxServerBlockers.unshift(blocker);
+  if (channel === "OKX") {
+    if (instrumentMismatch) okxServerBlockers.push("标的代码与合约代码不一致，请先核对");
+    if (envChanged) okxServerBlockers.push("交易环境已变化，请关闭抽屉后重新预检");
+    if (!okxAllowed) okxServerBlockers.push(...(perm?.blocking_reasons?.length
+      ? perm.blocking_reasons : ["账户增仓许可未通过，请先核对通道、委托与止损保护"]));
+    if (!instId.trim()) okxServerBlockers.push("请输入永续合约代码");
+    if (!isPositive(stopPrice)) okxServerBlockers.push("请输入有效的止损价");
+    if (orderType === "limit" && !isPositive(limitPrice)) okxServerBlockers.push("限价必须大于 0");
+    const desired = sizeMode === "BASE" ? baseQtyInput : contractsInput;
+    if (desired && !isPositive(desired)) okxServerBlockers.push("委托数量必须大于 0");
   }
   if (channel === "OKX" && preview && preview.contracts <= 0 && !okxServerBlockers.some((b) => b.includes("步长"))) {
     okxServerBlockers.push("换算后可提交张数为 0（低于最小下单步长），禁止提交");
@@ -416,6 +380,17 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
   const needsOverride = channel === "OKX" && Boolean(preview?.strategy_diff.length);
 
   const planBlockers: string[] = [];
+  if (snapshot.kill_switch?.active) planBlockers.push("当前已禁止新开仓");
+  if (!symbol.trim()) planBlockers.push("请输入标的代码");
+  if (!isPositive(leverage) || Number(leverage) < 1 || Number(leverage) > (market === "A_SHARE" ? 1 : 15)) {
+    planBlockers.push("请核对杠杆倍数");
+  }
+  if (signal && !snapshot.entry_signals?.some(current =>
+    current.market === signal.market && current.symbol === signal.symbol && current.direction === signal.direction &&
+    current.signal_date === signal.signal_date && current.approved === signal.approved &&
+    current.entry_price === signal.entry_price && current.stop_price === signal.stop_price &&
+    current.suggested_qty === signal.suggested_qty
+  )) planBlockers.push("候选信号已更新，请重新选择并预检");
   if (signal && !signal.approved) {
     planBlockers.push(`该信号已被策略拦截（${signal.block_reason || "不满足规则"}），不可提交`);
   }
@@ -429,15 +404,16 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
     planBlockers.push("实盘模式下请勾选真实资金委托确认框");
   }
 
-  const combinedBlockers = [
+  const combinedBlockers = Array.from(new Set([
     ...(channel === "LOCAL" ? localBlockers : okxServerBlockers),
     ...planBlockers,
-  ];
+  ]));
 
   const planComplete = Boolean(
     plan.reason && plan.invalidation && plan.exit_rule && (!needsOverride || plan.override_reason)
   );
   const canSubmit =
+    !combinedBlockers.length &&
     !quoteReverifyRequired &&
     planComplete &&
     (!signal || signal.approved) &&
@@ -456,6 +432,7 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
       return;
     }
     submitLockRef.current = true;
+    setSubmissionError("");
     setSubmitting(true);
     try {
       if (channel === "LOCAL") {
@@ -471,8 +448,8 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
           strategy_name: signal?.strategy || "manual_local",
           notes: localNotes || "本地手工录单（未发往交易所）",
         });
-        onSubmitted(`已写入本地账本：${market} ${symbol} ${direction}（未向交易所发单）`);
-        closeAndRestoreFocus();
+        onSubmitted(`已写入本地账本：${MARKET_LABELS[market]} ${symbol} ${displayCode(direction)}（未向交易所发单）`);
+        onClose();
       } else if (preview) {
         const draftKey = `yc_okx_intent_v1:${isDemo ? "demo" : "live"}:${preview.inst_id}:${direction}:${preview.contracts}:${Number(stopPrice)}:${Number(leverage) || 1}:${orderType}:${limitPrice || ""}`;
         const activeIntentId = resolveDraftIntentId(draftKey);
@@ -498,10 +475,12 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
         onSubmitted(
           `已提交 OKX ${isDemo ? "模拟盘" : "实盘"}委托：${preview.inst_id} ${preview.contracts} ${preview.inst_type === "SWAP" ? "张" : preview.ct_val_ccy} · 状态 ${displayCode(res.status)} · 意图 ${activeIntentId}`
         );
-        closeAndRestoreFocus();
+        onClose();
       }
     } catch (e: any) {
-      onError(e?.message || "提交失败");
+      const message = e?.message || "提交失败，请核对账本和委托状态";
+      setSubmissionError(message);
+      onError(message);
     } finally {
       submitLockRef.current = false;
       setSubmitting(false);
@@ -512,16 +491,9 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
     channel === "LOCAL" ? "仅写本地账本" : isDemo ? "提交 OKX 模拟委托" : "确认实盘委托";
 
   return (
-    <div className="drawer-overlay" onClick={closeAndRestoreFocus}>
-      <div
-        className="drawer-panel"
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="order-drawer-title"
-      >
+    <Dialog label="统一下单与风控预检" variant="drawer" onDismiss={onClose} busy={submitting}>
         <div className="drawer-header">
-          <div ref={dialogHeadingRef} tabIndex={-1} style={{ outline: "none" }}>
+          <div data-dialog-focus tabIndex={-1} style={{ outline: "none" }}>
             <div id="order-drawer-title" style={{ fontWeight: 700, fontSize: 16 }}>
               统一下单与风控预检
             </div>
@@ -533,12 +505,12 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
                 : "OKX 实盘交易通道（真实资金）"}
             </div>
           </div>
-          <button type="button" className="btn btn-icon" onClick={closeAndRestoreFocus} aria-label="关闭下单抽屉">
+          <button type="button" className="btn btn-icon" onClick={onClose} disabled={submitting} aria-label="关闭下单抽屉">
             <X size={16} />
           </button>
         </div>
 
-        <div className="drawer-body">
+        <fieldset className="drawer-body" disabled={submitting}>
           {/* Step 1: Account & Channel */}
           <div className="card" style={{ padding: 12 }}>
             <div className="kpi-label">
@@ -554,8 +526,8 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
                 className={`pill-btn ${channel === "OKX" ? "active" : ""}`}
                 disabled={market === "A_SHARE"}
                 onClick={() => {
-                  reqSeqRef.current += 1;
-                  setPreview(null);
+                  if (channel === "OKX") return;
+                  resetInstrumentDraft();
                   setChannel("OKX");
                 }}
               >
@@ -566,8 +538,8 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
                 aria-pressed={channel === "LOCAL"}
                 className={`pill-btn ${channel === "LOCAL" ? "active" : ""}`}
                 onClick={() => {
-                  reqSeqRef.current += 1;
-                  setPreview(null);
+                  if (channel === "LOCAL") return;
+                  resetInstrumentDraft();
                   setChannel("LOCAL");
                 }}
               >
@@ -596,7 +568,7 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
               </div>
               <div className="field">
                 <label htmlFor="drawer-symbol">内部标的</label>
-                <input id="drawer-symbol" value={symbol} onChange={(e) => setSymbol(e.target.value)} />
+                <input id="drawer-symbol" value={symbol} onChange={(e) => handleSymbolChange(e.target.value)} />
               </div>
               {channel === "OKX" && (
                 <div className="field">
@@ -606,7 +578,7 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
               )}
               <div className="field">
                 <label htmlFor="drawer-direction">方向</label>
-                <select id="drawer-direction" value={direction} onChange={(e) => setDirection(e.target.value as Direction)}>
+                <select id="drawer-direction" value={direction} onChange={(e) => { resetInstrumentDraft(); setDirection(e.target.value as Direction); }}>
                   <option value="LONG">做多</option>
                   {market !== "A_SHARE" && <option value="SHORT">做空</option>}
                 </select>
@@ -942,10 +914,12 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
               </span>
             </label>
           )}
-        </div>
+        </fieldset>
 
         {/* Submit Footer: Blocking Reasons Placed Directly Above Submit Buttons! */}
         <div className="drawer-footer">
+          {submissionError && <div className="warn-box" role="alert">{submissionError}</div>}
+          {submitting && <div className="info-box" role="status">已发送，正在等待回执。请勿重复提交。</div>}
           {combinedBlockers.length > 0 && (
             <div className="blocker-box" role="status" tabIndex={0} style={{ maxHeight: 120, overflowY: "auto" }}>
               <div className="row" style={{ gap: 6, fontWeight: 650, marginBottom: 4 }}>
@@ -959,10 +933,16 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
             </div>
           )}
 
+          {canSubmit && (
+            <div className="order-summary" role="status">
+              <strong>{channel === "LOCAL" ? "本地记账" : isDemo ? "模拟盘" : "实盘"} · {displayCode(direction)} {channel === "OKX" ? instrument : symbol}</strong>
+              <span>{channel === "OKX" ? `${preview?.contracts} 张` : `数量 ${baseQtyInput}`} · 止损 {stopPrice}</span>
+            </div>
+          )}
           <div className="between">
-            <small>意图编号自动复用防重发 · 超时绝不自动重发</small>
+            <small>{channel === "LOCAL" ? "仅记录本地成交，不发送交易所委托" : "复用意图编号防重发 · 超时不自动重发"}</small>
             <div className="row" style={{ gap: 8 }}>
-              <button type="button" className="btn" onClick={closeAndRestoreFocus}>
+              <button type="button" className="btn" onClick={onClose} disabled={submitting}>
                 取消
               </button>
               <button
@@ -978,7 +958,6 @@ export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", 
             </div>
           </div>
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 }

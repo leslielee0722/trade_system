@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowLeft,
+  ArrowLeftRight,
   Briefcase,
   CandlestickChart,
   ChevronRight,
@@ -11,20 +12,18 @@ import {
   LogOut,
   MoreHorizontal,
   RefreshCw,
+  Search,
   Shield,
   ShieldOff,
   SlidersHorizontal,
 } from "lucide-react";
-import { api, type DashboardPayload, type Market } from "./api";
+import { api, type Market } from "./api";
 import { OperationalBanner } from "./components/OperationalBanner";
-import { OrderDrawer, type OrderDrawerSeed } from "./components/OrderDrawer";
+import type { OrderDrawerSeed } from "./components/OrderDrawer";
+import { LoadBoundary, LoadingPanel } from "./components/LoadBoundary";
+import { QuickFinder } from "./components/QuickFinder";
+import { useSnapshot } from "./hooks/useSnapshot";
 import { TimeText } from "./components/TimeText";
-import { PositionsOrdersPage } from "./pages/PositionsOrdersPage";
-import { ManualLivePage } from "./pages/ManualLivePage";
-import { ResearchPage } from "./pages/ResearchPage";
-import { RiskReconcilePage } from "./pages/RiskReconcilePage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { SignalsChartsPage } from "./pages/SignalsChartsPage";
 import { WorkbenchPage } from "./pages/WorkbenchPage";
 import {
   type CrossPageContext,
@@ -37,10 +36,17 @@ import {
   type RiskPageState,
   type SettingsPageState,
   type SignalsPageState,
-  type SnapshotLoadState,
 } from "./types/navigation";
 import { deriveOperationalEvents } from "./utils/events";
 import { resolveDefaultInstId } from "./utils/format";
+
+const ManualLivePage = lazy(() => import("./pages/ManualLivePage").then(module => ({ default: module.ManualLivePage })));
+const PositionsOrdersPage = lazy(() => import("./pages/PositionsOrdersPage").then(module => ({ default: module.PositionsOrdersPage })));
+const ResearchPage = lazy(() => import("./pages/ResearchPage").then(module => ({ default: module.ResearchPage })));
+const RiskReconcilePage = lazy(() => import("./pages/RiskReconcilePage").then(module => ({ default: module.RiskReconcilePage })));
+const SettingsPage = lazy(() => import("./pages/SettingsPage").then(module => ({ default: module.SettingsPage })));
+const SignalsChartsPage = lazy(() => import("./pages/SignalsChartsPage").then(module => ({ default: module.SignalsChartsPage })));
+const OrderDrawer = lazy(() => import("./components/OrderDrawer").then(module => ({ default: module.OrderDrawer })));
 
 const NAV_ITEMS: { id: PrimaryPage; icon: typeof LayoutGrid }[] = [
   { id: "workbench", icon: LayoutGrid },
@@ -99,6 +105,7 @@ function readSafeUrlState(): {
  * Writes ONLY page & non-sensitive filters (market, tz) to browser history.
  * NEVER writes account identifiers, order IDs, intent IDs, credentials, or drafts into the URL!
  */
+let historyIndex: number = Number.isInteger(window.history.state?.terminalIndex) ? window.history.state.terminalIndex : 0;
 function writeSafeUrlState(
   page: PrimaryPage,
   marketFilter: "ALL" | Market,
@@ -113,11 +120,13 @@ function writeSafeUrlState(
     if (tz === "UTC") params.set("tz", "utc");
     const qs = params.toString();
     const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}`;
-    if (nextUrl === `${window.location.pathname}${window.location.search}`) return;
-    if (replace) {
-      window.history.replaceState({ page }, "", nextUrl);
+    const same = nextUrl === `${window.location.pathname}${window.location.search}`;
+    if (same && window.history.state?.terminalIndex === historyIndex) return;
+    if (replace || same) {
+      window.history.replaceState({ page, terminalIndex: historyIndex }, "", nextUrl);
     } else {
-      window.history.pushState({ page }, "", nextUrl);
+      window.history.pushState({ page, terminalIndex: historyIndex + 1 }, "", nextUrl);
+      historyIndex += 1;
     }
   } catch {
     // Ignore history API restrictions in embedded sandboxes
@@ -128,20 +137,14 @@ export default function App() {
   const mobile = useSyncExternalStore(subscribeNav, () => compactNav.matches);
   const initialUrl = useMemo(() => readSafeUrlState(), []);
 
+  const [liveView, setLiveView] = useState(false);
   const [page, setPage] = useState<PrimaryPage>(initialUrl.page);
   const [tz, setTz] = useState<DisplayTimezone>(initialUrl.tz);
   const [navContext, setNavContext] = useState<CrossPageContext | null>(null);
 
   useEffect(() => {
-    document.title = PAGE_LABELS[page].full + " · YC 量化终端";
-  }, [page]);
-
-  // 4-State Snapshot Machine: LOADING | READY | INITIAL_ERROR | STALE_LOST
-  const [data, setData] = useState<DashboardPayload | null>(null);
-  const [snapshotState, setSnapshotState] = useState<SnapshotLoadState>("LOADING");
-  const [snapshotError, setSnapshotError] = useState("");
-  const [lastSuccessAt, setLastSuccessAt] = useState<string | null>(null);
-  const [retryingSnapshot, setRetryingSnapshot] = useState(false);
+    document.title = (liveView ? "OKX 实盘待确认" : PAGE_LABELS[page].full) + " · YC 量化终端";
+  }, [page, liveView]);
 
   const [scanning, setScanning] = useState(false);
   const [pushOnScan, setPushOnScan] = useState(false);
@@ -196,11 +199,30 @@ export default function App() {
   });
 
   const [orderSeed, setOrderSeed] = useState<OrderDrawerSeed | null>(null);
-  const [liveView, setLiveView] = useState(false);
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
 
-  const snapshotReqSeqRef = useRef(0);
-  const hasLoadedDataRef = useRef(false);
+  const [finding, setFinding] = useState(false);
+  const dismissOrder = useCallback(() => setOrderSeed(null), []);
+  const dismissSensitive = useCallback(() => {
+    setFinding(false);
+    setOrderSeed(null);
+  }, []);
+  const { data, snapshotState, lastSuccessAt, snapshotError, retryingSnapshot, loadSnapshot } = useSnapshot(dismissSensitive);
+
+  useEffect(() => {
+    const openFinder = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey ||
+          !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k" ||
+          snapshotState !== "READY" || liveView || orderSeed || document.querySelector('[aria-modal="true"]')) return;
+      event.preventDefault();
+      setFinding(true);
+    };
+    window.addEventListener("keydown", openFinder);
+    return () => window.removeEventListener("keydown", openFinder);
+  }, [snapshotState, orderSeed, liveView]);
+  const quickBlockLock = useRef(false);
+  const [blockingNew, setBlockingNew] = useState(false);
+  const scanLock = useRef(false);
   const pageTitleRef = useRef<HTMLHeadingElement | null>(null);
   const scrollAndFocusMemRef = useRef<
     Partial<Record<PrimaryPage, { scrollY: number; triggerEl: HTMLElement | null }>>
@@ -222,65 +244,38 @@ export default function App() {
     return () => window.clearInterval(t);
   }, []);
 
-  // Strictly read-only snapshot loader with monotonic request sequence guard (discards late out-of-order responses!)
-  const loadSnapshot = useCallback(async (refreshOkx = false, isManualRetry = false) => {
-    const seq = ++snapshotReqSeqRef.current;
-    if (isManualRetry) setRetryingSnapshot(true);
-    try {
-      const snap = await api.getSnapshot(refreshOkx);
-      if (seq !== snapshotReqSeqRef.current) return null;
-      const receivedIso = new Date().toISOString();
-      hasLoadedDataRef.current = true;
-      setData(snap);
-      setLastSuccessAt(receivedIso);
-      setSnapshotError("");
-      setSnapshotState("READY");
-      setClockNow(Date.now());
-      return snap;
-    } catch (e: any) {
-      if (seq !== snapshotReqSeqRef.current) return null;
-      const errMsg = e?.message || "无法获取只读状态快照";
-      setSnapshotError(errMsg);
-      setOrderSeed(null);
-      if (!hasLoadedDataRef.current) {
-        setSnapshotState("INITIAL_ERROR");
-      } else {
-        setSnapshotState("STALE_LOST");
-      }
-      return null;
-    } finally {
-      if (seq === snapshotReqSeqRef.current) {
-        setRetryingSnapshot(false);
-      }
-    }
+  useEffect(() => {
+    api.getAuthStatus().then(a => setAuthInfo({ auth_enabled: a.auth_enabled, username: a.username })).catch(() => {});
   }, []);
 
-  // Initial mount: read-only auth check + read-only snapshot (NEVER starts a scan!)
-  useEffect(() => {
-    api
-      .getAuthStatus()
-      .then((a) => setAuthInfo({ auth_enabled: a.auth_enabled, username: a.username }))
-      .catch(() => {});
-    void loadSnapshot(false, false);
-  }, [loadSnapshot]);
-
-  // Periodic 30s strictly read-only polling
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      void loadSnapshot(false, false);
-    }, 30_000);
-    return () => window.clearInterval(id);
-  }, [loadSnapshot]);
+  useEffect(() => { setClockNow(Date.now()); }, [lastSuccessAt]);
 
   // Sync non-sensitive URL parameters when page / signals marketFilter / tz changes
   useEffect(() => {
     writeSafeUrlState(page, signalsState.marketFilter, tz, true);
   }, [page, signalsState.marketFilter, tz]);
 
+  // Draft contents (including credentials) never leave the local form.
+  const settingsDirty = useRef(false);
+  const setSettingsDirty = useCallback((changed: boolean) => { settingsDirty.current = changed; }, []);
+  const canLeaveSettings = useCallback((target?: PrimaryPage) => {
+    if (target === "settings" || !settingsDirty.current) return true;
+    if (!window.confirm("设置中有尚未保存的修改。离开将丢弃这些修改，确定离开吗？")) return false;
+    return true;
+  }, []);
+
   // Browser Back / Forward restoration
   useEffect(() => {
-    const onPopState = () => {
+    const onPopState = (event: PopStateEvent) => {
       const next = readSafeUrlState();
+      const step = event.state?.terminalIndex;
+      if (!canLeaveSettings(next.page)) {
+        if (Number.isInteger(step) && step !== historyIndex) window.history.go(historyIndex - step);
+        else writeSafeUrlState(page, signalsState.marketFilter, tz);
+        return;
+      }
+      if (Number.isInteger(step)) historyIndex = step;
+      setFinding(false);
       setPage(next.page);
       setTz(next.tz);
       setNavContext(null);
@@ -296,11 +291,12 @@ export default function App() {
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [data]);
+  }, [data, page, signalsState.marketFilter, tz, canLeaveSettings]);
 
   // Unified Navigate with Cross-Page Context, Scroll Memory & Focus Move
   const handleNavigate = useCallback(
     (nextPage: PrimaryPage, ctx?: CrossPageContext) => {
+      if (!canLeaveSettings(nextPage)) return;
       if (nextPage === "positions" && ctx?.section === "oms") nextPage = "orders";
       scrollAndFocusMemRef.current[page] = {
         scrollY: typeof window !== "undefined" ? window.scrollY : 0,
@@ -340,6 +336,8 @@ export default function App() {
               marketFilter: ctx.market,
               selectedMarket: ctx.market,
               selectedSymbol: ctx.symbol,
+              listSearch: "",
+              listScrollTop: 0,
               selectedDirection: ctx.direction,
               selectedSignalDate: ctx.signalDate,
             };
@@ -379,15 +377,20 @@ export default function App() {
         if (ctx || nextPage !== page) {
           window.scrollTo(0, 0);
         }
-        pageTitleRef.current?.focus({ preventScroll: true });
+        // A fast keyboard user may already be interacting with the destination.
+        if (!document.querySelector("main")?.contains(document.activeElement) ||
+            document.activeElement === scrollAndFocusMemRef.current[page]?.triggerEl) {
+          pageTitleRef.current?.focus({ preventScroll: true });
+        }
       });
     },
-    [page, signalsState.marketFilter, tz, data]
+    [page, signalsState.marketFilter, tz, data, canLeaveSettings]
   );
 
   // Return to origin page and restore exact scroll position + trigger button focus!
   const handleReturnOrigin = useCallback(() => {
     const origin = navContext?.originPage || "workbench";
+    if (!canLeaveSettings(origin)) return;
     const saved = scrollAndFocusMemRef.current[origin];
     setNavContext(null);
     setPage(origin);
@@ -400,10 +403,12 @@ export default function App() {
         pageTitleRef.current?.focus({ preventScroll: true });
       }
     });
-  }, [navContext?.originPage, signalsState.marketFilter, tz]);
+  }, [navContext?.originPage, signalsState.marketFilter, tz, canLeaveSettings]);
 
   // Explicit user-initiated market refresh & scan; push_webhooks ONLY when opted in
   const handleRefreshAndScan = async () => {
+    if (scanLock.current || snapshotState !== "READY") return;
+    scanLock.current = true;
     setScanning(true);
     try {
       const res = await api.triggerScan(true, pushOnScan);
@@ -418,13 +423,15 @@ export default function App() {
     } catch (e: any) {
       showToast(e?.message || "刷新行情并扫描失败", true);
     } finally {
+      scanLock.current = false;
       setScanning(false);
     }
   };
 
   // Fixed-reachable "禁止新开仓（保留已有持仓）" control — strictly distinct from Emergency Flatten!
   const handleQuickBlockNewOrders = async () => {
-    if (data?.kill_switch?.active) {
+    if (quickBlockLock.current || !data) return;
+    if (data.kill_switch?.active && snapshotState === "READY") {
       handleNavigate("risk", { section: "kill_switch" });
       showToast("当前已激活禁止新开仓（保留已有持仓），请在风控页核查后人工解除");
       return;
@@ -436,12 +443,17 @@ export default function App() {
     ) {
       return;
     }
+    quickBlockLock.current = true;
+    setBlockingNew(true);
     try {
       await api.setKillSwitch(true, "顶部栏手动激活「禁止新开仓」（保留已有持仓）", "BLOCK_NEW_ORDERS");
       showToast("已激活「禁止新开仓」（保留已有持仓，自动交易已暂停）");
       await loadSnapshot(false, false);
     } catch (e: any) {
       showToast(e?.message || "激活禁止新开仓失败", true);
+    } finally {
+      quickBlockLock.current = false;
+      setBlockingNew(false);
     }
   };
 
@@ -477,16 +489,31 @@ export default function App() {
     ? (data?.entry_signals || []).filter((s) => s.approved).length
     : 0;
 
+  const exitLive = () => {
+    setLiveView(false);
+    void loadSnapshot(false);
+    window.requestAnimationFrame(() => {
+      window.scrollTo(0, 0);
+      document.querySelector<HTMLButtonElement>(".mode-switch")?.focus({ preventScroll: true });
+    });
+  };
   if (liveView && data) return <>
-    <ManualLivePage snapshot={data} stale={isLost} onExit={() => {
-      setLiveView(false);
-      void loadSnapshot(false);
-    }} onFreeze={() => void handleQuickBlockNewOrders()} />
+    <LoadBoundary label="实盘确认页" dismiss={exitLive}>
+      <Suspense fallback={<LoadingPanel message="正在加载实盘确认页…" />}>
+        <ManualLivePage snapshot={data} tz={tz} stale={isLost} onExit={exitLive}
+          onRetry={() => void loadSnapshot(false, true)} onFreeze={() => void handleQuickBlockNewOrders()} />
+      </Suspense>
+    </LoadBoundary>
     {toast && <div className={`toast ${toast.isError ? "error" : ""}`} role="status">{toast.msg}</div>}
   </>;
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" onClickCapture={event => {
+      // WebKit does not focus clicked buttons. Remember the opener before the dialog mounts.
+      if (event.target instanceof Element) {
+        event.target.closest<HTMLButtonElement>('button[aria-haspopup="dialog"]')?.focus({preventScroll: true});
+      }
+    }}>
       <a className="skip-link" href="#page-title">跳至当前页面</a>
       <header className="top-header">
         <div className="wrap top-header-inner">
@@ -536,24 +563,28 @@ export default function App() {
           </nav>
 
           <div className="header-ops">
-            <button className="btn btn-sm mode-switch" type="button" aria-label="切换到 OKX 实盘"
-              disabled={!data || isLost || !isDemo} onClick={() => {
+            <span className={"chip current-mode " + (!data || isLost ? "amber" : isDemo ? "blue" : "red")}>
+              {!data || isLost ? "环境待核验" : isDemo ? "模拟盘" : "实盘 · 请核对环境"}
+            </span>
+            {data && !isLost && isDemo && <button className="btn btn-sm mode-switch" type="button"
+              aria-label="切换到 OKX 实盘" title="进入实盘逐笔确认页，后台模拟继续运行" onClick={() => {
+                if (!canLeaveSettings()) return;
                 setOrderSeed(null);
                 setLiveView(true);
                 window.scrollTo(0, 0);
               }}>
-              {!data || isLost ? "环境待核验" : isDemo ? "模拟盘 ⇄ 实盘" : "请核对环境"}
-            </button>
+              <ArrowLeftRight size={14} aria-hidden="true"/> OKX 实盘
+            </button>}
 
             <button
               type="button"
-              className={`btn btn-sm ${ksActive ? "btn-danger-solid" : "btn-danger"}`}
-              disabled={!data || snapshotState === "INITIAL_ERROR"}
+              className={`btn btn-sm ${ksActive && !isLost ? "btn-danger-solid" : "btn-danger"}`}
+              disabled={!data || blockingNew}
               onClick={() => void handleQuickBlockNewOrders()}
               title="暂停自动交易并阻止新开仓，保留已有持仓（紧急全平仅在风控页独立确认）"
             >
               <ShieldOff size={13} />
-              <span>{ksActive ? "已禁止新开仓" : "禁止新开仓"}</span>
+              <span>{blockingNew ? "正在处理…" : ksActive && !isLost ? "已禁止新开仓" : "禁止新开仓"}</span>
             </button>
           </div>
         </div>
@@ -584,18 +615,25 @@ export default function App() {
             )}
           </div>
 
-          {(page === "workbench" || page === "activity" || page === "orders") && snapshotState === "READY" && (
-            <button className="btn btn-sm" disabled={retryingSnapshot} onClick={() => void loadSnapshot(false, true)}>
-              <RefreshCw size={14} /> {retryingSnapshot ? "更新中…" : "更新状态"}
-            </button>
+          {snapshotState === "READY" && (
+            <div className="page-heading-actions terminal-actions">
+              <button type="button" className="btn btn-sm open-finder" aria-label="快速查找" aria-haspopup="dialog"
+                aria-keyshortcuts="Control+k Meta+k" title="快速查找标的或页面" onClick={() => setFinding(true)}>
+                <Search size={15} /><span>快速查找</span>
+                <kbd aria-hidden="true" data-hotkey={/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"} />
+              </button>
+              {(page === "workbench" || page === "activity" || page === "orders") && (
+                <button className="btn btn-sm update-snapshot" disabled={retryingSnapshot} onClick={() => void loadSnapshot(false, true)}>
+                  <RefreshCw size={14} className={retryingSnapshot ? "spin" : ""} /> {retryingSnapshot ? "更新中…" : "更新状态"}
+                </button>
+              )}
+            </div>
           )}
         </div>
 
         {/* 4-State Snapshot Rendering Branch */}
         {snapshotState === "LOADING" && !data ? (
-          <section className="panel" role="status">
-            <div className="empty-state">正在读取账户快照…</div>
-          </section>
+          <LoadingPanel message="正在读取账户快照…" />
         ) : snapshotState === "INITIAL_ERROR" && !data ? (
           <section className="alert-card" role="alert">
             <div className="alert-card-body red">
@@ -618,7 +656,8 @@ export default function App() {
             </div>
           </section>
         ) : data ? (
-          <>
+          <LoadBoundary key={page} label={PAGE_LABELS[page].full}>
+          <Suspense fallback={<LoadingPanel message={"正在加载" + PAGE_LABELS[page].full + "…"} />}>
             {(page === "more" || page === "research") && events.hasActiveAlert && (
               <div style={{ marginBottom: 16 }}>
                 <OperationalBanner banner={events.banner} currentPage={page} onNavigate={handleNavigate}
@@ -689,6 +728,7 @@ export default function App() {
             {inPositions && (
               <PositionsOrdersPage
                 view={page}
+                updating={retryingSnapshot}
                 data={data}
                 events={events}
                 snapshotState={snapshotState}
@@ -728,6 +768,7 @@ export default function App() {
             {page === "research" && (
               <ResearchPage
                 data={data}
+                ready={snapshotState === "READY"}
                 tz={tz}
                 state={researchState}
                 setState={setResearchState}
@@ -746,25 +787,31 @@ export default function App() {
                 onChangePushOnScan={setPushOnScan}
                 authInfo={authInfo}
                 state={settingsState}
+                onDirtyChange={setSettingsDirty}
                 setState={setSettingsState}
                 onNavigate={handleNavigate}
-                onRefresh={() => void loadSnapshot(true, true)}
+                onRefresh={(refreshOkx = false) => void loadSnapshot(refreshOkx, true)}
                 onRetrySnapshot={() => void loadSnapshot(false, true)}
                 onToast={showToast}
               />
             )}
-          </>
+          </Suspense>
+          </LoadBoundary>
         ) : null}
 
         <footer className="app-footer">
           <span>
             YC 量化终端 · {data?.runtime_meta?.rule_version || "版本待核验"} · 禁止新开仓保留已有持仓，紧急全平仅在风控页单独确认
           </span>
-          <span>每 30 秒只读更新</span>
+          <span>页面可见时每 30 秒只读更新</span>
           {authInfo.auth_enabled && (
             <button className="btn btn-sm" onClick={async () => {
-              await api.logout();
-              window.location.replace("/login");
+              try {
+                await api.logout();
+                window.location.replace("/login");
+              } catch {
+                showToast("未能确认退出登录，请检查网络后重试。", true);
+              }
             }}>
               <LogOut size={12} /> 退出 ({authInfo.username})
             </button>
@@ -772,8 +819,14 @@ export default function App() {
         </footer>
       </main>
 
+      {data && finding && snapshotState === "READY" && (
+        <QuickFinder data={data} onClose={() => setFinding(false)} onNavigate={handleNavigate} />
+      )}
+
       {/* Shared Safety-Checked Order Drawer */}
-      {data && snapshotState === "READY" && (
+      {data && orderSeed && snapshotState === "READY" && (
+        <LoadBoundary label="下单预检" dismiss={dismissOrder}>
+        <Suspense fallback={<div role="status" className="toast">正在加载下单预检…</div>}>
         <OrderDrawer
           seed={orderSeed}
           snapshot={data}
@@ -786,6 +839,8 @@ export default function App() {
           }}
           onError={(msg) => showToast(msg, true)}
         />
+        </Suspense>
+        </LoadBoundary>
       )}
 
       {toast && (

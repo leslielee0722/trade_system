@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createChart, LineStyle, type IChartApi, type Time } from "lightweight-charts";
 import type { ChartPayload } from "../api";
 import { fmtNum, fmtPct, fmtPrice } from "../utils/format";
+import { ChartFrame, ChartRanges, cursorProps, bindCursor, showBars } from "./ChartTools";
 import { chartColors, chartDate, chartOptions } from "./chartTheme";
 
 interface Props {
@@ -11,13 +12,15 @@ interface Props {
   directionPeriod?: number;
 }
 
-function showBars(chart: IChartApi, length: number, count: number) {
-  if (count >= length) chart.timeScale().fitContent();
-  else chart.timeScale().setVisibleLogicalRange({ from: length - count - 0.5, to: length + 1 });
-}
-
 export function KlineChart({ data, showMA, showMarkers, directionPeriod = 60 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const cursor = useRef<((index: number) => void) | null>(null);
+  // Async redraws also emit crosshair events. A keyboard or slider selection
+  // owns the readout until the user interacts with the plot again.
+  const pinned = useRef<number | null>(null);
+  const followPointer = () => {
+    pinned.current = null;
+  };
   const chartRef = useRef<IChartApi | null>(null);
   const setOverlays = useRef<((averages: boolean, signals: boolean) => void) | null>(null);
   const [hoverTime, setHoverTime] = useState<string | null>(null);
@@ -104,10 +107,24 @@ export function KlineChart({ data, showMA, showMarkers, directionPeriod = 60 }: 
       for (const ma of averages) ma.applyOptions({ visible });
       series.setMarkers(showSignals ? signals : []);
     };
-    chart.subscribeCrosshairMove(({ time }) => setHoverTime(time == null ? null : chartDate(time)));
+    const tracking = bindCursor(
+      chart,
+      pinned,
+      (i) => {
+        const bar = candles[i];
+        chart.setCrosshairPosition(bar.close, bar.time as Time, series);
+      },
+      (time) => setHoverTime(time == null ? null : chartDate(time)),
+    );
+    cursor.current = (i) => {
+      tracking.show(i);
+      setHoverTime(chartDate(candles[i].time as Time));
+    };
     showBars(chart, candles.length, 120);
     return () => {
       setOverlays.current = null;
+      tracking.dispose();
+      cursor.current = null;
       chartRef.current = null;
       chart.remove();
     };
@@ -125,26 +142,30 @@ export function KlineChart({ data, showMA, showMarkers, directionPeriod = 60 }: 
   const averages = indicatorByTime.get(bar.time);
 
   return (
-    <div className="chart-frame">
-      <div className="between">
+    <ChartFrame
+      title={data.symbol + " · K 线与成交量"}
+      readout={
         <div className="chart-readout" aria-label="当前 K 线数据">
           <strong>{chartDate(bar.time as Time)}</strong>
           {change != null && (
             <strong className={change === 0 ? "" : change > 0 ? "green" : "red"}>{fmtPct(change)}</strong>
           )}
         </div>
-        {candles.length > 30 && (
-          <div className="chart-range" role="group" aria-label="K 线显示范围">
-            {[30, 60, 120, candles.length]
-              .filter((n, i) => i === 3 || n < candles.length)
-              .map((n) => (
-                <button key={n} onClick={() => chartRef.current && showBars(chartRef.current, candles.length, n)}>
-                  {n === candles.length ? "全部" : "近 " + n + " 根"}
-                </button>
-              ))}
-          </div>
-        )}
-      </div>
+      }
+      ranges={
+        <ChartRanges
+          count={candles.length}
+          unit="根"
+          label="K 线显示范围"
+          onChange={(n) => {
+            pinned.current = null;
+            chartRef.current?.clearCrosshairPosition();
+            setHoverTime(null);
+            if (chartRef.current) showBars(chartRef.current, candles.length, n);
+          }}
+        />
+      }
+    >
       <div className="chart-readout">
         <span>
           开 <b>{fmtPrice(bar.open)}</b>
@@ -172,7 +193,36 @@ export function KlineChart({ data, showMA, showMarkers, directionPeriod = 60 }: 
           </span>
         </div>
       )}
-      <div className="price-canvas" ref={containerRef} aria-label={data.symbol + " 价格走势与成交量"} />
-    </div>
+      <div
+        className="price-canvas"
+        onWheelCapture={followPointer}
+        onPointerDownCapture={followPointer}
+        onPointerMoveCapture={followPointer}
+        ref={containerRef}
+      />
+      <div className="chart-cursor">
+        <span>逐点查看</span>
+        <input
+          type="range"
+          aria-label={data.symbol + " 价格走势与成交量"}
+          {...cursorProps(
+            index,
+            candles.length,
+            [
+              chartDate(bar.time as Time),
+              "开 " + fmtPrice(bar.open),
+              "高 " + fmtPrice(bar.high),
+              "低 " + fmtPrice(bar.low),
+              "收 " + fmtPrice(bar.close),
+              "成交量 " + fmtNum(bar.volume),
+            ].join("，"),
+            (i) => cursor.current?.(i),
+          )}
+        />
+        <span className="mono">
+          {index + 1} / {candles.length}
+        </span>
+      </div>
+    </ChartFrame>
   );
 }

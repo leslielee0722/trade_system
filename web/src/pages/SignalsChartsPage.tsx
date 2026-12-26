@@ -10,6 +10,7 @@ import {
   type Market,
   type PolicyIntelPayload,
 } from "../api";
+import { CandidateList } from "../components/CandidateList";
 import { KlineChart } from "../components/KlineChart";
 import { OperationalBanner } from "../components/OperationalBanner";
 import type { OrderDrawerSeed } from "../components/OrderDrawer";
@@ -80,7 +81,11 @@ export function SignalsChartsPage({
 }: Props) {
   const isLost = snapshotState === "STALE_LOST";
   const chartPanelRef = useRef<HTMLElement>(null);
-  const [listSearch, setListSearch] = useState("");
+  const listSearch = state.listSearch ?? "";
+  const setListSearch = (value: string) => {
+    setState(prev => ({ ...prev, listSearch: value, listScrollTop: 0 }));
+    if (listContainerRef.current) listContainerRef.current.scrollTop = 0;
+  };
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [loadedChart, setChart] = useState<ChartPayload | null>(null);
@@ -89,6 +94,7 @@ export function SignalsChartsPage({
   const [chartLoading, setChartLoading] = useState(false);
   const [chartErr, setChartErr] = useState("");
   const chartSeqRef = useRef(0);
+  const [chartRetry, setChartRetry] = useState(0);
 
   // Single-symbol read-only quote: strictly defaults to null ("未获取") and clears immediately on symbol switch!
   const [singleQuote, setSingleQuote] = useState<SingleQuoteState | null>(null);
@@ -109,6 +115,7 @@ export function SignalsChartsPage({
   const [aShareSyncMsg, setAShareSyncMsg] = useState("");
   const [policyIntel, setPolicyIntel] = useState<PolicyIntelPayload | null>(null);
   const [policyLoading, setPolicyLoading] = useState(false);
+  const [policyError, setPolicyError] = useState("");
 
   // Restore signal list scroll position from persistent page memory
   useEffect(() => {
@@ -123,7 +130,9 @@ export function SignalsChartsPage({
   }, []);
 
   // Immediately clear old quote whenever selected market or symbol changes!
-  const currentSymbolKey = `${state.selectedMarket}:${state.selectedSymbol}`;
+  const environment = data.okx_config?.simulated ? "demo" : "live";
+  const currentSymbolKey = [state.selectedMarket, state.selectedSymbol, state.selectedDirection,
+    state.selectedSignalDate, environment, data.scanned_at, state.viewMode, isLost].join(":");
   useEffect(() => {
     quoteSeqRef.current += 1;
     setSingleQuote(null);
@@ -131,21 +140,39 @@ export function SignalsChartsPage({
     setQuoteErr("");
   }, [currentSymbolKey]);
 
+  useEffect(() => {
+    if (!singleQuote?.quotedAt) return;
+    const expiry = Date.parse(singleQuote.quotedAt) + 90_000;
+    const timer = window.setTimeout(() => {
+      setSingleQuote(null);
+      setQuoteErr("报价超过 90 秒，请重新查询");
+    }, Math.max(0, expiry - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [singleQuote]);
+
   const fetchSingleQuote = async () => {
     if (state.selectedMarket === "A_SHARE" || isLost) return;
     const seq = ++quoteSeqRef.current;
     const instId = resolveDefaultInstId(state.selectedMarket, state.selectedSymbol);
     setQuoteLoading(true);
+    setSingleQuote(null);
     setQuoteErr("");
     try {
       const res = await api.getOKXTicker(instId);
       if (seq !== quoteSeqRef.current) return;
+      if (res.inst_id !== instId || res.environment !== environment || !Number.isFinite(res.last) || res.last <= 0) {
+        throw new Error("返回的合约、交易环境或价格异常，请重新查询");
+      }
+      const age = Date.now() - Date.parse(res.quoted_at ?? "");
+      if (!Number.isFinite(age) || age >= 90_000 || age < -5_000) {
+        throw new Error("报价时间无效或已过期，请重新查询");
+      }
       setSingleQuote({
         symbolKey: currentSymbolKey,
         instId: res.inst_id,
         last: res.last,
         quotedAt: res.quoted_at || null,
-        environment: res.environment || (data.okx_config?.simulated ? "demo" : "live"),
+        environment,
       });
     } catch (e: any) {
       if (seq !== quoteSeqRef.current) return;
@@ -231,13 +258,18 @@ export function SignalsChartsPage({
       .finally(() => {
         if (seq === chartSeqRef.current) setChartLoading(false);
       });
-  }, [state.selectedMarket, state.selectedSymbol, state.viewMode, isLost]);
+    return () => { chartSeqRef.current += 1; };
+  }, [state.selectedMarket, state.selectedSymbol, state.viewMode, isLost, data.scanned_at, chartRetry]);
 
   const loadPolicy = async (refresh = false) => {
+    if (policyLoading || isLost) return;
     setPolicyLoading(true);
+    setPolicyError("");
     try {
       const p = refresh ? await api.refreshPolicyIntel(undefined, false) : await api.getPolicyIntel(false);
       setPolicyIntel(p);
+    } catch (error) {
+      setPolicyError(error instanceof Error ? error.message : "参考情报读取失败");
     } finally {
       setPolicyLoading(false);
     }
@@ -378,7 +410,6 @@ export function SignalsChartsPage({
   const listSignals = query ? filteredSignals.filter((s) =>
     [s.symbol, s.symbol_name, MARKET_LABELS[s.market]].some((text) => text?.toLowerCase().includes(query))
   ) : filteredSignals;
-  const quickSwitchSignals = filteredSignals.slice(0, 6);
 
   const reviewSignal = (signal: EntrySignal) => {
     selectSymbolAndSignal(signal);
@@ -817,7 +848,11 @@ export function SignalsChartsPage({
         /* VIEW B: Candidate & Blocked Signals + Chart + Signal Review */
         <>
           {/* Top Chart + Signal Review Grid (Matches prototype's fast symbol review & K-line pairing) */}
-          <div className="split-pane-chart-first signal-review">
+          <div className={`split-pane-chart-first signal-review ${filteredSignals.length ? "with-candidates" : ""}`}>
+            {filteredSignals.length > 0 && (
+              <CandidateList candidates={listSignals} active={activeSignal} total={filteredSignals.length}
+                query={listSearch} onSearch={setListSearch} onSelect={selectSymbolAndSignal} />
+            )}
             {/* Left: Selected Symbol Chart */}
             <section ref={chartPanelRef} tabIndex={-1} className="panel chart-panel" aria-label="选中标的图表">
               <div className="between" style={{ marginBottom: 12 }}>
@@ -840,25 +875,6 @@ export function SignalsChartsPage({
                   )}
                 </div>
 
-                {/* Quick Candidate Switcher Tabs (e.g. NVDA / MSFT 1-click toggle) */}
-                {quickSwitchSignals.length > 0 && (
-                  <div className="segment quick-symbols" role="group" aria-label="快速切换候选标的">
-                    {quickSwitchSignals.map((qs) => {
-                      const pressed =
-                        qs === activeSignal;
-                      return (
-                        <button
-                          key={`${qs.market}-${qs.symbol}-${qs.direction}-${qs.signal_date}`}
-                          type="button"
-                          aria-pressed={pressed}
-                          onClick={() => selectSymbolAndSignal(qs)}
-                        >
-                          {qs.symbol}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
               </div>
 
               <details className="chart-controls" open={!state.selectedSymbol}>
@@ -970,7 +986,8 @@ export function SignalsChartsPage({
               ) : chartErr ? (
                 <div className="warn-box">
                   <ShieldAlert size={14} style={{ display: "inline", verticalAlign: "middle", marginRight: 6 }} />
-                  无本地行情或加载失败：{chartErr}
+                  无本地行情或加载失败：{chartErr}{" "}
+                  <button className="link-btn" onClick={() => setChartRetry(n => n + 1)}>重新读取图表</button>
                 </div>
               ) : chart && !chart.candles?.length ? (
                 <div className="empty-state">暂无 K 线数据</div>
@@ -997,7 +1014,7 @@ export function SignalsChartsPage({
               {expiredSelection && <p role="alert" className="warn-box">原信号已变化，请从列表重新选择。</p>}
               <div className="between" style={{ marginBottom: 10 }}>
                 <h2>信号复核 · {state.selectedSymbol}</h2>
-                <button
+                <button aria-haspopup="dialog"
                   type="button"
                   className="btn btn-primary btn-sm"
                   disabled={expiredSelection || Boolean(activeSignal && !activeSignal.approved)}
@@ -1085,7 +1102,8 @@ export function SignalsChartsPage({
                     <span className="chip">本地录单</span>
                   ) : activeQuote ? (
                     <div style={{ textAlign: "right" }}>
-                      <strong className="mono green">{fmtPrice(activeQuote.last)} USD</strong>
+                      <strong className="mono">{fmtPrice(activeQuote.last)} USD</strong>{" "}
+                      <button className="link-btn" type="button" onClick={() => void fetchSingleQuote()}>重新查价</button>
                       <div style={{ fontSize: 11 }}>
                         <TimeText value={activeQuote.quotedAt} tz={tz} />
                       </div>
@@ -1195,7 +1213,7 @@ export function SignalsChartsPage({
                 <h2>{state.showBlocked ? "全部信号" : "候选信号"} ({query ? listSignals.length + " / " : ""}{filteredSignals.length})</h2>
                 <small>选择标的联动图表与信号复核，切换时清除上一笔报价。</small>
               </div>
-              <input className="control-input signal-search" type="search" aria-label="筛选候选列表"
+              <input id="signal-search" className="control-input signal-search" type="search" aria-label="筛选候选列表"
                 value={listSearch} onChange={(e) => setListSearch(e.target.value)} placeholder="搜索代码、简称或市场" />
             </div>
 
@@ -1250,7 +1268,7 @@ export function SignalsChartsPage({
                           <span className="mono" style={{ fontSize: 13 }}>
                             参考 {fmtPrice(sig.entry_price)} / 止损 {fmtPrice(sig.stop_price)}
                           </span>
-                          <button
+                          <button aria-haspopup="dialog"
                             type="button"
                             className="btn btn-sm"
                             disabled={!sig.approved}
@@ -1303,6 +1321,12 @@ export function SignalsChartsPage({
               </div>
             </div>
 
+            {state.policyOpen && policyError && (
+              <div className="warn-box" role="alert">
+                {policyError}{policyIntel ? "，下方保留上次结果。" : "。"}
+                <button type="button" className="link-btn" onClick={() => void loadPolicy(false)}>重新读取</button>
+              </div>
+            )}
             {state.policyOpen &&
               (policyLoading && !policyIntel ? (
                 <div className="empty-state">正在加载四市场参考情报...</div>

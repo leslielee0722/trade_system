@@ -49,6 +49,7 @@ export interface SignalsPageState {
   showMarkers: boolean;
   policyOpen: boolean;
   listScrollTop: number;
+  listSearch?: string;
 }
 
 export interface ActivityFilter {
@@ -76,6 +77,7 @@ export interface RiskPageState {
 }
 
 export interface ResearchPageState {
+  parametersEdited?: boolean;
   start: string;
   end: string;
   venue: Venue;
@@ -118,5 +120,6 @@ export function selectMarket(
     selectedDirection: first?.direction,
     selectedSignalDate: first?.signal_date,
     listScrollTop: 0,
+    listSearch: "",
   };
 }

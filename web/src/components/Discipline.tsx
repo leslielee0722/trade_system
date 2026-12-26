@@ -1,3 +1,4 @@
+import { Dialog } from "./Dialog";
 import { displayCode } from "../utils/labels";
 import { useState } from "react";
 import { api, type DashboardPayload, type Market } from "../api";
@@ -152,20 +153,7 @@ export function TradeReview({
     }
   };
   return (
-    <div className="drawer-overlay">
-      <div
-        className="card"
-        role="dialog"
-        aria-modal="true"
-        aria-label="平仓复盘"
-        style={{
-          width: "min(530px, 94vw)",
-          margin: "auto",
-          maxHeight: "90vh",
-          overflowY: "auto",
-          overflowWrap: "anywhere",
-        }}
-      >
+    <Dialog label="平仓复盘" onDismiss={onClose} busy={saving} closeOnBackdrop={false}>
         <div className="card-header">
           <strong>{trade.symbol} · 平仓复盘</strong>
           <button type="button" className="btn btn-sm" onClick={onClose} disabled={saving}>
@@ -234,7 +222,6 @@ export function TradeReview({
         >
           保存复盘
         </button>
-      </div>
-    </div>
+    </Dialog>
   );
 }

@@ -94,15 +94,17 @@ export function WorkbenchPage({
   const isDemo = data.okx_config?.simulated ?? true;
   const recStatus = events.effectiveRecStatus;
   const recMeta = RECONCILE_STATUS_META[recStatus] || RECONCILE_STATUS_META.NEVER_RUN;
-  const ddTier = pr?.dd_tier || "NORMAL";
-  const ddMeta = DD_TIER_META[ddTier] || DD_TIER_META.NORMAL;
+  const ddTier = pr?.dd_tier;
+  const ddMeta = ddTier ? DD_TIER_META[ddTier] : undefined;
 
   // Risk budget math: current_open_risk_pct ALREADY includes pending OMS orders (no double-counting!)
-  const hasRisk = pr?.current_open_risk_pct != null;
+  const reportedCap = pr?.max_portfolio_risk_pct ??
+    (fw?.max_portfolio_risk_pct != null ? fw.max_portfolio_risk_pct * 100 : undefined);
+  const hasRisk = pr?.current_open_risk_pct != null && Number.isFinite(reportedCap);
   const committedPct = pr?.current_open_risk_pct ?? 0;
   const reservedTotalPct = pr?.reserved_total_risk_pct ?? committedPct;
   const scanNewReservedPct = Math.max(0, reservedTotalPct - committedPct);
-  const maxBaseCapPct = pr?.max_portfolio_risk_pct ?? (fw ? fw.max_portfolio_risk_pct * 100 : 8.0);
+  const maxBaseCapPct = reportedCap ?? 0;
   const availablePct = pr?.available_risk_pct ?? Math.max(0, maxBaseCapPct - reservedTotalPct);
 
   const approvedSignals = (data.entry_signals || []).filter((s) => s.approved);
@@ -252,14 +254,6 @@ export function WorkbenchPage({
       )}
 
       <div className="daily-grid">
-        {!isLost && <PaperActivity compact data={data} tz={tz} onNavigate={onNavigate} />}
-        <ActionPlaybookPanel
-          isLost={isLost}
-          refreshTrigger={JSON.stringify([data.scanned_at, data.position_monitors?.map((p) => [p.position_id, p.current_stop_price, p.quantity])])}
-          onNavigate={onNavigate}
-          onRefresh={onRefresh}
-          onToast={onToast}
-        />
         <ScanCoveragePanel
           snapshot={data}
           rows={events.scanRows}
@@ -269,6 +263,18 @@ export function WorkbenchPage({
           currentPage="workbench"
           onNavigate={onNavigate}
         />
+        {!isLost && (
+          <div className="daily-side">
+            <PaperActivity compact data={data} tz={tz} onNavigate={onNavigate} />
+            <ActionPlaybookPanel
+              isLost={isLost}
+              refreshTrigger={JSON.stringify([data.scanned_at, data.position_monitors?.map((p) => [p.position_id, p.current_stop_price, p.quantity])])}
+              onNavigate={onNavigate}
+              onRefresh={onRefresh}
+              onToast={onToast}
+            />
+          </div>
+        )}
       </div>
       </>}
 
@@ -358,13 +364,12 @@ export function WorkbenchPage({
               <span className="label">
                 <TrendingDown size={17} /> 组合回撤
               </span>
-              <span className={`badge ${ddMeta.badgeClass}`}>{ddMeta.shortLabel}</span>
+              <span className={`badge ${ddMeta?.badgeClass ?? "badge-warn"}`}>{ddMeta?.shortLabel ?? "待核验"}</span>
             </div>
             <div className="value">
               {pr?.current_drawdown_pct != null ? (
                 <>
-                  {pr.current_drawdown_pct > 0 ? `−${pr.current_drawdown_pct.toFixed(2)}` : "0.00"}
-                  <span> %</span>
+                  {fmtPct(-Math.abs(pr.current_drawdown_pct))}
                 </>
               ) : (
                 <>
@@ -377,7 +382,7 @@ export function WorkbenchPage({
               <span className="mono">
                 {pr?.global_high_water_mark != null ? `${fmtNum(pr.global_high_water_mark, 0)} CNY` : "—"}
               </span>{" "}
-              · 停机线 <span className="mono">−{pr?.drawdown_halt_pct ?? 25}%</span>
+              · 停机线 <span className="mono">{pr?.drawdown_halt_pct == null ? "—" : fmtPct(-Math.abs(pr.drawdown_halt_pct))}</span>
               {monitorDd != null && (
                 <>
                   {" "}
@@ -401,7 +406,7 @@ export function WorkbenchPage({
             {!hasRisk ? (
               <>
                 <div className="value muted">
-                  待扫描 <span>/ {maxBaseCapPct.toFixed(2)}%</span>
+                  待核算 <span>/ {fmtPct(reportedCap, false)}</span>
                 </div>
                 <small>运行扫描后核算在途持仓、待确认委托与候选预留。预算不代表可下单金额。</small>
               </>
@@ -496,7 +501,7 @@ export function WorkbenchPage({
                               >
                                 <Eye size={12} /> 看图
                               </button>
-                              <button
+                              <button aria-haspopup="dialog"
                                 type="button"
                                 className="btn btn-primary btn-sm"
                                 onClick={() => openSignalDrawer(sig)}

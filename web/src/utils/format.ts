@@ -100,15 +100,24 @@ export const DD_TIER_META: Record<string, { label: string; shortLabel: string; b
   HALT: { label: "触发回撤停机线", shortLabel: "停机熔断", badgeClass: "badge-danger" },
 };
 
-// The recent list is bounded. An older unresolved order may only appear in pending_oms.
 export function orderEnvironment(value: number) {
   return value === 1 ? "模拟盘" : value === 0 ? "实盘" : "环境待核实";
 }
 
+// Recent orders are bounded. The separate pending list can contain older rows
+// and is read later by the server. Prefer its version of a matching order.
 export function snapshotOrders(data: DashboardPayload) {
-  const recent = data.oms_orders ?? [];
-  const known = new Set(recent.map(o => o.cl_ord_id));
-  return [...(data.pending_oms ?? []).filter(o => !known.has(o.cl_ord_id)), ...recent];
+  const pending = data.pending_oms ?? [];
+  const ids = new Set(pending.map(o => o.cl_ord_id));
+  return [...pending, ...(data.oms_orders ?? []).filter(o => !ids.has(o.cl_ord_id))];
+}
+
+const pendingStates = new Set(["CREATED", "UNKNOWN_NEED_CHECK", "PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"]);
+
+export function pendingOrders(data: DashboardPayload) {
+  const pending = data.pending_oms ?? [];
+  const ids = new Set(pending.map(o => o.cl_ord_id));
+  return [...pending, ...(data.oms_orders ?? []).filter(o => !ids.has(o.cl_ord_id) && pendingStates.has(o.state))];
 }
 
 export const OMS_STATE_META: Record<string, { label: string; badgeClass: string }> = {
@@ -124,7 +133,7 @@ export const OMS_STATE_META: Record<string, { label: string; badgeClass: string 
 };
 
 export function fmtNum(val: number | null | undefined, digits = 2): string {
-  if (val === null || val === undefined || Number.isNaN(val)) return "—";
+  if (val == null || !Number.isFinite(val)) return "—";
   return val.toLocaleString("zh-CN", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
@@ -132,7 +141,7 @@ export function fmtNum(val: number | null | undefined, digits = 2): string {
 }
 
 export function fmtSignedNum(val: number | null | undefined, digits = 2): string {
-  if (val === null || val === undefined || Number.isNaN(val)) return "—";
+  if (val == null || !Number.isFinite(val)) return "—";
   const absStr = Math.abs(val).toLocaleString("zh-CN", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
@@ -143,14 +152,14 @@ export function fmtSignedNum(val: number | null | undefined, digits = 2): string
 }
 
 export function fmtPrice(val: number | null | undefined): string {
-  if (val === null || val === undefined || Number.isNaN(val)) return "—";
+  if (val == null || !Number.isFinite(val)) return "—";
   const abs = Math.abs(val);
   const d = abs >= 1000 ? 2 : abs >= 10 ? 3 : 4;
   return fmtNum(val, d);
 }
 
 export function fmtPct(val: number | null | undefined, signed = true): string {
-  if (val === null || val === undefined || Number.isNaN(val)) return "—";
+  if (val == null || !Number.isFinite(val)) return "—";
   if (!signed) return `${val.toFixed(2)}%`;
   if (val > 0) return `+${val.toFixed(2)}%`;
   if (val < 0) return `−${Math.abs(val).toFixed(2)}%`;
@@ -439,17 +448,23 @@ export function mergeAlertsByEvent(alerts: AlertItem[]): MergedAlertGroup[] {
 }
 
 export function resolveDefaultInstId(market: Market, symbol: string): string {
-  if (market === "BTC") return "BTC-USDT-SWAP";
-  if (market === "COMMODITY") {
-    return `${symbol.replace(/\/USDT$/i, "").replace(/-USDT-SWAP$/i, "").toUpperCase()}-USDT-SWAP`;
-  }
-  if (market === "US_STOCK") {
-    return `${symbol.replace(/\..*$/, "").replace(/-USDT-SWAP$/i, "").toUpperCase()}-USDT-SWAP`;
-  }
-  return symbol;
+  if (market === "A_SHARE") return symbol;
+  const raw = symbol.trim().toUpperCase();
+  if (raw.endsWith("-SWAP")) return raw;
+  const base = raw.replace(/(\/USDT?|-USDT)$/, "").replace(/\.US$/, "");
+  return base ? base + "-USDT-SWAP" : "";
 }
 
-export function instIdToMarketSymbol(instId: string): { market: Market; symbol: string } {
+// The server resolves US share swaps against its instrument list, including the X-prefixed alias.
+export function matchesSwapInstrument(market: Market, symbol: string, instrument: string): boolean {
+  if (market === "A_SHARE" || !symbol || !instrument || !instrument.endsWith("-USDT-SWAP")) return false;
+  const expected = resolveDefaultInstId(market, symbol);
+  if (!expected || (market === "BTC" && expected !== "BTC-USDT-SWAP")) return false;
+  return instrument === expected ||
+    (market === "US_STOCK" && !symbol.toUpperCase().endsWith("-SWAP") && instrument === "X" + expected);
+}
+
+export function instIdToMarketSymbol(instId: string, data?: DashboardPayload | null): { market: Market; symbol: string } {
   const upper = String(instId || "").toUpperCase();
   if (upper.startsWith("BTC-")) {
     return { market: "BTC", symbol: "BTC/USDT" };
@@ -459,8 +474,18 @@ export function instIdToMarketSymbol(instId: string): { market: Market; symbol: 
     if (COMMODITY_BASES.has(rawBase)) {
       return { market: "COMMODITY", symbol: rawBase };
     }
-    const base = rawBase.replace(/^X(?=[A-Z]{2,})/, "");
-    return { market: "US_STOCK", symbol: base };
+    // X can be part of a ticker (XOM, XLE). Only strip an alias confirmed by this account's orders.
+    if (data && rawBase.startsWith("X") && typeof data.okx_config?.simulated === "boolean") {
+      const matching = snapshotOrders(data).filter(o =>
+        o.market === "US_STOCK" && o.inst_id === upper && o.simulated === Number(data.okx_config?.simulated) &&
+        typeof o.symbol === "string" && matchesSwapInstrument("US_STOCK", o.symbol, upper)
+      );
+      const symbols = new Set(matching.map(o => resolveDefaultInstId("US_STOCK", o.symbol).split("-")[0]));
+      if (symbols.size === 1 && symbols.has(rawBase.slice(1))) {
+        return { market: "US_STOCK", symbol: rawBase.slice(1) };
+      }
+    }
+    return { market: "US_STOCK", symbol: rawBase };
   }
   return { market: "A_SHARE", symbol: upper };
 }

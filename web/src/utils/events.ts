@@ -8,6 +8,7 @@ import {
   fmtCloseDate,
   fmtTimeShort,
   instIdToMarketSymbol,
+  pendingOrders,
   MARKET_CALENDAR_META,
   MARKET_LABELS,
   RECONCILE_STATUS_META,
@@ -63,7 +64,11 @@ export interface PriorityQueueItem {
   context: CrossPageContext;
 }
 
+type Coverage = NonNullable<ReconcileReport["coverage"]>[number];
+type ProtectionEvidence = Coverage & { previousQuantity?: number; missingReport?: boolean; unmatchedPosition?: boolean };
+
 export interface OperationalEventsSummary {
+  protectionConflict: boolean;
   banner: OperationalBannerItem;
   /** Whether there is an active abnormal/blocking/lost condition (inner pages only display banner when true) */
   hasActiveAlert: boolean;
@@ -74,8 +79,10 @@ export interface OperationalEventsSummary {
   riskBadgeCount: number;
   reconcileFreshness: ReturnType<typeof evaluateFreshness>;
   monitorFreshness: ReturnType<typeof evaluateFreshness>;
+  pendingOmsList: ReturnType<typeof pendingOrders>;
+  pendingOmsCount: number;
   effectiveOkxAllowed: boolean;
-  coverageRows: NonNullable<ReconcileReport["coverage"]>;
+  coverageRows: ProtectionEvidence[];
   effectiveRecStatus: string;
 }
 
@@ -133,21 +140,24 @@ export function deriveOperationalEvents(
   const positions = data?.global.okx_positions;
   // The exchange snapshot and the stop audit may have been taken at different times.
   // A missing/mismatched audit has no known protected quantity, even with a MATCHED headline.
-  const coverageRows = (rec?.coverage ?? []).map(row => {
+  const coverageRows: ProtectionEvidence[] = (rec?.coverage ?? []).map(row => {
     const match = positions?.find(p => p.inst_id === row.inst_id && p.direction === row.direction);
     if (!channelMatches || !match || match.quantity !== row.contracts ||
         !Number.isFinite(row.protected) || (row.protected ?? 0) < 0) {
-      return { ...row, contracts: match?.quantity ?? row.contracts, protected: null, verified: false };
+      return { ...row, contracts: match?.quantity ?? row.contracts, protected: null, verified: false,
+        unmatchedPosition: !match,
+        previousQuantity: match && match.quantity !== row.contracts ? row.contracts : undefined };
     }
     return { ...row, verified: row.verified === true };
   });
   for (const p of positions ?? []) {
     if (p.quantity > 0 && !coverageRows.some(r => r.inst_id === p.inst_id && r.direction === p.direction)) {
       coverageRows.push({ inst_id: p.inst_id, direction: p.direction, contracts: p.quantity,
-        protected: null, verified: false });
+        protected: null, verified: false, missingReport:true });
     }
   }
   const gapCovRow = coverageRows.find((r) => {
+    if (r.previousQuantity != null) return true;
     if (!(r.contracts > 0)) return false;
     if (r.protected === null || r.protected === undefined) return true;
     return !r.verified || r.protected < r.contracts;
@@ -157,12 +167,13 @@ export function deriveOperationalEvents(
   const effectiveRecStatus = reportedStatus === "MATCHED" && (
     !channelMatches || !positions || !rec || rec.status !== "MATCHED" || gapCovRow || firstDiscrepancy
   ) ? "UNKNOWN" : reportedStatus;
-  const pendingOmsList =
-    data?.pending_oms ??
-    (data?.oms_orders || []).filter((o) =>
-      ["CREATED", "UNKNOWN_NEED_CHECK", "PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"].includes(o.state)
-    );
+  const pendingOmsList = data ? pendingOrders(data) : [];
   const pendingOmsCount = Math.max(perm?.pending_oms_count ?? 0, pendingOmsList.length);
+
+  const protectionConflict = Boolean(gapCovRow || firstDiscrepancy ||
+    (rec?.status && rec.status !== "MATCHED" && effectiveRecStatus === "MATCHED"));
+  const okxChannelRaw = perm?.channel_status || data?.global.okx_status ||
+    (data?.global.okx_demo_connected ? "CONNECTED_DEMO" : "DISCONNECTED");
 
   // Effective OKX execution permission: NEVER green/allowed when lost, stale, or unverified!
   const effectiveOkxAllowed = Boolean(
@@ -363,25 +374,29 @@ export function deriveOperationalEvents(
 
   if (okxConfigured) {
     if (gapCovRow) {
-      const parsedSym = instIdToMarketSymbol(gapCovRow.inst_id);
+      const parsedSym = instIdToMarketSymbol(gapCovRow.inst_id, data);
       const dir = (gapCovRow.direction === "SHORT" ? "SHORT" : "LONG") as Direction;
       const isUnknownProt = gapCovRow.protected === null || gapCovRow.protected === undefined;
       const gapNum = isUnknownProt
         ? null
         : Number(Math.max(0, gapCovRow.contracts - (gapCovRow.protected ?? 0)).toPrecision(10));
-      const heading = isUnknownProt
+      const heading = gapCovRow.previousQuantity != null
+        ? `${gapCovRow.inst_id} 持仓张数已变化 · 止损保护张数待核验`
+        : isUnknownProt
         ? `${gapCovRow.inst_id} 止损保护张数待核验 · 已限制 OKX 增仓`
         : gapNum && gapNum > 0
         ? `${gapCovRow.inst_id} 止损保护缺 ${gapNum} 张 · 已限制 OKX 增仓`
         : `${gapCovRow.inst_id} 止损保护核对有差异 · 已限制 OKX 增仓`;
-      const protDesc = isUnknownProt
-        ? "有效保护张数未知（不作 0 处理）"
+      const protDesc = gapCovRow.previousQuantity != null
+        ? `上次对账 ${gapCovRow.previousQuantity} 张，保护覆盖待核验`
+        : isUnknownProt
+        ? "有效保护张数未知"
         : `已核实保护 ${gapCovRow.protected} 张`;
       blockingEvents.push({
         id: "RECONCILE_PROTECTION_GAP",
         tone: "danger",
         heading,
-        detail: `持仓 ${gapCovRow.contracts} 张，${protDesc}。最近对账 ${recCheckedLabel}，自动交易已${autoEnabled ? "开启" : "关闭"}。`,
+        detail: `${gapCovRow.unmatchedPosition ? "对账持仓" : "当前持仓"} ${gapCovRow.contracts} 张，${protDesc}。最近对账 ${recCheckedLabel}，自动交易已${autoEnabled ? "开启" : "关闭"}。`,
         ctaLabel: "核查保护缺口",
         targetPage: "risk",
         context: {
@@ -394,23 +409,23 @@ export function deriveOperationalEvents(
         },
       });
     } else if (
-      effectiveRecStatus === "MISMATCH" ||
+      protectionConflict || effectiveRecStatus === "MISMATCH" ||
       effectiveRecStatus === "UNKNOWN" ||
       effectiveRecStatus === "NEVER_RUN" ||
       monitor?.state === "MISMATCH" ||
       monitor?.state === "UNKNOWN" ||
       monitor?.state === "RISK_BLOCK"
     ) {
-      const recMeta = RECONCILE_STATUS_META[effectiveRecStatus] || RECONCILE_STATUS_META.UNKNOWN;
-      const symTarget = firstDiscrepancy ? instIdToMarketSymbol(firstDiscrepancy.symbol) : undefined;
+      const recMeta = RECONCILE_STATUS_META[protectionConflict ? "MISMATCH" : effectiveRecStatus] || RECONCILE_STATUS_META.UNKNOWN;
+      const symTarget = firstDiscrepancy ? instIdToMarketSymbol(firstDiscrepancy.symbol, data) : undefined;
       blockingEvents.push({
         id: "RECONCILE_ANOMALY",
-        tone: effectiveRecStatus === "MISMATCH" || monitor?.state === "MISMATCH" || monitor?.state === "RISK_BLOCK" ? "danger" : "warn",
+        tone: protectionConflict || effectiveRecStatus === "MISMATCH" || monitor?.state === "MISMATCH" || monitor?.state === "RISK_BLOCK" ? "danger" : "warn",
         heading:
           monitor?.state === "RISK_BLOCK"
             ? "触发账户回撤保护上限 · 已限制 OKX 增仓"
             : `${recMeta.label} · 已限制 OKX 增仓`,
-        detail: `${rec?.summary || recMeta.description}。最近核对 ${recCheckedLabel}，自动交易已${autoEnabled ? "开启" : "关闭"}。`,
+        detail: `${protectionConflict ? recMeta.description : rec?.summary || recMeta.description}。最近核对 ${recCheckedLabel}，自动交易已${autoEnabled ? "开启" : "关闭"}。`,
         ctaLabel: "前往核查对账",
         targetPage: "risk",
         context: {
@@ -436,13 +451,13 @@ export function deriveOperationalEvents(
 
   if (pendingOmsCount > 0) {
     const firstOms = pendingOmsList[0];
-    const parsedOms = firstOms ? instIdToMarketSymbol(firstOms.inst_id || firstOms.symbol) : undefined;
+    const parsedOms = firstOms ? instIdToMarketSymbol(firstOms.inst_id || firstOms.symbol, data) : undefined;
     blockingEvents.push({
       id: "PENDING_OMS",
       tone: "danger",
       heading: `存在 ${pendingOmsCount} 笔未确认回报委托 · 同标的已防重锁定`,
       detail: firstOms
-        ? `首笔待确认单 ${firstOms.cl_ord_id}（${firstOms.inst_id} ${firstOms.direction}，已成 ${firstOms.filled_sz}/${firstOms.requested_sz}），请核实成交后再操作。`
+        ? `首笔待确认单 ${firstOms.cl_ord_id}（${firstOms.inst_id} ${displayCode(firstOms.direction)}，已成 ${firstOms.filled_sz}/${firstOms.requested_sz}），请核实成交后再操作。`
         : "存在状态未知或部分成交待对账委托，禁止同标的重复发单。",
       ctaLabel: "核查未确认委托",
       targetPage: "positions",
@@ -573,11 +588,6 @@ export function deriveOperationalEvents(
   }
 
   // 6. Five-Item Operational Status Bar (Channel connected & Account restricted CAN both be true simultaneously!)
-  const okxChannelRaw =
-    perm?.channel_status ||
-    data?.global.okx_status ||
-    (data?.global.okx_demo_connected ? "CONNECTED_DEMO" : "DISCONNECTED");
-
   const channelItem: FiveStatusItem = isLost
     ? { key: "channel", label: "交易所通道", value: "待核验", tone: "amber" }
     : okxChannelRaw === "CONNECTED_DEMO"
@@ -592,7 +602,7 @@ export function deriveOperationalEvents(
     ? { key: "protection", label: "持仓与保护单", value: "待核验", tone: "amber" }
     : !okxConfigured
     ? { key: "protection", label: "持仓与保护单", value: "仅本地账本", tone: "neutral" }
-    : gapCovRow || effectiveRecStatus === "MISMATCH" || monitor?.state === "MISMATCH"
+    : protectionConflict || effectiveRecStatus === "MISMATCH" || monitor?.state === "MISMATCH"
     ? { key: "protection", label: "持仓与保护单", value: "核对有差异", tone: "red" }
     : effectiveRecStatus === "STALE" || monitorIsStale
     ? { key: "protection", label: "持仓与保护单", value: "核对已过期", tone: "amber" }
@@ -677,7 +687,7 @@ export function deriveOperationalEvents(
     // Coverage / Open Position item -> directly drills into Positions & Orders for contract comparison
     if (coverageRows.length > 0) {
       for (const cov of coverageRows.slice(0, 2)) {
-        const symInfo = instIdToMarketSymbol(cov.inst_id);
+        const symInfo = instIdToMarketSymbol(cov.inst_id, data);
         const dir = (cov.direction === "SHORT" ? "SHORT" : "LONG") as Direction;
         const dirZh = dir === "LONG" ? "多头" : "空头";
         const unknown = recIsStale || reconcileFreshness.unverified || cov.protected == null;
@@ -797,7 +807,10 @@ export function deriveOperationalEvents(
     reconcileFreshness,
     monitorFreshness,
     effectiveOkxAllowed,
+    pendingOmsList,
+    pendingOmsCount,
     coverageRows,
     effectiveRecStatus,
+    protectionConflict,
   };
 }

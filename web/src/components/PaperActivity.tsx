@@ -127,8 +127,10 @@ export function PaperActivity({ data, tz, compact = false, filter, onFilter, onN
         {!data.okx_config?.configured && <p className="amber">OKX 模拟盘未连接，请在设置中配置模拟密钥。</p>}
         {(!feed.enabled || !data.okx_auto?.enabled ||
           ["BTC","US_STOCK","COMMODITY"].some(m=>!data.okx_auto?.allowed_markets?.includes(m))) &&
-          <button type="button" className="link-btn" disabled={arming || !!data.kill_switch?.active ||
+          <button type="button" className="btn btn-sm paper-enable" disabled={arming || !!data.kill_switch?.active ||
             !!data.safe_mode?.safe_mode || (!data.okx_config?.configured && feed.enabled)} onClick={async ()=>{
+            const markets = data.okx_config?.configured ? "A 股及已配置的 OKX 模拟市场" : "A 股模拟市场";
+            if (!window.confirm("确认开启" + markets + "的自动模拟？此后符合条件的模拟委托无需逐笔确认。")) return;
             setArming(true);
             try {
               const result = await api.enableAllPaper();

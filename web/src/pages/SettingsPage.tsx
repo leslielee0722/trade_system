@@ -1,5 +1,5 @@
 import { displayCode, workerReason } from "../utils/labels";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -45,7 +45,8 @@ interface Props {
   state: SettingsPageState;
   setState: React.Dispatch<React.SetStateAction<SettingsPageState>>;
   onNavigate: (page: PrimaryPage, ctx?: CrossPageContext) => void;
-  onRefresh: () => void;
+  onDirtyChange: (changed: boolean) => void;
+  onRefresh: (refreshOkx?: boolean) => void;
   onRetrySnapshot: () => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
@@ -62,20 +63,32 @@ interface FormSaveFeedback {
   at?: string;
 }
 
-function maskSecretInput(raw: string): string {
-  const s = raw.trim();
-  if (!s || s === "********") return "********（已脱敏）";
-  if (s.startsWith("http://") || s.startsWith("https://")) {
-    try {
-      const u = new URL(s);
-      return `${u.protocol}//${u.host}${u.pathname.slice(0, 18)}…（已脱敏）`;
-    } catch {
-      return "URL 已填写（已脱敏）";
-    }
-  }
-  if (s.length <= 6) return `***（已脱敏，长度 ${s.length}）`;
-  return `${s.slice(0, 2)}***${s.slice(-2)}（已脱敏，长度 ${s.length}）`;
+function maskSecretInput(raw: string) {
+  return raw === "********" ? "已保存（已脱敏）" : "已填写（已脱敏）";
 }
+
+const autoDraft = (config?: OKXAutoConfig) => ({
+    enabled: config?.enabled ?? false,
+    min_tier: config?.min_tier ?? "MEDIUM",
+    max_positions: config?.max_positions ?? 4,
+    max_daily_orders: config?.max_daily_orders ?? 4,
+    max_leverage: config?.max_leverage ?? 15,
+    risk_per_trade_pct: config?.risk_per_trade_pct ?? 0.008,
+    auto_pyramiding: config?.auto_pyramiding ?? true,
+    allowed_markets: config?.allowed_markets ?? ["BTC", "US_STOCK", "COMMODITY"],
+  });
+
+const hookDraft = (config?: WebhookConfig): WebhookConfig => ({
+  enabled: config?.enabled ?? false,
+  quiet_routine_noise: config?.quiet_routine_noise ?? true,
+  scan_interval_minutes: config?.scan_interval_minutes ?? 60,
+  wecom_url: config?.wecom_url ?? "",
+  serverchan_key: config?.serverchan_key ?? "",
+  pushplus_token: config?.pushplus_token ?? "",
+});
+
+const inRange = (n: number, min: number, max: number) => Number.isFinite(n) && n >= min && n <= max;
+const validCount = (n: number, min: number, max: number) => Number.isInteger(n) && inRange(n, min, max);
 
 export function SettingsPage({
   data,
@@ -90,6 +103,7 @@ export function SettingsPage({
   setState,
   onNavigate,
   onRefresh,
+  onDirtyChange,
   onRetrySnapshot,
   onToast,
 }: Props) {
@@ -98,9 +112,9 @@ export function SettingsPage({
 
   // Confirmed server baselines (updated on initial load and after verified read-back)
   const [okxBaseline, setOkxBaseline] = useState<OKXConfigSummary | undefined>(data.okx_config);
-  const [autoBaseline, setAutoBaseline] = useState<OKXAutoConfig | undefined>(data.okx_auto);
+  const [autoBaseline, setAutoBaseline] = useState(() => autoDraft(data.okx_auto));
   const [fwBaseline, setFwBaseline] = useState<FrameworkConfig | undefined>(data.framework_config);
-  const [whBaseline, setWhBaseline] = useState<WebhookConfig>(data.webhooks);
+  const [whBaseline, setWhBaseline] = useState(() => hookDraft(data.webhooks));
 
   // 1. OKX Connection Draft
   const [apiKey, setApiKey] = useState("");
@@ -112,16 +126,7 @@ export function SettingsPage({
   const [okxFeedback, setOkxFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
 
   // 2. Auto-Trading Draft
-  const [autoCfg, setAutoCfg] = useState<Omit<OKXAutoConfig, "last_run_at" | "last_summary">>({
-    enabled: data.okx_auto?.enabled ?? false,
-    min_tier: data.okx_auto?.min_tier ?? "MEDIUM",
-    max_positions: data.okx_auto?.max_positions ?? 4,
-    max_daily_orders: data.okx_auto?.max_daily_orders ?? 4,
-    max_leverage: data.okx_auto?.max_leverage ?? 15,
-    risk_per_trade_pct: data.okx_auto?.risk_per_trade_pct ?? 0.008,
-    auto_pyramiding: data.okx_auto?.auto_pyramiding ?? true,
-    allowed_markets: data.okx_auto?.allowed_markets ?? ["BTC", "US_STOCK", "COMMODITY"],
-  });
+  const [autoCfg, setAutoCfg] = useState(() => autoDraft(data.okx_auto));
   const [confirmAutoReenable, setConfirmAutoReenable] = useState(false);
   const [autoFeedback, setAutoFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
 
@@ -140,7 +145,7 @@ export function SettingsPage({
   const [fwFeedback, setFwFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
 
   // 4. Webhooks Draft
-  const [wh, setWh] = useState<WebhookConfig>(data.webhooks);
+  const [wh, setWh] = useState(() => hookDraft(data.webhooks));
   const [whFeedback, setWhFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
 
   // Server-queryable Config Audit History, System Logic & Infrastructure Health
@@ -168,9 +173,20 @@ export function SettingsPage({
     ]).then(([worker, funding, fx, backup, usCash]) => {
       if (active) setInfraStatus({ worker, funding, fx, backup, usCash });
     });
-    void refresh();
-    const timer = window.setInterval(refresh, 60_000);
-    return () => { active = false; window.clearInterval(timer); };
+    let pending = false;
+    const refreshVisible = () => {
+      if (document.hidden || pending || !navigator.onLine) return;
+      pending = true;
+      void refresh().finally(() => { pending = false; });
+    };
+    refreshVisible();
+    const timer = window.setInterval(refreshVisible, 60_000);
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshVisible);
+    };
   }, [isLost]);
 
   const loadConfigAudit = async () => {
@@ -246,7 +262,6 @@ export function SettingsPage({
 
   const autoDiffs = useMemo<DiffEntry[]>(() => {
     const diffs: DiffEntry[] = [];
-    if (!autoBaseline) return diffs;
     if (autoCfg.enabled !== autoBaseline.enabled) {
       diffs.push({
         field: "定时自动交易开关",
@@ -294,37 +309,36 @@ export function SettingsPage({
 
   const fwDiffs = useMemo<DiffEntry[]>(() => {
     const diffs: DiffEntry[] = [];
-    if (!fwBaseline) return diffs;
-    if (exitMode !== fwBaseline.exit_mode) {
-      diffs.push({ field: "趋势离场模式", before: fwBaseline.exit_mode, after: exitMode });
+    if (exitMode !== (fwBaseline?.exit_mode ?? "MA20_TRAILING")) {
+      diffs.push({ field: "趋势离场模式", before: displayCode(fwBaseline?.exit_mode ?? "MA20_TRAILING"), after: displayCode(exitMode) });
     }
-    if (enablePyr !== fwBaseline.enable_pyramiding) {
+    if (enablePyr !== (fwBaseline?.enable_pyramiding ?? true)) {
       diffs.push({
         field: "正金字塔加仓",
-        before: fwBaseline.enable_pyramiding ? "开启" : "关闭",
+        before: (fwBaseline?.enable_pyramiding ?? true) ? "开启" : "关闭",
         after: enablePyr ? "开启" : "关闭",
       });
     }
-    if (enableCorrUs !== fwBaseline.enable_correlated_us_cap) {
+    if (enableCorrUs !== (fwBaseline?.enable_correlated_us_cap ?? true)) {
       diffs.push({
         field: "美股相关性上限保护",
-        before: fwBaseline.enable_correlated_us_cap ? "开启" : "关闭",
+        before: (fwBaseline?.enable_correlated_us_cap ?? true) ? "开启" : "关闭",
         after: enableCorrUs ? "开启" : "关闭",
       });
     }
-    if (enableUsVol !== fwBaseline.enable_us_volume_confirm) {
+    if (enableUsVol !== (fwBaseline?.enable_us_volume_confirm ?? true)) {
       diffs.push({
         field: "突破放量确认",
-        before: fwBaseline.enable_us_volume_confirm ? "开启" : "关闭",
+        before: (fwBaseline?.enable_us_volume_confirm ?? true) ? "开启" : "关闭",
         after: enableUsVol ? "开启" : "关闭",
       });
     }
-    const nextGap = Number(maxGapAtr) || 0.5;
-    if (Math.abs(nextGap - fwBaseline.max_entry_gap_atr) > 1e-6) {
+    const nextGap = Number(maxGapAtr);
+    if (!maxGapAtr || nextGap !== (fwBaseline?.max_entry_gap_atr ?? 0.5)) {
       diffs.push({
         field: "开盘跳空拒单上限 (ATR)",
-        before: String(fwBaseline.max_entry_gap_atr),
-        after: String(nextGap),
+        before: String(fwBaseline?.max_entry_gap_atr ?? 0.5),
+        after: maxGapAtr || "尚未填写",
       });
     }
     return diffs;
@@ -337,6 +351,13 @@ export function SettingsPage({
         field: "外部微信推送开关",
         before: whBaseline.enabled ? "已启用" : "关闭",
         after: wh.enabled ? "已启用" : "关闭",
+      });
+    }
+    if (wh.quiet_routine_noise !== whBaseline.quiet_routine_noise) {
+      diffs.push({
+        field: "仅推送紧急预警与简报",
+        before: whBaseline.quiet_routine_noise ? "开启" : "关闭",
+        after: wh.quiet_routine_noise ? "开启" : "关闭",
       });
     }
     if (wh.scan_interval_minutes !== whBaseline.scan_interval_minutes) {
@@ -361,8 +382,41 @@ export function SettingsPage({
     return diffs;
   }, [wh, whBaseline]);
 
+  const pendingSections = [
+    okxDiffs.length && "账户连接", autoDiffs.length && "自动交易",
+    fwDiffs.length && "策略配置", whDiffs.length && "通知与扫描",
+  ].filter(Boolean);
+  const dirty = pendingSections.length > 0;
+  useLayoutEffect(() => {
+    onDirtyChange(dirty);
+    if (!dirty) return;
+    const preventLoss = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", preventLoss);
+    return () => {
+      onDirtyChange(false);
+      window.removeEventListener("beforeunload", preventLoss);
+    };
+  }, [dirty, onDirtyChange]);
+
+  const intervalValid = validCount(wh.scan_interval_minutes, 5, 1440);
+  const gapValid = Boolean(maxGapAtr.trim()) && inRange(Number(maxGapAtr), 0, 3);
+  const autoValid = validCount(autoCfg.max_positions, 1, 20) && validCount(autoCfg.max_daily_orders, 1, 30) &&
+    inRange(autoCfg.max_leverage, 1, 15) && inRange(autoCfg.risk_per_trade_pct, 0.001, 0.03);
+  const autoNeedsConfirmation = autoCfg.enabled && (!autoBaseline.enabled || !data.okx_auto?.enabled);
+  const autoBlocked = autoCfg.enabled && (!data.okx_config?.simulated || !events.effectiveOkxAllowed);
+
+  useEffect(() => {
+    if (!autoNeedsConfirmation || autoBlocked) setConfirmAutoReenable(false);
+  }, [autoNeedsConfirmation, autoBlocked]);
+
   // Save + Read-Back Confirmation + Failure Input Retention Handlers
   const saveOkx = async () => {
+    if (busy || isLost || !okxDiffs.length) return;
+    if (!window.confirm("确认保存 OKX " + (simulated ? "模拟盘" : "实盘（真实资金）") +
+      "连接配置？保存后将关闭自动交易，并要求重新对账。")) return;
     setBusy(true);
     setOkxFeedback({ status: "SAVING", message: "正在保存并回读确认..." });
     try {
@@ -376,30 +430,35 @@ export function SettingsPage({
       });
       // Read-back verification!
       const readback = await api.getOKXConfig();
-      if (readback.simulated !== simulated || readback.td_mode !== tdMode) {
-        throw new Error("回读校验不一致：服务端返回的环境或保证金模式与提交值不符");
+      if (readback.simulated !== simulated || readback.td_mode !== tdMode ||
+          Boolean(readback.proxy_url) !== Boolean(proxyUrl.trim()) ||
+          (apiKey.trim() && !readback.api_key_masked) || (apiSecret.trim() && !readback.has_secret) ||
+          (passphrase.trim() && !readback.has_passphrase)) {
+        throw new Error("回读校验不一致：连接参数或密钥配置状态与提交值不符");
       }
       setOkxBaseline(readback);
+      setAutoBaseline(prev => ({ ...prev, enabled: false }));
+      setAutoCfg(prev => ({ ...prev, enabled: false }));
+      setConfirmAutoReenable(false);
       setApiKey("");
       setApiSecret("");
       setPassphrase("");
       setProxyUrl(readback.proxy_url ?? "");
       setOkxFeedback({
         status: "VERIFIED",
-        message: `已保存至 .env 并回读确认生效（${readback.simulated ? "模拟盘" : "实盘"} · ${readback.td_mode}）`,
+        message: `已核对环境、保证金模式和密钥配置状态，连接需单独测试（${readback.simulated ? "模拟盘" : "实盘"} · ${readback.td_mode}）`,
         at: new Date().toISOString(),
       });
-      onToast("OKX 配置已保存并完成回读确认");
-      onRefresh();
+      onToast("OKX 连接配置已保存，自动交易已关闭，请重新对账");
+      onRefresh(true);
     } catch (e: any) {
-      // Retain all user inputs and explicitly flag as UNAPPLIED ("未生效")!
       const msg = e?.message || "保存失败";
       setOkxFeedback({
         status: "UNAPPLIED",
-        message: `保存失败，修改未生效（已保留当前表单输入）：${msg}`,
+        message: `无法确认是否已生效，已保留输入，请先核对：${msg}`,
         at: new Date().toISOString(),
       });
-      onToast(`未生效：${msg}`, true);
+      onToast(`保存结果待核验：${msg}`, true);
     } finally {
       setBusy(false);
     }
@@ -413,7 +472,7 @@ export function SettingsPage({
         `${r.reachable ? "连通成功" : "无法连通"} · ${r.simulated ? "模拟盘" : "实盘"} · ${r.auth_message}`,
         !r.reachable || !r.auth_ok
       );
-      onRefresh();
+      onRefresh(true);
     } catch (e: any) {
       onToast(e?.message || "OKX 连通测试失败", true);
     } finally {
@@ -422,7 +481,8 @@ export function SettingsPage({
   };
 
   const saveAuto = async () => {
-    if (autoCfg.enabled && !confirmAutoReenable && !autoBaseline?.enabled) {
+    if (busy || isLost || autoBlocked || !autoValid || !autoDiffs.length) return;
+    if (autoNeedsConfirmation && !confirmAutoReenable) {
       setAutoFeedback({
         status: "UNAPPLIED",
         message: "未生效：开启自动交易前请先勾选下方对账核实确认框（已保留当前输入）",
@@ -437,11 +497,17 @@ export function SettingsPage({
       const readback = await api.getOKXAuto();
       if (
         readback.config.enabled !== autoCfg.enabled ||
-        readback.config.max_positions !== autoCfg.max_positions
+        readback.config.max_positions !== autoCfg.max_positions ||
+        readback.config.max_daily_orders !== autoCfg.max_daily_orders ||
+        readback.config.max_leverage !== autoCfg.max_leverage ||
+        readback.config.risk_per_trade_pct !== autoCfg.risk_per_trade_pct ||
+        readback.config.auto_pyramiding !== autoCfg.auto_pyramiding ||
+        readback.config.min_tier !== autoCfg.min_tier ||
+        JSON.stringify([...readback.config.allowed_markets].sort()) !== JSON.stringify([...autoCfg.allowed_markets].sort())
       ) {
         throw new Error("回读确认不一致：服务端自动交易配置未更新为提交值");
       }
-      setAutoBaseline(readback.config);
+      setAutoBaseline(autoDraft(readback.config));
       setConfirmAutoReenable(false);
       setAutoFeedback({
         status: "VERIFIED",
@@ -454,24 +520,26 @@ export function SettingsPage({
       const msg = e?.message || "保存自动交易配置失败";
       setAutoFeedback({
         status: "UNAPPLIED",
-        message: `未生效（输入已保留）：${msg}`,
+        message: `无法确认是否已生效，已保留输入，请先核对：${msg}`,
         at: new Date().toISOString(),
       });
-      onToast(`未生效：${msg}`, true);
+      onToast(`保存结果待核验：${msg}`, true);
     } finally {
       setBusy(false);
     }
   };
 
   const runAutoOnce = async () => {
+    if (busy || isLost || !data.okx_config?.simulated ||
+      !window.confirm("按服务端已保存的配置执行一轮 OKX 模拟盘自动交易？本轮可能产生模拟委托并推送通知。")) return;
     setBusy(true);
     try {
       const r = await api.runOKXAuto(false);
       onToast(
-        `模拟盘自动检查完成：${displayCode(r.status)} · ${r.message}`,
+        `模拟盘本轮执行结果：${displayCode(r.status)} · ${r.message}`,
         r.status.includes("FAIL") || r.status.includes("BLOCK")
       );
-      onRefresh();
+      onRefresh(true);
     } catch (e: any) {
       onToast(e?.message || "执行自动检查失败", true);
     } finally {
@@ -480,7 +548,9 @@ export function SettingsPage({
   };
 
   const saveFw = async () => {
-    const nextGap = Number(maxGapAtr) || 0.5;
+    if (busy || isLost || !gapValid || !fwDiffs.length || !data.framework_config) return;
+    if (!window.confirm("确认保存策略配置？系统将清除上次扫描结果。存在持仓时可能触发安全锁，请在保存后核对风控状态。")) return;
+    const nextGap = Number(maxGapAtr);
     setBusy(true);
     setFwFeedback({ status: "SAVING", message: "正在保存策略规则并回读确认..." });
     try {
@@ -495,7 +565,9 @@ export function SettingsPage({
         api.getFrameworkConfig(),
         api.getConfigAudit(30).catch(() => null),
       ]);
-      if (readback.exit_mode !== exitMode || readback.enable_pyramiding !== enablePyr) {
+      if (readback.exit_mode !== exitMode || readback.enable_pyramiding !== enablePyr ||
+          readback.enable_correlated_us_cap !== enableCorrUs || readback.enable_us_volume_confirm !== enableUsVol ||
+          readback.max_entry_gap_atr !== nextGap) {
         throw new Error("回读确认不一致：服务端策略框架配置与提交值不符");
       }
       setFwBaseline(readback);
@@ -514,16 +586,19 @@ export function SettingsPage({
       const msg = e?.message || "保存策略参数失败";
       setFwFeedback({
         status: "UNAPPLIED",
-        message: `未生效（输入已保留）：${msg}`,
+        message: `无法确认是否已生效，已保留输入，请先核对：${msg}`,
         at: new Date().toISOString(),
       });
-      onToast(`未生效：${msg}`, true);
+      onToast(`保存结果待核验：${msg}`, true);
     } finally {
       setBusy(false);
     }
   };
 
   const saveWh = async () => {
+    if (busy || isLost || !intervalValid || !whDiffs.length || !data.webhooks) return;
+    const clearing = whDiffs.filter(d => d.after === "清空通道密钥").map(d => d.field);
+    if (clearing.length && !window.confirm("确认清除已保存的" + clearing.join("、") + "？清除后对应通道将无法推送通知。")) return;
     setBusy(true);
     setWhFeedback({ status: "SAVING", message: "正在保存通知配置并回读确认..." });
     try {
@@ -532,12 +607,15 @@ export function SettingsPage({
       const snap = await api.getSnapshot(false);
       if (
         snap.webhooks.enabled !== wh.enabled ||
-        snap.webhooks.scan_interval_minutes !== wh.scan_interval_minutes
+        snap.webhooks.scan_interval_minutes !== wh.scan_interval_minutes ||
+        (snap.webhooks.quiet_routine_noise ?? true) !== wh.quiet_routine_noise ||
+        (["wecom_url", "serverchan_key", "pushplus_token"] as const).some(key =>
+          Boolean(snap.webhooks[key]) !== Boolean(wh[key].trim()))
       ) {
-        throw new Error("回读确认不一致：服务端通知开关或扫描间隔未生效");
+        throw new Error("回读确认不一致：通知设置或通道配置状态与提交值不符");
       }
-      setWh(snap.webhooks);
-      setWhBaseline(snap.webhooks);
+      setWh(hookDraft(snap.webhooks));
+      setWhBaseline(hookDraft(snap.webhooks));
       setWhFeedback({
         status: "VERIFIED",
         message: `已保存并回读确认生效（外部通知：${snap.webhooks.enabled ? "启用" : "关闭"} · 间隔 ${snap.webhooks.scan_interval_minutes} 分钟）`,
@@ -549,10 +627,10 @@ export function SettingsPage({
       const msg = e?.message || "保存通知配置失败";
       setWhFeedback({
         status: "UNAPPLIED",
-        message: `未生效（输入已保留）：${msg}`,
+        message: `无法确认是否已生效，已保留输入，请先核对：${msg}`,
         at: new Date().toISOString(),
       });
-      onToast(`未生效：${msg}`, true);
+      onToast(`保存结果待核验：${msg}`, true);
     } finally {
       setBusy(false);
     }
@@ -591,10 +669,10 @@ export function SettingsPage({
           ))}
         </div>
       ) : (
-        <small>当前输入与服务端已确认配置一致，无待提交差异。</small>
+        <small>当前没有待保存的修改。</small>
       )}
 
-      {feedback.status === "VERIFIED" && (
+      {feedback.status === "VERIFIED" && !diffs.length && (
         <div className="ok-box between" role="status">
           <span className="row" style={{ gap: 6 }}>
             <CheckCircle2 size={15} /> {feedback.message}
@@ -607,7 +685,7 @@ export function SettingsPage({
         <div className="blocker-box between" role="alert">
           <span className="row" style={{ gap: 6 }}>
             <AlertTriangle size={15} />
-            <span className="chip red">未生效</span>
+            <span className="chip red">待核验</span>
             <span>{feedback.message}</span>
           </span>
           {feedback.at && <TimeText value={feedback.at} tz={tz} />}
@@ -831,7 +909,7 @@ export function SettingsPage({
           <details>
             <summary>查看配置变更前核对清单</summary>
             <p style={{ marginTop: 6 }}>
-              1. 核对脱敏差异预览中的原值、新值与目标环境（模拟盘 / 实盘）；2. 检查是否存在未确认委托、待退出持仓或止损保护缺口；3. 保存后确认页面显示「已保存并回读确认生效」，若显示「未生效」切勿假定已应用。
+              先核对原值、新值和目标环境，再检查未确认委托、待退出持仓和保护缺口。保存后请查看回读结果。若显示「待核验」，请先核对服务端状态，避免重复提交。
             </p>
           </details>
         </section>
@@ -927,6 +1005,13 @@ export function SettingsPage({
         </button>
       </div>
 
+      {dirty && (
+        <div role="status" className="settings-dirty">
+          <span>尚未保存 · {pendingSections.join("、")}</span>
+          <small>切换设置分区会保留输入，离开设置前请保存。</small>
+        </div>
+      )}
+      <fieldset className="settings-forms" disabled={busy}>
       {/* Tab 1: Persistent OKX Connection (.env) & Runtime Version / Cooldown */}
       {state.subTab === "connection" && (
         <div className="grid-2">
@@ -936,7 +1021,7 @@ export function SettingsPage({
               <span className="chip blue">持久配置</span>
             </div>
             <div className="info-box" style={{ marginBottom: 12 }}>
-              密钥仅保存在服务端 <code>.env</code>（权限 600）；存在在途仓位或未确认委托时服务端禁止切换交易账户。
+              密钥保存在服务端。保存连接配置会关闭自动交易并要求重新对账。存在在途仓位或未确认委托时禁止切换交易账户。
             </div>
 
             <p>这里只保存 OKX 模拟盘密钥。实盘使用服务端独立密钥，在顶部「模拟盘 ⇄ 实盘」逐笔确认。</p>
@@ -944,7 +1029,7 @@ export function SettingsPage({
             <div className="form-grid">
               <div className="field">
                 <label htmlFor="settings-api-key">接口标识（API Key，留空不变）</label>
-                <input id="settings-api-key"
+                <input id="settings-api-key" type="password" autoComplete="new-password"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder={okxBaseline?.api_key_masked || "输入新 API Key"}
@@ -993,10 +1078,10 @@ export function SettingsPage({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busy || isLost}
+                disabled={busy || isLost || !okxDiffs.length}
                 onClick={() => void saveOkx()}
               >
-                <Save size={13} /> 保存并回读确认 (.env)
+                <Save size={13} /> 保存并回读确认
               </button>
               <button type="button" className="btn" disabled={busy || isLost} onClick={() => void testOkx()}>
                 测试连通与鉴权
@@ -1053,6 +1138,7 @@ export function SettingsPage({
                     className="btn btn-sm"
                     disabled={busy || isLost}
                     onClick={async () => {
+                      if (!window.confirm("确认重置" + MARKET_LABELS[m] + "的冷静期和连亏计数？操作会写入账本。")) return;
                       setBusy(true);
                       try {
                         await api.resetCooldown(m);
@@ -1081,13 +1167,13 @@ export function SettingsPage({
             <div className="between" style={{ marginBottom: 10 }}>
               <h2>OKX 模拟盘自动交易（持久配置）</h2>
               <span className={`chip ${autoBaseline?.enabled ? "green" : ""}`}>
-                已生效：{autoBaseline?.enabled ? "开启" : "关闭"}
+                {isLost || !data.okx_auto ? "状态待核验" : data.okx_auto.enabled ? "当前已开启" : "当前已关闭"}
               </span>
             </div>
 
             {perm && !events.effectiveOkxAllowed && !isLost && (
               <div className="blocker-box" style={{ marginBottom: 10 }}>
-                <strong>当前存在账户级阻断，服务端将拦截自动交易开启请求：</strong>
+                <strong>账户执行许可待核验，暂不可开启自动交易。</strong>
                 {(perm.blocking_reasons || []).map((r, i) => (
                   <div key={i}>• {r}</div>
                 ))}
@@ -1096,14 +1182,14 @@ export function SettingsPage({
 
             <div className="form-grid">
               <div className="field">
-                <label htmlFor="settings-auto">定时全自动开关（物理隔离实盘）</label>
+                <label htmlFor="settings-auto">定时自动交易（仅模拟盘）</label>
                 <select id="settings-auto"
                   value={autoCfg.enabled ? "on" : "off"}
                   onChange={(e) => setAutoCfg({ ...autoCfg, enabled: e.target.value === "on" })}
                 >
-                  <option value="off">关闭（推荐对账通过后再开启）</option>
-                  <option value="on" disabled={!data.okx_config?.simulated}>
-                    开启（仅限 OKX 模拟盘）
+                  <option value="off">关闭</option>
+                  <option value="on" disabled={!data.okx_config?.simulated || !events.effectiveOkxAllowed}>
+                    开启 · OKX 模拟盘
                   </option>
                 </select>
               </div>
@@ -1112,8 +1198,8 @@ export function SettingsPage({
                 <input id="settings-max-positions"
                   type="number"
                   min={1}
-                  max={10}
-                  value={autoCfg.max_positions}
+                  max={20}
+                  value={autoCfg.max_positions || ""}
                   onChange={(e) => setAutoCfg({ ...autoCfg, max_positions: Number(e.target.value) })}
                 />
               </div>
@@ -1122,8 +1208,8 @@ export function SettingsPage({
                 <input id="settings-max-orders"
                   type="number"
                   min={1}
-                  max={20}
-                  value={autoCfg.max_daily_orders}
+                  max={30}
+                  value={autoCfg.max_daily_orders || ""}
                   onChange={(e) => setAutoCfg({ ...autoCfg, max_daily_orders: Number(e.target.value) })}
                 />
               </div>
@@ -1133,7 +1219,7 @@ export function SettingsPage({
                   type="number"
                   min={1}
                   max={15}
-                  value={autoCfg.max_leverage}
+                  step="any" value={autoCfg.max_leverage || ""}
                   onChange={(e) => setAutoCfg({ ...autoCfg, max_leverage: Number(e.target.value) })}
                 />
               </div>
@@ -1141,26 +1227,32 @@ export function SettingsPage({
                 <label htmlFor="settings-max-risk">单笔首仓风险上限 (0.030 = 3.00%)</label>
                 <input id="settings-max-risk"
                   type="number"
-                  step="0.0005"
+                  step="any"
                   min={0.001}
                   max={0.030}
-                  value={autoCfg.risk_per_trade_pct}
+                  value={autoCfg.risk_per_trade_pct || ""}
                   onChange={(e) => setAutoCfg({ ...autoCfg, risk_per_trade_pct: Number(e.target.value) })}
                 />
               </div>
               <div className="field">
-                <label htmlFor="settings-addon">自动正金字塔 4:2:1 滚仓（v3.2 三大 OKX 市场默认开启）</label>
-                <select id="settings-addon"
+                <label htmlFor="settings-addon">自动滚仓（4∶2∶1）</label>
+                <select id="settings-addon" aria-describedby="addon-explanation"
                   value={autoCfg.auto_pyramiding ? "on" : "off"}
                   onChange={(e) => setAutoCfg({ ...autoCfg, auto_pyramiding: e.target.value === "on" })}
                 >
-                  <option value="on">开启（v3.2 实证主方案：+1.25R/+2.50R 按 50%/25% 递减滚仓+同步抬全仓止损）</option>
-                  <option value="off">关闭（仅首仓+2.5R含费保本对照）</option>
+                  <option value="on">开启 · 递减加仓</option>
+                  <option value="off">关闭 · 仅首仓</option>
                 </select>
               </div>
             </div>
+            <small className="addon-explanation" id="addon-explanation">
+              {autoCfg.auto_pyramiding
+                ? "开启时，OKX 模拟盘的正金字塔规则在 +1.25R 和 +2.50R 分别按初始仓位的 50% 和 25% 加仓，同步收紧保护止损。"
+                : "关闭时，仅保留首仓，按 +2.5R 含费保本方案对照。"}
+              对账通过后再开启自动交易。实际执行受分市场规则与账户许可限制。
+            </small>
 
-            {autoCfg.enabled && !autoBaseline?.enabled && (
+            {autoNeedsConfirmation && (
               <label
                 className="warn-box"
                 style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, cursor: "pointer" }}
@@ -1174,13 +1266,14 @@ export function SettingsPage({
               </label>
             )}
 
+            {!autoValid && <p className="red" role="alert">请核对持仓数（1–20）、每日单数（1–30）、杠杆（1–15）与风险比例（0.001–0.03）。</p>}
             {renderDiffAndFeedback(autoDiffs, autoFeedback)}
 
             <div className="row" style={{ gap: 8, marginTop: 14 }}>
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busy || isLost}
+                disabled={busy || isLost || autoBlocked || !autoValid || !autoDiffs.length || (autoNeedsConfirmation && !confirmAutoReenable)}
                 onClick={() => void saveAuto()}
               >
                 <Save size={13} /> 保存并回读确认
@@ -1191,7 +1284,7 @@ export function SettingsPage({
                 disabled={busy || isLost || !data.okx_config?.simulated}
                 onClick={() => void runAutoOnce()}
               >
-                <Play size={13} /> 立即执行一轮模拟盘自动检查
+                <Play size={13} /> 执行一轮模拟盘自动交易
               </button>
             </div>
 
@@ -1221,16 +1314,16 @@ export function SettingsPage({
                   onChange={(e) => setExitMode(e.target.value as "MA20_TRAILING" | "FIXED_2R")}
                 >
                   <option value="MA20_TRAILING">
-                    MA{data.framework_config?.pullback_ma_period ?? 30} 收盘破位跟踪（主方案）
+                    MA{data.framework_config?.pullback_ma_period ?? 30} 收盘破位跟踪
                   </option>
-                  <option value="FIXED_2R">固定 2R 止盈（对照组）</option>
+                  <option value="FIXED_2R">固定 2R 止盈</option>
                 </select>
               </div>
               <div className="field">
                 <label htmlFor="settings-gap-limit">开盘跳空拒单上限 (ATR 倍数)</label>
                 <input id="settings-gap-limit"
                   type="number"
-                  step="0.1"
+                  step="any"
                   min={0}
                   max={3}
                   value={maxGapAtr}
@@ -1271,13 +1364,14 @@ export function SettingsPage({
               </details>
             </div>
 
+            {!gapValid && <p className="red" role="alert">请填写 0 至 3 之间的 ATR 倍数。</p>}
             {renderDiffAndFeedback(fwDiffs, fwFeedback)}
 
             <div className="row" style={{ gap: 8, marginTop: 14 }}>
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busy || isLost}
+                disabled={busy || isLost || !gapValid || !fwDiffs.length || !data.framework_config}
                 onClick={() => void saveFw()}
               >
                 <Save size={13} /> 保存并回读确认
@@ -1351,19 +1445,20 @@ export function SettingsPage({
                 type="number"
                 min={5}
                 max={1440}
-                value={wh.scan_interval_minutes}
+                value={wh.scan_interval_minutes || ""}
                 onChange={(e) => setWh({ ...wh, scan_interval_minutes: Number(e.target.value) })}
               />
             </div>
           </div>
 
-          {renderDiffAndFeedback(whDiffs, whFeedback)}
+          {!intervalValid && <p className="red" role="alert">扫描间隔应为 5 至 1440 之间的整数分钟。</p>}
+            {renderDiffAndFeedback(whDiffs, whFeedback)}
 
           <div className="row" style={{ gap: 8, marginTop: 14 }}>
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || isLost}
+              disabled={busy || isLost || !intervalValid || !whDiffs.length || !data.webhooks}
               onClick={() => void saveWh()}
             >
               <Save size={13} /> 保存并回读确认
@@ -1392,6 +1487,8 @@ export function SettingsPage({
           </div>
         </section>
       )}
+
+      </fieldset>
 
       {/* Tab 4: Server-Queryable Config Audit History + System Logic Rulebook */}
       {state.subTab === "audit_rules" && (
@@ -1499,7 +1596,7 @@ export function SettingsPage({
                       <th>版本轮次</th>
                       <th>核心迭代</th>
                       <th>收益 / 最大回撤</th>
-                      <th style={{ textAlign: "right" }}>Sharpe / PF</th>
+                      <th style={{ textAlign: "right" }}>夏普比率 / 盈利因子</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1512,8 +1609,8 @@ export function SettingsPage({
                         <td data-label="收益 / 回撤" className="mono">
                           {e.global_return} / <span className="red">{e.max_dd}</span>
                         </td>
-                        <td className="mono">
-                          {e.sharpe} · {e.pf}
+                        <td data-label="夏普 / 盈利因子" className="mono">
+                          {e.sharpe ?? "—"} · {e.pf ?? "—"}
                         </td>
                       </tr>
                     ))}

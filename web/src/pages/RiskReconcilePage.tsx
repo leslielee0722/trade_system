@@ -1,5 +1,5 @@
 import { displayCode } from "../utils/labels";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertOctagon,
   ArrowLeft,
@@ -32,6 +32,7 @@ import type { OperationalEventsSummary } from "../utils/events";
 import {
   DD_TIER_META,
   FLATTEN_STATUS_META,
+  fmtPct,
   instIdToMarketSymbol,
   MARKET_LABELS,
   mergeAlertsByEvent,
@@ -95,8 +96,12 @@ export function RiskReconcilePage({
   onToast,
 }: Props) {
   const isLost = snapshotState === "STALE_LOST";
+  const scope = useRef<HTMLDivElement>(null);
+  const actionLock = useRef(false);
   const [busy, setBusy] = useState(false);
-  const [flattenConfirm, setFlattenConfirm] = useState(false);
+  const [flattenOpen, setFlattenOpen] = useState(false);
+  const [verifiedScope, setVerifiedScope] = useState("");
+  const [flattenNotice, setFlattenNotice] = useState(false);
   const [flattenReason, setFlattenReason] = useState("人工触发紧急撤单全平");
   const [quality, setQuality] = useState<DataQualityAuditPayload | null>(null);
   const [qualityLoading, setQualityLoading] = useState(false);
@@ -129,24 +134,30 @@ export function RiskReconcilePage({
   const ks = data.kill_switch;
   const sm = data.safe_mode;
   const pr = data.portfolio_risk;
-  const ddMeta = DD_TIER_META[pr?.dd_tier || "NORMAL"] || DD_TIER_META.NORMAL;
+  const ddMeta = !isLost && pr?.dd_tier ? DD_TIER_META[pr.dd_tier] : null;
   const flatten = data.last_flatten;
   const flattenMeta = flatten
     ? FLATTEN_STATUS_META[flatten.status] || FLATTEN_STATUS_META.FLATTEN_FAILED
     : null;
 
   const canFlatten = Boolean(!isLost && data.okx_config?.configured && data.okx_config.simulated);
+  const flattenScope = JSON.stringify([
+    (data.global.okx_positions ?? []).map(pos => [pos.inst_id, pos.direction, pos.quantity]),
+    events.pendingOmsCount, events.pendingOmsList.map(order => [order.cl_ord_id, order.state, order.filled_sz]),
+    flattenReason,
+  ]);
+  const flattenConfirm = canFlatten && verifiedScope === flattenScope;
   useEffect(() => {
-    setFlattenConfirm(false);
-  }, [canFlatten]);
+    if (verifiedScope && !flattenConfirm) {
+      setVerifiedScope("");
+      setFlattenNotice(true);
+    }
+  }, [verifiedScope, flattenConfirm]);
+  useEffect(() => {
+    if (flatten?.status === "FLATTEN_FAILED") setFlattenOpen(true);
+  }, [flatten?.status]);
 
-  const pendingOms =
-    data.pending_oms ??
-    (data.oms_orders || []).filter((o) =>
-      ["CREATED", "UNKNOWN_NEED_CHECK", "PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"].includes(
-        o.state
-      )
-    );
+  const { pendingOmsList: pendingOms, pendingOmsCount } = events;
 
   const coverageRows = events.coverageRows;
   const staleOrUnverified =
@@ -197,8 +208,12 @@ export function RiskReconcilePage({
           : `最近一次对账已超过 5 分钟（${events.reconcileFreshness.ageMinutes ?? "?"} 分钟前），已限制 OKX 增仓`
       );
     }
+    if (events.protectionConflict && !set.size) set.add("持仓数量或止损保护覆盖待核验，请重新对账");
+    if (!set.size && data.okx_config?.configured && !events.effectiveOkxAllowed) {
+      set.add("账户执行许可受限，请核对通道、监控状态与对账结果");
+    }
     return Array.from(set);
-  }, [perm?.blocking_reasons, perm?.local_blocking_reasons, data.okx_config?.configured, events.reconcileFreshness]);
+  }, [events.protectionConflict, events.effectiveOkxAllowed, perm?.blocking_reasons, perm?.local_blocking_reasons, data.okx_config?.configured, events.reconcileFreshness]);
 
   const mergedAlerts = mergeAlertsByEvent(data.alerts || []);
   const visibleAlerts = state.showResolved
@@ -211,25 +226,36 @@ export function RiskReconcilePage({
   // Target contract for step-02 jump ("比对仓位、成交和止损单")
   const primaryCoverageRow = useMemo(() => {
     if (state.focusSymbol) {
-      const m = coverageRows.find(
-        (c) =>
-          c.inst_id.toUpperCase() === state.focusSymbol!.toUpperCase() ||
-          instIdToMarketSymbol(c.inst_id).symbol === state.focusSymbol
-      );
-      if (m) return m;
+      return coverageRows.find(c => (!state.focusDirection || state.focusDirection === c.direction) &&
+        (c.inst_id.toUpperCase() === state.focusSymbol!.toUpperCase() ||
+          instIdToMarketSymbol(c.inst_id, data).symbol === state.focusSymbol)) ?? null;
     }
     return (
       coverageRows.find((c) => c.protected == null || !c.verified || c.protected < c.contracts) ||
       coverageRows[0] ||
       null
     );
-  }, [coverageRows, state.focusSymbol]);
+  }, [data, coverageRows, state.focusSymbol, state.focusDirection]);
+
+  useEffect(() => {
+    if (isLost || !navContext?.section || recordChangedNotice) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = scope.current?.querySelector<HTMLElement>(".card-focus-ring .record-card.active") ??
+        scope.current?.querySelector<HTMLElement>(".card-focus-ring");
+      if (target) {
+        target.tabIndex = -1;
+        target.focus({ preventScroll:true });
+        target.scrollIntoView({ block:"start" });
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [isLost, navContext?.navigatedAt, navContext?.section, recordChangedNotice]);
 
   const jumpToContractComparison = (instId?: string, direction?: string) => {
     const targetInst = instId || primaryCoverageRow?.inst_id;
     const targetDir = (direction || primaryCoverageRow?.direction || "LONG") as Direction;
     if (targetInst) {
-      const parsed = instIdToMarketSymbol(targetInst);
+      const parsed = instIdToMarketSymbol(targetInst, data);
       onNavigate("positions", {
         section: "protection",
         market: parsed.market,
@@ -244,6 +270,8 @@ export function RiskReconcilePage({
   };
 
   const runReconcile = async () => {
+    if (actionLock.current || isLost) return;
+    actionLock.current = true;
     setBusy(true);
     try {
       const r = await api.runReconcile();
@@ -252,11 +280,16 @@ export function RiskReconcilePage({
     } catch (e: any) {
       onToast(e?.message || "对账请求失败", true);
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
 
   const toggleBlockNewOrders = async (active: boolean) => {
+    if (actionLock.current || isLost) return;
+    if (!window.confirm(active ? "确认禁止新开仓并暂停自动交易？已有持仓将保留。"
+      : "确认解除禁止新开仓？解除后可按账户权限手工开仓，自动交易仍保持关闭。")) return;
+    actionLock.current = true;
     setBusy(true);
     try {
       await api.setKillSwitch(
@@ -275,26 +308,34 @@ export function RiskReconcilePage({
     } catch (e: any) {
       onToast(e?.message || "更新禁止新开仓状态失败", true);
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
 
   const handleEmergencyFlatten = async () => {
-    if (!canFlatten || !flattenConfirm) return;
+    if (actionLock.current || !canFlatten || !flattenConfirm || !flattenReason.trim()) return;
+    actionLock.current = true;
+    setVerifiedScope("");
     setBusy(true);
     try {
-      const res = await api.triggerEmergencyFlatten(flattenReason || "手动紧急强平", false);
+      const res = await api.triggerEmergencyFlatten(flattenReason.trim(), false);
       onToast(res.message, res.status !== "FLATTEN_CONFIRMED");
-      setFlattenConfirm(false);
+      setVerifiedScope("");
       onRefresh();
     } catch (e: any) {
-      onToast(e?.message || "紧急平仓请求失败", true);
+      onToast(e?.message || "紧急平仓结果未确认，请先核对持仓和委托", true);
+      onRetrySnapshot();
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
 
   const handleAckSafeMode = async () => {
+    if (actionLock.current || isLost ||
+      !window.confirm("确认已核对版本、持仓和保护状态，并解除版本安全模式？自动交易仍需单独开启。")) return;
+    actionLock.current = true;
     setBusy(true);
     try {
       await api.ackSafeMode();
@@ -303,6 +344,7 @@ export function RiskReconcilePage({
     } catch (e: any) {
       onToast(e?.message || "解除安全模式失败", true);
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
@@ -319,30 +361,25 @@ export function RiskReconcilePage({
     }
   };
 
-  const markGroupRead = async (ids: string[]) => {
+  const updateEvents = async (ids: string[], action: "read" | "resolve") => {
+    if (isLost || actionLock.current) return;
+    actionLock.current = true;
     setBusy(true);
     try {
-      await Promise.all(ids.map((id) => api.ackAlert(id)));
-      onToast("已标记已读");
-      onRefresh();
+      const update = action === "read" ? api.ackAlert : api.resolveAlert;
+      const results = await Promise.allSettled(ids.map(id => update(id)));
+      const failed = results.filter(r => r.status === "rejected").length;
+      if (failed) onToast(`共 ${ids.length} 条事件，${failed} 条未确认更新，请核对最新状态。`, true);
+      else onToast(action === "read" ? "已标记已读" : "已标记事件已解决");
+      onRetrySnapshot();
     } finally {
-      setBusy(false);
-    }
-  };
-
-  const markGroupResolved = async (ids: string[]) => {
-    setBusy(true);
-    try {
-      await Promise.all(ids.map((id) => api.resolveAlert(id)));
-      onToast("已标记事件已解决");
-      onRefresh();
-    } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   };
 
   return (
-    <div className="stack">
+    <div className="stack" ref={scope}>
       {/* 1. Primary Unified Event Banner */}
       <OperationalBanner
         banner={events.banner}
@@ -499,9 +536,9 @@ export function RiskReconcilePage({
                     : Number(Math.max(0, row.contracts - row.protected).toPrecision(10));
                 const hasGap = unknown || !row.verified || (gap !== null && gap > 0);
                 const isTarget =
-                  Boolean(state.focusSymbol) &&
+                  Boolean(state.focusSymbol) && (!state.focusDirection || state.focusDirection === row.direction) &&
                   (row.inst_id.toUpperCase() === state.focusSymbol!.toUpperCase() ||
-                    instIdToMarketSymbol(row.inst_id).symbol === state.focusSymbol);
+                    instIdToMarketSymbol(row.inst_id, data).symbol === state.focusSymbol);
                 return (
                   <div
                     key={`${row.inst_id}-${row.direction}-${idx}`}
@@ -514,12 +551,14 @@ export function RiskReconcilePage({
                           {row.inst_id} · {row.direction === "LONG" ? "多头" : row.direction === "SHORT" ? "空头" : row.direction}
                         </strong>
                         <div className="muted" style={{ fontSize: 12.5 }}>
-                          交易所持仓 <span className="mono">{isLost ? "—" : `${row.contracts} 张`}</span> · 有效保护{" "}
+                          {row.missingReport || row.previousQuantity != null ? "交易所持仓" : "对账持仓"} <span className="mono">{isLost ? "—" : `${row.contracts} 张`}</span>
+                          {!isLost && row.previousQuantity != null && <span className="red"> · 上次对账 {row.previousQuantity} 张</span>}
+                          {" · "}有效保护{" "}
                           <span className="mono">
                             {isLost
                               ? "—"
                               : row.protected == null
-                              ? "未知（未作 0 处理）"
+                              ? "未知"
                               : `${row.protected} 张`}
                           </span>
                         </div>
@@ -527,6 +566,8 @@ export function RiskReconcilePage({
                       <span className={`chip ${unknown ? "amber" : hasGap ? "red" : "green"}`}>
                         {isLost
                           ? "待核验"
+                          : row.previousQuantity != null
+                          ? "持仓数量已变化"
                           : row.protected == null
                           ? "保护张数待核验"
                           : staleOrUnverified
@@ -603,9 +644,10 @@ export function RiskReconcilePage({
           )}
 
           {/* Pending OMS Orders */}
-          {!isLost && pendingOms.length > 0 && (
+          {!isLost && pendingOmsCount > 0 && (
             <div className="warn-box" style={{ marginTop: 10 }}>
-              <strong>存在 {pendingOms.length} 笔未确认委托：</strong>
+              <strong>存在 {pendingOmsCount} 笔未确认委托：</strong>
+              {pendingOmsCount > pendingOms.length && <p>委托明细不完整，请更新快照后核对。</p>}
               {pendingOms.map((o) => (
                 <div key={o.cl_ord_id} className="between" style={{ marginTop: 4, fontSize: 12 }}>
                   <span className="mono">
@@ -770,22 +812,23 @@ export function RiskReconcilePage({
         >
           <div className="between" style={{ marginBottom: 8 }}>
             <h2>② 版本安全模式与回撤档位</h2>
-            <span className={`chip ${isLost ? "amber" : sm?.safe_mode ? "amber" : "green"}`}>
-              {isLost ? "待核验" : sm?.safe_mode ? sm.status : "版本一致"}
+            <span className={`chip ${isLost || !sm || sm.safe_mode ? "amber" : "green"}`}>
+              {isLost || !sm ? "待核验" : sm.safe_mode ? sm.status : "版本一致"}
             </span>
           </div>
           <div className="metric-row">
             <span>组合回撤档位</span>
-            <span className={`badge ${ddMeta.badgeClass}`}>{ddMeta.label}</span>
+            <span className={`badge ${ddMeta?.badgeClass ?? "amber"}`}>{ddMeta?.label ?? "待核验"}</span>
           </div>
           <div className="metric-row">
             <span>当前回撤 / 停机线</span>
             <span className="mono">
-              −{pr?.current_drawdown_pct ?? 0}% / −{pr?.drawdown_halt_pct ?? 25}%
+              {isLost || pr?.current_drawdown_pct == null ? "—" : fmtPct(-Math.abs(pr.current_drawdown_pct))} / {" "}
+              {isLost || pr?.drawdown_halt_pct == null ? "—" : fmtPct(-Math.abs(pr.drawdown_halt_pct))}
             </span>
           </div>
           <div className="metric-row">
-            <span>生效版本 / Commit</span>
+            <span>生效版本 / 提交号</span>
             <span className="mono">
               {data.runtime_meta?.rule_version || "—"} · {data.runtime_meta?.deployment_commit || "—"}
             </span>
@@ -816,16 +859,25 @@ export function RiskReconcilePage({
           <small style={{ display: "block", marginBottom: 10 }}>
             仅限已配置的 OKX 模拟盘。撤销全部挂单并市价清零模拟盘持仓，提交后仍须复核剩余仓位与对账。
           </small>
-          <details open={Boolean(flattenConfirm || flatten?.status === "FLATTEN_FAILED")}>
+          <details open={flattenOpen} onToggle={e => {
+            setFlattenOpen(e.currentTarget.open);
+            if (!e.currentTarget.open) {
+              setVerifiedScope("");
+              setFlattenNotice(false);
+            }
+          }}>
             <summary>展开紧急全平确认面板</summary>
             <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
               {!canFlatten && (
                 <div className="warn-box">当前环境不可用（仅限已连接且未失联的 OKX 模拟盘）。</div>
               )}
+              {flattenNotice && <div className="warn-box" role="status">
+                账户、持仓、委托或原因已变化，请核对最新信息并重新确认。
+              </div>}
               <div className="field">
                 <label htmlFor="risk-flatten-reason">紧急全平原因（写入审计日志）</label>
                 <input id="risk-flatten-reason"
-                  disabled={!canFlatten}
+                  disabled={!canFlatten || busy}
                   value={flattenReason}
                   onChange={(e) => setFlattenReason(e.target.value)}
                 />
@@ -841,16 +893,19 @@ export function RiskReconcilePage({
               >
                 <input
                   type="checkbox"
-                  disabled={!canFlatten}
+                  disabled={!canFlatten || busy}
                   checked={flattenConfirm}
-                  onChange={(e) => setFlattenConfirm(e.target.checked)}
+                  onChange={(e) => {
+                    setVerifiedScope(e.target.checked ? flattenScope : "");
+                    setFlattenNotice(false);
+                  }}
                 />
                 确认撤销全部挂单并市价平掉 OKX 模拟盘全部持仓
               </label>
               <button
                 type="button"
                 className="btn btn-danger-solid"
-                disabled={!canFlatten || !flattenConfirm || busy}
+                disabled={!canFlatten || !flattenConfirm || !flattenReason.trim() || busy}
                 onClick={() => void handleEmergencyFlatten()}
               >
                 执行模拟盘紧急全平
@@ -925,7 +980,7 @@ export function RiskReconcilePage({
                           type="button"
                           className="btn btn-sm"
                           disabled={busy}
-                          onClick={() => void markGroupRead(g.allIds)}
+                          onClick={() => void updateEvents(g.allIds, "read")}
                         >
                           标记已读
                         </button>
@@ -935,7 +990,7 @@ export function RiskReconcilePage({
                           type="button"
                           className="btn btn-success btn-sm"
                           disabled={busy}
-                          onClick={() => void markGroupResolved(g.allIds)}
+                          onClick={() => void updateEvents(g.allIds, "resolve")}
                         >
                           <CheckCheck size={12} /> 标记已解决
                         </button>
@@ -977,7 +1032,7 @@ export function RiskReconcilePage({
                   <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                     {shadowRep && (
                       <span className={`chip ${shadowRep.batch_kind === "FORMAL_SHADOW" ? "blue" : "amber"}`}>
-                        {shadowRep.batch_kind === "FORMAL_SHADOW" ? "正式批次 FORMAL_SHADOW" : "仅诊断采集 DIAGNOSTIC"}
+                        {shadowRep.batch_kind === "FORMAL_SHADOW" ? "正式批次" : "仅诊断采集"}
                       </span>
                     )}
                     {shadowRep?.controlled_g1_evidence && (

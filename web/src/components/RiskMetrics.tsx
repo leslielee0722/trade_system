@@ -1,6 +1,5 @@
-import type { Market, PortfolioRiskSummary, ReconcileReport, ResearchPayload } from "../api";
+import type { Market, PortfolioRiskSummary, ReconcileReport } from "../api";
 import { MARKET_LABELS } from "../utils/format";
-import { EquityChart } from "./EquityChart";
 
 export function MarketCapacity({ slots }: { slots: PortfolioRiskSummary["market_slots"] }) {
   if (!slots || !Object.keys(slots).length) return null;
@@ -55,23 +54,6 @@ export function StopCoverage({ rows, stale }: { rows: ReconcileReport["coverage"
           </div>
         );
       })}
-    </section>
-  );
-}
-
-export function ExposureHistory({ research }: { research: ResearchPayload }) {
-  const { global_summary: gs, global_equity_curve: data } = research;
-  if (!data.length || data.some(p => p.gross_leverage == null || p.net_leverage == null)) return null;
-  return (
-    <section className="card">
-      <div className="card-header">
-        <div>
-          <div className="card-title">组合杠杆变化</div>
-          <div className="card-subtitle">日末名义敞口 ÷ 组合权益 · 总杠杆按绝对值相加，净杠杆保留多空方向</div>
-        </div>
-        <div className="card-subtitle">总杠杆峰值日 {gs.peak_gross_date ?? "—"} · 净杠杆绝对值峰值 {gs.peak_abs_net ?? "—"}×</div>
-      </div>
-      <EquityChart data={data} exposure />
     </section>
   );
 }

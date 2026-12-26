@@ -1,6 +1,7 @@
-import { TimeText } from "./TimeText";
+import { useRef, useState } from "react";
 import type { DisplayTimezone } from "../types/navigation";
-import { useState } from "react";
+import { TimeText } from "./TimeText";
+import { displayCode } from "../utils/labels";
 import { api, type CreditPaper, type PaperAutomation, type EntrySignal, type PaperSide } from "../api";
 
 const sides: Record<PaperSide, string> = {
@@ -10,6 +11,7 @@ const sides: Record<PaperSide, string> = {
 const money = (n: number) => n.toLocaleString("zh-CN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 
 export function CreditPaperPanel({ signals, tz }: { signals: EntrySignal[]; tz: DisplayTimezone }) {
+  const actionLock = useRef(false);
   const [auto, setAuto] = useState<PaperAutomation>();
   const [account, setAccount] = useState<CreditPaper>();
   const [busy, setBusy] = useState(false);
@@ -22,8 +24,14 @@ export function CreditPaperPanel({ signals, tz }: { signals: EntrySignal[]; tz: 
   const opening = ["buy", "margin_buy", "short_sell"].includes(side);
 
   async function run(action: "toggle" | "refresh" | "init" | "settle" | "order") {
-    if (busy) return;
+    if (busy || actionLock.current) return;
+    if (action === "toggle" && !window.confirm(auto?.enabled
+      ? "确认暂停 A 股自动模拟？自动开仓和退出都将暂停。"
+      : "确认开启 A 股自动模拟？后续符合条件的模拟成交将同步至本地账本，无需逐笔确认。")) return;
+    if (action === "settle" && !window.confirm("确认将独立模拟账本结算至最近收盘日？将更新估值和利息。")) return;
+    if (action === "init" && !window.confirm("确认创建 A 股两融模拟账户？该账户仅供模拟使用。")) return;
     if (action === "order" && !window.confirm("仅模拟 · " + sides[side] + " " + code + " × " + qty + " 股，按当日行情快照撮合。确认提交？")) return;
+    actionLock.current = true;
     setBusy(true);
     setError("");
     try {
@@ -40,6 +48,7 @@ export function CreditPaperPanel({ signals, tz }: { signals: EntrySignal[]; tz: 
       setAuto(undefined);
       setAccount(undefined);
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   }
@@ -65,7 +74,7 @@ export function CreditPaperPanel({ signals, tz }: { signals: EntrySignal[]; tz: 
       {!records?.length && <p>近期暂无 A 股自动执行记录。</p>}
       {records?.map(r => <p key={r.event_key}>
         <TimeText value={r.created_at} tz={tz} />　{r.venue}　{r.symbol}　
-        {sides[r.action as PaperSide] || r.action}　{r.status === "filled" ? "成交" : r.status === "rejected" ? "拒单" : r.status === "skipped" ? "跳过" : r.status}
+        {sides[r.action as PaperSide] || displayCode(r.action)}　{r.status === "filled" ? "成交" : r.status === "rejected" ? "拒单" : r.status === "skipped" ? "跳过" : displayCode(r.status)}
         {r.detail.order && " · " + r.detail.order.qty + " 股 @ " + r.detail.order.price}
         {r.detail.size && " · " + r.detail.size + " 张"}
         {r.detail.avg_fill_price && " @ " + r.detail.avg_fill_price}
@@ -91,13 +100,16 @@ export function CreditPaperPanel({ signals, tz }: { signals: EntrySignal[]; tz: 
           {s.symbol} · {s.signal_date}</button>)}
       </div>}
       <form className="credit-actions" onSubmit={e => {e.preventDefault(); void run("order");}}>
-        <input placeholder="沪深六位代码" aria-label="模拟证券代码" pattern="[01356][0-9]{5}" required maxLength={6} value={code} onChange={e => setCode(e.target.value)} />
-        <select aria-label="模拟交易方向" value={side} onChange={e => setSide(e.target.value as PaperSide)}>
+        <input disabled={busy} inputMode="numeric" placeholder="沪深六位代码" aria-label="模拟证券代码" pattern="[01356][0-9]{5}" required maxLength={6} value={code} onChange={e => setCode(e.target.value)} />
+        <select disabled={busy} aria-label="模拟交易方向" value={side} onChange={e => setSide(e.target.value as PaperSide)}>
           {Object.entries(sides).map(([k,v]) => <option key={k} value={k}>{v}</option>)}
         </select>
-        <input placeholder="股数" aria-label="模拟股数" required type="number" min={1} max={10000000} value={qty} onChange={e => setQty(e.target.value)} />
-        <button className="btn btn-primary" disabled={busy || (account.blocked && opening)}>按快照价模拟</button>
+        <input disabled={busy} inputMode="numeric" placeholder="股数" aria-label="模拟股数" required type="number" min={1} max={10000000} value={qty} onChange={e => setQty(e.target.value)} />
+        <button className="btn btn-primary" disabled={busy || (account.blocked && opening) || !/^[01356][0-9]{5}$/.test(code) ||
+          !Number.isInteger(Number(qty)) || Number(qty) < 1 || Number(qty) > 10000000}>按快照价模拟</button>
       </form>
+      {(code || qty) && (!/^[01356][0-9]{5}$/.test(code) || !Number.isInteger(Number(qty)) ||
+        Number(qty)<1 || Number(qty)>10000000) && <small role="status">请填写沪深六位证券代码和 1 至 1000 万之间的整数股数。</small>}
       <h3>模拟持仓 · {account.positions.length}</h3>
       {account.positions.map(p => <p key={p.code}>{p.code} {p.name}　持有 {p.long_qty} 股　可卖 {p.long_available} 股　融券 {p.short_qty} 股　估值价 {p.last_price}</p>)}
       <h3>最近委托</h3>

@@ -11,7 +11,7 @@ import pandas as pd
 from fastapi import HTTPException
 
 from quant_system.core.models import Direction, Market, Timeframe
-from quant_system.data.contract_catalog import is_verified_okx_swap_source
+from quant_system.data.contract_catalog import executable_signal, is_verified_okx_swap_source
 from quant_system.execution.live_account import (
     AccountBlocked,
     checked_account,
@@ -28,7 +28,7 @@ from quant_system.execution.okx_adapter import (
 )
 from quant_system.execution.oms import PositionReconciler
 from quant_system.execution.settlement import owned_live_position
-from quant_system.live.market_clock import current_signal, is_session_open
+from quant_system.live.market_clock import is_session_open
 from quant_system.risk.allocator import excessive_gap
 from quant_system.risk.pre_trade import PreTradeRiskGate
 
@@ -78,7 +78,7 @@ def candidates(ledger):
                 or not s.get("signal_date")
                 or not s.get("stop_price")
                 or s.get("timeframe") != cfg.framework.execution_timeframes.get(market.value, "1D")
-                or not current_signal(s, market, Timeframe(s["timeframe"]))
+                or not executable_signal(s, market, Timeframe(s["timeframe"]))
             ):
                 continue
             confirmed = pd.to_datetime(s["confirmed_at"], utc=True, errors="coerce")

@@ -26,7 +26,8 @@ from quant_system.execution.okx_adapter import OKXExecutionAdapter, resolve_okx_
 from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
 from quant_system.live.discipline import closes
 from quant_system.risk.exchange import account_drawdown, check_account
-from quant_system.live.market_clock import CalendarCoverageError, current_signal, is_session_open, latest_bar
+from quant_system.data.contract_catalog import executable_signal
+from quant_system.live.market_clock import CalendarCoverageError, is_session_open, latest_bar
 from quant_system.risk.allocator import excessive_gap, strategy_leverage_cap
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
@@ -1049,7 +1050,7 @@ class OKXDemoAutoTrader:
             m_enum = Market(m_str)
             tf = Timeframe(self.fw.execution_timeframes.get(m_str, "1D"))
             tiers = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
-            if not current_signal(sig, m_enum, tf):
+            if not executable_signal(sig, m_enum, tf):
                 actions.append({**entry, "reason": "信号已过期，请等待新一轮扫描"})
                 continue
             tier = sig.get("conviction_tier", "MEDIUM")

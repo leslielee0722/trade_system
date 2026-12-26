@@ -139,6 +139,13 @@ rollback_and_verify_previous_worker() {
     DEPLOYMENT_COMMIT="$old_commit" docker compose up -d --no-deps --no-build quant-system quant-worker
     docker exec quant-system /app/.venv/bin/qsys release-drain --action clear >/dev/null 2>&1 || true
 
+    if [[ -n "${manual_before:-}" ]]; then
+        local rb_manual
+        if ! rb_manual=$(manual_snapshot) || [[ "$manual_before" != "$rb_manual" ]]; then
+            echo "FATAL ROLLBACK: Manual OKX ledger changed or could not be verified." >&2
+            exit 1
+        fi
+    fi
     local rb_attempt=0
     local rb_verified=0
     while (( rb_attempt < 45 )); do
@@ -236,6 +243,18 @@ PY
     exit 1
 }
 
+# Keep manual order submission outside the entire service handoff. The read-only
+# live supervisor is independent, including its boot-time reconciliation.
+exec 8>>"$PWD/data_store/.manual-live-release.lock"
+flock -w 30 8 || { echo "Manual confirmation still in progress. Release deferred." >&2; exit 1; }
+manual_snapshot() {
+    docker run --rm --network none -u "$(id -u):$(id -g)" \
+        -v "$PWD/data_store:/app/data_store" --entrypoint /app/.venv/bin/python \
+        "$image:$DEPLOYMENT_COMMIT" -c 'from quant_system.ops.live_backup import release_snapshot; print(release_snapshot("/app/data_store"))'
+}
+manual_before=$(manual_snapshot) || { echo "Manual account not flat or not verifiable. Services unchanged." >&2; exit 1; }
+[[ "$manual_before" =~ ^[a-f0-9]{64}$ ]] || exit 1
+
 # T02 / F32: Drain active scan jobs on the running worker, stop old worker, then CLEAR drain BEFORE
 # starting the new worker so `startup_recovery` NEVER races against an active release drain!
 drain_container=""
@@ -295,6 +314,7 @@ from quant_system.core.config import load_config
 from quant_system.execution.okx_adapter import EnvSecretStore
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.worker import read_worker_heartbeat
+from quant_system.execution.live_account import live_credentials
 from quant_system.ops.release_guard import (
     evaluate_release_worker_gate,
     read_order_and_intent_counts_readonly,
@@ -310,11 +330,14 @@ pre_counts = tuple(json.loads(sys.argv[6]))
 cfg = load_config("config/default.yaml")
 db_path = pathlib.Path(cfg.system.data_dir) / "ledger.db"
 ld = PortfolioLedger(db_path, cfg)
-creds = EnvSecretStore(pathlib.Path(os.environ.get("QUANT_ENV_FILE") or ".env")).load_okx()
+store = EnvSecretStore(pathlib.Path(os.environ.get("QUANT_ENV_FILE") or ".env"))
+creds = store.load_okx()
+live_configured = live_credentials(store) is not None
 hb = read_worker_heartbeat(
     ld,
     expected_config_hash=cfg.config_hash(),
     expected_commit=exp_commit,
+    manual_live_configured=live_configured,
     expected_markets=cfg.enabled_markets_list(),
 )
 sr_rec_st = str((((hb.get("latest_jobs") or {}).get("startup_recovery") or {}).get("detail") or {}).get("recovery_status") or "")
@@ -330,6 +353,7 @@ verdict = evaluate_release_worker_gate(
     actual_worker_config_identity=worker_ident,
     preexisting_gap_triplets=allowed_triplets,
     okx_configured=bool(creds.is_configured),
+    manual_live_configured=live_configured,
     safe_mode=ld.get_safe_mode(),
     pre_counts=pre_counts,
     post_counts=post_counts,
@@ -363,7 +387,8 @@ PY
 
 WORKER_RELEASE_SUMMARY="{}"
 if docker compose up -d --no-deps --no-build quant-system quant-worker &&
-   verify_dual_services "$DEPLOYMENT_COMMIT" "$expected_ident" "$preexisting_gaps" "$pre_counts_json"; then
+   verify_dual_services "$DEPLOYMENT_COMMIT" "$expected_ident" "$preexisting_gaps" "$pre_counts_json" &&
+   manual_after=$(manual_snapshot) && [[ "$manual_before" == "$manual_after" ]]; then
     audit_line=$(python3 - "$stamp" "$target" "$old" "$release_entrypoint" "$caller_host" "$ci_check_id" "$ci_check_url" "$snapshot" "$expected_ident" "$preexisting_gaps" "$WORKER_RELEASE_SUMMARY" <<'PY'
 import json, sys
 stamp, commit, prev, entry, host, ci_id, ci_url, snap, ident_s, gaps_s, wh_s = sys.argv[1:12]
@@ -376,6 +401,7 @@ print(json.dumps({
     "ci_check_run_id": ci_id,
     "ci_check_url": ci_url,
     "snapshot": snap,
+    "manual_live_records_unchanged": True,
     "config_identity": json.loads(ident_s),
     "preexisting_scan_gaps": json.loads(gaps_s),
     "worker_health_at_release": json.loads(wh_s) if wh_s.strip() else {},

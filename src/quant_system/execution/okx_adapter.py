@@ -10,6 +10,7 @@ Security & Risk Guardrails:
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
@@ -17,6 +18,7 @@ import logging
 import math
 import os
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
@@ -33,17 +35,18 @@ from quant_system.core.asset_master import classify_okx_inst_market
 from quant_system.core.models import Direction, Market, is_okx_swap_market
 from quant_system.core.registry import execution_registry
 from quant_system.execution.base import ExecutionAdapter, OrderAck, OrderIntent
+from quant_system.execution.live_authority import LiveBlocked, OrderRejected, attached_stop_id, live_headers
 
 logger = logging.getLogger(__name__)
 
 OKX_BASE_URL = "https://www.okx.com"
 
+# Only explicit validation/risk rejections. In particular a duplicate client ID or
+# an unfamiliar error might correspond to an accepted order. Never retry it.
+LIVE_DEFINITE_REJECTIONS = {"51000", "51001", "51004", "51008", "51020", "51121", "51131"}
 
-class OrderRejected(RuntimeError):
-    """The exchange explicitly declined the order, so the reservation can be released."""
 
-
-@dataclass
+@dataclass(repr=False)
 class OKXCredentials:
     api_key: str = ""
     api_secret: str = ""
@@ -90,7 +93,10 @@ class EnvSecretStore:
     def _read_map(self) -> dict[str, str]:
         data: dict[str, str] = {}
         if self.env_path.exists():
-            for line in self.env_path.read_text(encoding="utf-8").splitlines():
+            with self.env_path.open("r", encoding="utf-8") as f:
+                fcntl.flock(f, fcntl.LOCK_SH)
+                lines = f.read().splitlines()
+            for line in lines:
                 stripped = line.strip()
                 if not stripped or stripped.startswith("#") or "=" not in stripped:
                     continue
@@ -115,7 +121,7 @@ class EnvSecretStore:
         )
 
     def save_okx(self, updates: dict[str, Any]) -> OKXCredentials:
-        cur = self._read_map()
+        cur = {}
         mapping = {
             "api_key": "OKX_API_KEY",
             "api_secret": "OKX_API_SECRET",
@@ -129,19 +135,42 @@ class EnvSecretStore:
                 # Do not overwrite existing secret if UI sent empty string while preserving key
                 if field_name in {"api_key", "api_secret", "passphrase"} and val == "":
                     continue
-                if any(ch in val for ch in ("\n","\r","\x00")):
+                if (
+                    len(val.splitlines()) > 1
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in val)
+                    or val != val.strip('"').strip("'")
+                ):
                     raise ValueError("配置项只能为单行")
                 if field_name != "proxy_url" or val != "********":
                     cur[env_key] = val
         if "simulated" in updates and updates["simulated"] is not None:
             cur["OKX_SIMULATED"] = "true" if bool(updates["simulated"]) else "false"
 
-        lines = [f"{k}={v}" for k, v in sorted(cur.items())]
-        self.env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        try:
-            os.chmod(self.env_path, 0o600)
-        except OSError:
-            pass
+        # This path is bind-mounted as a file. Preserve its inode and all non-paper lines.
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+        with os.fdopen(os.open(self.env_path, flags, 0o600), "r+", encoding="utf-8", newline="") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            original = f.read()
+            unchanged = []
+            live_key = os.environ.get("OKX_LIVE_API_KEY", "").strip()
+            for line in original.splitlines(keepends=True):
+                key, sep, value = line.partition("=")
+                if sep and key.strip() == "OKX_LIVE_API_KEY":
+                    live_key = value.strip().strip('"').strip("'")
+                if not sep or key.strip() not in cur:
+                    unchanged.append(line)
+            if live_key and cur.get("OKX_API_KEY") == live_key:
+                raise ValueError("模拟盘与实盘必须使用不同的密钥")
+            merged = "".join(unchanged)
+            if merged and not merged.endswith("\n"):
+                merged += "\n"
+            merged += "".join(f"{k}={v}\n" for k, v in sorted(cur.items()))
+            os.fchmod(f.fileno(), 0o600)
+            f.seek(0)
+            f.write(merged)
+            f.truncate()
+            f.flush()
+            os.fsync(f.fileno())
         return self.load_okx()
 
 
@@ -189,6 +218,20 @@ class OKXExecutionAdapter(ExecutionAdapter):
         self.timeout = timeout
         self._pos_mode_cache: str | None = None
         self._spec_cache: dict[str, dict[str, Any]] = {}
+        self._live_http = None
+
+    @contextmanager
+    def live_connection(self):
+        """Reuse TLS within a single protected operation. Never share credentials across requests."""
+        if self.creds.simulated or self._live_http is not None:
+            raise LiveBlocked("实盘访问上下文异常")
+        with http_client.Session() as session:
+            session.trust_env = False
+            self._live_http = session
+            try:
+                yield
+            finally:
+                self._live_http = None
 
     def _proxies(self) -> dict[str, str] | None:
         p = self.creds.proxy_url.strip()
@@ -233,15 +276,23 @@ class OKXExecutionAdapter(ExecutionAdapter):
         request_path = f"{path}{query}"
         body_str = json.dumps(body_obj, separators=(",", ":")) if body_obj is not None else ""
         url = f"{OKX_BASE_URL}{request_path}"
+        dispatch_headers = {}
+        if not self.creds.simulated and method.upper() != "GET":
+            if query:
+                raise LiveBlocked("实盘写入不接受额外参数")
+            dispatch_headers = live_headers(self, method, path, body_obj, auth)
+        # Sign only after the last live checks. Their network latency must not age the signature.
         headers = self._headers(method, request_path, body_str, auth=auth)
-
-        resp = http_client.request(
+        headers.update(dispatch_headers)
+        client = self._live_http if self._live_http is not None else http_client
+        resp = client.request(
             method=method.upper(),
             url=url,
             headers=headers,
             data=body_str if body_str else None,
             proxies=self._proxies(),
             timeout=self.timeout,
+            allow_redirects=False,
         )
         data = resp.json()
         if resp.status_code != 200 or str(data.get("code", "")) != "0":
@@ -254,7 +305,18 @@ class OKXExecutionAdapter(ExecutionAdapter):
             detail = " | ".join(p for p in ([top_msg] + sub_parts) if p) or "Unknown OKX error"
             reason = f"OKX API error ({data.get('code', resp.status_code)}): {detail}"
             if path == "/api/v5/trade/order" and method == "POST" and str(data.get("code")) == "1":
-                raise OrderRejected(reason)
+                # A timeout or malformed response does not prove a rejection.
+                items = data.get("data")
+                if self.creds.simulated or (
+                    resp.status_code == 200
+                    and isinstance(items, list)
+                    and len(items) == 1
+                    and str(items[0].get("sCode", "")) in LIVE_DEFINITE_REJECTIONS
+                    and not items[0].get("ordId")
+                    and items[0].get("clOrdId") == body_obj.get("clOrdId")
+                ):
+                    raise OrderRejected(reason if self.creds.simulated else "OKX 拒绝实盘委托")
+
             raise RuntimeError(reason)
         return data
 
@@ -323,6 +385,9 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "mapped_watchlist": mapped,
         }
 
+    def invalidate_spec(self, inst_id: str) -> None:
+        self._spec_cache.pop(inst_id, None)
+
     def get_instrument_spec(self, inst_id: str) -> dict[str, Any]:
         """Fetch contract face value (ctVal), lot size (lotSz), min size (minSz), tickSz, and max lever from OKX."""
         if inst_id in self._spec_cache:
@@ -347,6 +412,19 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "tick_sz_str": tick_str,
             "lot_sz_str": lot_str,
             "max_lever": float(row.get("lever", 15.0) or 15.0),
+            "inst_id": row.get("instId"),
+            "inst_type": row.get("instType"),
+            "category": str(row.get("instCategory") or ""),
+            "inst_family": row.get("instFamily"),
+            "fee_group": str(row.get("groupId") or ""),
+            "state": row.get("state"),
+            "settle_ccy": row.get("settleCcy"),
+            "ct_type": row.get("ctType"),
+            "ct_mult": row.get("ctMult"),
+            "ct_val_ccy": row.get("ctValCcy"),
+            "max_limit": row.get("maxLmtSz"),
+            "max_market": row.get("maxMktSz"),
+            "max_stop": row.get("maxStopSz"),
         }
         self._spec_cache[inst_id] = spec
         return spec
@@ -406,6 +484,8 @@ class OKXExecutionAdapter(ExecutionAdapter):
                 "ask1": ask1,
                 "mid": round(mid, 6),
                 "spread_bps": round(spread_bps, 2),
+                "bids": [(float(px), float(sz)) for px, sz, *_ in bids[:depth]],
+                "asks": [(float(px), float(sz)) for px, sz, *_ in asks[:depth]],
                 "bid_depth_contracts": round(bid_contracts, 4),
                 "ask_depth_contracts": round(ask_contracts, 4),
                 "ts": row.get("ts"),
@@ -427,6 +507,99 @@ class OKXExecutionAdapter(ExecutionAdapter):
         raw = ref_or_touch_price * (1.0 + collar) if direction == Direction.LONG else ref_or_touch_price * (1.0 - collar)
         rounding = ROUND_DOWN if direction == Direction.LONG else ROUND_HALF_UP
         return float(cls.format_to_step(max(raw, 1e-8), tick_sz_str or "0.01", rounding=rounding))
+
+    def get_live_account(self) -> dict[str, str]:
+        """Read the exact trading identity. Do not send the raw UID or permissions to the UI."""
+        rows = self._request("GET", "/api/v5/account/config", auth=True).get("data")
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise ValueError("无法确认 OKX 账户")
+        row = rows[0]
+        mode = row.get("posMode")
+        uid = str(row.get("uid") or "").strip()
+        if self.creds.simulated or not uid or mode not in {"net_mode", "long_short_mode"}:
+            raise ValueError("无法确认实盘身份或持仓模式")
+        self._pos_mode_cache = mode
+        return {
+            "account": hashlib.sha256(uid.encode()).hexdigest(),
+            "mode": mode,
+            "permission": str(row.get("perm") or ""),
+            "level": str(row.get("acctLv") or ""),
+        }
+
+    def live_entry_terms(self, inst_id: str, direction: Direction, limit: float) -> dict[str, float]:
+        """Account eligibility, isolated 1x directional buying power and actual fee tier."""
+        if (
+            self.creds.simulated
+            or self.creds.td_mode != "isolated"
+            or direction not in (Direction.LONG, Direction.SHORT)
+        ):
+            raise LiveBlocked("无法核实实盘账户规格")
+
+        def single(path, params):
+            rows = self._request("GET", "/api/v5/account/" + path, params=params, auth=True).get("data")
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+                raise LiveBlocked("当前实盘账户的合约、费率或可交易额度无法核实")
+            return rows[0]
+
+        spec = self.get_instrument_spec(inst_id)
+        item = single("instruments", {"instType": "SWAP", "instId": inst_id})
+        if (
+            item.get("instId") != inst_id
+            or item.get("instType") != "SWAP"
+            or item.get("state") != "live"
+            or item.get("settleCcy") != "USDT"
+            or item.get("ctType") != "linear"
+            or item.get("instFamily") != inst_id.removesuffix("-SWAP")
+            or item["instFamily"] != spec["inst_family"]
+            or item.get("ctValCcy") != spec["ct_val_ccy"]
+            or str(item.get("instCategory")) != spec["category"]
+            or any(
+                Decimal(str(item.get(key) or 0)) != Decimal(str(spec[normalized]))
+                for key, normalized in (
+                    ("ctVal", "ct_val"),
+                    ("lotSz", "lot_sz"),
+                    ("minSz", "min_sz"),
+                    ("tickSz", "tick_sz_str"),
+                    ("ctMult", "ct_mult"),
+                )
+            )
+        ):
+            raise LiveBlocked("该账户不可交易此合约，或合约规格与公开目录不一致")
+        group = spec["fee_group"]
+        if not group.isdigit() or (item.get("groupId") not in (None, "") and str(item["groupId"]) != group):
+            raise LiveBlocked("实盘合约费率组未核实")
+        fees = single("trade-fee", {"instType": "SWAP", "groupId": group})
+        tiers = [r for r in fees.get("feeGroup", []) if str(r.get("groupId")) == group]
+        if fees.get("instType") != "SWAP" or len(tiers) != 1 or tiers[0].get("taker") in (None, ""):
+            raise LiveBlocked("无法确定该合约的实盘吃单费率")
+        rate = float(tiers[0]["taker"])
+        cap = single(
+            "max-size",
+            {
+                "instId": inst_id,
+                "tdMode": "isolated",
+                "leverage": "1",
+                "px": self.format_to_step(limit, spec["tick_sz_str"]),
+            },
+        )
+        available = float(cap.get("maxBuy" if direction == Direction.LONG else "maxSell") or 0)
+        if (
+            cap.get("instId") != inst_id
+            or not math.isfinite(rate)
+            or abs(rate) >= 1
+            or not math.isfinite(available)
+            or available <= 0
+        ):
+            raise LiveBlocked("当前方向无可开张数或账户额度异常")
+        return {"max_contracts": available, "taker_cost": max(0, -rate)}
+
+    def get_mark_quote(self, inst_id: str) -> dict[str, float]:
+        rows = self._request(
+            "GET", "/api/v5/public/mark-price", params={"instType": "SWAP", "instId": inst_id}
+        ).get("data")
+        if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("instId") != inst_id:
+            raise ValueError("标记价格与合约不匹配")
+        return {"price": float(rows[0]["markPx"]), "ts": float(rows[0]["ts"])}
 
     def get_account_pos_mode(self) -> str:
         """Query & cache OKX account position mode ('long_short_mode' vs 'net_mode')."""
@@ -468,23 +641,36 @@ class OKXExecutionAdapter(ExecutionAdapter):
 
     def get_account_balance(self) -> dict[str, Any]:
         res = self._request("GET", "/api/v5/account/balance", auth=True)
+        if not self.creds.simulated and (not isinstance(res.get("data"), list) or len(res["data"]) != 1):
+            raise ValueError("实盘余额回报缺失或不唯一")
         entry = res["data"][0] if res.get("data") else {}
+
+        def value(row, key, precision):
+            amount = float(row.get(key) or 0)
+            if self.creds.simulated:
+                return round(amount, precision)
+            if not math.isfinite(amount):
+                raise ValueError("实盘账户金额无效")
+            return amount
+
         details = []
         for d in entry.get("details", []):
-            eq = float(d.get("eq", 0.0) or 0.0)
-            if eq > 1e-6:
+            eq = float(d.get("eq") or 0)
+            if not self.creds.simulated and not math.isfinite(eq):
+                raise ValueError("实盘币种权益无效")
+            if eq > 1e-6 or (not self.creds.simulated and d.get("ccy") == "USDT"):
                 details.append(
                     {
                         "ccy": d.get("ccy", ""),
-                        "eq": round(eq, 6),
-                        "avail_bal": round(float(d.get("availBal", 0.0) or 0.0), 6),
-                        "eq_usd": round(float(d.get("eqUsd", 0.0) or 0.0), 2),
+                        "eq": round(eq, 6) if self.creds.simulated else eq,
+                        "avail_bal": value(d, "availBal", 6),
+                        "eq_usd": value(d, "eqUsd", 2),
                         "upl": round(float(d.get("upl", 0.0) or 0.0), 2),
                     }
                 )
         return {
             "simulated": self.creds.simulated,
-            "total_eq_usd": round(float(entry.get("totalEq", 0.0) or 0.0), 2),
+            "total_eq_usd": value(entry, "totalEq", 2),
             "adj_eq_usd": round(float(entry.get("adjEq", 0.0) or 0.0), 2),
             "imr_usd": round(float(entry.get("imr", 0.0) or 0.0), 2),
             "mmr_usd": round(float(entry.get("mmr", 0.0) or 0.0), 2),
@@ -498,9 +684,22 @@ class OKXExecutionAdapter(ExecutionAdapter):
             raise RuntimeError("OKX 持仓列表无效")
         for p in res["data"]:
             pos_sz = float(p["pos"])
-            if abs(pos_sz) <= 1e-12:
+            if pos_sz == 0 or (self.creds.simulated and abs(pos_sz) <= 1e-12):
                 continue
             pos_side = str(p.get("posSide", "net")).lower()
+            if not self.creds.simulated and (
+                not math.isfinite(pos_sz)
+                or p.get("posSide") not in {"long", "short", "net"}
+                or (pos_side != "net" and pos_sz < 0)
+                or p.get("instType") != "SWAP"
+                or any(
+                    not math.isfinite(float(p.get(field) or 0))
+                    for field in ("markPx", "avgPx", "liqPx", "lever")
+                )
+                or not p.get("instId")
+                or p.get("mgnMode") not in {"cross", "isolated"}
+            ):
+                raise ValueError("交易所持仓信息不完整")
             direction = "LONG" if (pos_side == "long" or (pos_side == "net" and pos_sz > 0)) else "SHORT"
             out.append(
                 {
@@ -509,10 +708,12 @@ class OKXExecutionAdapter(ExecutionAdapter):
                     "direction": direction,
                     "pos_side": pos_side,
                     "quantity": abs(pos_sz),
-                    "avg_price": round(float(p.get("avgPx", 0.0) or 0.0), 4),
-                    "mark_price": round(float(p.get("markPx", 0.0) or 0.0), 4),
-                    "liquidation_price": round(float(p.get("liqPx", 0.0) or 0.0), 4) if p.get("liqPx") else None,
-                    "leverage": round(float(p.get("lever", 1.0) or 1.0), 2),
+                    "avg_price": float(p.get("avgPx") or 0),
+                    "mark_price": float(p.get("markPx") or 0),
+                    "liquidation_price": float(p["liqPx"]) if p.get("liqPx") else None,
+                    "venue_position_id": str(p.get("posId") or ""),
+                    "opened_at_ms": str(p.get("cTime") or ""),
+                    "leverage": float(p.get("lever") or (1 if self.creds.simulated else 0)),
                     "margin_usd": round(float(p.get("margin", 0.0) or p.get("imr", 0.0) or 0.0), 2),
                     "unrealized_pnl": round(float(p.get("upl", 0.0) or 0.0), 2),
                     "unrealized_pnl_ratio_pct": round(float(p.get("uplRatio", 0.0) or 0.0) * 100.0, 2),
@@ -604,7 +805,7 @@ class OKXExecutionAdapter(ExecutionAdapter):
         algo: dict[str, str] = {
             "slTriggerPx": sl_str,
             "slOrdPx": "-1",  # Market stop-loss execution on trigger
-            "slTriggerPxType": "last",
+            "slTriggerPxType": "last" if self.creds.simulated else "mark",
         }
         if eff_tp and eff_tp > 0:
             algo["tpTriggerPx"] = self.format_to_step(eff_tp, tick_sz_str, ROUND_HALF_UP)
@@ -623,17 +824,45 @@ class OKXExecutionAdapter(ExecutionAdapter):
             body["posSide"] = pos_side
         if cl_ord_id:
             body["clOrdId"] = cl_ord_id[:32]
-            algo["attachAlgoClOrdId"] = "QSL" + uuid.uuid4().hex[:26]
-        if order_type.lower() == "limit" and limit_price:
+            algo["attachAlgoClOrdId"] = (
+                "QSL" + uuid.uuid4().hex[:26] if self.creds.simulated else attached_stop_id(cl_ord_id)
+            )
+        if order_type.lower() in {"limit", "fok"} and limit_price:
             body["px"] = self.format_to_step(limit_price, tick_sz_str, ROUND_HALF_UP)
 
         if is_swap:
-            self.set_leverage(inst_id, leverage, mgn_mode=mode, pos_side=pos_side, inst_max_lever=inst_max_lever)
+            try:
+                lev = self.set_leverage(
+                    inst_id, leverage, mgn_mode=mode, pos_side=pos_side, inst_max_lever=inst_max_lever
+                )
+            except Exception as exc:
+                if self.creds.simulated or isinstance(exc, LiveBlocked):
+                    raise
+                raise LiveBlocked("逐仓杠杆设置未能确认，未发送开仓委托") from exc
+            if not self.creds.simulated:
+                rows = lev.get("data")
+                if (
+                    not isinstance(rows, list)
+                    or len(rows) != 1
+                    or rows[0].get("instId") != inst_id
+                    or rows[0].get("mgnMode") != "isolated"
+                    or str(rows[0].get("lever")) not in {"1", "1.0"}
+                    or (pos_side and rows[0].get("posSide") != pos_side)
+                ):
+                    raise LiveBlocked("逐仓 1 倍未获确认，未发送开仓委托")
         res = self._request("POST", "/api/v5/trade/order", body_obj=body, auth=True)
         row = res["data"][0] if res.get("data") else {}
+        if not self.creds.simulated and (len(res.get("data") or []) != 1 or row.get("clOrdId") != cl_ord_id):
+            raise RuntimeError("无法确认实盘委托回报")
         if row.get("sCode") is None:
             raise RuntimeError("下单回报缺失，请查询原委托")
         if str(row["sCode"]) != "0":
+            if not self.creds.simulated and (
+                row.get("ordId") or str(row.get("sCode")) not in LIVE_DEFINITE_REJECTIONS
+            ):
+                raise RuntimeError("实盘委托结果待核对")
+            if not self.creds.simulated:
+                raise OrderRejected("交易所拒绝了实盘委托")
             raise OrderRejected(f"OKX 下单被拒 ({row.get('sCode')}): {row.get('sMsg')}")
         if not row.get("ordId"):
             raise RuntimeError("缺少交易所委托编号，请查询原委托")
@@ -651,6 +880,8 @@ class OKXExecutionAdapter(ExecutionAdapter):
         elif cl_ord_id:
             params["clOrdId"] = cl_ord_id
         res = self._request("GET", "/api/v5/trade/order", params=params, auth=True)
+        if not self.creds.simulated and (not isinstance(res.get("data"), list) or len(res["data"]) != 1):
+            raise ValueError("实盘回报缺失或不唯一")
         row = res["data"][0] if res.get("data") else {}
         return {
             "ord_id": str(row.get("ordId", "")),
@@ -658,9 +889,25 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "state": str(row.get("state", "unknown")).lower(),
             "avg_px": float(row.get("avgPx", 0.0) or 0.0),
             "acc_fill_sz": float(row.get("accFillSz", 0.0) or 0.0),
-            "fee": abs(float(row.get("fee", 0.0) or 0.0)),
+            # Paid costs are positive in the order ledger, rebates negative. History
+            # retains the exchange convention (fee deducted is a negative cash flow).
+            "fee": (
+                abs(float(row.get("fee", 0.0) or 0.0))
+                if self.creds.simulated
+                else -float(row.get("fee", 0.0) or 0.0)
+            ),
             "raw": row,
         }
+
+    def get_entry_fills(self, inst_id: str, order_id: str) -> list[dict]:
+        params = {"instType": "SWAP", "instId": inst_id, "ordId": order_id, "limit": "100"}
+        for endpoint in ("fills", "fills-history"):
+            rows = self._request("GET", "/api/v5/trade/" + endpoint, params=params, auth=True).get("data")
+            if not isinstance(rows, list):
+                raise ValueError("开仓成交明细不可用")
+            if rows:
+                return rows
+        return []
 
     def get_exit_evidence(self, inst_id: str, order_id: str):
         fills=self._request("GET","/api/v5/trade/fills-history",
@@ -669,7 +916,58 @@ class OKXExecutionAdapter(ExecutionAdapter):
             params={"instType":"SWAP","instId":inst_id},auth=True)["data"]
         return fills,history
 
-    def close_okx_position(self, inst_id: str, mgn_mode: str = "cross", pos_side: str | None = None) -> dict[str, Any]:
+    def close_okx_position(
+        self,
+        inst_id: str,
+        mgn_mode: str = "cross",
+        pos_side: str | None = None,
+        *,
+        requested_qty: float | None = None,
+        direction: Direction | None = None,
+        client_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.creds.simulated:
+            # Size-bounded close. Never cancel existing protection or close a larger position.
+            if (
+                not client_id
+                or not requested_qty
+                or not direction
+                or mgn_mode != "isolated"
+                or pos_side not in {"net", direction.value.lower()}
+            ):
+                raise LiveBlocked("实盘平仓参数不完整")
+            spec = self.get_instrument_spec(inst_id)
+            payload = {
+                "instId": inst_id,
+                "tdMode": "isolated",
+                "clOrdId": client_id,
+                "ordType": "market",
+                "side": "sell" if direction == Direction.LONG else "buy",
+                "sz": self.format_to_step(requested_qty, spec["lot_sz_str"], ROUND_DOWN),
+            }
+            if pos_side == "net":
+                payload["reduceOnly"] = True
+            else:
+                payload["posSide"] = pos_side
+            res = self._request("POST", "/api/v5/trade/order", body_obj=payload, auth=True)
+            rows = res.get("data")
+            if (
+                isinstance(rows, list)
+                and len(rows) == 1
+                and rows[0].get("clOrdId") == client_id
+                and str(rows[0].get("sCode")) in LIVE_DEFINITE_REJECTIONS
+                and not rows[0].get("ordId")
+            ):
+                raise OrderRejected("交易所拒绝了实盘平仓")
+            if (
+                not isinstance(rows, list)
+                or len(rows) != 1
+                or rows[0].get("clOrdId") != client_id
+                or str(rows[0].get("sCode")) != "0"
+                or not rows[0].get("ordId")
+            ):
+                raise RuntimeError("平仓受理状态待核实")
+            return res
         body: dict[str, Any] = {"instId": inst_id, "mgnMode": mgn_mode, "autoCxl": True}
         if pos_side and pos_side != "net":
             body["posSide"] = pos_side
@@ -789,6 +1087,9 @@ class OKXExecutionAdapter(ExecutionAdapter):
         return self._pending_pages(inst_id)
 
     def get_pending_algo_orders(self, inst_id: str | None = None) -> list[dict]:
+        if not self.creds.simulated:
+            # OKX permits this combination. Leave room for the final check and post-fill audit.
+            return self._pending_pages(inst_id, "conditional,oco")
         return [row for kind in ("conditional", "oco") for row in self._pending_pages(inst_id, kind)]
 
     def all_pending_algos(self, inst_id: str | None = None) -> list[dict]:

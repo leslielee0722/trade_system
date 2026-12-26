@@ -527,6 +527,7 @@ export interface WorkerHealthSummary {
 export interface DashboardPayload {
   scan_coverage?: ScanCoveragePayload;
   worker_health?: WorkerHealthSummary;
+  manual_live_monitor?: {status: string};
   operations?: {
     monitor: { state: string; checked_at?: string; drawdown_pct?: number };
     scan: { state: string; completed_at?: string; gaps?: number };
@@ -1047,16 +1048,36 @@ export type LiveChoice = {
   action: "OPEN" | "CLOSE"; attempt_id?: string; size?: number;
 };
 export type LiveTicket = LiveChoice & {
-  ticket: string; expires: number; size: number; inst_id: string; price: number;
-  stop?: number; limit?: number; notional?: number; loss?: number; signal_date?: string; position_id?: string;
+  ticket: string; expires: number; server_time: number; account: string;
+  size: number; inst_id: string; price: number; pos_side:string; ct: number; notional: number;
+  stop?: number; limit?: number; loss?: number; mark?: number; friction?: number; loss_cap?: number; risk_fx_usd?: number;
+  min_size?: number; lot?: number; tick?:string; fee_rate?:number; max_contracts?:number; exposure?: number; depth?: number; position_id?: string; signal_date?:string;
+};
+export type LiveLimits = {
+  max_notional_usdt:number; max_loss_usdt:number; max_total_usdt:number;
+  max_daily_entries:number; max_daily_drawdown_pct:number;
+};
+type LiveProof = {
+  mark_price:number; liquidation_price?:number | null; protected?:number | null;
+  contracts:number; verified:boolean; leverage:number; position_id:string;
 };
 export type LiveDesk = {
-  configured: boolean; operator: boolean; blocked?: boolean; account?: string;
-  signals: (Omit<LiveChoice,"action"> & { signal_date:string; stop_price:number; entry_price?: number; confirmed_at?: string; reason:string })[];
-  positions: (Omit<LiveChoice,"action"> & {position_id:string; quantity:number; avg_entry_price:number; closing:boolean})[];
-  confirmations: (LiveChoice & {inst_id:string; state:string; confirmed_at?:number})[];
-  closures: {symbol:string; direction:Direction; exit_time:string; exit_price:number; exit_reason:string; realized_pnl:number}[];
-  orders: OMSOrderItem[]; reconcile?: ReconcileReport;
+  server_time:number; configured:boolean; operator:boolean; blocked?:boolean; account?:string;
+  monitor_required:boolean; monitor_fresh?:boolean; monitor?:{at?:number;status?:string;issues?:string[]};
+  lock?:{active:boolean; reason:string; lock_id?:string};
+  blockers:string[]; limits?:LiveLimits;
+  daily?:{day:string;equity?:number;peak?:number;entries:number;drawdown_pct?:number;checked_at?:number};
+  events:{name:string;recorded_at:number;client_id?:string}[];
+  signals:(Omit<LiveChoice,"action"> & {signal_date:string;stop_price:number;entry_price:number;confirmed_at?:string;reason:string})[];
+  positions:(Omit<LiveChoice,"action"> & {position_id:string;quantity:number;avg_entry_price:number;
+    closing:boolean;inst_id?:string;contracts?:number;current_stop_price:number;protection?:LiveProof})[];
+  confirmations:(LiveChoice & {inst_id:string;state:string;confirmed_at?:number;client_id?:string;
+    exchange_ord_id?:string;filled_sz?:number;avg_fill_price?:number;fee_paid?:number;limit?:number;stop?:number})[];
+  closures:{symbol:string;direction:Direction;exit_time:string;exit_price:number;exit_reason:string;
+    realized_pnl:number;fee?:number;funding?:number;penalty?:number;gross?:number;settled?:number;entry_order_id?:string;entry_trade_ids?:string[]}[];
+  orders:Pick<OMSOrderItem, "cl_ord_id" | "exchange_ord_id" | "state" | "inst_id" | "filled_sz" | "requested_sz" |
+    "avg_fill_price" | "fee_paid" | "created_at" | "simulated">[];
+  reconcile?:{checked_at?:string;status?:string;matched_count?:number;discrepancies:{type:string;symbol?:string}[]};
 };
 
 export const api = {
@@ -1068,7 +1089,11 @@ export const api = {
   cancelLivePreview: (ticket: string) => request<{status:string}>("/api/manual-live/cancel", {
     method: "POST", body: JSON.stringify({ticket}),
   }),
-  liveConfirm: (ticket: string) => request<{status:string;protection?:{state:string}}>("/api/manual-live/confirm", {
+  pauseLive: () => request<{status:string}>("/api/manual-live/pause", {method:"POST"}),
+  resumeLive: (lock_id:string) => request<{status:string}>("/api/manual-live/resume", {
+    method:"POST", body: JSON.stringify({lock_id,confirmation:"恢复实盘开仓"}),
+  }),
+  liveConfirm: (ticket: string) => request<{status:string;cl_ord_id:string;protection?:{state:string}}>("/api/manual-live/confirm", {
     method: "POST", body: JSON.stringify({ticket,confirmation:"确认实盘下单"}),
   }),
   reconcileLive: () => request<{status:string}>("/api/manual-live/reconcile", {method:"POST"}),

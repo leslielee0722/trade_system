@@ -18,6 +18,7 @@ from typing import Any
 
 import requests
 
+from quant_system.ops.live_backup import snapshot_live, verify_live
 from quant_system._vendor.ptrade import store as paper_store
 from quant_system._vendor.ptrade.config import load_config as load_paper_config
 
@@ -83,6 +84,11 @@ def _safe_sqlite_copy(src: Path, dst: Path) -> int:
             if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise RuntimeError(f"SQLite integrity_check failed for {src.name}")
             tbls = {r[0] for r in copy.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "auth_sessions" in tbls:
+                # A restore must never revive a revoked operator session.
+                copy.execute("PRAGMA secure_delete=ON")
+                copy.execute("DELETE FROM auth_sessions")
+                copy.commit()
             if "positions" in tbls:
                 return int(copy.execute("SELECT COUNT(*) FROM positions").fetchone()[0])
             if "shadow_windows" in tbls:
@@ -134,6 +140,9 @@ def create_encrypted_state_bundle(
                 included.append("credit_paper/" + rel)
         (stg / "credit_manifest.json").write_text(json.dumps(credit_hashes), encoding="utf-8")
 
+        live_count = snapshot_live(d_dir, stg, _safe_sqlite_copy)
+        if live_count:
+            included.append("okx_manual/")
         shadow_src = d_dir / "shadow_ledger.db"
         if shadow_src.exists():
             shadow_windows_count = _safe_sqlite_copy(shadow_src, stg / "shadow_ledger.db")
@@ -198,6 +207,7 @@ def create_encrypted_state_bundle(
         "bundle_file": encrypted_name,
         "bundle_size_bytes": upload_artifact.stat().st_size,
         "credit_paper_included": bool(credit_hashes),
+        "live_ledger_count": live_count,
         "bundle_sha256": encrypted_sha,
         "plaintext_sha256": tar_sha,
         "included": included,
@@ -434,7 +444,15 @@ def verify_encrypted_backup_restore(
             and funding_schema_ok
             and funding_parity_ok
         )
-        all_sqlite_ok = "ledger.db" in sqlite_checks and credit_ok and all(v["integrity_ok"] for v in sqlite_checks.values())
+        live_ok, live_count = verify_live(
+            extract_dir, Path(source_data_dir) if source_data_dir is not None else None
+        )
+        all_sqlite_ok = (
+            "ledger.db" in sqlite_checks
+            and credit_ok
+            and live_ok
+            and all(v["integrity_ok"] for v in sqlite_checks.values())
+        )
         all_parity_ok = (all(v["exact_match"] for v in row_parity.values()) if row_parity else True) and funding_parity_ok
 
         return {
@@ -443,6 +461,8 @@ def verify_encrypted_backup_restore(
             "bundle_sha256": _sha256_file(b_path),
             "decrypted_fernet": decrypted,
             "credit_paper_verified": bool(credit_restored) and credit_ok,
+            "live_ledger_count": live_count,
+            "live_ledgers_verified": bool(live_count) and live_ok,
             "restored_entries": restored_files,
             "sqlite_integrity": sqlite_checks,
             "row_parity": row_parity,
@@ -452,7 +472,11 @@ def verify_encrypted_backup_restore(
             "funding_archive_verified": funding_archive_verified,
             "funding_files": funding_files_summary,
             "restore_integrity_verified": all_sqlite_ok and all_parity_ok and funding_archive_verified,
-            "environment_scope": "SECOND_INDEPENDENT_HOST" if second_independent_host else "SAME_HOST_ISOLATED_TEMPDIR",
+            "environment_scope": "SECOND_INDEPENDENT_HOST"
+            if second_independent_host
+            else "SAME_HOST_ISOLATED_TEMPDIR",
             "second_independent_host_verified": bool(second_independent_host),
-            "dr_gate_passed": bool(second_independent_host and all_sqlite_ok and all_parity_ok and funding_archive_verified),
+            "dr_gate_passed": bool(
+                second_independent_host and all_sqlite_ok and all_parity_ok and funding_archive_verified
+            ),
         }

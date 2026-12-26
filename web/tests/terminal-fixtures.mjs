@@ -263,6 +263,11 @@ export const manualDesk = {
   configured: true,
   blocked: false,
   account: "演示账户",
+  server_time: Date.now()/1000,
+  monitor_required: true, monitor_fresh: true, monitor: {at: Date.now()/1000,status:"MATCHED"},
+  lock: {active:false}, blockers:[], events:[],
+  reconcile: {status:"MATCHED",checked_at:checked,discrepancies:[]},
+  limits: {max_notional_usdt:200,max_loss_usdt:12,max_total_usdt:250,max_daily_entries:3,max_daily_drawdown_pct:3},
   signals: signals
     .slice(0, 2)
     .map((s, i) => ({ ...s, attempt_id: "demo-" + i, reason: "仅供界面测试的模拟数据" })),
@@ -295,7 +300,7 @@ export async function interceptTerminal(page, errors, unavailable = () => false)
       return route.fulfill({ status: 503, json: { detail: "模拟失联" } });
     const fixtures = {
       "/api/snapshot": snapshot,
-      "/api/manual-live": manualDesk,
+      "/api/manual-live": {...manualDesk,server_time:Date.now()/1000,monitor:{...manualDesk.monitor,at:Date.now()/1000}},
       "/api/credit-paper/automation": {
         enabled: true,
         has_more: false,

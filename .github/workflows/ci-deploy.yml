@@ -49,6 +49,17 @@ jobs:
       - name: Check dashboard flows with isolated browser fixtures
         run: npm --prefix web run test:ui
 
+      - name: Verify manual confirmation and paper records in Chrome with isolated gateways
+        env:
+          QUANT_E2E_CHROME: "1"
+        run: |
+          set -eo pipefail
+          uv run --frozen --extra dev --extra web pytest -qs \
+            tests/test_manual_live.py::test_browser_live_confirm_with_isolated_gateway \
+            tests/test_paper_e2e.py::test_as01_signal_to_t1_exit_and_records | tee "$RUNNER_TEMP/manual-paper-e2e.log"
+          grep -q 'Chrome verified live manual confirmation' "$RUNNER_TEMP/manual-paper-e2e.log"
+          grep -q 'Chrome verified login, AS01 closed position' "$RUNNER_TEMP/manual-paper-e2e.log"
+
   deploy-tencent-cloud:
     name: Auto-Deploy to Tencent Cloud Seoul
     needs: test-and-build

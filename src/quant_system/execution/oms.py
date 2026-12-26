@@ -14,11 +14,16 @@ from quant_system.core.config import AppConfig
 from quant_system.core.models import ConvictionTier, Direction, Market, is_okx_swap_market
 from quant_system.execution.event_ledger import (
     IntentFrozenError,
-    IntentPayloadConflictError,
     ReplayableExecutionLedger,
 )
 from quant_system.execution.okx_adapter import OKXExecutionAdapter, OrderRejected
-from quant_system.execution.settlement import recover_closures
+from quant_system.execution.settlement import owned_live_position, recover_closures
+from quant_system.execution.live_receipts import (
+    check_receipt,
+    is_linked_stop,
+    is_market_stop,
+    unsafe_position,
+)
 from quant_system.execution.protection import positive, protected_contracts
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.live.notifiers import NotificationDispatcher
@@ -118,6 +123,8 @@ class OrderManagementSystem:
             protection_state = ProtectionState.PROTECTION_UNAVAILABLE
         else:
             matched_pos = [p for p in open_positions if p.get("inst_id") == inst_id]
+            if matched_pos and action.upper() == "OPEN" and not self.adapter.creds.simulated:
+                raise ValueError("已存在同合约实盘持仓，禁止调整杠杆或再次开仓")
             if matched_pos:
                 try:
                     algos = self._query_pending_algos(inst_id)
@@ -205,6 +212,7 @@ class OrderManagementSystem:
         pos_side: str | None = None,
         mgn_mode: str = "cross",
         mark_price: float | None = None,
+        entry_client: str | None = None,
     ) -> dict[str, Any]:
         """T21: Re-verify active exchange stop-loss immediately after fill/partial-fill; freeze new risk on any gap."""
         now_dt = datetime.now(timezone.utc)
@@ -216,6 +224,10 @@ class OrderManagementSystem:
             algos = None
             query_failed = True
 
+        if not self.adapter.creds.simulated and algos is not None:
+            if len(algos) != 1 or not is_linked_stop(algos[0], entry_client, planned_stop):
+                query_failed = bool(algos)
+                algos = []
         eff_mark = mark_price
         if not eff_mark or eff_mark <= 0:
             try:
@@ -427,6 +439,7 @@ class OrderManagementSystem:
         mgn_mode: str = "cross",
         pos_side: str | None = None,
         operator_authorized: bool = True,
+        client_id: str | None = None,
     ) -> dict[str, Any]:
         """T21: Explicitly validated REDUCE order (rejects zero-position, over-size, or wrong-direction reduce)."""
         decision = self._run_live_pre_trade_matrix(
@@ -440,6 +453,32 @@ class OrderManagementSystem:
         )
         if not decision.allowed:
             raise ValueError("; ".join(decision.blocking_reasons))
+        if not self.adapter.creds.simulated:
+            positions = [p for p in self.adapter.get_open_positions() if p.get("inst_id") == inst_id]
+            if (
+                not client_id
+                or len(positions) != 1
+                or positions[0].get("direction") != direction.value
+                or positions[0].get("pos_side") != pos_side
+                or positions[0].get("mgn_mode") != "isolated"
+                or float(positions[0]["quantity"]) != requested_qty
+                or self.adapter.get_pending_orders(inst_id) != []
+            ):
+                raise ValueError("平仓仓位或在途委托发生变化，请重新核对")
+            res = self.adapter.close_okx_position(
+                inst_id,
+                mgn_mode=mgn_mode,
+                pos_side=pos_side,
+                direction=direction,
+                requested_qty=requested_qty,
+                client_id=client_id,
+            )
+            return {
+                "status": "REDUCE_SUBMITTED",
+                "inst_id": inst_id,
+                "cl_ord_id": client_id,
+                "order_id": res["data"][0].get("ordId"),
+            }
         res = self.adapter.close_okx_position(inst_id, mgn_mode=mgn_mode, pos_side=pos_side)
         return {"status": "REDUCE_SUBMITTED", "inst_id": inst_id, "exchange_result": res}
 
@@ -472,6 +511,20 @@ class OrderManagementSystem:
     ) -> dict[str, Any]:
         env_id, acct_id = self._account_env_id()
         action_type = "ADD_ON" if source == "OKX_AUTO_PYRAMID" else "OPEN"
+        manual_live = not self.adapter.creds.simulated
+        if manual_live and (
+            self.config.system.environment != "live"
+            or source != "MANUAL_OKX"
+            or not verify_live_risk_and_protection
+            or not operator_authorized
+            or order_type != "fok"
+            or not limit_price
+            or not intent_id
+            or leverage != 1
+            or not mirror_to_ledger
+            or defer_post_fill_protection_check
+        ):
+            raise ValueError("实盘开仓只能由手工确认并带限价和保护核验")
 
         # 0. T21 unified live risk matrix check (when enabled on real execution paths)
         if verify_live_risk_and_protection:
@@ -602,7 +655,7 @@ class OrderManagementSystem:
             if eff_intent_id:
                 self.event_ledger.mark_intent_state(eff_intent_id, "SUBMITTED", reason=f"ord:{ack.order_id}")
         except Exception as exc:
-            err_str = str(exc)
+            err_str = str(exc) if not manual_live else "实盘委托需核对：" + type(exc).__name__
             fail_state = "REJECTED" if isinstance(exc, OrderRejected) else "UNKNOWN_NEED_CHECK"
             self.ledger.update_oms_order(cl_ord_id, state=fail_state, error_msg=err_str[:500])
             if eff_intent_id:
@@ -626,6 +679,8 @@ class OrderManagementSystem:
                     or (detail.get("ord_id") or detail.get("order_id")) != ack.order_id
                 ):
                     raise ValueError("实盘回报与原委托编号未匹配")
+                if manual_live:
+                    check_receipt(order_rec, detail)
                 ex_state = detail.get("state", "")
                 if detail.get("avg_px", 0.0) > 0:
                     fill_px = float(detail["avg_px"])
@@ -645,7 +700,11 @@ class OrderManagementSystem:
                 if attempt == 0 and order_type.lower() == "market":
                     time.sleep(0.35)
         except Exception as poll_exc:
-            logger.warning("Order detail poll failed for %s -> PENDING_RECONCILIATION: %s", cl_ord_id, poll_exc)
+            logger.warning(
+                "Order detail poll failed for %s -> PENDING_RECONCILIATION: %s",
+                cl_ord_id,
+                type(poll_exc).__name__ if manual_live else poll_exc,
+            )
             final_state = "PENDING_RECONCILIATION"
 
         # P0-4: NEVER treat unconfirmed SUBMITTED/timeout as filled; ALWAYS preserve confirmed partial fills even on cancel!
@@ -653,7 +712,20 @@ class OrderManagementSystem:
         if final_state in {"FILLED", "PARTIALLY_FILLED", "PARTIALLY_FILLED_CANCELED"} and not has_confirmed_fill:
             final_state = "PENDING_RECONCILIATION"
 
-        if mirror_to_ledger:
+        if manual_live and final_state != "PENDING_RECONCILIATION":
+            try:
+                PositionReconciler(self.config, self.ledger, self.adapter)._settle_pending_entry(
+                    self, order_rec, detail, final_state
+                )
+                order_rec = self.ledger.get_oms_order(cl_ord_id)
+                final_state = order_rec["state"]
+            except (ValueError, KeyError, ArithmeticError) as exc:
+                final_state = "UNKNOWN_NEED_CHECK"
+                order_rec = self.ledger.update_oms_order(
+                    cl_ord_id, state=final_state, error_msg=type(exc).__name__
+                )
+                self.ledger.set_kill_switch(True, "实盘成交无法完整入账，必须先核对")
+        elif mirror_to_ledger:
             try:
                 order_rec = self.ledger.settle_entry(
                     cl_ord_id, final_state, filled_sz if has_confirmed_fill else 0.0,
@@ -679,7 +751,7 @@ class OrderManagementSystem:
         )
 
         # T20 + T31: Monotonic cumulative fill mirroring into ReplayableExecutionLedger (does NOT double-charge!)
-        if has_confirmed_fill:
+        if has_confirmed_fill and not manual_live:
             self.event_ledger.record_cumulative_fill_snapshot(
                 environment=env_id,
                 account_id=acct_id,
@@ -698,7 +770,9 @@ class OrderManagementSystem:
                 exchange_ord_id=ack.order_id,
                 ct_val=ct_val,
             )
-        if eff_intent_id:
+        if eff_intent_id and (
+            not manual_live or final_state in {"PENDING_RECONCILIATION", "UNKNOWN_NEED_CHECK"}
+        ):
             if final_state == "PENDING_RECONCILIATION":
                 self.event_ledger.mark_intent_state(eff_intent_id, "TIMEOUT_QUERY_FIRST", reason="fill_poll_pending")
             else:
@@ -711,8 +785,22 @@ class OrderManagementSystem:
             live_pos_qty = 0.0
             live_pos_side: str | None = None
             live_mark: float | None = None
+            live_problem = ""
             try:
-                for p in self.adapter.get_open_positions() or []:
+                open_rows = self.adapter.get_open_positions() or []
+                if manual_live:
+                    linked = [p for p in open_rows if p["inst_id"] == inst_id]
+                    if (
+                        len(linked) != 1
+                        or linked[0]["direction"] != direction.value
+                        or float(linked[0]["quantity"]) != filled_sz
+                    ):
+                        live_problem = "实盘仓位与成交回报不一致"
+                    else:
+                        live_problem = unsafe_position(linked[0], stop_loss_price)
+                        if not owned_live_position(self.ledger, self.adapter, order_rec, linked[0]):
+                            live_problem = "实盘仓位未能关联到原始开仓成交"
+                for p in open_rows:
                     if str(p.get("inst_id", "")) == inst_id and str(p.get("direction", "")).upper() == direction.value:
                         live_pos_qty += abs(float(p.get("quantity", 0.0) or 0.0))
                         if p.get("pos_side"):
@@ -721,6 +809,8 @@ class OrderManagementSystem:
                             live_mark = float(p["mark_price"])
             except Exception:
                 live_pos_qty = 0.0
+                if manual_live:
+                    live_problem = "实盘仓位未能确认"
             total_contracts_to_protect = max(
                 float(filled_sz),
                 float(expected_total_contracts or 0.0),
@@ -734,7 +824,14 @@ class OrderManagementSystem:
                 pos_side=live_pos_side,
                 mgn_mode=self.adapter.creds.td_mode,
                 mark_price=live_mark or fill_px or ref_price,
+                entry_client=cl_ord_id,
             )
+            if manual_live:
+                if final_state != "FILLED":
+                    live_problem = "全部成交或取消委托出现异常回报"
+                if live_problem:
+                    self.ledger.set_kill_switch(True, live_problem, mode="BLOCK_NEW_ORDERS")
+                    protection_check.update(state="PROTECTION_UNAVAILABLE", detail=live_problem)
 
         return {
             "status": final_state,
@@ -775,6 +872,8 @@ class PositionReconciler:
         exchange_id = detail.get("ord_id") or detail.get("order_id") or order["exchange_ord_id"]
         if order["exchange_ord_id"] and exchange_id != order["exchange_ord_id"]:
             raise ValueError("交易所委托编号不一致")
+        if not self.adapter.creds.simulated:
+            exchange_id = check_receipt(order, detail)
         env, account = oms._account_env_id()
         with self.ledger._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -795,9 +894,17 @@ class PositionReconciler:
                 )
                 if not updated.rowcount:
                     raise ValueError("对账期间交易所委托编号已变化")
+            plan = json.loads(order.get("plan_json") or "{}") if not self.adapter.creds.simulated else {}
             settled = self.ledger.settle_entry(
-                client_id, target, float(detail["acc_fill_sz"]), float(detail["avg_px"]),
-                float(detail["fee"]), _transaction=conn,
+                client_id,
+                target,
+                float(detail["acc_fill_sz"]),
+                float(detail["avg_px"]),
+                float(detail["fee"]),
+                _transaction=conn,
+                strategy_name=plan.get("strategy") or "okx_oms",
+                conviction_tier=ConvictionTier(plan.get("conviction_tier") or "MEDIUM"),
+                conviction_score=float(plan.get("conviction_score") or 70.0),
             )
             if not intent:
                 return  # Legacy orders have no stable strategy account binding.
@@ -832,7 +939,7 @@ class PositionReconciler:
         for order in self.ledger.list_pending_oms_orders():
             if not order["mirror_entry"] or bool(order["simulated"]) != self.adapter.creds.simulated:
                 continue
-            if order["state"] == "CREATED":
+            if order["state"] == "CREATED" and not manual_live:
                 continue
             try:
                 detail = self.adapter.get_order_detail(
@@ -852,9 +959,27 @@ class PositionReconciler:
                     continue
                 self._settle_pending_entry(oms, order, detail, target)
             except Exception as exc:
-                logger.warning("保留委托冻结，成交回报暂不可用 %s: %s", order["cl_ord_id"], exc)
+                logger.warning(
+                    "保留委托冻结，成交回报暂不可用 %s: %s",
+                    order["cl_ord_id"],
+                    type(exc).__name__ if manual_live else exc,
+                )
 
-    def reconcile(self, push_wechat: bool = True, *, manual_live: bool = False) -> dict[str, Any]:
+    def reconcile(
+        self, push_wechat: bool = True, *, manual_live: bool = False, before_dispatch: str | None = None
+    ) -> dict[str, Any]:
+        # A reserved CREATED row belongs to the caller and has not reached OKX.
+        # During this read-only snapshot do not settle, recover or publish an all-clear.
+        if before_dispatch is not None:
+            reserved = self.ledger.get_oms_order(before_dispatch)
+            if (
+                not manual_live
+                or not reserved
+                or reserved["state"] != "CREATED"
+                or reserved["simulated"]
+                or reserved["source"] != "MANUAL_OKX"
+            ):
+                raise ValueError("实盘发送前的委托状态不符")
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if not self.adapter.creds.is_configured:
             report = {
@@ -868,16 +993,27 @@ class PositionReconciler:
             self.ledger.save_reconcile_report(report)
             return report
 
-        self.recover_pending_entries(manual_live=manual_live)
+        if manual_live and (self.adapter.creds.simulated or self.config.system.environment != "live"):
+            raise ValueError("实盘对账账户不符")
+        if before_dispatch is None:
+            self.recover_pending_entries(manual_live=manual_live)
         try:
             okx_positions = self.adapter.get_open_positions()
             if not isinstance(okx_positions, list):
                 raise ValueError("持仓查询未返回列表")
         except Exception as exc:
             self.ledger.save_okx_auto_config({"enabled": False})
-            report = {"checked_at": now_iso, "status": "UNKNOWN", "matched_count": 0,
-                      "simulated": self.adapter.creds.simulated, "discrepancies": [],
-                      "auto_trading_paused": True, "summary": f"持仓核验失败，暂停交易：{exc}"}
+            report = {
+                "checked_at": now_iso,
+                "status": "UNKNOWN",
+                "matched_count": 0,
+                "simulated": self.adapter.creds.simulated,
+                "discrepancies": [],
+                "auto_trading_paused": True,
+                "summary": "实盘持仓核验失败，禁止新增仓位"
+                if manual_live
+                else f"持仓核验失败，暂停交易：{exc}",
+            }
             self.ledger.save_reconcile_report(report)
             return report
         local_positions = [
@@ -886,8 +1022,12 @@ class PositionReconciler:
             if is_okx_swap_market(p["market"])
         ]
 
-        closures = recover_closures(
-            self.ledger, self.adapter, local_positions, okx_positions, manual_live=manual_live
+        closures = (
+            []
+            if before_dispatch is not None
+            else recover_closures(
+                self.ledger, self.adapter, local_positions, okx_positions, manual_live=manual_live
+            )
         )
         if closures:
             closed={r["position_id"] for r in closures}
@@ -912,8 +1052,16 @@ class PositionReconciler:
             ex_map[sym.upper()] = {
                 "inst_id": inst_id,
                 "direction": p["direction"],
-                "base_qty": round(float(p["quantity"]) * ct_val, 6),
+                "base_qty": float(p["quantity"]) * ct_val
+                if manual_live
+                else round(float(p["quantity"]) * ct_val, 6),
+                "leverage": p.get("leverage"),
+                "liquidation_price": p.get("liquidation_price"),
+                "inst_type": p.get("inst_type", "SWAP"),
                 "contracts": float(p["quantity"]),
+                "quantity": float(p["quantity"]),
+                "venue_position_id": p.get("venue_position_id"),
+                "opened_at_ms": p.get("opened_at_ms"),
                 "pos_side": p.get("pos_side", "net"),
                 "mark_price": p.get("mark_price"),
                 "mgn_mode": p.get("mgn_mode"),
@@ -931,9 +1079,12 @@ class PositionReconciler:
                     "leverage": float(p["leverage"]),
                     "position_id": p["position_id"],
                     "stop": float(p["current_stop_price"]),
+                    "inst_id": (self.ledger.linked_entry(p["position_id"]) or {}).get("inst_id")
+                    if manual_live
+                    else None,
                 }
             else:
-                if loc_map[key]["direction"] != p["direction"]:
+                if manual_live or loc_map[key]["direction"] != p["direction"]:
                     ambiguous.add(key)
                 tightest = max if p["direction"] == "LONG" else min
                 loc_map[key]["stop"] = tightest(loc_map[key]["stop"], float(p["current_stop_price"]))
@@ -946,9 +1097,15 @@ class PositionReconciler:
         # P1-9: Fetch active protective algo stop-loss orders; timeout/failure MUST NEVER pass as MATCHED!
         algo_by_inst: dict[str, list[dict[str, Any]]] | None = None
         algo_check_error: str | None = None
-        if ex_map:
+        algos = []
+        if ex_map or manual_live:
             try:
-                algos = self.adapter.get_pending_algo_orders()
+                # Use a single complete snapshot for coverage and orphan checks.
+                algos = (
+                    self.adapter.all_pending_algos()
+                    if manual_live
+                    else self.adapter.get_pending_algo_orders()
+                )
                 if isinstance(algos, list):
                     algo_by_inst = {}
                     for a in algos:
@@ -965,7 +1122,7 @@ class PositionReconciler:
                     algo_check_error = "未返回有效条件单列表"
             except Exception as algo_exc:
                 algo_by_inst = None
-                algo_check_error = str(algo_exc)
+                algo_check_error = "实盘条件单查询失败" if manual_live else str(algo_exc)
 
         all_keys = sorted(set(ex_map.keys()) | set(loc_map.keys()))
         discrepancies: list[dict[str, Any]] = []
@@ -1002,7 +1159,27 @@ class PositionReconciler:
                     else 0.0
                 )
                 has_issue = False
-                if k in ambiguous or in_ex["direction"] != in_loc["direction"] or qty_diff_pct > 1e-6:
+                if manual_live:
+                    unsafe = unsafe_position(in_ex, in_loc["stop"])
+                    entry = self.ledger.linked_entry(in_loc["position_id"])
+                    if not owned_live_position(self.ledger, self.adapter, entry, in_ex):
+                        unsafe = "实盘持仓与原始开仓成交的交易所编号或时间不符"
+                    if unsafe or in_loc["inst_id"] != in_ex["inst_id"]:
+                        has_issue = True
+                        discrepancies.append(
+                            {
+                                "symbol": k,
+                                "type": "LIVE_POSITION_UNSAFE",
+                                "local": in_loc,
+                                "exchange": in_ex,
+                                "detail": unsafe or "实盘合约与账本不一致",
+                            }
+                        )
+                if (
+                    k in ambiguous
+                    or in_ex["direction"] != in_loc["direction"]
+                    or qty_diff_pct > (1e-10 if manual_live else 1e-6)
+                ):
                     has_issue = True
                     discrepancies.append(
                         {
@@ -1013,7 +1190,7 @@ class PositionReconciler:
                             "detail": f"持仓不一致：本地 {in_loc['direction']} {in_loc['base_qty']} vs OKX {in_ex['direction']} {in_ex['base_qty']}",
                         }
                     )
-                elif px_diff_pct > 0.03:
+                elif px_diff_pct > (1e-6 if manual_live else 0.03):
                     has_issue = True
                     discrepancies.append(
                         {
@@ -1037,7 +1214,32 @@ class PositionReconciler:
                     )
                 else:
                     orders = (algo_by_inst or {}).get(in_ex["inst_id"].upper(), [])
-                    covered = protected_contracts(in_ex, orders, in_loc["stop"])
+                    if manual_live:
+                        linked = len(orders) == 1 and is_linked_stop(
+                            orders[0], (entry or {}).get("cl_ord_id"), in_loc["stop"]
+                        )
+                        audited = verify_post_fill_protection(
+                            position=in_ex,
+                            orders=orders if linked else [],
+                            planned_stop=in_loc["stop"],
+                            checked_at_utc=now_iso,
+                        )
+                        covered = audited.covered_contracts
+                        if audited.state != ProtectionState.PROTECTED_OK and covered >= positive(
+                            in_ex["contracts"]
+                        ):
+                            has_issue = True
+                            discrepancies.append(
+                                {
+                                    "symbol": k,
+                                    "type": "EXCESS_STOP_COVERAGE",
+                                    "local": in_loc,
+                                    "exchange": in_ex,
+                                    "detail": audited.detail,
+                                }
+                            )
+                    else:
+                        covered = protected_contracts(in_ex, orders, in_loc["stop"])
                     required = positive(in_ex["contracts"])
                     in_ex["protected_contracts"] = float(covered)
                     if not required or covered < required:
@@ -1050,11 +1252,57 @@ class PositionReconciler:
                 if not has_issue:
                     matched += 1
 
+        if manual_live:
+            if algo_check_error and not any(
+                d["type"] == "STOP_LOSS_CHECK_UNAVAILABLE" for d in discrepancies
+            ):
+                discrepancies.append(
+                    {
+                        "symbol": "OKX",
+                        "type": "STOP_LOSS_CHECK_UNAVAILABLE",
+                        "detail": "实盘条件单无法完整核对",
+                    }
+                )
+            elif not algo_check_error:
+                # Count every row, including conditional orders that cannot protect us.
+                by_inst = {p["inst_id"]: (k, p) for k, p in ex_map.items()}
+                seen_algos = set()
+                for algo in algos:
+                    symbol, pos = by_inst.get(algo.get("instId"), ("OKX", None))
+                    if (
+                        not pos
+                        or not is_market_stop(algo)
+                        or not algo.get("algoId")
+                        or algo["algoId"] in seen_algos
+                        or algo.get("posSide") != pos.get("pos_side")
+                        or algo.get("tdMode") != "isolated"
+                        or algo.get("state") != "live"
+                        or algo.get("ordType") not in {"conditional", "oco"}
+                        or (pos["pos_side"] == "net" and str(algo.get("reduceOnly")).lower() != "true")
+                        or not positive(algo.get("slTriggerPx"))
+                        or algo.get("side") != ("sell" if pos["direction"] == "LONG" else "buy")
+                    ):
+                        discrepancies.append(
+                            {
+                                "symbol": symbol,
+                                "type": "UNTRACKED_ALGO",
+                                "detail": "存在未核验的保护单或其他条件委托",
+                            }
+                        )
+                        break
+                    seen_algos.add(algo["algoId"])
+
         for pending in self.ledger.list_pending_oms_orders():
+            if (
+                before_dispatch is not None
+                and pending["cl_ord_id"] == before_dispatch
+                and pending["state"] == "CREATED"
+            ):
+                continue
             discrepancies.append({"symbol": pending["symbol"], "type": "PENDING_ORDER", "local": None,
                                   "exchange": None, "detail": f"委托 {pending['cl_ord_id']} 尚未确认终态"})
         paused = False
-        if discrepancies:
+        if discrepancies and not manual_live:
             # Constitutional safety rule: freeze auto-trading on mismatch until reconciled!
             self.ledger.save_okx_auto_config({"enabled": False})
             paused = True
@@ -1092,10 +1340,22 @@ class PositionReconciler:
             "simulated": self.adapter.creds.simulated,
             "matched_count": matched,
             "settled": closures,
-            "coverage": [{"inst_id": x["inst_id"], "direction": x["direction"], "contracts": x["contracts"],
-                          "protected": x.get("protected_contracts"), "verified": k not in ambiguous
-                          and x.get("protected_contracts", 0) >= x["contracts"] > 0}
-                         for k, x in ex_map.items()],
+            "coverage": [
+                {
+                    "inst_id": x["inst_id"],
+                    "direction": x["direction"],
+                    "contracts": x["contracts"],
+                    "position_id": (loc_map.get(k) or {}).get("position_id"),
+                    "protected": x.get("protected_contracts"),
+                    "mark_price": x.get("mark_price"),
+                    "liquidation_price": x.get("liquidation_price"),
+                    "leverage": x.get("leverage"),
+                    "verified": k not in ambiguous
+                    and not any(d["symbol"] == k and d["type"] != "PENDING_ORDER" for d in discrepancies)
+                    and x.get("protected_contracts", 0) >= x["contracts"] > 0,
+                }
+                for k, x in ex_map.items()
+            ],
             "local_open_count": len(loc_map),
             "exchange_open_count": len(ex_map),
             "discrepancies": discrepancies,
@@ -1106,5 +1366,6 @@ class PositionReconciler:
                 else f"发现 {len(discrepancies)} 处持仓差异，已自动暂停自动交易等待核对"
             ),
         }
-        self.ledger.save_reconcile_report(report)
+        if not manual_live:
+            self.ledger.save_reconcile_report(report)
         return report

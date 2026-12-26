@@ -57,12 +57,17 @@ from quant_system.core.asset_master import AssetMasterRegistry
 from quant_system.core.config import AppConfig
 from quant_system.core.models import Direction, DirectionState, Market, Timeframe, is_okx_swap_market
 from quant_system.data.a_share_universe import AShareUniverseManager
-from quant_system.data.contract_catalog import evaluate_close_boundaries, is_proxy_bar_source
+from quant_system.data.contract_catalog import (
+    evaluate_close_boundaries,
+    is_proxy_bar_source,
+    is_verified_okx_swap_source,
+    us_session_review,
+)
 from quant_system.data.providers.base import normalize_ohlcv
 from quant_system.data.store import DataWarehouse
 from quant_system.live.discipline import bar_closes, closes, evidence, observations
 from quant_system.live.ledger import PortfolioLedger
-from quant_system.live.market_clock import CalendarCoverageError, latest_bar, try_latest_bar
+from quant_system.live.market_clock import try_latest_bar
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.policy.retriever import PolicyRetriever
 from quant_system.regime.ma60_filter import (
@@ -209,6 +214,11 @@ class LiveSignalScanner:
                 }
             else:
                 expected[m] = bar_ts
+        session_reviews = {}
+        if Market.US_STOCK in expected and self._exec_tf(Market.US_STOCK) == Timeframe.D1:
+            review = us_session_review(str(expected[Market.US_STOCK].date()), as_of)
+            if review:
+                session_reviews[Market.US_STOCK] = review
         skipped_dynamic = 0
         last_closed = self.ledger.last_exits()
         load_errors: dict[tuple[Market, str], tuple[str, str]] = {}
@@ -283,6 +293,24 @@ class LiveSignalScanner:
                             continue
                 if not d_df.empty:
                     d_df = d_df.loc[bar_closes(d_df, m, Timeframe.D1) <= as_of]
+                if m in session_reviews:
+                    # Preserve live_bars above for mark-to-market. Review no candle newer
+                    # than the verified reference session and never substitute a proxy.
+                    if not d_df.empty:
+                        d_df = d_df.loc[d_df.index <= expected[m]]
+                    if (
+                        d_df.empty
+                        or d_df.index[-1] != expected[m]
+                        or not d_df.index.is_unique
+                        or not d_df.index.is_monotonic_increasing
+                        or "bar_source" not in d_df
+                        or not is_verified_okx_swap_source(d_df.iloc[-1]["bar_source"])
+                    ):
+                        detail = f"缺少 {expected[m].date()} 的已确认 OKX 合约日线"
+                        load_errors[(m, sym)] = (SCAN_STATUS_STALE_DATA, detail)
+                        if in_target:
+                            gaps.append(f"{m.value} {sym} {detail}")
+                        continue
                 if d_df.empty:
                     dual_gap = (
                         is_okx_swap_market(m)
@@ -711,7 +739,7 @@ class LiveSignalScanner:
                 tp_hit = (
                     (bar_end > entry_utc and eff_exit_mode == "FIXED_2R" and ((direction == Direction.LONG and mark >= tp_2r) or (direction == Direction.SHORT and mark <= tp_2r)))
                 )
-                stale_position = e_df.index[-1] != expected[m]
+                stale_position = m in session_reviews or e_df.index[-1] != expected[m]
                 premise_invalid = bars_held > 0 and sym_dir_state != expected_dir
                 time_stop_due = fw.enable_time_stop and bars_held >= fw.time_stop_bars and u_r < fw.breakeven_trigger_r_for(m) and not int(p["breakeven_activated"])
                 ma20_trail_exit = bars_held > 0 and eff_exit_mode == "MA20_TRAILING" and (
@@ -1109,7 +1137,11 @@ class LiveSignalScanner:
                 stale = benchmark_stale or symbol_stale
                 bm_last_str = str(bm_df.index[-1].date()) if not bm_df.empty else "未知"
                 exp_dt_str = str(expected[m].date()) if tf == Timeframe.D1 else expected[m].isoformat()
-                if not stale and (not recent_hits or recent_hits[-1][1].timestamp != e_df.index[-1]):
+                if (
+                    m not in session_reviews
+                    and not stale
+                    and (not recent_hits or recent_hits[-1][1].timestamp != e_df.index[-1])
+                ):
                     obs_rows = observations(m, sym, tf, e_df, d_df_cur, ind_df, aligned, fw, m_cfg.allow_short)
                     if sym_names.get(sym):
                         for ob in obs_rows:
@@ -1224,8 +1256,14 @@ class LiveSignalScanner:
                 block_reason = ""
                 block_code = ""
                 is_expired_sig = False
+                signal_bar = e_df.loc[[sig.timestamp]]
+                confirmed_at = bar_closes(signal_bar, m, tf)[0]
                 last_exit = last_closed.get((m.value, sym, sig.direction.value))
-                if recovery_only:
+                if m in session_reviews:
+                    is_expired_sig = True
+                    block_reason = "交易日历与最新合约日线不同步，仅复核上个共同收盘日，禁止入单"
+                    block_code = "SESSION_REVIEW_ONLY"
+                elif recovery_only:
                     is_expired_sig = True
                     block_reason = "补扫恢复任务仅记录决策，信号已过期禁止入单"
                     block_code = "RECOVERY_ONLY_EXPIRED"
@@ -1243,7 +1281,7 @@ class LiveSignalScanner:
                     is_expired_sig = True
                     block_reason = "历史信号仅供复盘"
                     block_code = "HISTORICAL_EXPIRED"
-                elif last_exit and closes([sig.timestamp], m, tf)[0] <= pd.to_datetime(last_exit, utc=True):
+                elif last_exit and confirmed_at <= pd.to_datetime(last_exit, utc=True):
                     block_reason = "平仓后需等待新的同向信号"
                     block_code = "POST_EXIT_COOLDOWN"
                 elif acct.get("cooldown_until"):
@@ -1299,7 +1337,9 @@ class LiveSignalScanner:
                     "supporting_strategies": [sig.module],
                     "conviction_tier": sig.conviction_tier,
                     "conviction_score": sig.conviction_score,
-                    "strength_score": round(sig.strength_score, 2) if sig.strength_score is not None else None,
+                    "strength_score": round(sig.strength_score, 2)
+                    if sig.strength_score is not None
+                    else None,
                     "rs60_pct": sig.rs60_pct,
                     "turnover_yi": sig.turnover_yi,
                     "risk_multiplier": round(conv_mult * dd_mult, 2),
@@ -1325,7 +1365,9 @@ class LiveSignalScanner:
                     "suggested_leverage": lev,
                     "approved": False,
                     "expired": is_expired_sig,
-                    "confirmed_at": closes([sig.timestamp], m, tf)[0].isoformat(),
+                    "confirmed_at": confirmed_at.isoformat(),
+                    "bar_source": str(signal_bar.iloc[0].get("bar_source", "")),
+                    "benchmark_bar_source": str(bm_df.iloc[-1].get("bar_source", "")),
                     "block_reason": block_reason,
                     "block_code": block_code,
                     "reason": sig.reason,
@@ -1434,6 +1476,8 @@ class LiveSignalScanner:
                 if (is_okx_swap_market(m) and meta.get("target_close_date"))
                 else None
             )
+            review = session_reviews.get(m) or {}
+            clock_audit = review.get("clock", clock_audit)
             clock_ok = True if clock_audit is None else bool(clock_audit.get("clock_consistent", True))
             is_complete = (
                 bool(meta["universe_known"])
@@ -1462,6 +1506,7 @@ class LiveSignalScanner:
                     "signal_price_source": "okx:swap" if is_okx_swap_market(m) else "exchange_bar",
                     "execution_contract_source": "okx:swap" if is_okx_swap_market(m) else "local_ledger",
                     "clock": clock_audit,
+                    **review,
                 },
                 "is_complete_coverage": is_complete,
                 "fault_count": fault_cnt,

@@ -23,15 +23,15 @@ import pandas as pd
 from quant_system.core.config import AppConfig
 from quant_system.core.models import Market, Timeframe
 from quant_system.data.store import DataWarehouse
+from quant_system.data.contract_catalog import us_session_review
 from quant_system.live.ledger import (
     PortfolioLedger,
     ScanDrainActiveError,
     ScanLeaseBusyError,
     ScanLeaseLostError,
 )
-from quant_system.live.market_clock import CalendarCoverageError, try_latest_bar
+from quant_system.live.market_clock import try_latest_bar
 from quant_system.live.scanner import (
-    SCAN_FAULT_STATUSES,
     SCAN_STATUS_NOT_EVALUATED,
     LiveSignalScanner,
 )
@@ -175,9 +175,16 @@ class ScanJobCoordinator:
         claims: dict[Market, dict[str, Any]] = {}
         frozen_universes: dict[Market, list[str]] = {}
         skipped_markets: list[str] = []
+        session_reviews: set[Market] = set()
 
         for m in selected_markets:
             _bar_ts, target_close = windows[m]
+            if (
+                m == Market.US_STOCK
+                and self._exec_tf(m) == Timeframe.D1
+                and us_session_review(target_close, now_utc)
+            ):
+                session_reviews.add(m)
             allow_uni_transition = False
             if m == Market.A_SHARE and self.config.markets[m].universe.dynamic_full_market:
                 try:
@@ -192,11 +199,11 @@ class ScanJobCoordinator:
                 scheduled_at=now_iso,
                 rule_version=rule_version,
                 config_hash=cfg_hash,
-                trigger_type=trigger_type,
+                trigger_type="SESSION_REVIEW" if m in session_reviews and not recovery_only else trigger_type,
                 lease_owner=self.worker_id,
                 now_iso=now_iso,
                 lease_ttl_seconds=self.lease_ttl_seconds,
-                recovery_only=recovery_only,
+                recovery_only=recovery_only or m in session_reviews,
                 max_retries=self.max_retries,
                 universe_known=False,
                 universe_symbols=None,
@@ -308,7 +315,17 @@ class ScanJobCoordinator:
             is_complete = bool(cov.get("is_complete_coverage", False)) and uni_refresh_ready and clock_ok
             status_counts = dict(cov.get("status_counts", {}))
             fault_cnt = int(cov.get("fault_count", 0))
-            if not uni_known:
+            if m in session_reviews and (
+                not (cov.get("contract_source_audit") or {}).get("review_only")
+                or any(
+                    r.get("status") == "SIGNAL_APPROVED" or (r.get("signal") or {}).get("approved")
+                    for r in sym_results
+                )
+            ):
+                is_complete = False
+                final_status = "DEGRADED"
+                end_reason = "SESSION_REVIEW_NOT_VERIFIED"
+            elif not uni_known:
                 final_status = "DEGRADED"
                 end_reason = "UNIVERSE_LOAD_FAILED"
                 is_complete = False
@@ -322,23 +339,32 @@ class ScanJobCoordinator:
                 is_complete = False
             elif is_complete:
                 final_status = "COMPLETED"
-                end_reason = "OK_RECOVERY" if recovery_only else "OK"
+                end_reason = (
+                    "SESSION_REVIEW_ONLY"
+                    if m in session_reviews
+                    else ("OK_RECOVERY" if recovery_only else "OK")
+                )
             else:
                 final_status = "DEGRADED"
                 end_reason = f"DATA_GAPS:{fault_cnt}"
 
             summary = {
                 "trigger_type": trigger_type,
-                "recovery_only": recovery_only,
+                "recovery_only": recovery_only or m in session_reviews,
+                "session_review": (cov.get("contract_source_audit") if m in session_reviews else None),
                 "benchmark_fresh": bool(cov.get("benchmark_fresh", False)),
                 "universe_refresh_ready": uni_refresh_ready,
                 "universe_refresh_reason": uni_refresh_reason,
                 "universe_trade_date": cov.get("universe_trade_date"),
                 "status_counts": status_counts,
                 "fault_count": fault_cnt,
-                "signals_total": sum(1 for s in result.get("entry_signals", []) if s.get("market") == m.value),
+                "signals_total": sum(
+                    1 for s in result.get("entry_signals", []) if s.get("market") == m.value
+                ),
                 "signals_approved": sum(
-                    1 for s in result.get("entry_signals", []) if s.get("market") == m.value and s.get("approved")
+                    1
+                    for s in result.get("entry_signals", [])
+                    if s.get("market") == m.value and s.get("approved")
                 ),
             }
             if cl.get("universe_repair_diff"):
@@ -376,7 +402,6 @@ class ScanJobCoordinator:
         # independent process (`qsys shadow-verify`) can replay and catch any real divergence.
         parity_snapshots: dict[str, str] = {}
         try:
-            import json as _json
             from quant_system.live.shadow_runner import ShadowObservationStore, save_frozen_window_snapshot
             from quant_system.strategies.decision_kernel import build_observed_decisions_from_scan
 
@@ -387,6 +412,8 @@ class ScanJobCoordinator:
                 if job_rec.get("status") != "COMPLETED" or not job_rec.get("is_complete_coverage"):
                     continue
                 m_enum = Market(m)
+                if m_enum in session_reviews:
+                    continue  # A historical review is not a new decision or a parity observation.
                 target_close = str(job_rec["target_close_date"])
                 m_cfg = self.config.markets[m_enum]
                 cov = result.get("market_coverage", {}).get(m, {})

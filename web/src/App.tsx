@@ -489,6 +489,14 @@ export default function App() {
     ? (data?.entry_signals || []).filter((s) => s.approved).length
     : 0;
 
+  const enterLive = () => {
+    if (!canLeaveSettings()) return;
+    setOrderSeed(null);
+    setLiveView(true);
+    window.scrollTo(0, 0);
+  };
+  const supervision = data?.manual_live_monitor?.status;
+  const issue = supervision && !["MATCHED", "NOT_CONFIGURED"].includes(supervision);
   const exitLive = () => {
     setLiveView(false);
     void loadSnapshot(false);
@@ -501,7 +509,7 @@ export default function App() {
     <LoadBoundary label="实盘确认页" dismiss={exitLive}>
       <Suspense fallback={<LoadingPanel message="正在加载实盘确认页…" />}>
         <ManualLivePage snapshot={data} tz={tz} stale={isLost} onExit={exitLive}
-          onRetry={() => void loadSnapshot(false, true)} onFreeze={() => void handleQuickBlockNewOrders()} />
+          onRetry={() => void loadSnapshot(false, true)} />
       </Suspense>
     </LoadBoundary>
     {toast && <div className={`toast ${toast.isError ? "error" : ""}`} role="status">{toast.msg}</div>}
@@ -567,12 +575,7 @@ export default function App() {
               {!data || isLost ? "环境待核验" : isDemo ? "模拟盘" : "实盘 · 请核对环境"}
             </span>
             {data && !isLost && isDemo && <button className="btn btn-sm mode-switch" type="button"
-              aria-label="切换到 OKX 实盘" title="进入实盘逐笔确认页，后台模拟继续运行" onClick={() => {
-                if (!canLeaveSettings()) return;
-                setOrderSeed(null);
-                setLiveView(true);
-                window.scrollTo(0, 0);
-              }}>
+              aria-label="切换到 OKX 实盘" title="进入实盘逐笔确认页，后台模拟继续运行" onClick={enterLive}>
               <ArrowLeftRight size={14} aria-hidden="true"/> OKX 实盘
             </button>}
 
@@ -630,6 +633,21 @@ export default function App() {
             </div>
           )}
         </div>
+
+        {issue && !isLost && isDemo && (
+          <section role="alert" className="alert-card">
+            <div className="alert-card-body red">
+              <strong>{supervision==="PAUSED" ? "实盘已禁止新开仓" :
+                supervision==="PENDING_RECONCILIATION" ? "实盘委托待核实，请勿重复下单" :
+                supervision==="ORPHANED_BOOK" ? "实盘仍有持仓或未决委托，但凭据已失效" :
+                supervision==="ACCESS_BLOCKED" ? "实盘账户权限或模式需要核对" :
+                "实盘巡检未通过，请到 OKX 核对持仓和止损"}</strong>
+            </div>
+            <div className="alert-card-actions">
+              <button className="btn btn-sm" type="button" onClick={enterLive}>查看实盘状态</button>
+            </div>
+          </section>
+        )}
 
         {/* 4-State Snapshot Rendering Branch */}
         {snapshotState === "LOADING" && !data ? (

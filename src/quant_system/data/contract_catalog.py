@@ -33,7 +33,7 @@ _VERIFIED_SWAP_SOURCES = frozenset({"okx:swap", "ccxt:okx_swap"})
 
 def is_proxy_bar_source(val: Any) -> bool:
     """Return True if `bar_source` identifies a cash-equity or continuous-futures proxy rather than OKX SWAP."""
-    s = str(val or "").strip().lower()
+    s = str(val).strip().lower()
     if not s:
         return False
     return s.startswith(_PROXY_PREFIXES)
@@ -41,7 +41,7 @@ def is_proxy_bar_source(val: Any) -> bool:
 
 def is_verified_okx_swap_source(val: Any) -> bool:
     """Return True iff `bar_source` explicitly confirms an OKX perpetual swap candle."""
-    return str(val or "").strip().lower() in _VERIFIED_SWAP_SOURCES
+    return str(val).strip().lower() in _VERIFIED_SWAP_SOURCES
 
 
 def okx_1dutc_close_utc(bar_date: str | pd.Timestamp) -> pd.Timestamp:
@@ -75,7 +75,9 @@ def evaluate_close_boundaries(
         in_dual_gap = bool(xnys_closed and not swap_confirmed)
         # Note: on weekends/US holidays, latest_1dutc_date advances (24x7 swap) while XNYS stays on Friday.
         schedule_date = str(latest_bar(Market.US_STOCK, Timeframe.D1, utc_now).date())
-        same_target_day = (schedule_date == latest_1dutc_date) and not in_dual_gap
+        same_target_day = (
+            is_xnys_session and target_bar_date == schedule_date == latest_1dutc_date and not in_dual_gap
+        )
         return {
             "market": market.value,
             "target_bar_date": target_bar_date,
@@ -119,6 +121,28 @@ def evaluate_close_boundaries(
         "clock_consistent": swap_confirmed,
         "clock_status": "ALIGNED_24X7_UTC" if swap_confirmed else "PENDING_OKX_1DUTC_CLOSE",
     }
+
+
+def us_session_review(target_date: str, now: pd.Timestamp) -> dict[str, Any] | None:
+    """When 24/7 candles advance over a NYSE holiday, audit the last common close only.
+
+    Keep both timestamps. A complete historical audit never licenses an entry or add-on.
+    Missing calendar coverage and the cash-close-to-00:00 UTC gap are not holidays.
+    """
+    observed = evaluate_close_boundaries(Market.US_STOCK, target_date, now)
+    if not (
+        observed["reference_session_exists"]
+        and observed["reference_closed"]
+        and observed["okx_1dutc_confirmed"]
+        and not observed["in_dual_boundary_gap"]
+        and observed["latest_schedule_bar_date"] == target_date
+        and observed["latest_okx_1dutc_bar_date"] > target_date
+    ):
+        return None
+    closed = evaluate_close_boundaries(Market.US_STOCK, target_date, okx_1dutc_close_utc(target_date))
+    if not closed["clock_consistent"]:
+        return None
+    return {"clock": closed, "execution_clock": observed, "review_only": True}
 
 
 def _safe_sym_filename(symbol: str) -> str:

@@ -42,6 +42,8 @@ from quant_system.execution.credit_auto import CreditAuto
 from quant_system.execution.okx_auto_trader import OKXDemoAutoTrader
 from quant_system.execution.okx_ws_monitor import OKXPrivateWSMonitor
 from quant_system.execution.oms import PositionReconciler
+from quant_system.execution.live_supervision import watch_live_account
+from quant_system.execution.live_account import live_credentials, monitor_status
 from quant_system.live.daily_digest import DailyDigestReporter
 from quant_system.live.ledger import CRITICAL_WORKER_JOBS, PortfolioLedger
 from quant_system.live.market_clock import expected_sessions, session_close_utc, try_latest_bar
@@ -65,6 +67,20 @@ def _parse_utc(ts_str: str | None) -> datetime | None:
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except Exception:
         return None
+
+
+def first_scan_after_restart(ledger, interval_minutes: int, now: datetime) -> datetime:
+    """A restart must not postpone an already-due scan by another entire interval.
+
+    Leave three minutes for boot-time protection and the deployment handoff. Coalesce all
+    overdue intervals into one scan of the current windows. Never replay historical trades.
+    """
+    interval = timedelta(minutes=max(5, interval_minutes))
+    last_run = ledger.list_worker_job_runs("live_scan", limit=1)
+    last_start = _parse_utc(last_run[0]["started_at_utc"]) if last_run else None
+    if last_start is None or last_start > now:
+        return now + interval
+    return max(now + timedelta(minutes=3), last_start + interval)
 
 
 def _external_alert_delivery_axis(ledger: PortfolioLedger) -> tuple[str, str]:
@@ -119,9 +135,6 @@ def _market_post_close_grace_seconds(cfg: AppConfig, market: Market) -> float:
     # A-share dynamic universe post-close refresh runs at 15:18 CST (18m after 15:00 CST close) -> 25m grace.
     if market == Market.A_SHARE and cfg.markets.get(market) and cfg.markets[market].universe.dynamic_full_market:
         return 25.0 * 60.0
-    # US_STOCK pure okx:swap 1Dutc bars confirm at D+1 00:00Z (3h after 21:00Z winter XNYS close) + 15m grace.
-    if market == Market.US_STOCK:
-        return 3.25 * 3600.0
     return 15.0 * 60.0
 
 
@@ -169,7 +182,12 @@ def evaluate_calendar_scan_obligations(
         t_close = str(bar_ts.date()) if tf == Timeframe.D1 else bar_ts.isoformat()
         expected_by_market[m_str] = t_close
         try:
-            if tf == Timeframe.D1:
+            if tf == Timeframe.D1 and m_enum == Market.US_STOCK:
+                # XNYS can close early and observes DST. The execution bar always closes at UTC midnight.
+                from quant_system.data.contract_catalog import okx_1dutc_close_utc
+
+                close_utc_by_market[m_str] = okx_1dutc_close_utc(t_close)
+            elif tf == Timeframe.D1:
                 close_utc_by_market[m_str] = session_close_utc(m_enum, t_close)
             else:
                 b_utc = bar_ts.tz_convert("UTC") if bar_ts.tzinfo else bar_ts.tz_localize("UTC")
@@ -248,6 +266,26 @@ def evaluate_calendar_scan_obligations(
             (now - close_utc.to_pydatetime()).total_seconds() if close_utc is not None else 999999.0
         )
         within_post_close_window = 0.0 <= since_close_sec <= post_close_grace
+        if (
+            m_enum == Market.US_STOCK
+            and since_close_sec < 0
+            and (
+                exp_job is None
+                or (
+                    exp_job["status"] == "DEGRADED"
+                    and exp_job["config_hash"] == exp_cfg_hash
+                    and exp_job["end_reason"] == "CONTRACT_CLOCK_UNALIGNED:DUAL_CLOCK_PENDING_OKX_1DUTC_CLOSE"
+                )
+            )
+        ):
+            market_details[m_str] = {
+                "market": m_str,
+                "obligation_state": "NOT_YET_DUE",
+                "sub_reason": "WAITING_CONFIRMED_SWAP_CLOSE",
+                "expected_close_date": exp_date,
+                "contract_close_utc": close_utc.isoformat(),
+            }
+            continue
 
         if exp_job is None:
             # Distinguish first-round/post-close grace vs overdue missing job (never created / older date only / streak)
@@ -432,6 +470,7 @@ def read_worker_heartbeat(
     expected_config_hash: str | None = None,
     expected_commit: str | None = None,
     expected_markets: list[str] | None = None,
+    manual_live_configured: bool | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Read-only check of dedicated `quant-worker` process, config identity, and 4-axis business job health (F32 / F36 / F37)."""
@@ -601,8 +640,30 @@ def read_worker_heartbeat(
         elif scan_gap_markets:
             reasons.append(f"SCAN_COVERAGE_GAPS:{','.join(scan_gap_markets)}")
 
+        live_required = manual_live_configured is True or payload.get("manual_live_configured") is True
+        live_status = monitor_status(
+            payload.get("live_watch", {}),
+            now=now.timestamp(),
+            config=exp_ch,
+            commit=hb_commit,
+            configured=live_required,
+        )
+        if live_status == "MATCHED" and (not commit_ok or not config_ok):
+            live_status = "VERSION_MISMATCH"
+        live_ok = live_status == "MATCHED" or (not live_required and live_status == "NOT_CONFIGURED")
+        if not live_ok:
+            reasons.append("MANUAL_LIVE_MONITOR:" + live_status)
+
         credit_fault = "credit_auto" in (failed_critical_jobs + degraded_critical_jobs + timed_out_lease_jobs)
-        healthy = process_running and config_ok and commit_ok and protect_gate_ok and scan_jobs_healthy and not credit_fault
+        healthy = (
+            process_running
+            and config_ok
+            and commit_ok
+            and protect_gate_ok
+            and scan_jobs_healthy
+            and not credit_fault
+            and live_ok
+        )
         if healthy:
             health_grade = "TRANSIENT_LEASE_BUSY" if deferred_lease_jobs else "HEALTHY"
         elif not process_running or not config_ok or not commit_ok or failed_critical_jobs or not coverage_verified:
@@ -652,6 +713,9 @@ def read_worker_heartbeat(
             "scan_gap_markets": scan_gap_markets,
             "latest_jobs": latest_jobs,
             **payload,
+            # Expose a fixed verdict only. Never return real account data or raw exception text.
+            "live_watch": {"status": live_status},
+            "manual_live_configured": live_required,
         }
     except Exception as exc:
         return {
@@ -719,6 +783,8 @@ class QuantBackgroundWorker:
             "enabled_markets": ident["enabled_markets"],
             "heartbeat_at_utc": now_iso,
             "ws_monitor": self._ws_monitor.status(),
+            "live_watch": getattr(self, "_live_watch", {"status": "WAITING"}),
+            "manual_live_configured": live_credentials(self.env_store) is not None,
             "ops_summary": self.ops.summary(),
         }
         with self.ledger._connect() as conn:
@@ -1260,6 +1326,7 @@ class QuantBackgroundWorker:
             detail = {k: res[k] for k in (
                 "encrypted_file", "encrypted_sha256", "credit_paper_included", "offsite_status"
             )}
+            detail["live_ledger_count"] = res.get("live_ledger_count", 0)
             if res["offsite_status"] == "OFFSITE_SYNC_FAILED":
                 return "DEGRADED", None, {**detail, "degraded_reason": "异地同步失败"}
             return "COMPLETED", None, detail
@@ -1281,6 +1348,19 @@ class QuantBackgroundWorker:
 
         return self._execute_tracked_job(job_name="battle_report", trigger_source=slot_label, fn=_inner)
 
+    def run_live_watch(self):
+        """Read-only live supervision stays separate from paper trading and its scheduler locks."""
+        try:
+            result = watch_live_account(self.ledger, self.env_store)
+        except Exception as exc:
+            logger.error("实盘只读核对失败 (%s)", type(exc).__name__)
+            result = {"status": "UNKNOWN"}
+        if result["status"] not in {"NOT_CONFIGURED", "BUSY"}:
+            self._live_watch = result
+        elif result["status"] == "NOT_CONFIGURED":
+            self._live_watch = {"status": "NOT_CONFIGURED"}
+        return result
+
     def run_credit_auto(self):
         if not self.ledger.credit_enabled() or self.cfg.system.environment != "paper":
             return
@@ -1293,7 +1373,18 @@ class QuantBackgroundWorker:
     def register_scheduled_jobs(self) -> BackgroundScheduler:
         """Register all production worker jobs on `self._scheduler` (explicitly testable without blocking)."""
         interval_min = int(self.ledger.get_webhook_config().get("scan_interval_minutes", 60))
-        self._scheduler.add_job(self.run_scheduled_scan, "interval", minutes=max(5, interval_min), id="live_scan", replace_existing=True)
+        first = first_scan_after_restart(self.ledger, interval_min, datetime.now(timezone.utc))
+        self._scheduler.add_job(
+            self.run_scheduled_scan,
+            "interval",
+            minutes=max(5, interval_min),
+            id="live_scan",
+            next_run_time=first,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=120,
+            replace_existing=True,
+        )
         if self.cfg.markets[Market.A_SHARE].enabled and self.cfg.markets[Market.A_SHARE].universe.dynamic_full_market:
             self._scheduler.add_job(
                 self.run_a_share_post_close,
@@ -1305,6 +1396,16 @@ class QuantBackgroundWorker:
                 id="a_share_post_close_sync",
                 replace_existing=True,
             )
+        self._scheduler.add_job(
+            self.run_live_watch,
+            "interval",
+            seconds=45,
+            id="manual_live_watch",
+            max_instances=1,
+            coalesce=True,
+            next_run_time=datetime.now(timezone.utc),
+            replace_existing=True,
+        )
         self._scheduler.add_job(
             self.run_protection_watch_job,
             "interval",

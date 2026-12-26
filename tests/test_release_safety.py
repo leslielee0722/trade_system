@@ -40,8 +40,18 @@ def test_completed_bars(market, now, bar):
     assert latest_bar(market, Timeframe.D1, pd.Timestamp(now)) == pd.Timestamp(bar)
 
 
-def test_stale_signal_rejected():
-    day = latest_bar(Market.US_STOCK, Timeframe.D1, pd.Timestamp.now(tz="UTC"))
+def test_stale_signal_rejected(monkeypatch):
+    # Pin a jointly closed XNYS / OKX session. A weekend can have no executable daily bar.
+    moment = pd.Timestamp("2026-12-23 15:30Z")
+
+    class Clock(pd.Timestamp):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.tz_convert(tz) if tz else moment.tz_localize(None)
+
+    monkeypatch.setattr(pd, "Timestamp", Clock)
+    day = latest_bar(Market.US_STOCK, Timeframe.D1, moment)
+    assert day == pd.Timestamp("2026-12-22")
     assert current_signal({"signal_date": str(day)}, Market.US_STOCK, Timeframe.D1)
     assert not current_signal(
         {"signal_date": str(day - pd.Timedelta(days=15))}, Market.US_STOCK, Timeframe.D1

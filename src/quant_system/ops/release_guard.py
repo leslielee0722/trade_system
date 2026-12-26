@@ -133,6 +133,7 @@ def evaluate_release_worker_gate(
     actual_worker_config_identity: dict[str, Any] | None = None,
     preexisting_gap_triplets: list[str] | set[str] | None = None,
     okx_configured: bool = False,
+    manual_live_configured: bool = False,
     safe_mode: dict[str, Any] | None = None,
     pre_counts: tuple[int, int] | None = None,
     post_counts: tuple[int, int] | None = None,
@@ -291,9 +292,24 @@ def evaluate_release_worker_gate(
             "detail": f"Account protection ineffective during release: {prot_reason} ({hb.get('health_reason')})",
         }
 
+    live_required = manual_live_configured or hb.get("manual_live_configured") is True
+    live_status = (hb.get("live_watch") or {}).get("status") or (
+        "WAITING" if live_required else "NOT_CONFIGURED"
+    )
+    if live_status != ("MATCHED" if live_required else "NOT_CONFIGURED"):
+        waiting = live_status == "WAITING"
+        return {
+            "allowed": False,
+            "exit_code": 2 if waiting else 1,
+            "status": "PENDING_LIVE_MONITOR" if waiting else "REJECTED",
+            "block_code": "MANUAL_LIVE_MONITOR_NOT_READY",
+            "detail": "Manual OKX supervision missing, stale or not reconciled",
+        }
+
     # 5. Scan Coverage & Exact-Triplet Pre-Existing Gap Exemption Gate
     ws_mon = hb.get("ws_monitor") or {}
     summary_base = {
+        "manual_live_monitor": live_status,
         "healthy": bool(hb.get("healthy")),
         "health_grade": hb.get("health_grade"),
         "health_reason": hb.get("health_reason"),

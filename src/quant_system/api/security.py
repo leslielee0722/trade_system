@@ -12,8 +12,14 @@ ROLE_OPERATOR = "OPERATOR"
 ROLE_READONLY = "READONLY"
 
 _SECRET_PATTERNS = [
-    re.compile(r"(OKX_API_(?:KEY|SECRET)|OKX_PASSPHRASE|DASHBOARD_PASSWORD)\s*[:=]\s*[^\s,;\"']+", re.IGNORECASE),
-    re.compile(r"(?:\"api_key\"|\"api_secret\"|\"passphrase\"|\"password\")\s*:\s*\"[^\"]+\"", re.IGNORECASE),
+    re.compile(
+        r"""(?<![\w-])["']?(?:OKX_(?:LIVE_)?(?:API_KEY|API_SECRET|PASSPHRASE)|"""
+        r"""OK-ACCESS-(?:KEY|SIGN|PASSPHRASE)|DASHBOARD_(?:READONLY_)?PASSWORD|"""
+        r"""QUANT_BACKUP_FERNET_KEY|qsys_session|ticket|api_key|api_secret|passphrase|password)"""
+        r"""["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\n\r])*(?:"|$)|'(?:\\.|[^'\\\n\r])*(?:'|$)|[^\s,;}\]]+)""",
+        re.IGNORECASE | re.MULTILINE,
+    ),
+    re.compile(r"""(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+""", re.IGNORECASE),
     re.compile(r"(?:sk-|ghp_|github_pat_)[A-Za-z0-9_\-]{12,}"),
 ]
 

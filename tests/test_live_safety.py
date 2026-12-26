@@ -1,0 +1,1056 @@
+"""Synthetic authenticated drills for the manual OKX desk. All exchange traffic is intercepted."""
+
+import json
+import sqlite3
+import tarfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+from test_manual_live import LIVE, OP, READER, preview, selection
+from test_manual_live import desk as desk
+from test_manual_live import unmonitored_desk as unmonitored_desk
+
+from quant_system.execution.live_account import (
+    AccountBlocked,
+    LiveLimits,
+    account_lock,
+    daily_risk,
+    get_state,
+    live_book,
+    live_credentials,
+    save_state,
+)
+from quant_system.execution.live_authority import (
+    LiveBlocked,
+    LivePermit,
+    confirmed_submission,
+    live_headers,
+)
+from quant_system.execution.live_supervision import watch_live_account
+from quant_system.execution.okx_adapter import OKXExecutionAdapter
+from quant_system.ops.live_backup import books
+from quant_system.ops.offsite_backup import (
+    create_encrypted_state_bundle,
+    verify_encrypted_backup_restore,
+)
+
+
+def info(c):
+    response = c.get(LIVE, auth=OP)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def submit(c, approval):
+    return c.post(LIVE + "/confirm", json=approval, auth=OP)
+
+
+def opened(c):
+    body = selection(c)
+    response = submit(c, preview(c, body))
+    assert response.status_code == 200 and response.json()["status"] == "FILLED", response.text
+    return {**body, "action": "CLOSE"}
+
+
+def watch(worker, fake):
+    return watch_live_account(worker.ledger, worker.env_store, adapter_factory=lambda _: fake)
+
+
+def config(worker, key, value):
+    with worker.env_store.env_path.open("a") as handle:
+        handle.write(f"OKX_LIVE_{key}={value}\n")
+
+
+def test_two_windows_and_overlapping_confirm_do_not_replay(desk):
+    c, worker, fake, app = desk
+    body = selection(c)
+    first, second = (preview(c, body) for _ in range(2))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = [r.status_code for r in pool.map(lambda msg: submit(c, msg), [first, second, first])]
+    assert sorted(results) == [200, 409, 409]
+    for approval in [first, second]:
+        assert submit(c, approval).status_code == 409
+    assert len(fake.placed_orders) == len(info(c)["orders"]) == 1
+    assert len([r for r in info(c)["confirmations"] if r["state"] == "FILLED"]) == 1
+    assert not worker.ledger.list_oms_orders()
+
+
+def test_cookie_bound_preview_and_no_secrets_in_validation_errors(desk):
+    c, worker, fake, app = desk
+    with TestClient(app) as other:
+        for client in [c, other]:
+            assert (
+                client.post("/api/auth/login", json={"username": OP[0], "password": OP[1]}).status_code
+                == 200
+            )
+        body = selection(c)
+        approval = preview(c, body)
+        assert other.post(LIVE + "/confirm", json=approval).status_code == 409
+        assert other.post(LIVE + "/cancel", json={"ticket": approval["ticket"]}).status_code == 409
+        response = c.post(LIVE + "/confirm", json={**approval, "unexpected": approval["ticket"]})
+        assert response.status_code == 422 and approval["ticket"] not in response.text
+        assert (
+            c.post(
+                LIVE + "/confirm", headers={"origin": "https://irrelevant.example"}, json=approval
+            ).status_code
+            == 403
+        )
+        book = live_book(worker.cfg, fake.creds)
+        with book._connect() as db:
+            assert approval["ticket"] not in repr(
+                [tuple(r) for r in db.execute("SELECT * FROM live_confirmations")]
+            )
+        assert c.post("/api/auth/logout").status_code == 200
+        assert c.post(LIVE + "/confirm", json=approval).status_code == 401
+        assert not fake.placed_orders
+    reader = c.get(LIVE, auth=READER).json()
+    assert not reader["operator"] and not reader.get("account") and not reader["events"]
+    assert c.post(LIVE + "/pause", auth=READER).status_code == 403
+
+
+def test_pause_revokes_open_not_paper_or_reductions_and_resume_is_cas(desk):
+    c, worker, fake, _ = desk
+    approval = preview(c, selection(c))
+    assert c.post(LIVE + "/pause", auth=OP).status_code == 200
+    assert submit(c, approval).status_code == 409
+    first = info(c)["lock"]["lock_id"]
+    assert not fake.placed_orders and not worker.ledger.get_kill_switch()["active"]
+    assert c.post(LIVE + "/pause", auth=OP).status_code == 200
+
+    def resume(key):
+        return c.post(LIVE + "/resume", auth=OP, json={"confirmation": "恢复实盘开仓", "lock_id": key})
+
+    assert resume(first).status_code == 409
+    second = info(c)["lock"]["lock_id"]
+    assert second != first
+    assert resume(second).status_code == 200
+    assert resume(second).status_code == 409
+    assert submit(c, approval).status_code == 409
+    close = opened(c)
+    assert c.post(LIVE + "/pause", auth=OP).status_code == 200
+    worker.ledger.set_kill_switch(True, "paper test")
+    config(worker, "MAX_LOSS_USDT", "bad")
+    assert submit(c, preview(c, close)).json()["status"] == "REDUCE_SUBMITTED"
+    assert len(fake.closes) == 1
+    assert info(c)["lock"]["active"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "uid",
+        "withdraw",
+        "read_only",
+        "unsupported_mode",
+        "leverage",
+        "bid",
+        "category",
+        "face",
+        "depth",
+        "stale_mark",
+        "stop",
+        "cash",
+        "limits",
+        "deploy",
+        "untracked_order",
+        "untracked_algo",
+    ],
+)
+def test_changes_between_preview_and_confirm_are_rechecked(desk, monkeypatch, change):
+    c, worker, fake, _ = desk
+    assert c.post("/api/auth/login", json={"username": OP[0], "password": OP[1]}).status_code == 200
+    approval = preview(c, selection(c))
+    inst = "BTC-USDT-SWAP"
+    original = fake.get_live_account()
+    spec = fake.get_instrument_spec(inst)
+    book = fake.get_orderbook_top(inst)
+    if change in {"uid", "withdraw", "read_only", "unsupported_mode"}:
+        changes = {
+            "uid": {"account": "new"},
+            "withdraw": {"permission": "read_only,trade,withdraw"},
+            "read_only": {"permission": "read_only"},
+            "unsupported_mode": {"level": "4"},
+        }
+        monkeypatch.setattr(fake, "get_live_account", lambda: {**original, **changes[change]})
+    elif change in {"category", "face"}:
+        monkeypatch.setattr(
+            fake,
+            "get_instrument_spec",
+            lambda *_: {**spec, **({"ct_val_ccy": "ETH"} if change == "face" else {"category": "3"})},
+        )
+    elif change in {"bid", "depth"}:
+        book.update({"bid1": fake.price / 2} if change == "bid" else {"asks": [(fake.price, 0.001)]})
+        monkeypatch.setattr(fake, "get_orderbook_top", lambda *args, **kw: book)
+    elif change in {"stale_mark", "stop"}:
+        mark = fake.get_mark_quote(inst)
+        mark.update({"ts": int(time.time() * 1000) - 20000} if change == "stale_mark" else {"price": 1})
+        monkeypatch.setattr(fake, "get_mark_quote", lambda *_: mark)
+    elif change == "cash":
+        bal = fake.get_account_balance()
+        monkeypatch.setattr(fake, "get_account_balance", lambda: {**bal, "details": []})
+    elif change == "limits":
+        config(worker, "MAX_DAILY_ENTRIES", "2")
+    elif change == "leverage":
+        monkeypatch.setattr(fake, "get_live_account", lambda: {**original, "mode": "long_short_mode"})
+    elif change == "deploy":
+        monkeypatch.setenv("DEPLOYMENT_COMMIT", "next-release")
+    elif change == "untracked_order":
+        monkeypatch.setattr(fake, "get_pending_orders", lambda *_: [{"clOrdId": "outside"}])
+    else:
+        monkeypatch.setattr(fake, "all_pending_algos", lambda *_: [{"instId": inst}])
+    result = submit(c, approval)
+    assert result.status_code == 409, result.text
+    assert not fake.placed_orders and not fake.closes
+
+
+@pytest.mark.parametrize(
+    "key,raw",
+    [
+        ("MAX_NOTIONAL_USDT", "1"),
+        ("MAX_LOSS_USDT", "0.0001"),
+        ("MAX_TOTAL_USDT", "1"),
+        ("MAX_DAILY_ENTRIES", "1.5"),
+        ("MAX_DAILY_DRAWDOWN_PCT", "inf"),
+        ("MAX_LOSS_USDT", "NaN"),
+        ("MAX_TOTAL_USDT", "-1"),
+        ("MAX_DAILY_DRAWDOWN_PCT", "0"),
+    ],
+)
+def test_small_or_invalid_hard_limits_block_opening(desk, key, raw):
+    c, worker, fake, _ = desk
+    config(worker, key, raw)
+    response = c.post(LIVE + "/preview", auth=OP, json=selection(c))
+    assert response.status_code == 409, response.text
+    assert not fake.placed_orders
+
+
+def test_daily_peak_is_monotone_and_old_clock_blocks(unmonitored_desk):
+    _, worker, fake, _ = unmonitored_desk
+    book = live_book(worker.cfg, fake.creds)
+    now = datetime.now(timezone.utc)
+    assert daily_risk(book, 100, now=now)["peak"] == 100
+    assert daily_risk(book, 97, now=now)["drawdown_pct"] == 3
+    assert daily_risk(book, 98, now=now)["peak"] == 100
+    assert daily_risk(book, 94, now=now + timedelta(days=1))["drawdown_pct"] == 0
+    with pytest.raises(AccountBlocked):
+        daily_risk(book, 98, now=now)
+
+
+def test_rotated_key_cannot_hide_unsettled_positions_or_reset_daily_risk(desk):
+    c, worker, fake, _ = desk
+    opened(c)
+    other = live_book(worker.cfg, replace(fake.creds, api_key="new-key"))
+    with pytest.raises(AccountBlocked, match="未决委托"):
+        daily_risk(other, 100)
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=1))
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert daily_risk(other, 100)["entries"] == 1
+    assert daily_risk(other, 100)["peak"] > 100
+    assert c.post(LIVE + "/pause", auth=OP).status_code == 200
+    with pytest.raises(AccountBlocked, match="风险锁"):
+        daily_risk(other, 100)
+
+
+def test_worker_is_read_only_and_recovers_interrupted_dispatch_once(desk, monkeypatch):
+    c, worker, fake, _ = desk
+    approval = preview(c, selection(c))
+    fake.fill_ready = False
+    assert submit(c, approval).json()["status"] == "PENDING_RECONCILIATION"
+    book = live_book(worker.cfg, fake.creds)
+    with book._connect() as db:
+        db.execute("UPDATE live_confirmations SET state='SENDING'")
+        db.execute("UPDATE oms_orders SET state='CREATED',exchange_ord_id=NULL")
+        db.execute("UPDATE strategy_intents SET state='SENDING'")
+
+    def no_write(*args, **kwargs):
+        pytest.fail("worker attempted an exchange write")
+
+    for fn in [
+        "place_confirmed_order",
+        "close_okx_position",
+        "set_leverage",
+        "cancel_all_pending_orders",
+        "replace_position_stop_loss",
+    ]:
+        monkeypatch.setattr(fake, fn, no_write, raising=False)
+    with account_lock(book):
+        assert watch(worker, fake)["status"] == "BUSY"
+        assert submit(c, approval).status_code == 409
+    assert watch(worker, fake)["status"] == "PENDING_RECONCILIATION"
+    assert not book.list_positions(status="OPEN")
+    fake.fill_ready = True
+    for _ in range(2):
+        assert watch(worker, fake)["status"] == "MATCHED"
+        assert len(book.list_positions(status="OPEN")) == 1
+        assert info(c)["confirmations"][0]["state"] == "FILLED"
+        assert info(c)["positions"][0]["protection"]["verified"]
+        assert submit(c, approval).status_code == 409
+    with book._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM order_fills").fetchone()[0] == 1
+        assert db.execute("SELECT state FROM strategy_intents").fetchone()[0] == "FILLED"
+    assert len(fake.placed_orders) == 1 and not worker.ledger.list_positions(status="OPEN")
+
+
+def test_crash_before_dispatch_releases_unsent_intent_only(desk):
+    c, worker, fake, _ = desk
+    approval = preview(c, selection(c))
+    fake.fill_ready = False
+    submit(c, approval)
+    book = live_book(worker.cfg, fake.creds)
+    with book._connect() as db:
+        db.execute("UPDATE live_confirmations SET state='VERIFYING'")
+        db.execute("UPDATE oms_orders SET state='CREATED',exchange_ord_id=NULL")
+        db.execute("UPDATE strategy_intents SET state='SENDING'")
+    fake.placed_orders.clear()
+    fake.query_ids.clear()
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert info(c)["confirmations"][0]["state"] == "BLOCKED"
+    with book._connect() as db:
+        assert db.execute("SELECT state FROM strategy_intents").fetchone()[0] == "REJECTED"
+    assert not fake.query_ids and not book.list_pending_oms_orders()
+    assert submit(c, approval).status_code == 409
+    fake.fill_ready = True
+    opened(c)
+    assert len(fake.placed_orders) == 1
+
+
+def test_unconfigured_worker_never_contacts_okx_or_creates_book(unmonitored_desk, monkeypatch):
+    _, worker, fake, _ = unmonitored_desk
+    for name in ["API_KEY", "API_SECRET", "PASSPHRASE"]:
+        monkeypatch.delenv("OKX_LIVE_" + name, raising=False)
+    worker.env_store.env_path.write_text("")
+    job = worker.register_scheduled_jobs().get_job("manual_live_watch")
+    assert job.max_instances == 1 and job.trigger.interval.total_seconds() == 45
+    assert worker.run_live_watch() == {"status": "NOT_CONFIGURED"}
+    assert not (Path(worker.cfg.system.data_dir) / "okx_manual").exists()
+    monkeypatch.setenv("OKX_LIVE_API_SECRET", "old")
+    monkeypatch.setenv("OKX_LIVE_PASSPHRASE", "old")
+    config(worker, "API_KEY", "new")
+    assert live_credentials(worker.env_store) is None
+    assert watch(worker, fake)["status"] == "NOT_CONFIGURED"
+
+
+def test_production_requires_recent_worker_from_this_release(unmonitored_desk, monkeypatch):
+    c, worker, fake, _ = unmonitored_desk
+    assert info(c)["blocked"] and info(c)["monitor_required"]
+    monkeypatch.setenv("REQUIRE_DASHBOARD_AUTH", "1")
+    monkeypatch.setenv("QUANT_ENABLE_SCHEDULER", "0")
+    body = selection(c)
+    assert c.post(LIVE + "/preview", json=body, auth=OP).status_code == 403
+    assert c.post("/api/auth/login", json={"username": OP[0], "password": OP[1]}).status_code == 200
+    assert info(c)["blocked"]
+    assert c.post(LIVE + "/preview", json=body, auth=OP).status_code == 409
+    state = watch(worker, fake)
+    assert state["status"] == "MATCHED" and info(c)["monitor_fresh"]
+    approval = preview(c, body)
+    book = live_book(worker.cfg, fake.creds)
+    for change in [
+        {"at": time.time() - 121},
+        {"at": time.time() + 10},
+        {"config": "stale"},
+        {"commit": "previous"},
+    ]:
+        save_state(book, "live_monitor", {**state, **change})
+        assert not info(c)["monitor_fresh"]
+        assert c.post(LIVE + "/preview", json=body, auth=OP).status_code == 409
+    assert submit(c, approval).status_code == 409
+    assert not fake.placed_orders
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "partial",
+        "excess",
+        "duplicate",
+        "other_parent",
+        "no_parent",
+        "stop_moved",
+        "added_tp",
+        "limit",
+        "last",
+        "triggered",
+        "missing",
+        "opposite",
+        "leverage",
+        "liquidation",
+        "crossed",
+        "unavailable",
+    ],
+)
+def test_protection_drift_freezes_only_live_ledger_and_never_auto_corrects(desk, monkeypatch, change):
+    c, worker, fake, _ = desk
+    opened(c)
+    assert watch(worker, fake)["status"] == "MATCHED"
+    (algo,) = fake.all_pending_algos()
+    (pos,) = fake.get_open_positions()
+    if change in {"leverage", "liquidation", "crossed"}:
+        pos.update(
+            {"leverage": 2}
+            if change == "leverage"
+            else {"liquidation_price": float(algo["slTriggerPx"])}
+            if change == "liquidation"
+            else {"mark_price": float(algo["slTriggerPx"])}
+        )
+        monkeypatch.setattr(fake, "get_open_positions", lambda: [pos])
+    elif change == "unavailable":
+
+        def fail(*args, **kwargs):
+            raise TimeoutError("do-not-expose-example-passphrase")
+
+        monkeypatch.setattr(fake, "all_pending_algos", fail)
+    else:
+        rows = {
+            "partial": [{**algo, "sz": float(algo["sz"]) / 2}],
+            "excess": [algo, {**algo, "algoId": "other"}],
+            "duplicate": [algo, algo],
+            "other_parent": [{**algo, "algoClOrdId": "SLOTHER"}],
+            "no_parent": [{**algo, "algoClOrdId": ""}],
+            "stop_moved": [{**algo, "slTriggerPx": float(algo["slTriggerPx"]) + 1}],
+            "added_tp": [{**algo, "tpTriggerPx": "100000"}],
+            "limit": [{**algo, "slOrdPx": "1"}],
+            "last": [{**algo, "slTriggerPxType": "last"}],
+            "triggered": [{**algo, "actualSz": "1"}],
+            "missing": [],
+            "opposite": [{**algo, "side": "buy"}],
+        }[change]
+        monkeypatch.setattr(fake, "all_pending_algos", lambda *_: rows)
+    for _ in range(2):
+        assert watch(worker, fake)["status"] in {"MISMATCH", "UNKNOWN"}
+        status = info(c)
+        assert status["blocked"] and status["lock"]["active"]
+        assert not status["positions"][0]["protection"]["verified"]
+        assert "do-not-expose" not in json.dumps(status)
+    assert not worker.ledger.get_kill_switch()["active"]
+    assert len(fake.placed_orders) == 1 and not fake.closes
+
+
+@pytest.mark.parametrize(
+    "reason,label", [("2", "EXCHANGE_CLOSE"), ("3", "EXCHANGE_LIQUIDATION"), ("5", "EXCHANGE_ADL")]
+)
+def test_closure_needs_trade_time_and_matching_financial_evidence(desk, reason, label):
+    c, worker, fake, _ = desk
+    opened(c)
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=1))
+    fill, history = fake.closure[0][0], fake.closure[1][0]
+    fill.update(ts=fill["fillTime"] + 1800)
+    history.update(type=reason)
+    first = watch(worker, fake)
+    status = info(c)
+    assert not status["positions"] and status["closures"][0]["exit_reason"] == label
+    assert status["closures"][0]["realized_pnl"] == pytest.approx(history["realizedPnl"])
+    assert status["closures"][0]["gross"] == pytest.approx(history["pnl"])
+    assert status["closures"][0]["entry_order_id"] == fill["ordId"]
+    assert bool(status["lock"]["active"]) == (reason != "2")
+    assert first["status"] == ("MATCHED" if reason == "2" else "MISMATCH")
+    watch(worker, fake)
+    assert len(info(c)["closures"]) == 1 and len(fake.placed_orders) == 1
+
+
+def test_ambiguous_closure_or_stale_receipt_never_settles(desk):
+    c, worker, fake, _ = desk
+    opened(c)
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=1))
+    row = fake.closure[1][0]
+    for patch in [
+        {"uTime": fake.opened_ms - 1},
+        {"posId": "REUSED"},
+        {"type": "6"},
+        {"type": "4"},
+        {"openMaxPos": 11},
+        {"fee": 900},
+        {"mgnMode": "cross"},
+        {"cTime": 1},
+        {"posSide": "long"},
+        {"uTime": (time.time() + 1000) * 1000},
+        {"mgnMode": ""},
+        {"instType": ""},
+    ]:
+        fake.closure[1][0] = {**row, **patch}
+        assert watch(worker, fake)["status"] == "MISMATCH"
+        assert len(info(c)["positions"]) == 1 and not info(c)["closures"]
+
+
+def test_encrypted_backup_preserves_rotated_and_active_live_books_without_authorizations(desk, tmp_path):
+    c, worker, fake, _ = desk
+    data = Path(worker.cfg.system.data_dir)
+    close = opened(c)
+    assert watch(worker, fake)["status"] == "MATCHED"
+    active = live_book(worker.cfg, fake.creds)
+    ticket = preview(c, close)["ticket"]
+    old = live_book(worker.cfg, replace(fake.creds, api_key="another-test-version"))
+    old.set_kill_switch(True, "previous")
+    funding = data / "okx_funding"
+    funding.mkdir(exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "inst_id": "BTC-USDT-SWAP",
+                "funding_time_ms": 1798156800000,
+                "funding_time_utc": pd.Timestamp("2026-12-25", tz="UTC"),
+                "funding_rate": 0.0001,
+            }
+        ]
+    ).to_parquet(funding / "synthetic.parquet", index=False)
+    target = tmp_path / "bundles"
+    assert c.post("/api/auth/login", json={"username": OP[0], "password": OP[1]}).status_code == 200
+    with worker.ledger._connect() as db:
+        assert db.execute("SELECT 1 FROM auth_sessions").fetchone()
+    key = Fernet.generate_key()
+    result = create_encrypted_state_bundle(data_dir=data, backup_dir=target, encrypt_key=key.decode())
+    assert result["live_ledger_count"] == 2
+    path = target / result["encrypted_file"]
+
+    def verify():
+        return verify_encrypted_backup_restore(
+            bundle_path=path, encrypt_key=key.decode(), source_data_dir=data
+        )
+
+    check = verify()
+    assert check["live_ledgers_verified"] and check["live_ledger_count"] == 2
+    assert check["restore_integrity_verified"] and not check["dr_gate_passed"]
+    with tarfile.open(fileobj=BytesIO(Fernet(key).decrypt(path.read_bytes())), mode="r:gz") as tgz:
+        primary = tmp_path / "primary.db"
+        primary.write_bytes(tgz.extractfile("ledger.db").read())
+        with closing(sqlite3.connect(primary)) as db:
+            assert not db.execute("SELECT 1 FROM auth_sessions").fetchone()
+        content = tgz.extractfile("okx_manual/" + active.db_path.parent.name + "/ledger.db").read()
+        assert not any(x.encode() in content for x in (fake.creds.api_key, fake.creds.api_secret, ticket))
+        restored = tmp_path / "copy.db"
+        restored.write_bytes(content)
+        with closing(sqlite3.connect(restored)) as db:
+            assert not db.execute("SELECT 1 FROM live_confirmations WHERE state='PREVIEW'").fetchone()
+            assert not db.execute("SELECT 1 FROM app_kv WHERE key='live_monitor'").fetchone()
+            assert db.execute("SELECT COUNT(*) FROM live_events").fetchone()[0] > 0
+            assert db.execute("SELECT COUNT(*) FROM positions WHERE status='OPEN'").fetchone()[0] == 1
+    with active._connect() as db:
+        assert db.execute("SELECT 1 FROM live_confirmations WHERE state='PREVIEW'").fetchone()
+        db.execute("UPDATE positions SET quantity=quantity*2")
+    changed = verify()
+    assert not changed["live_ledgers_verified"] and not changed["restore_integrity_verified"]
+
+
+def test_backup_refuses_linked_or_missing_live_ledgers(tmp_path):
+    folder = tmp_path / "okx_manual" / "111111111111"
+    folder.mkdir(parents=True)
+    with pytest.raises(ValueError):
+        books(tmp_path)
+    (folder / "ledger.db").symlink_to(tmp_path / "fake.db")
+    (tmp_path / "fake.db").touch()
+    with pytest.raises(ValueError):
+        books(tmp_path)
+
+
+def test_exclusive_transport_authority_even_for_legacy_adapter_calls(desk, monkeypatch):
+    from quant_system.execution import okx_adapter
+
+    _, _, fake, _ = desk
+    adapter = OKXExecutionAdapter(fake.creds)
+    monkeypatch.setattr(
+        okx_adapter.http_client, "request", lambda *args, **kw: pytest.fail("unexpected outbound request")
+    )
+    for path in [
+        "trade/order",
+        "trade/cancel-order",
+        "trade/close-position",
+        "trade/order-algo",
+        "account/set-leverage",
+    ]:
+        with pytest.raises(LiveBlocked):
+            adapter._request("POST", "/api/v5/" + path, body_obj={}, auth=True)
+    with pytest.raises(LiveBlocked):
+        adapter.close_okx_position("BTC-USDT-SWAP", mgn_mode="isolated")
+
+
+@pytest.mark.parametrize("mode", ["net", "short", "long"])
+def test_transport_permit_checks_exact_payload_expiry_and_single_post(mode):
+    inst = "BTC-USDT-SWAP"
+    order = {
+        "inst_id": inst,
+        "size": 1.2,
+        "pos_side": mode,
+        "direction": "SHORT" if mode == "short" else "LONG",
+        "limit": 100,
+        "stop": 105 if mode == "short" else 95,
+    }
+    adapter = object()
+    for opening in [True, False]:
+        checks = []
+        sent = []
+        order["action"] = "OPEN" if opening else "CLOSE"
+        permit = LivePermit(
+            adapter, order, "client", time.time() + 3, lambda: checks.append(1), lambda: sent.append(1)
+        )
+        common = {"instId": inst}
+        if mode != "net":
+            common["posSide"] = mode
+        body = {
+            **common,
+            "tdMode": "isolated",
+            "sz": "1.20",
+            "clOrdId": "client",
+            "side": "buy" if (mode != "short") == opening else "sell",
+            "ordType": "fok" if opening else "market",
+        }
+        if opening:
+            body.update(
+                px="100",
+                attachAlgoOrds=[
+                    {
+                        "attachAlgoClOrdId": "SLclient",
+                        "slTriggerPxType": "mark",
+                        "slTriggerPx": str(order["stop"]),
+                        "slOrdPx": "-1",
+                    }
+                ],
+            )
+        elif mode == "net":
+            body.update(reduceOnly=True)
+        path = "/api/v5/trade/order"
+        with confirmed_submission(permit):
+            if opening:
+                with pytest.raises(LiveBlocked):
+                    live_headers(adapter, "POST", path, body, True)
+                leverage = {**common, "lever": "1", "mgnMode": "isolated"}
+                for wrong in [{"mgnMode": "cross"}, {"lever": "2"}]:
+                    with pytest.raises(LiveBlocked):
+                        live_headers(
+                            adapter, "POST", "/api/v5/account/set-leverage", {**leverage, **wrong}, True
+                        )
+                assert live_headers(adapter, "POST", "/api/v5/account/set-leverage", leverage, True) == {}
+                with pytest.raises(LiveBlocked):
+                    live_headers(adapter, "POST", "/api/v5/account/set-leverage", leverage, True)
+            with pytest.raises(LiveBlocked):
+                live_headers(object(), "POST", path, body, True)
+            for patch in [
+                {"sz": "1.3"},
+                {"sz": "NaN"},
+                {"instId": "AAPL-USDT-SWAP"},
+                {"tdMode": "cross"},
+                {"clOrdId": "other"},
+                {"side": "unknown"},
+                {"px": "101"},
+                {"attachAlgoOrds": []},
+                {"reduceOnly": False},
+                {"posSide": "both"},
+            ]:
+                with pytest.raises(LiveBlocked):
+                    live_headers(adapter, "POST", path, {**body, **patch}, True)
+            assert not sent
+            headers = live_headers(adapter, "POST", path, body, True)
+            assert len(sent) == 1 and len(checks) == (2 if opening else 1)
+            assert 0 < int(headers["expTime"]) - time.time() * 1000 <= 3000
+            with pytest.raises(LiveBlocked):
+                live_headers(adapter, "POST", path, body, True)
+        with pytest.raises(LiveBlocked):
+            live_headers(adapter, "POST", path, body, True)
+        expired = replace(permit, expires=time.time() - 1, dispatched=False)
+        with confirmed_submission(expired), pytest.raises(LiveBlocked):
+            live_headers(adapter, "POST", path, body, True)
+        assert len(sent) == 1
+
+
+def test_read_only_status_does_not_bootstrap_or_write_live_books(unmonitored_desk):
+    from quant_system.execution.live_account import dashboard_watch
+
+    c, worker, fake, _ = unmonitored_desk
+    data = Path(worker.cfg.system.data_dir)
+    for _ in range(2):
+        s = info(c)
+        assert s["blocked"] and not s["monitor_fresh"] and not s["lock"]["active"]
+        assert dashboard_watch(worker.ledger, worker.env_store) == {"status": "WAITING"}
+        assert not (data / "okx_manual").exists()
+    assert watch(worker, fake)["status"] == "MATCHED"
+    book = live_book(worker.cfg, fake.creds, read_only=True)
+    with pytest.raises(sqlite3.OperationalError):
+        save_state(book, "test", {"key": "unwritable"})
+    with book._connect() as db:
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        assert info(c)["monitor_fresh"]
+        assert dashboard_watch(worker.ledger, worker.env_store) == {"status": "MATCHED"}
+        assert db.execute("PRAGMA data_version").fetchone()[0] == version
+
+
+def test_account_with_exposure_does_not_disappear_when_credential_removed(desk):
+    from quant_system.execution.live_account import dashboard_watch
+    from quant_system.ops.live_backup import release_snapshot
+
+    c, worker, fake, _ = desk
+    opened(c)
+    worker.env_store.env_path.write_text("OKX_LIVE_API_KEY=\n")
+    assert watch(worker, fake) == {"status": "ORPHANED_BOOK"}
+    assert dashboard_watch(worker.ledger, worker.env_store) == {"status": "ORPHANED_BOOK"}
+    with pytest.raises(ValueError, match="实盘存在持仓"):
+        release_snapshot(worker.cfg.system.data_dir)
+
+
+def test_rotated_same_account_preserves_lifetime_drawdown(desk):
+    from quant_system.execution.live_account import drawdown_lock
+
+    _, worker, fake, _ = desk
+    old = live_book(worker.cfg, fake.creds)
+    other = live_book(worker.cfg, replace(fake.creds, api_key="other-test-version"))
+    save_state(other, "live_identity", get_state(old, "live_identity"))
+    hwm = old.get_global_hwm()["high_water_mark"]
+    assert hwm > 0
+    today = datetime.now(timezone.utc)
+    daily = daily_risk(other, hwm * 0.5, now=today + timedelta(days=1))
+    assert daily["drawdown_pct"] == 0
+    assert other.get_global_hwm()["drawdown_pct"] == 50
+    assert "累计" in drawdown_lock(other, daily, LiveLimits())
+
+
+def test_deployment_lock_blocks_approvals_but_not_supervision_or_pause(desk):
+    import fcntl
+
+    from quant_system.ops.live_backup import release_snapshot
+
+    c, worker, fake, _ = desk
+    path = Path(worker.cfg.system.data_dir)
+    original = release_snapshot(path)
+    approval = preview(c, selection(c))
+    with (path / ".manual-live-release.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = submit(c, approval)
+        assert result.status_code == 409 and "发布维护" in result.text
+        assert watch(worker, fake)["status"] == "MATCHED"
+        assert c.post(LIVE + "/pause", auth=OP).status_code == 200
+        assert info(c)["lock"]["active"]
+        assert not fake.placed_orders
+        assert original == release_snapshot(path)
+    assert submit(c, approval).status_code == 409
+    with live_book(worker.cfg, fake.creds)._connect() as db:
+        db.execute(
+            """INSERT INTO live_confirmations VALUES('frozen','operator',0,'{"order":{"action":"OPEN"}}','UNKNOWN','client')"""
+        )
+    with pytest.raises(ValueError, match="未决"):
+        release_snapshot(path)
+
+
+@pytest.mark.parametrize(
+    "change,verdict,code",
+    [
+        ("healthy", "MATCHED", 0),
+        ("missing", "WAITING", 2),
+        ("old", "STALE", 1),
+        ("future", "STALE", 1),
+        ("mismatch", "MISMATCH", 1),
+        ("unknown", "UNKNOWN", 1),
+        ("release", "VERSION_MISMATCH", 1),
+        ("config", "VERSION_MISMATCH", 1),
+        ("issues", "MISMATCH", 1),
+        ("partial", "PENDING_RECONCILIATION", 1),
+        ("damaged", "UNKNOWN", 1),
+    ],
+)
+def test_live_supervision_cannot_be_exempted_by_paper_calendar_gaps(tmp_path, change, verdict, code):
+    from quant_system.live.worker import read_worker_heartbeat
+    from quant_system.ops.release_guard import (
+        _seed_release_test_ledger,
+        evaluate_release_worker_gate,
+    )
+
+    now = datetime(2026, 12, 24, 5, 10, tzinfo=timezone.utc)
+    commit = "fe951624eb0a"
+    ld, cfg, gaps = _seed_release_test_ledger(
+        tmp_path, commit=commit, now=now, reconcile_status="MATCHED", reconcile_age_sec=20
+    )
+    state = {
+        "at": now.timestamp() - 10,
+        "config": cfg.config_hash(),
+        "status": "MATCHED",
+        "commit": commit,
+        "issues": [],
+        "internal": "synthetic-private-account-do-not-return",
+    }
+    state.update(
+        {
+            "old": {"at": now.timestamp() - 121},
+            "future": {"at": now.timestamp() + 1},
+            "mismatch": {"status": "MISMATCH"},
+            "unknown": {"status": "UNEXPECTED"},
+            "release": {"commit": "previous"},
+            "config": {"config": "wrong"},
+            "issues": {"issues": ["MISSING_STOP"]},
+            "partial": {"status": "PENDING_RECONCILIATION"},
+            "damaged": {"status": ["invalid"]},
+        }.get(change, {})
+    )
+    hb = get_state(ld, "worker_heartbeat")
+    if change != "missing":
+        hb["live_watch"] = state
+    save_state(ld, "worker_heartbeat", hb)
+    info = read_worker_heartbeat(ld, manual_live_configured=True, expected_commit=commit, now_utc=now)
+    assert info["live_watch"] == {"status": verdict}
+    assert "synthetic-private" not in json.dumps(info)
+    result = evaluate_release_worker_gate(
+        info,
+        expected_commit=commit,
+        expected_config_identity=cfg.config_identity(commit),
+        preexisting_gap_triplets=gaps,
+        okx_configured=True,
+        manual_live_configured=True,
+    )
+    assert result["exit_code"] == code, result
+    if code:
+        assert not result["allowed"] and result["block_code"] == "MANUAL_LIVE_MONITOR_NOT_READY"
+    else:
+        assert result["allowed"] and result["manual_live_monitor"] == "MATCHED"
+
+
+def test_incomplete_or_inconsistent_opening_fills_never_close_an_account(desk):
+    c, worker, fake, _ = desk
+    opened(c)
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=1))
+    fill = fake.closure[0][0]
+    for patch in [
+        {"posSide": "long"},
+        {"fillTime": None},
+        {"fillTime": fake.opened_ms - 61_000},
+        {"clOrdId": ""},
+        {"tradeId": ""},
+        {"feeCcy": "EUR"},
+        {"fillPx": 1},
+        {"fee": 0.12},
+        {"fillSz": 1e6},
+        {"side": "sell"},
+        {"instType": "SPOT"},
+    ]:
+        fake.closure[0][0] = {**fill, **patch}
+        assert watch(worker, fake)["status"] == "MISMATCH"
+        assert not info(c)["closures"]
+    fake.closure[0][0] = fill
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert len(info(c)["closures"]) == 1 and info(c)["lock"]["active"]
+
+
+def test_paper_settings_preserve_live_config_and_never_accept_same_account(desk):
+    c, worker, fake, _ = desk
+    path = worker.env_store.env_path
+    original = (
+        path.read_bytes() + b'# Preserve unrelated settings, comment and quotes\nUNRELATED="demo"\n'
+    )
+    path.write_bytes(original)
+    initial = path.stat()
+    for value in [
+        fake.creds.api_key,
+        "first\u2028second",
+        "first\vsecond",
+        "first\nsecond",
+        "first\x00second",
+    ]:
+        with pytest.raises(ValueError):
+            worker.env_store.save_okx({"api_key": value})
+        assert path.read_bytes() == original
+    current = worker.env_store.save_okx({"api_key": "mock-paper", "simulated": True})
+    assert current.simulated and current.api_key == "mock-paper" and path.stat().st_ino == initial.st_ino
+    assert path.read_bytes().startswith(original)
+    assert path.stat().st_mode & 0o077 == 0
+    assert live_credentials(worker.env_store) == fake.creds
+    assert fake.creds.api_key not in repr(fake.creds) and fake.creds.api_secret not in repr(fake.creds)
+    assert info(c)["configured"]
+
+
+def test_direct_auth_cannot_fall_back_after_logout_or_cross_origin(desk, monkeypatch):
+    c, worker, fake, _ = desk
+    monkeypatch.setenv("REQUIRE_DASHBOARD_AUTH", "1")
+    assert c.post("/api/auth/login", json={"username": OP[0], "password": OP[1]}).status_code == 200
+    body = selection(c)
+    approval = preview(c, body)
+    assert (
+        c.post(
+            LIVE + "/confirm", auth=OP, json=approval, headers={"sec-fetch-site": "same-site"}
+        ).status_code
+        == 403
+    )
+    worker.ledger.revoke_all_auth_sessions()
+    assert submit(c, approval).status_code == 403
+    assert not fake.placed_orders and not fake.closes
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("opened_at_ms", "1567890111222"),
+        ("venue_position_id", "POS-FIXTURE-2"),
+        ("opened_at_ms", ""),
+        ("venue_position_id", ""),
+        ("avg_price", 1.0),
+    ],
+)
+def test_same_side_and_size_does_not_authorize_a_reopened_position(desk, monkeypatch, field, value):
+    c, worker, fake, _ = desk
+    close = opened(c)
+    proof = preview(c, close)
+    current = fake.get_open_positions()
+    monkeypatch.setattr(fake, "get_open_positions", lambda: [{**current[0], field: value}])
+    assert submit(c, proof).status_code == 409
+    assert c.post(LIVE + "/preview", json=close, auth=OP).status_code == 409
+    assert watch(worker, fake)["status"] == "MISMATCH"
+    assert info(c)["lock"]["active"] and len(info(c)["positions"]) == 1
+    assert not fake.closes and len(fake.placed_orders) == 1
+
+
+def test_proven_open_can_use_its_historical_fills_after_the_venue_window(desk):
+    c, worker, fake, _ = desk
+    opened(c)
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=1))
+    fake.closure[0].clear()
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert not info(c)["positions"] and info(c)["closures"][0]["entry_trade_ids"] == ["OPEN-1"]
+
+
+@pytest.mark.parametrize(
+    "fault", ["lag", "missing_raw", "wrong_client", "wrong_order", "wrong_price", "wrong_fee", "canceled"]
+)
+def test_closed_position_requires_its_own_final_manual_receipt(desk, monkeypatch, fault):
+    from quant_system.ops.live_backup import has_active_books
+
+    c, worker, fake, _ = desk
+    body = opened(c)
+    assert submit(c, preview(c, body)).json()["status"] == "REDUCE_SUBMITTED"
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC"))
+    real = fake.get_order_detail
+
+    def alter(*args, **kwargs):
+        d = real(*args, **kwargs)
+        if fault == "lag":
+            raise TimeoutError
+        if fault == "missing_raw":
+            d.pop("raw")
+        if fault == "wrong_client":
+            d["raw"]["clOrdId"] = "STANDBY"
+        if fault == "wrong_order":
+            d["order_id"] = d["raw"]["ordId"] = "DEMO-1"
+        if fault == "wrong_price":
+            d["avg_px"] = d["raw"]["avgPx"] = 50001.0
+        if fault == "wrong_fee":
+            d["fee"] = 0.1
+            d["raw"]["fee"] = -0.1
+        if fault == "canceled":
+            d.update(state="canceled", fee=0, avg_px=0, acc_fill_sz=0)
+            d["raw"].update(state="canceled", fee=0, avgPx="", accFillSz="0")
+        return d
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake, "get_order_detail", alter)
+        report = watch(worker, fake)
+        status = info(c)
+        assert len(status["closures"]) == 1 and not status["positions"]
+        assert status["confirmations"][0]["state"] == (
+            "CANCELED" if fault == "canceled" else "CLOSE_UNVERIFIED"
+        )
+        if fault == "canceled":
+            assert report["status"] == "MATCHED"
+            assert not has_active_books(Path(worker.cfg.system.data_dir))
+        else:
+            assert status["blocked"] and has_active_books(Path(worker.cfg.system.data_dir))
+            if fault in {"wrong_price", "wrong_fee"}:
+                assert report["status"] == "MISMATCH" and status["lock"]["active"]
+                assert "CLOSE_RECEIPT_MISMATCH" in report["issues"]
+            else:
+                assert report["status"] == "PENDING_RECONCILIATION"
+    if fault in {"lag", "missing_raw", "wrong_client", "wrong_order"}:
+        assert watch(worker, fake)["status"] == "MATCHED"
+        assert info(c)["confirmations"][0]["state"] == "CLOSED"
+        assert not has_active_books(Path(worker.cfg.system.data_dir))
+    assert len(fake.closes) == 1 and len(info(c)["closures"]) == 1
+
+
+@pytest.mark.parametrize("fx", [0.96, 1.0, 1.05])
+def test_usdt_conversion_uses_real_dollar_equity_and_remaining_budget(desk, monkeypatch, fx):
+    c, worker, fake, _ = desk
+    book = live_book(worker.cfg, fake.creds)
+    book.update_global_hwm(20000, minimum_hwm=(20000 - 0.42) / 0.75)
+    row = fake.get_account_balance()
+    row["details"][0].update(eq_usd=20000 * fx)
+    monkeypatch.setattr(fake, "get_account_balance", lambda: row)
+    body = selection(c)
+    response = c.post(LIVE + "/preview", json=body, auth=OP)
+    assert response.status_code == 200, response.text
+    assert response.json()["risk_fx_usd"] == max(1, fx)
+    assert response.json()["loss_cap"] == pytest.approx(0.42 / max(1, fx))
+    previously = preview(c, body)
+    book.update_global_hwm(20000, minimum_hwm=(20000 - 0.1) / 0.75)
+    assert book.get_global_hwm()["drawdown_pct"] < 25
+    assert submit(c, previously).status_code == 409 and not fake.placed_orders
+    assert "剩余累计回撤" in c.post(LIVE + "/preview", json=body, auth=OP).text
+
+
+@pytest.mark.parametrize(
+    "problem", ["duplicate", "missing", "invalid_units", "invalid_usd", "missing_ccy"]
+)
+def test_bad_usdt_valuation_cannot_open(desk, monkeypatch, problem):
+    c, worker, fake, _ = desk
+    body = selection(c)
+    ticket = preview(c, body)
+    b = fake.get_account_balance()
+    wallet = b["details"][0]
+    if problem == "duplicate":
+        b["details"].append(wallet)
+    if problem == "missing":
+        wallet.pop("eq_usd")
+    if problem == "invalid_units":
+        wallet.update(eq=0)
+    if problem == "invalid_usd":
+        wallet.update(eq_usd=float("nan"))
+    if problem == "missing_ccy":
+        wallet.update(ccy="BTC")
+    monkeypatch.setattr(fake, "get_account_balance", lambda: b)
+    assert submit(c, ticket).status_code == 409
+    assert not fake.placed_orders
+
+
+def test_deployed_manual_approval_requires_secure_transport_and_active_browser(desk, monkeypatch):
+    c, worker, fake, app = desk
+    monkeypatch.setenv("REQUIRE_DASHBOARD_AUTH", "1")
+    body = selection(c)
+    creds = {"username": OP[0], "password": OP[1]}
+    with TestClient(app, base_url="http://testserver") as plain:
+        assert plain.post("/api/auth/login", json=creds).status_code == 200
+        assert plain.post(LIVE + "/preview", json=body).status_code == 403
+        assert (
+            plain.post(LIVE + "/preview", json=body, headers={"x-forwarded-proto": "https"}).status_code
+            == 403
+        )
+    login = c.post("/api/auth/login", json=creds)
+    assert login.status_code == 200 and "secure" in login.headers["set-cookie"].lower()
+    approval = preview(c, body)
+    assert (
+        c.post(LIVE + "/confirm", json=approval, headers={"origin": "http://testserver"}).status_code
+        == 403
+    )
+    assert not fake.placed_orders
+    assert (
+        c.post(LIVE + "/confirm", json=approval, headers={"origin": "https://testserver"}).status_code
+        == 200
+    )
+    assert len(fake.placed_orders) == 1
+
+
+def test_live_scrubber_handles_quotes_escaped_quotes_cookies_and_headers():
+    from quant_system.api.security import redact_secrets
+
+    lines = [
+        'OKX_LIVE_PASSPHRASE="dummy masked words, sentinel"',
+        "OKX_LIVE_API_SECRET='sentinel words with spaces'",
+        "OKX_LIVE_API_KEY=sentinel",
+        json.dumps({"ticket": 'embedded "quotes", sentinel', "status": "ok"}),
+        "Cookie: qsys_session=sentinel; SameSite=Strict",
+        "Authorization: Bearer sentinel",
+        "Authorization: Basic sentinel",
+        "{'OK-ACCESS-SIGN': 'sentinel', 'OK-ACCESS-KEY': 'sentinel'}",
+        'QUANT_BACKUP_FERNET_KEY="sentinel=="',
+        'DASHBOARD_READONLY_PASSWORD="truncated sentinel',
+    ]
+    text = redact_secrets("\n".join(lines))
+    assert "sentinel" not in text and "status" in text and text.count("[REDACTED]") >= len(lines)

@@ -78,7 +78,7 @@ from quant_system.live.ledger import (
     ScanLeaseBusyError,
     ScanLeaseLostError,
 )
-from quant_system.live.market_clock import current_signal
+from quant_system.data.contract_catalog import executable_signal
 from quant_system.live.notifiers import NotificationDispatcher
 from quant_system.live.operations import Operations
 from quant_system.live.scan_jobs import ScanJobCoordinator
@@ -2051,7 +2051,7 @@ def create_app(
         signal = next((s for s in (state["last_scan"] or {}).get("entry_signals", [])
                        if (s["market"], s["symbol"], s["direction"]) == key
                        and s["signal_date"] == plan.signal_date and s["approved"]), None)
-        if not signal or not signal.get("confirmed_at") or not current_signal(signal,market,Timeframe(signal["timeframe"])):
+        if not signal or not signal.get("confirmed_at") or not executable_signal(signal,market,Timeframe(signal["timeframe"])):
             raise HTTPException(status_code=400, detail="原信号已失效，请重新扫描")
         confirmed = pd.to_datetime(signal["confirmed_at"], utc=True)
         last_exit = ledger.last_exits().get(key)

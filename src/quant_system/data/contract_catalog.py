@@ -123,6 +123,25 @@ def evaluate_close_boundaries(
     }
 
 
+def executable_signal(signal: dict[str, Any], market: Market, tf: Timeframe) -> bool:
+    """Require a shared, closed session for US daily execution.
+
+    A reference-market bar can still be current for research after a 24/7
+    contract has advanced. All order paths must additionally check the venue.
+    """
+    from quant_system.live.market_clock import current_signal
+
+    if not current_signal(signal, market, tf):
+        return False
+    if market != Market.US_STOCK or tf != Timeframe.D1:
+        return True
+    try:
+        target = str(pd.to_datetime(signal["signal_date"], utc=True).date())
+        return bool(evaluate_close_boundaries(market, target, pd.Timestamp.now(tz="UTC"))["clock_consistent"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def us_session_review(target_date: str, now: pd.Timestamp) -> dict[str, Any] | None:
     """When 24/7 candles advance over a NYSE holiday, audit the last common close only.
 

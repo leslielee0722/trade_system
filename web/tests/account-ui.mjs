@@ -24,6 +24,16 @@ Object.assign(manualDesk, {
       quantity: 0.15,
       avg_entry_price: 2655.5,
       current_stop_price: 2670.15,
+      inst_id: "XAU-USDT-SWAP",
+      contracts: 15,
+      protection: {
+        position_id: "isolated-lot",
+        contracts: 15,
+        protected: 15,
+        verified: true,
+        leverage: 1,
+        mark_price: 2654.8,
+      },
       closing: false,
     },
   ],
@@ -57,7 +67,6 @@ Object.assign(manualDesk, {
     status: "MATCHED",
     checked_at: stamp,
     discrepancies: [],
-    coverage: [{ inst_id: "XAU-USDT-SWAP", direction: "SHORT", contracts: 15, protected: 15, verified: true }],
     simulated: false,
   },
 });
@@ -155,6 +164,7 @@ try {
       await page.setViewportSize({ width, height: width > 760 ? 900 : 844 });
       locations[width] = await geometry(width, "paper", id);
       navigation[width] = await menu();
+      if ([320, 390, 1440].includes(width)) await screen("paper-" + id + "-" + width);
     }
     await liveMode();
     await page.locator(after).first().waitFor();
@@ -196,11 +206,11 @@ try {
   await page.goBack();
   await button("查看未确认委托").waitFor();
   assert.equal((await page.getByText("核对一致", { exact: true }).count()) > 0, true);
-  manualDesk.reconcile.coverage = [];
+  manualDesk.positions[0].protection = undefined;
   await button("刷新信号").click();
   await page.getByText("保护待核验", { exact: true }).first().waitFor();
   assert.equal(await page.getByText("核对一致", { exact: true }).count(), 0);
-  manualDesk.reconcile.coverage = good.reconcile.coverage;
+  manualDesk.positions[0].protection = good.positions[0].protection;
   manualDesk.orders[0].state = "FILLED";
   mark("未决委托明确限制新开仓，缺失实盘保护明细时不显示核对一致");
   await go("signals", ".price-canvas canvas");
@@ -432,9 +442,28 @@ try {
   assert.equal(await view(), "settings");
   assert.equal(await ready.count(), 0);
   mark("迟到的回执、权限缺失、混合账本与刷新后重置均不会串盘");
+  snapshot.manual_live_monitor = { status: "PENDING_RECONCILIATION" };
+  Object.assign(manualDesk, structuredClone(good), { orders: [], monitor_fresh: false });
+  await go("signals", ".price-canvas canvas");
+  await button("查看实盘状态").click();
+  await ready.waitFor();
+  await page.locator('[aria-label="当前限制与处理方法"]').waitFor();
+  assert.equal(await view(), "risk");
+  await page
+    .getByText(/巡检未通过或已过期/)
+    .first()
+    .waitFor();
+  await page.goBack();
+  await page.locator(".price-canvas canvas").first().waitFor();
+  assert.equal(await view(), "signals");
+  assert.equal(await ready.count(), 1);
+  assert(await button("预检与下单").isDisabled());
+  snapshot.manual_live_monitor = { status: "MATCHED" };
+  mark("模拟盘告警直达实盘风控，返回后仍为实盘，巡检过期不能预检");
   // Network boundary is still closed. Only local preview and cancellation are accepted.
   await go("workbench", ".market-board");
   Object.assign(manualDesk, structuredClone(good), { orders: [] });
+  manualDesk.limits = { ...manualDesk.limits, max_loss_usdt: 50, max_notional_usdt: 500, max_total_usdt: 600 };
   let prechecks = 0;
   const invalidated = [];
   let cancelResponse = "CANCELED";
@@ -442,7 +471,7 @@ try {
     const seed = route.request().postDataJSON();
     assert.equal(seed.attempt_id, manualDesk.signals[0].attempt_id);
     assert.equal(seed.symbol, manualDesk.signals[0].symbol);
-    const token = "review-only-" + ++prechecks;
+    const token = "review-only-fictitious-session-id-" + ++prechecks;
     await route.fulfill({
       json: {
         ...seed,
@@ -452,10 +481,24 @@ try {
         inst_id: "NVDA-USDT-SWAP",
         size: seed.size ?? 1,
         price: 147,
-        stop: 138.1,
+        account: manualDesk.account,
+        stop: 138.11,
+        server_time: Date.now() / 1000,
+        pos_side: "net",
+        ct: 1,
+        friction: 0.3 * (seed.size ?? 1),
+        loss_cap: 50,
+        mark: 147,
+        min_size: 1,
+        lot: 0.01,
+        tick: "0.01",
+        depth: 9,
+        max_contracts: 10,
+        fee_rate: 0.0005,
+        exposure: 0,
         limit: 147.5,
         notional: 147.5 * (seed.size ?? 1),
-        loss: 9.4 * (seed.size ?? 1),
+        loss: 9.69 * (seed.size ?? 1),
       },
     });
   });
@@ -475,6 +518,18 @@ try {
   const consent = page.getByRole("checkbox", { name: /使用真实资金/ });
   await consent.check();
   assert(await button("确认实盘下单").isEnabled());
+  const visibility = async (hidden) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await visibility(true);
+  await waitFrames();
+  assert(!(await consent.isChecked()));
+  await visibility(false);
+  await waitFrames();
+  assert(await button("确认实盘下单").isDisabled());
+  await consent.check();
   await button("修改张数").click();
   await contracts.waitFor();
   assert.equal(await contracts.inputValue(), "2");
@@ -484,7 +539,7 @@ try {
   assert(!(await consent.isChecked()));
   assert(await button("确认实盘下单").isDisabled());
   assert.match(await review.innerText(), /3 张/);
-  assert.deepEqual(invalidated, ["review-only-1"]);
+  assert.deepEqual(invalidated, ["review-only-fictitious-session-id-1"]);
   await consent.check();
   const canceled = page.waitForResponse(base + "/api/manual-live/cancel");
   await page.goBack();
@@ -493,7 +548,7 @@ try {
   await page.goForward();
   await waitFrames();
   assert.equal(await review.count(), 0);
-  assert.deepEqual(invalidated, ["review-only-1", "review-only-2"]);
+  assert.deepEqual(invalidated, ["review-only-fictitious-session-id-1", "review-only-fictitious-session-id-2"]);
   await button("核对开仓").first().click();
   await button("预检实盘委托").click();
   await consent.waitFor();
@@ -502,7 +557,11 @@ try {
   await page.getByText(/无法确认预检是否作废/).waitFor();
   assert.equal(await ready.count(), 1);
   assert.equal(await button("确认实盘下单").count(), 0);
-  assert.deepEqual(invalidated, ["review-only-1", "review-only-2", "review-only-3"]);
+  assert.deepEqual(invalidated, [
+    "review-only-fictitious-session-id-1",
+    "review-only-fictitious-session-id-2",
+    "review-only-fictitious-session-id-3",
+  ]);
   await button("关闭操作结果").click();
   cancelResponse = "PENDING";
   await button("核对开仓").first().click();
@@ -518,13 +577,18 @@ try {
       (el) => el.getBoundingClientRect().top > 0 && el.getBoundingClientRect().bottom <= innerHeight,
     ),
   );
-  assert.deepEqual(invalidated, ["review-only-1", "review-only-2", "review-only-3", "review-only-4"]);
+  assert.deepEqual(invalidated, [
+    "review-only-fictitious-session-id-1",
+    "review-only-fictitious-session-id-2",
+    "review-only-fictitious-session-id-3",
+    "review-only-fictitious-session-id-4",
+  ]);
   assert(
     !/review-only-/.test(
       await page.evaluate(() => JSON.stringify([history.state, sessionStorage, localStorage, location.href])),
     ),
   );
-  mark("改量重验、勾选清空、系统返回作废、前进不重放和取消失败反馈");
+  mark("改量重验、离开窗口清空勾选、系统返回作废、前进不重放和取消失败反馈");
   assert.deepEqual(errors, []);
   if (output)
     await writeFile(output + "/account-review.json", JSON.stringify({ tested, modeChecks, errors }, null, 2));

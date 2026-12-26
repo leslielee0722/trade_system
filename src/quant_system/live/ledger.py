@@ -42,18 +42,30 @@ class ScanDrainActiveError(RuntimeError):
 class PortfolioLedger:
     """Manages persistent live/paper state in SQLite (WAL mode) for manual & automated trading."""
 
-    def __init__(self, db_path: str | Path, config: AppConfig) -> None:
+    def __init__(self, db_path: str | Path, config: AppConfig, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.config = config
+        self.read_only = read_only
+        if read_only:
+            return
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
         self._seed_defaults()
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            return conn
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(
+            "PRAGMA synchronous=FULL"
+            if self.config.system.environment == "live"
+            else "PRAGMA synchronous=NORMAL"
+        )
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
@@ -1275,19 +1287,23 @@ class PortfolioLedger:
             )
         return {"equity": round(current_equity, 2), "high_water_mark": round(new_hwm, 2), "drawdown_pct": round(dd_pct, 4)}
 
-    def update_global_hwm(self, current_global_equity_base: float) -> dict[str, Any]:
+    def update_global_hwm(
+        self, current_global_equity_base: float, *, minimum_hwm: float = 0.0
+    ) -> dict[str, Any]:
         """P0-7: Persist consolidated global High Water Mark in app_kv + equity_snapshots."""
         now = _utc_now_iso()
         with self._connect() as conn:
             row = conn.execute("SELECT value_json FROM app_kv WHERE key = 'global_hwm'").fetchone()
             prev = json.loads(row["value_json"]) if row else {}
             old_hwm = float(prev.get("high_water_mark", 0.0))
-            new_hwm = max(old_hwm, float(current_global_equity_base), 1e-9)
+            new_hwm = max(old_hwm, minimum_hwm, float(current_global_equity_base), 1e-9)
             dd_pct = max(0.0, (1.0 - float(current_global_equity_base) / new_hwm) * 100.0)
             payload = {
-                "equity": round(float(current_global_equity_base), 2),
-                "high_water_mark": round(new_hwm, 2),
-                "drawdown_pct": round(dd_pct, 4),
+                "equity": float(current_global_equity_base)
+                if self.config.system.environment == "live"
+                else round(float(current_global_equity_base), 2),
+                "high_water_mark": new_hwm if self.config.system.environment == "live" else round(new_hwm, 2),
+                "drawdown_pct": dd_pct if self.config.system.environment == "live" else round(dd_pct, 4),
                 "updated_at": now,
             }
             conn.execute(
@@ -1426,6 +1442,8 @@ class PortfolioLedger:
         if resolved_mode not in {"NONE", "BLOCK_NEW_ORDERS", "EMERGENCY_FLATTEN"}:
             resolved_mode = "BLOCK_NEW_ORDERS" if active else "NONE"
         payload = {"active": bool(active), "mode": resolved_mode, "reason": reason.strip(), "updated_at": now}
+        if self.config.system.environment == "live":
+            payload["lock_id"] = uuid.uuid4().hex
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('kill_switch', ?, ?)",
@@ -2164,7 +2182,7 @@ class PortfolioLedger:
                 same_ver_rec_row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM scan_attempts
-                    WHERE job_id = ? AND recovery_only = 1
+                    WHERE job_id = ? AND recovery_only = 1 AND trigger_type != 'SESSION_REVIEW'
                       AND (config_hash = ? OR config_hash = '')
                       AND (rule_version = ? OR rule_version = '')
                     """,
@@ -2626,10 +2644,12 @@ class PortfolioLedger:
         cur_ch = str(d.get("config_hash") or "")
         cur_rv = str(d.get("rule_version") or "")
         d["scheduled_attempts"] = sum(1 for a in attempts if not a.get("recovery_only"))
+        d["session_reviews"] = sum(1 for a in attempts if a.get("trigger_type") == "SESSION_REVIEW")
         d["recovery_attempts"] = sum(
             1
             for a in attempts
             if a.get("recovery_only")
+            and a.get("trigger_type") != "SESSION_REVIEW"
             and (not a.get("config_hash") or a.get("config_hash") == cur_ch)
             and (not a.get("rule_version") or a.get("rule_version") == cur_rv)
         )

@@ -116,7 +116,10 @@ export function snapshotOrders(data: DashboardPayload) {
 
 const pendingStates = new Set(["CREATED", "UNKNOWN_NEED_CHECK", "PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"]);
 
-export function pendingOrders(data: Pick<DashboardPayload,"pending_oms"|"oms_orders">) {
+export function pendingOrders<T extends { cl_ord_id: string; state: string }>(data: {
+  pending_oms?: T[];
+  oms_orders?: T[];
+}) {
   const pending = data.pending_oms ?? [];
   const ids = new Set(pending.map(o => o.cl_ord_id));
   return [...pending, ...(data.oms_orders ?? []).filter(o => !ids.has(o.cl_ord_id) && pendingStates.has(o.state))];

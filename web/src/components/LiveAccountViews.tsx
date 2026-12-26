@@ -1,7 +1,7 @@
 import { useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { ArrowRight, ChevronRight, ClipboardList, History, ShieldCheck, ShieldAlert } from "lucide-react";
 import type { DashboardPayload, LiveDesk } from "../api";
-import type { LiveAccount } from "../pages/ManualLivePage";
+import type { LiveAccount } from "../hooks/useManualLive";
 import type {
   ActivityFilter,
   CrossPageContext,
@@ -11,22 +11,14 @@ import type {
   PrimaryPage,
   SettingsPageState,
 } from "../types/navigation";
-import {
-  amount,
-  liveStatus,
-  openChoice,
-  side,
-  liveCoverage,
-  validCoverage,
-  liveProtection,
-} from "../utils/account";
+import { amount, liveStatus, openChoice, side, validCoverage, liveProtection } from "../utils/account";
 import {
   MARKET_LABELS,
   matchesSwapInstrument,
   RECONCILE_STATUS_META,
   resolveDefaultInstId,
 } from "../utils/format";
-import { displayCode } from "../utils/labels";
+import { LiveLimitsSummary, LiveRecords } from "../pages/LiveRecords";
 import { DisplayPreferences, SettingsTabs, PositionsTabs } from "./AccountNavigation";
 import { lazy, Suspense } from "react";
 import { OrderRecords } from "./OrderRecords";
@@ -39,10 +31,8 @@ interface Context {
   tz: DisplayTimezone;
 }
 
-const netAmount = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 8 });
-
-function Protection({ desk }: { desk?: LiveDesk }) {
-  const state = liveProtection(desk);
+function Protection({ live }: { live: LiveAccount }) {
+  const state = liveProtection(live.desk, live.evidenceCurrent);
   const meta = RECONCILE_STATUS_META[state];
   if (!meta || state === "UNKNOWN" || state === "NEVER_RUN") return <span className="chip amber">保护待核验</span>;
   return <span className={"badge " + meta.badgeClass}>{meta.label}</span>;
@@ -53,8 +43,8 @@ export function LiveMetrics({ live, onNavigate }: Context) {
   return (
     <>
       <div>
-        <small>OKX 实盘账户</small>
-        <strong className="account-identity">{readable ? desk?.account : "待核验"}</strong>
+        <small>上次核实权益 · 美元</small>
+        <strong>{readable ? amount(desk?.daily?.equity, true) : "—"}</strong>
       </div>
       <button className="daily-link" onClick={() => onNavigate("signals", { section: "signals" })}>
         <small>策略候选 ›</small>
@@ -74,7 +64,7 @@ export function LiveMetrics({ live, onNavigate }: Context) {
       <button className="daily-link overview-budget" onClick={() => onNavigate("risk", { section: "reconcile" })}>
         <small>持仓与保护 ›</small>
         <strong>
-          <Protection desk={desk} />
+          <Protection live={live} />
         </strong>
       </button>
     </>
@@ -154,18 +144,17 @@ export function LiveCandidates({ live, onNavigate }: Context) {
 }
 
 function HoldingsDetail({ live, p, onNavigate, tz }: Context & { p: LiveDesk["positions"][number] }) {
-  const row = liveCoverage(live.desk, p);
-  const verified = !!row && validCoverage(row);
-  const history =
-    live.desk?.orders.filter(
-      (order) => order.direction === p.direction && matchesSwapInstrument(p.market, p.symbol, order.inst_id),
-    ) || [];
+  const row = p.protection;
+  const verified = live.evidenceCurrent && validCoverage(p);
+  const history = live.orders.filter(
+    (order) => order.direction === p.direction && matchesSwapInstrument(p.market, p.symbol, order.inst_id),
+  );
   return (
     <div className="workbench-grid live-evidence">
       <div className="record-card">
         <div className="between">
           <strong>
-            {row?.inst_id || p.symbol} · {side(p.direction)}
+            {p.inst_id || p.symbol} · {side(p.direction)}
           </strong>
           <span className={"chip " + (verified ? "green" : "amber")}>
             {verified ? "止损已核验" : "止损待核验"}
@@ -178,7 +167,7 @@ function HoldingsDetail({ live, p, onNavigate, tz }: Context & { p: LiveDesk["po
               <small>交易所按合约张数，账本按标的数量</small>
             </div>
             <div className="holding-quantities">
-              <strong>交易所 {row ? amount(row.contracts) + " 张" : "待核验"}</strong>
+              <strong>交易所 {p.contracts ? amount(p.contracts) + " 张" : "待核验"}</strong>
               <small>账本 {amount(p.quantity)}</small>
             </div>
           </div>
@@ -204,19 +193,30 @@ function HoldingsDetail({ live, p, onNavigate, tz }: Context & { p: LiveDesk["po
           </div>
         </div>
       </div>
+      <div className="record-card">
+        <div className="metric-row">
+          上次标记价 <b>{amount(row?.mark_price)}</b>
+        </div>
+        <div className="metric-row">
+          预估强平价 <b>{amount(row?.liquidation_price || null)}</b>
+        </div>
+        <div className="metric-row">
+          杠杆 <b>{row?.leverage ? amount(row.leverage) + " 倍" : "待核验"}</b>
+        </div>
+      </div>
       <details className="record-card order-timeline">
         <summary>委托时间线 · {p.symbol}</summary>
-        <small>本账户近期同合约、同方向的委托，按更新时间展示。</small>
+        <small>仅展示本账户近期可核实的同合约、同方向委托，按提交时间排序。</small>
         {!history.length && <p className="muted">未找到对应委托记录。</p>}
         {[...history]
-          .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+          .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
           .map((order) => (
             <div className="metric-row" key={order.cl_ord_id}>
               <div>
                 <strong>{liveStatus(order.state)}</strong> · 成交 {amount(order.filled_sz)} /{" "}
                 {amount(order.requested_sz)} 张
                 <small>
-                  <TimeText value={order.updated_at} tz={tz} />
+                  <TimeText value={order.created_at} tz={tz} />
                 </small>
               </div>
               <button
@@ -257,7 +257,7 @@ export function LiveHoldings({
     state?.focusInstId &&
     rows.find(
       (p) =>
-        resolveDefaultInstId(p.market, p.symbol) === state.focusInstId &&
+        (p.inst_id === state.focusInstId || resolveDefaultInstId(p.market, p.symbol) === state.focusInstId) &&
         (!state.focusDirection || state.focusDirection === p.direction),
     );
   const focusKey = active ? active.position_id : "";
@@ -272,7 +272,7 @@ export function LiveHoldings({
       <div className="between">
         <div className="row">
           <h2>持仓与保护</h2>
-          <Protection desk={desk} />
+          <Protection live={live} />
         </div>
         {compact ? (
           <button className="link-btn" onClick={() => onNavigate("positions")}>
@@ -319,7 +319,10 @@ export function LiveHoldings({
               </button>
               {compact ? (
                 <small>
-                  均价 {amount(p.avg_entry_price)} · 账本止损 {amount(p.current_stop_price)}
+                  {amount(p.contracts)} 张 · 均价 {amount(p.avg_entry_price)} · 止损 {amount(p.current_stop_price)}
+                  <span className={live.evidenceCurrent && validCoverage(p) ? "green" : "amber"}>
+                    {live.evidenceCurrent && validCoverage(p) ? "止损已覆盖" : "止损待核实"}
+                  </span>
                 </small>
               ) : (
                 <small>
@@ -329,7 +332,7 @@ export function LiveHoldings({
             </div>
             <button
               className="btn btn-sm"
-              disabled={busy || blocked || p.closing}
+              disabled={busy || blocked || p.closing || !p.contracts || !p.inst_id}
               aria-haspopup="dialog"
               onClick={() =>
                 live.choose({
@@ -381,11 +384,16 @@ export function LiveActivity({
   const matches = (...values: (string | undefined)[]) =>
     !query || values.some((v) => v?.toUpperCase().includes(query));
   const records = readable
-    ? (desk?.confirmations.filter((r) => matches(r.symbol, r.inst_id, liveStatus(r.state))) ?? [])
+    ? (desk?.confirmations.filter((r) =>
+        matches(r.symbol, r.inst_id, r.client_id, r.exchange_ord_id, liveStatus(r.state)),
+      ) ?? [])
     : [];
   const closures = readable ? (desk?.closures.filter((r) => matches(r.symbol)) ?? []) : [];
   return (
-    <section className={"panel activity account-rows " + (compact ? "compact" : "")} aria-label="实盘执行记录">
+    <section
+      className={"panel activity account-rows live-records " + (compact ? "compact" : "")}
+      aria-label="实盘执行记录"
+    >
       <div className="between">
         <h2 className="row">
           <History size={17} />
@@ -424,39 +432,18 @@ export function LiveActivity({
         !records.length &&
         !closures.length && <p className="muted">{query ? "没有匹配的实盘记录" : "暂无实盘记录"}</p>
       )}
-      {closures.slice(0, compact ? 1 : undefined).map((p, i) => (
-        <article key={p.exit_time + i} className="activity-item">
-          <strong>
-            {p.symbol} · {side(p.direction)} ·{" "}
-            {p.exit_reason === "EXCHANGE_LIQUIDATION"
-              ? "强平"
-              : p.exit_reason === "EXCHANGE_ADL"
-                ? "自动减仓"
-                : "已平仓"}
-          </strong>
-          <p>
-            平仓均价 {amount(p.exit_price)} · 净损益{" "}
-            {Number.isFinite(p.realized_pnl) ? netAmount.format(p.realized_pnl) + " USDT" : "待核验"}
-          </p>
-          <TimeText value={p.exit_time} tz={tz} compact={compact} />
-        </article>
-      ))}
-      {records.slice(0, compact ? 3 : undefined).map((r, i) => (
-        <article key={i} className="activity-item">
-          <span className="activity-line">
-            <strong>{r.inst_id}</strong>
-            <span className="muted">
-              {r.action === "CLOSE" ? "平仓" : side(r.direction)} {r.size} 张
-            </span>
-            <span className="chip">{liveStatus(r.state)}</span>
-          </span>
-          {r.confirmed_at != null && Number.isFinite(new Date(r.confirmed_at * 1000).getTime()) && (
-            <small>
-              确认于 <TimeText value={new Date(r.confirmed_at * 1000).toISOString()} tz={tz} compact={compact} />
-            </small>
-          )}
-        </article>
-      ))}
+      {readable && desk && (
+        <LiveRecords
+          desk={{
+            ...desk,
+            closures: closures.slice(0, compact ? 1 : undefined),
+            confirmations: records.slice(0, compact ? 3 : undefined),
+          }}
+          tz={tz}
+          compact={compact}
+          filtered={!!query}
+        />
+      )}
     </section>
   );
 }
@@ -476,7 +463,7 @@ export function LivePositions({
   const ids = new Set(pending.map((o) => o.cl_ord_id));
   const orders =
     readable && desk
-      ? [...desk.orders].sort((a, b) => Number(ids.has(b.cl_ord_id)) - Number(ids.has(a.cl_ord_id)))
+      ? [...live.orders].sort((a, b) => Number(ids.has(b.cl_ord_id)) - Number(ids.has(a.cl_ord_id)))
       : [];
   return (
     <div className="stack">
@@ -524,7 +511,6 @@ export function LivePositions({
 export function LiveRisk({ budget = false, ...context }: Context & { budget?: boolean }) {
   const { live, onNavigate } = context;
   const { desk, readable, pending, noOpen } = live;
-  const report = readable ? desk?.reconcile : undefined;
   const Icon = noOpen ? ShieldAlert : ShieldCheck;
   return (
     <div className="stack">
@@ -550,31 +536,43 @@ export function LiveRisk({ budget = false, ...context }: Context & { budget?: bo
           </button>
         </div>
         <div className="metric-row">
-          保护核对 <Protection desk={desk} />
+          保护核对 <Protection live={live} />
         </div>
         <small>
           {budget
             ? "实盘风险按每笔委托预检。账户未回传的权益和额度不参与展示。"
             : "先核对当前持仓、未确认委托与保护单。存在差异时请在 OKX 核对回报，避免重复提交。"}
         </small>
-        {report?.discrepancies?.map((d, i) => (
-          <div className="warn-box" key={i}>
-            <strong>
-              {d.symbol} · {displayCode(d.type)}
-            </strong>{" "}
-            {d.detail}
+        {readable && desk && (
+          <div className="metric-row">
+            后台巡检
+            <b className={live.watched ? "green" : "amber"}>{live.watched ? "巡检已核对" : "待核验或已过期"}</b>
           </div>
-        ))}
-        {report?.coverage?.map((row, i) => (
-          <div className="metric-row" key={i}>
-            {row.inst_id} · {side(row.direction)}
-            <b className={validCoverage(row) && liveProtection(desk) === "MATCHED" ? "green" : "amber"}>
-              {validCoverage(row) && liveProtection(desk) === "MATCHED" ? "已核验" : "待核验"} · 保护{" "}
-              {row.protected ?? "—"} / {row.contracts} 张
-            </b>
-          </div>
-        ))}
+        )}
+        {readable && desk?.monitor?.at && (
+          <small>
+            上次巡检{" "}
+            <TimeText value={new Date(desk.monitor.at * 1000).toISOString()} tz={context.tz} compact={false} />
+          </small>
+        )}
+        {readable &&
+          live.warnings.map((w) => (
+            <p className="warn-box" key={w}>
+              {w}
+            </p>
+          ))}
+        {readable &&
+          desk?.positions.map((p) => (
+            <div className="metric-row" key={p.position_id}>
+              {p.inst_id || p.symbol} · {side(p.direction)}
+              <b className={live.evidenceCurrent && validCoverage(p) ? "green" : "amber"}>
+                {live.evidenceCurrent && validCoverage(p) ? "已核验" : "待核验"} · 保护{" "}
+                {amount(p.protection?.protected)} / {amount(p.contracts)} 张
+              </b>
+            </div>
+          ))}
       </section>
+      {readable && desk && <LiveLimitsSummary desk={desk} tz={context.tz} />}
       <LiveHoldings {...context} />
       <LiveActivity {...context} compact />
     </div>

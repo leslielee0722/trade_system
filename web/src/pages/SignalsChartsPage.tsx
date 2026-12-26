@@ -1,4 +1,4 @@
-import type { LiveAccount } from "./ManualLivePage";
+import type { LiveAccount } from "../hooks/useManualLive";
 import { amount, liveChart, openChoice, side, isLiveSignal, type ReviewSignal } from "../utils/account";
 import { displayCode } from "../utils/labels";
 import { selectMarket } from "../types/navigation";

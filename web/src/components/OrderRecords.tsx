@@ -1,13 +1,16 @@
 import { useEffect, useRef } from "react";
-import type { OMSOrderItem } from "../api";
+import type { LiveDesk, OMSOrderItem } from "../api";
 import type { DisplayTimezone, OrderFilter } from "../types/navigation";
 import { fmtNum, fmtPrice, OMS_STATE_META, orderEnvironment } from "../utils/format";
 import { displayCode } from "../utils/labels";
 import { TimeText } from "./TimeText";
 
+// Never borrow a direction or timestamp from the other account.
+type OrderRow = LiveDesk["orders"][number] &
+  Partial<Pick<OMSOrderItem, "direction" | "symbol" | "updated_at" | "error_msg">>;
 interface Props {
-  orders: OMSOrderItem[];
-  pending: OMSOrderItem[];
+  orders: OrderRow[];
+  pending: OrderRow[];
   pendingCount: number;
   tz: DisplayTimezone;
   focusId: string | null;
@@ -128,7 +131,7 @@ export function OrderRecords({ orders, pending, pendingCount, tz, focusId, value
               <th>合约 / 客户端单号</th>
               <th>成交 / 委托 / 余量（张）</th>
               <th>成交均价 / 费用</th>
-              <th>更新时间</th>
+              <th>{live ? "提交时间" : "更新时间"}</th>
               <th>状态</th>
             </tr>
           </thead>
@@ -151,9 +154,11 @@ export function OrderRecords({ orders, pending, pendingCount, tz, focusId, value
                     <span className={"chip " + (o.simulated === 0 ? "red" : o.simulated === 1 ? "blue" : "amber")}>
                       {orderEnvironment(o.simulated)}
                     </span>{" "}
-                    <span className={`chip ${o.direction === "LONG" ? "green" : "red"}`}>
-                      {displayCode(o.direction)}
-                    </span>
+                    {o.direction && (
+                      <span className={`chip ${o.direction === "LONG" ? "green" : "red"}`}>
+                        {displayCode(o.direction)}
+                      </span>
+                    )}
                     <div className="mono muted order-id">{o.cl_ord_id}</div>
                     {o.exchange_ord_id && <small>交易所单号 {o.exchange_ord_id}</small>}
                   </td>
@@ -165,7 +170,7 @@ export function OrderRecords({ orders, pending, pendingCount, tz, focusId, value
                     {o.fee_paid != null && o.fee_paid !== 0 ? fmtNum(o.fee_paid, 4) : "费用待核验"}
                   </td>
                   <td data-label="更新时间">
-                    <TimeText value={o.updated_at} tz={tz} />
+                    <TimeText value={live ? o.created_at : o.updated_at} tz={tz} />
                   </td>
                   <td data-label="状态">
                     <span className={`badge ${state.badgeClass}`} title={o.state}>

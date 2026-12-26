@@ -665,12 +665,17 @@ try {
       action: ticketMode === "wrong" ? "CLOSE" : choice.action,
       signal_date: ticketMode === "date" ? "2026-12-22" : manualDesk.signals[0].signal_date,
       position_id: ticketMode === "position" ? "former" : "current",
-      price: 147,
+      price: choice.action==="CLOSE"?96335:147,
       limit: ticketMode === "limit" ? 145 : 147.5,
-      stop: ticketMode === "stop" ? 148 : 138.1,
-      loss: 9.4,
-      notional: 147.5,
-      ticket: "temporary-fake-preview-" + ticketRequests,
+      stop: ticketMode === "stop" ? 148 : ticketMode==="stop_change"?138.21:138.11,
+      account: ticketMode==="account" ? "其他账户" : manualDesk.account,
+      server_time: Date.now()/1000, pos_side: "net", ct: choice.action==="CLOSE"?0.01:1,
+      friction:0.3, loss_cap:12, mark:147, min_size: 1, lot:0.01,tick:"0.01",
+      max_contracts:ticketMode==="capacity"?0.1:10,fee_rate:0.0005,exposure:ticketMode==="exposure"?200:0,
+      depth:ticketMode==="depth"?0.1:5,
+      loss: ticketMode==="risk"?15:ticketMode==="understated"?1:ticketMode==="stop_change"?9.59:9.69,
+      notional: choice.action==="CLOSE"?963.35:ticketMode==="amount"?14.75:147.5,
+      ticket: "temporary-fake-preview-non-secret-" + ticketRequests,
       expires: Date.now() / 1000 + (ticketMode === "expiry" ? 1.8 : 60),
     };
     if (ticketMode === "slow") {
@@ -680,6 +685,22 @@ try {
     await route.fulfill({ json: ticket });
   });
   await go("", ".market-board");
+  for (const [status, warning] of [
+    ["STALE","实盘巡检未通过"],
+    ["PENDING_RECONCILIATION","实盘委托待核实"],
+    ["ORPHANED_BOOK","实盘仍有持仓或未决委托"],
+    ["PAUSED","实盘已禁止新开仓"]
+  ]) {
+    snapshot.manual_live_monitor={status};
+    await resume();
+    await page.getByText(warning,{exact:false}).first().waitFor();
+    assert(await button("查看实盘状态").isVisible());
+  }
+  snapshot.manual_live_monitor={status:"MATCHED"};
+  await resume();
+  await button("查看实盘状态").waitFor({state:"hidden"});
+  assert.equal(ticketRequests,0);
+  mark("模拟盘首页提示实盘巡检失联、回执待核、密钥缺失与主动暂停，不自动触发预检");
   const liveMode = button("切换到 OKX 实盘");
   const openLive = button("核对开仓").first();
   const precheck = button("预检实盘委托");
@@ -693,7 +714,8 @@ try {
   }
   assert.equal(ticketRequests, 0);
   await size.fill("1");
-  for (const scenario of ["wrong", "instrument", "date", "limit", "stop"]) {
+  for (const scenario of ["wrong","instrument","date","limit","stop","account","risk","capacity",
+                          "depth","amount","understated","stop_change","exposure"]) {
     ticketMode = scenario;
     const pending = page.waitForResponse(previewPath);
     await precheck.click();
@@ -742,6 +764,7 @@ try {
   manualDesk.positions = [
     {
       position_id: "current",
+      inst_id:"BTC-USDT-SWAP",contracts:1,current_stop_price:95000,
       market: "BTC",
       symbol: "BTC/USDT",
       direction: "LONG",

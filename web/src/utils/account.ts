@@ -1,5 +1,7 @@
-import type { ReconcileReport, ChartPayload, DashboardPayload, EntrySignal, LiveDesk, LiveChoice } from "../api";
-import { evaluateFreshness, matchesSwapInstrument, OMS_STATE_META } from "./format";
+import type { ChartPayload, DashboardPayload, EntrySignal, LiveDesk, LiveChoice } from "../api";
+import { matchesSwapInstrument } from "./format";
+import { amount, side, status as liveStatus } from "./manualLiveState";
+export { amount, side, liveStatus };
 
 export type LiveSignal = LiveDesk["signals"][number] & {
   approved: true;
@@ -69,58 +71,38 @@ export function liveChart(chart: ChartPayload, desk?: LiveDesk): ChartPayload {
   return { ...chart, price_lines: lines };
 }
 
-export const side = (d: string) => (d === "LONG" ? "做多" : d === "SHORT" ? "做空" : "方向待核验");
-const states: Record<string, string> = {
-  BLOCKED: "已阻断",
-  SENDING: "正在提交，请勿重复",
-  UNKNOWN: "结果待核实",
-  REDUCE_SUBMITTED: "平仓已提交，待对账",
-  IDEMPOTENT_REPLAY: "重复确认已拦截",
-  CLOSED: "仓位已核实关闭",
-  CANCELED: "已取消",
-  EXPIRED: "已过期",
-};
-export const liveStatus = (value: string) => states[value] || OMS_STATE_META[value]?.label || "待核验";
-const price = new Intl.NumberFormat("zh-CN", { maximumSignificantDigits: 14 });
-export const amount = (n?: number) => (n != null && Number.isFinite(n) ? price.format(n) : "待核验");
+type Holding = LiveDesk["positions"][number];
 
-export function liveCoverage(desk: LiveDesk | undefined, p: LiveDesk["positions"][number]) {
-  const report = desk?.reconcile;
-  if (!report || report.simulated !== false || evaluateFreshness(report.checked_at).stale) return;
-  const matches = report.coverage?.filter(
-    (row) => row.direction === p.direction && matchesSwapInstrument(p.market, p.symbol, row.inst_id),
-  );
-  if (matches?.length !== 1) return;
-  return matches[0];
-}
-
-export function validCoverage(row: NonNullable<ReconcileReport["coverage"]>[number]) {
+export function validCoverage(p: Holding) {
+  const proof = p.protection;
   return (
-    row?.verified === true &&
-    Number.isFinite(row.contracts) &&
-    row.contracts > 0 &&
-    row.protected != null &&
-    Number.isFinite(row.protected) &&
-    row.protected >= row.contracts
+    proof?.verified === true &&
+    proof.position_id === p.position_id &&
+    typeof p.contracts === "number" &&
+    Number.isFinite(p.contracts) &&
+    p.contracts > 0 &&
+    typeof p.inst_id === "string" &&
+    matchesSwapInstrument(p.market, p.symbol, p.inst_id) &&
+    proof.contracts === p.contracts &&
+    proof.protected === p.contracts &&
+    proof.leverage === 1
   );
 }
 
-// Exchange contracts and position quantities have different units. Only the
-// account's reconcile report can attest to actual exchange stop coverage.
-export function liveProtection(desk?: LiveDesk) {
+export function liveProtection(desk: LiveDesk | undefined, current: boolean) {
   const report = desk?.reconcile;
-  if (!desk || !report || report.simulated !== false) return "UNKNOWN";
+  if (!desk || !report || !report.status) return "UNKNOWN";
   if (report.status !== "MATCHED") return report.status;
-  if (evaluateFreshness(report.checked_at).stale) return "STALE";
-  if (report.discrepancies?.length) return "MISMATCH";
-  if (
-    !report.coverage ||
-    report.coverage.length !== desk.positions.length ||
-    desk.positions.some((p) => {
-      const row = liveCoverage(desk, p);
-      return !row || !validCoverage(row);
-    })
-  )
-    return "UNKNOWN";
-  return "MATCHED";
+  if (!current) return "STALE";
+  if (report.discrepancies.length) return "MISMATCH";
+  return desk.positions.every(validCoverage) ? "MATCHED" : "UNKNOWN";
+}
+
+export function liveOrders(desk?: LiveDesk) {
+  // An order can arrive independently of the confirmation. Join by client ID
+  // and instrument on this account only. Never guess the direction.
+  return (desk?.orders ?? []).map((o) => {
+    const source = desk?.confirmations.find((c) => c.client_id === o.cl_ord_id && c.inst_id === o.inst_id);
+    return { ...o, direction: source?.direction, symbol: source?.symbol };
+  });
 }

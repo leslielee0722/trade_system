@@ -62,6 +62,7 @@ from quant_system.execution.legacy_audit import (
     audit_btc_legacy_position,
     audit_nvda_legacy_position,
 )
+from quant_system.execution.live_account import dashboard_watch
 from quant_system.execution.okx_adapter import (
     EnvSecretStore,
     OKXExecutionAdapter,
@@ -85,7 +86,6 @@ from quant_system.live.scanner import LiveSignalScanner
 from quant_system.live.shadow_runner import ShadowObservationStore
 from quant_system.live.watchdog import ExternalWatchdog
 from quant_system.ops.dr_rehearsal import check_reports_capacity
-from quant_system.ops.readiness_report import evaluate_readiness_report
 from quant_system.regime.ma60_filter import compute_daily_direction_series
 from quant_system.risk.exchange import check_account
 from quant_system.risk.pre_trade import PreTradeRiskGate
@@ -572,6 +572,23 @@ def create_app(
                     enable_paper_markets(ledger, env_store.load_okx())
                 except Exception as exc:
                     logger.warning("模拟账户未自动初始化，请检查风险锁与账本 (%s)", type(exc).__name__)
+                from quant_system.execution.live_supervision import watch_live_account
+
+                def monitor_confirmed_orders():
+                    try:
+                        watch_live_account(ledger, env_store)
+                    except Exception as exc:
+                        logger.error("实盘只读巡检失败 (%s)", type(exc).__name__)
+
+                sched.add_job(
+                    monitor_confirmed_orders,
+                    "interval",
+                    seconds=45,
+                    id="manual_live_watch",
+                    max_instances=1,
+                    coalesce=True,
+                    next_run_time=datetime.now(timezone.utc),
+                )
                 sched.add_job(
                     lambda: CreditAuto(ledger).run(), "cron", day_of_week="mon-fri", hour="9-11,13-14",
                     minute="1-56/5", timezone="Asia/Shanghai", id="credit_auto",
@@ -762,6 +779,7 @@ def create_app(
                     return True, dashboard_user
                 if (
                     readonly_user
+                    and readonly_user != dashboard_user
                     and readonly_password
                     and secrets.compare_digest(req_user, readonly_user)
                     and secrets.compare_digest(req_pass, readonly_password)
@@ -862,6 +880,42 @@ def create_app(
 
             request.state.authenticated_user = authed_user
             request.state.authenticated_role = role
+            if path.startswith("/api/manual-live"):
+                # A stale browser session must never fall back to a Basic header after logout.
+                raw = request.cookies.get(SESSION_COOKIE_NAME, "")
+
+                def still_operator():
+                    if role != ROLE_OPERATOR or authed_user != dashboard_user:
+                        return False
+                    if raw:
+                        session = ledger.verify_auth_session(raw, pw_fingerprint)
+                        return bool(session and session.get("username") == authed_user)
+                    return _authenticate_request(request) == (True, authed_user)
+
+                request.state.still_operator = still_operator
+                if request.method == "POST":
+                    if dashboard_password == "change_me_to_a_strong_password":
+                        return JSONResponse(status_code=403, content={"detail": "请先更换看板示例密码"})
+                    expected_origin = (
+                        f"{'https' if _is_https_request(request) else 'http'}://{request.headers.get('host')}"
+                    )
+                    if (
+                        request.headers.get("sec-fetch-site", "same-origin") not in {"same-origin", "none"}
+                        or request.headers.get("origin", expected_origin) != expected_origin
+                    ):
+                        return JSONResponse(status_code=403, content={"detail": "请从当前看板确认实盘操作"})
+                    deployed = os.getenv("REQUIRE_DASHBOARD_AUTH") == "1" or os.getenv(
+                        "DEPLOYMENT_COMMIT", "local"
+                    ) not in {"", "local"}
+                    if deployed and path.rstrip("/").endswith(("/preview", "/confirm", "/resume")):
+                        if not _is_https_request(request):
+                            return JSONResponse(
+                                status_code=403, content={"detail": "请从 HTTPS 看板确认实盘操作"}
+                            )
+                        if not raw or not still_operator():
+                            return JSONResponse(
+                                status_code=403, content={"detail": "请在看板登录后逐笔确认实盘操作"}
+                            )
             failed_attempts.pop(client_ip, None)
             return await call_next(request)
 
@@ -1510,6 +1564,7 @@ def create_app(
             "webhooks": redact_hooks(ledger.get_webhook_config()),
             "operations": ops.summary(),
             "worker_health": worker_hb,
+            "manual_live_monitor": dashboard_watch(ledger, env_store),
             "scan_coverage": scan_coordinator.coverage_summary(),
             "kill_switch": ledger.get_kill_switch(),
             "safe_mode": ledger.get_safe_mode(),
@@ -2965,7 +3020,10 @@ def create_app(
     from quant_system.execution.credit_auto import CreditAuto
     from quant_system.execution.paper_mode import enable_paper_markets
 
-    app.include_router(build_live_router(ledger, env_store, exclusive(ops.execution)))
+    # Live API and paper protection never wait on one another's network I/O.
+    from threading import Lock
+
+    app.include_router(build_live_router(ledger, env_store, exclusive(Lock())))
 
     @app.post("/api/paper/enable-all")
     @exclusive(ops.execution)

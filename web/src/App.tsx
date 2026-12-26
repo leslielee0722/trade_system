@@ -17,7 +17,8 @@ import {
   ShieldOff,
   SlidersHorizontal,
 } from "lucide-react";
-import { useManualLive } from "./pages/ManualLivePage";
+import { LiveConfirmation } from "./components/LiveConfirmation";
+import { useManualLive } from "./hooks/useManualLive";
 import { DecisionDialog } from "./components/DecisionDialog";
 import { LivePositions, LiveRisk, LiveSettings } from "./components/LiveAccountViews";
 import { rememberPosition, restorePosition, type PagePosition } from "./utils/history";
@@ -178,7 +179,7 @@ function writeSafeUrlState(
 }
 
 type DecisionRequest =
-  | { type: "switch" }
+  | { type: "switch"; reviewRisk: boolean }
   | { type: "leave"; to: PrimaryPage; context?: CrossPageContext; tab: boolean }
   | { type: "pause" };
 
@@ -376,7 +377,7 @@ export default function App() {
     setSavingSettings(saving);
   }, []);
   const canLeaveSettings = useCallback(
-    (target?: PrimaryPage, ctx?: CrossPageContext, tab = false, browser = false) => {
+    (target?: PrimaryPage, ctx?: CrossPageContext, tab = false, browser = false, reviewRisk = false) => {
       if (target === "settings") return true;
       if (savingSettings) {
         showToast("正在保存设置，请等待核对完成。");
@@ -385,7 +386,7 @@ export default function App() {
       if (!settingsDirty.current) return true;
       // Popstate has already changed the URL. A synchronous decision keeps the browser's position intact.
       if (browser) return window.confirm("设置尚未保存。离开会放弃修改，确定离开吗？");
-      setDecision(target ? { type: "leave", to: target, context: ctx, tab } : { type: "switch" });
+      setDecision(target ? { type: "leave", to: target, context: ctx, tab } : { type: "switch", reviewRisk });
       return false;
     },
     [savingSettings, showToast],
@@ -393,9 +394,19 @@ export default function App() {
 
   const isLost = snapshotState === "STALE_LOST" || snapshotState === "INITIAL_ERROR";
   const isDemo = data?.okx_config?.simulated === true;
-  const switchAccount = (toLive: boolean) => {
-    if (toLive === liveView || (toLive && (snapshotState !== "READY" || !isDemo)) || !canLeaveSettings()) return;
-    // This is a change of data source, never a navigation or an engine setting.
+  const switchAccount = (toLive: boolean, reviewRisk = false) => {
+    if (
+      toLive === liveView ||
+      (toLive && (snapshotState !== "READY" || !isDemo)) ||
+      !canLeaveSettings(undefined, undefined, false, false, reviewRisk)
+    )
+      return;
+    // Only the supervision alert links to Risk. The selector changes the
+    // displayed account in place and never changes engine settings.
+    if (reviewRisk && page !== "risk") {
+      saveVisit();
+      for (const id of visits.current.keys()) if (id > historyIndex) visits.current.delete(id);
+    }
     dismissSensitive();
     setToast(null);
     stopRestoring.current?.();
@@ -440,6 +451,15 @@ export default function App() {
     }
     tabPositions.current.clear();
     setLiveView(toLive);
+    if (reviewRisk) {
+      if (page !== "risk") {
+        setNavContext({ originPage: page, originLabel: pageLabel(page) });
+        setPage("risk");
+        writeSafeUrlState("risk", signalsState.marketFilter, tz);
+      }
+      restore();
+      return;
+    }
     if (!toLive) void loadSnapshot(false);
     window.requestAnimationFrame(() => {
       document
@@ -699,6 +719,8 @@ export default function App() {
   const updating = retryingSnapshot || !!live?.reading;
   const refreshAccount = () => void loadSnapshot(false, true);
   const updateDisabled = updating || live?.busy;
+  const supervision = data?.manual_live_monitor?.status;
+  const issue = supervision && !["MATCHED", "NOT_CONFIGURED"].includes(supervision);
   const liveContext = live && { live, onNavigate: handleNavigate, tz };
 
   return (
@@ -811,20 +833,24 @@ export default function App() {
               <span className="chip amber">{data ? "账户环境已变化" : "环境待核验"}</span>
             )}
 
-            <button
-              type="button"
-              className={`btn btn-sm ${ksActive && !isLost ? "btn-danger-solid" : "btn-danger"}`}
-              disabled={!data || blockingNew || live?.busy}
-              aria-haspopup={ksActive && !isLost ? undefined : "dialog"}
-              onClick={() => {
-                if (ksActive && !isLost) void handleQuickBlockNewOrders();
-                else setDecision({ type: "pause" });
-              }}
-              title="暂停自动交易并阻止新开仓，保留已有持仓（紧急全平仅在风控页独立确认）"
-            >
-              <ShieldOff size={13} />
-              <span>{blockingNew ? "正在处理…" : ksActive && !isLost ? "已禁止新开仓" : "禁止新开仓"}</span>
-            </button>
+            {live ? (
+              live.pauseButton
+            ) : (
+              <button
+                type="button"
+                className={`btn btn-sm ${ksActive && !isLost ? "btn-danger-solid" : "btn-danger"}`}
+                disabled={!data || blockingNew}
+                aria-haspopup={ksActive && !isLost ? undefined : "dialog"}
+                onClick={() => {
+                  if (ksActive && !isLost) void handleQuickBlockNewOrders();
+                  else setDecision({ type: "pause" });
+                }}
+                title="暂停自动交易并阻止新开仓，保留已有持仓（紧急全平仅在风控页独立确认）"
+              >
+                <ShieldOff size={13} />
+                <span>{blockingNew ? "正在处理…" : ksActive && !isLost ? "已禁止新开仓" : "禁止新开仓"}</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -900,6 +926,34 @@ export default function App() {
             </div>
           )}
         </div>
+
+        {!live && issue && !isLost && isDemo && (
+          <section role="alert" className="alert-card">
+            <div className="alert-card-body red">
+              <strong>
+                {supervision === "PAUSED"
+                  ? "实盘已禁止新开仓"
+                  : supervision === "PENDING_RECONCILIATION"
+                    ? "实盘委托待核实，请勿重复下单"
+                    : supervision === "ORPHANED_BOOK"
+                      ? "实盘仍有持仓或未决委托，但凭据已失效"
+                      : supervision === "ACCESS_BLOCKED"
+                        ? "实盘账户权限或模式需要核对"
+                        : "实盘巡检未通过，请到 OKX 核对持仓和止损"}
+              </strong>
+            </div>
+            <div className="alert-card-actions">
+              <button
+                className="btn btn-sm"
+                type="button"
+                disabled={blockingNew || savingSettings || scanning}
+                onClick={() => switchAccount(true, true)}
+              >
+                查看实盘状态
+              </button>
+            </div>
+          </section>
+        )}
 
         {live?.feedback(
           page === "orders" && positionsState.orderFilter.filter === "pending" && !positionsState.orderFilter.term
@@ -1123,7 +1177,7 @@ export default function App() {
               ? "切换账户不影响后台模拟。每笔实盘委托都需人工确认。"
               : "禁止新开仓保留已有持仓，紧急全平仅在风控页单独确认"}
           </span>
-          <span>页面可见时每 30 秒只读更新</span>
+          <span>{live ? "页面可见时每 10 秒核对实盘状态" : "页面可见时每 30 秒只读更新"}</span>
           {authInfo.auth_enabled && (
             <button
               className="btn btn-sm"
@@ -1169,14 +1223,14 @@ export default function App() {
                   approve: () => {
                     if (savingSettings) return;
                     settingsDirty.current = false;
-                    if (decision.type === "switch") switchAccount(true);
+                    if (decision.type === "switch") switchAccount(true, decision.reviewRisk);
                     else handleNavigate(decision.to, decision.context, decision.tab);
                   },
                 }
           }
         />
       )}
-      {live?.dialog}
+      {live?.confirmation && <LiveConfirmation {...live.confirmation} />}
       {!live && data && orderSeed && snapshotState === "READY" && (
         <LoadBoundary label="下单预检" dismiss={dismissOrder}>
           <Suspense

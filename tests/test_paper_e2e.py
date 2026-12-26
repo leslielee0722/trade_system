@@ -352,7 +352,7 @@ def _intent_state(ledger, client_order_id):
     return row["state"]
 
 
-def _btc_breakout(tmp_path):
+def _btc_breakout(tmp_path, *, short=False):
     worker, _ = _worker(tmp_path, Market.BTC)
     now = pd.Timestamp.now(tz="UTC")
     last_bar = str((now.normalize() - pd.Timedelta(days=1)).date())
@@ -360,6 +360,9 @@ def _btc_breakout(tmp_path):
         280, end="2026-12-23", base_close=50000 / 1.05, breakout=True
     )
     bars.index = pd.date_range(end=last_bar, periods=len(bars), name="timestamp")
+    if short:
+        # Mirror OHLC to produce a bearish breakdown, including the inverse high/low.
+        bars[["open", "high", "low", "close"]] = 100000 - bars[["open", "low", "high", "close"]].values
     bars["turnover"] = bars["close"] * bars["volume"]
     bars["bar_source"] = "okx:swap"
     worker.warehouse.save_ohlcv(Market.BTC, "BTC/USDT", bars, Timeframe.D1)
@@ -367,7 +370,7 @@ def _btc_breakout(tmp_path):
     (signal,) = [s for s in scan["entry_signals"] if s["approved"]]
     assert signal["symbol"] == "BTC/USDT"
     assert signal["signal_date"] == last_bar
-    assert signal["direction"] == "LONG"
+    assert signal["direction"] == ("SHORT" if short else "LONG")
 
     return worker, scan, signal, now
 

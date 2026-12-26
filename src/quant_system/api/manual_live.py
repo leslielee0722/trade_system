@@ -3,34 +3,71 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import secrets
 import time
-from decimal import Decimal
-from pathlib import Path
+from functools import wraps
 from typing import Literal
 
-import pandas as pd
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
-from quant_system.api.security import ROLE_OPERATOR
-from quant_system.core.models import Direction, Market, Timeframe
-from quant_system.execution.okx_adapter import (
-    OKXCredentials,
-    OKXExecutionAdapter,
-    resolve_okx_inst_id,
+from quant_system.api.live_checks import (
+    QUOTE_MAX_AGE,
+    candidates,
+    check_close,
+    check_open,
+    positive,
+    require,
+    verify_open_locks,
 )
-from quant_system.execution.oms import OrderManagementSystem, PositionReconciler
-from quant_system.live.ledger import PortfolioLedger
-from quant_system.live.market_clock import current_signal, is_session_open
-from quant_system.risk.account_risk import key_version_fingerprint
-from quant_system.risk.allocator import excessive_gap
-from quant_system.risk.pre_trade import PreTradeRiskGate
+from quant_system.api.live_overview import account_overview
+from quant_system.api.security import ROLE_OPERATOR
+from quant_system.core.models import Direction, Market
+from quant_system.execution.live_account import (
+    AccountBlocked,
+    LiveLimits,
+    account_lock,
+    checked_account,
+    daily_risk,
+    event,
+    live_book,
+    live_credentials,
+    manual_release_window,
+    monitor_fresh,
+    ticket_digest,
+    venue_pending,
+)
+from quant_system.execution.live_authority import (
+    LiveBlocked,
+    LivePermit,
+    OrderRejected,
+    confirmed_submission,
+)
+from quant_system.execution.live_supervision import reconcile_live, recover_interrupted
+from quant_system.execution.okx_adapter import (
+    OKXExecutionAdapter,
+)
+from quant_system.execution.oms import OrderManagementSystem
 
-MARKETS = (Market.BTC, Market.US_STOCK, Market.COMMODITY)
 TTL = 60
+
+
+class LiveRoute(APIRoute):
+    """FastAPI validation errors otherwise echo inputs, including confirmation credentials."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                raise HTTPException(422, "实盘请求格式错误，请核对市场、张数和确认信息") from exc
+
+        return handle
 
 
 class Preview(BaseModel):
@@ -40,7 +77,7 @@ class Preview(BaseModel):
     symbol: str = Field(min_length=1, max_length=64)
     direction: Direction
     attempt_id: str = Field(default="", max_length=128)
-    size: float | None = Field(default=None, gt=0)
+    size: float | None = Field(default=None, gt=0, strict=True)
 
 
 class Ticket(BaseModel):
@@ -48,363 +85,20 @@ class Ticket(BaseModel):
     ticket: str = Field(min_length=32, max_length=96)
 
 
+class Reopen(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmation: Literal["恢复实盘开仓"]
+    lock_id: str = Field(min_length=1, max_length=96)
+
+
 class Confirmation(Ticket):
     confirmation: Literal["确认实盘下单"]
 
 
-def require(condition, message):
-    if not condition:
-        raise HTTPException(409, message)
-
-
-def live_credentials(store):
-    values = store._read_map()
-
-    def get(name):
-        key = "OKX_LIVE_" + name
-        return (values.get(key) or os.environ.get(key) or "").strip()
-
-    creds = OKXCredentials(
-        get("API_KEY"),
-        get("API_SECRET"),
-        get("PASSPHRASE"),
-        simulated=False,
-        td_mode="isolated",
-        max_leverage=1,
-    )
-    if not creds.is_configured or creds.api_key == store.load_okx().api_key:
-        return None
-    return creds
-
-
-def live_book(cfg, creds):
-    # Independent, stricter risk profile. Never promote or edit the worker's paper config.
-    profile = cfg.model_copy(deep=True)
-    profile.system.environment = "live"
-    folder = (
-        Path(cfg.system.data_dir)
-        / "okx_manual"
-        / key_version_fingerprint(creds.api_key)
-    )
-    profile.system.data_dir = str(folder)
-    if Market.A_SHARE in profile.markets:
-        profile.markets[Market.A_SHARE].enabled = False
-    fw = profile.framework
-    fw.initial_risk_pct = min(fw.initial_risk_pct, 0.015)
-    fw.market_initial_risk_pct = {
-        m: min(v, 0.015) for m, v in fw.market_initial_risk_pct.items()
-    }
-    fw.max_portfolio_risk_pct = min(fw.max_portfolio_risk_pct, 0.10)
-    fw.drawdown_halt_pct = min(fw.drawdown_halt_pct, 0.25)
-    profile.assert_exchange_allowed(simulated=False)
-    book = PortfolioLedger(folder / "ledger.db", profile)
-    with book._connect() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS live_confirmations (
-            ticket TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL,
-            payload TEXT NOT NULL, state TEXT NOT NULL, result TEXT)""")
-    return book
-
-
-def candidates(ledger):
-    """Read the latest durable scan, including scans published by a separate worker."""
-    cfg = ledger.config
-    minimum = ledger.get_okx_auto_config()["min_tier"]
-    live_tiers = {"MEDIUM", "HIGH"} if minimum in {"LOW", "MEDIUM"} else {"HIGH"}
-    for market in MARKETS:
-        if not cfg.markets.get(market) or not cfg.markets[market].enabled:
-            continue
-        jobs = ledger.list_scan_jobs(market=market.value, limit=1)
-        if not jobs:
-            continue
-        job = jobs[0]
-        if (
-            job["status"] != "COMPLETED"
-            or not job["is_complete_coverage"]
-            or job["recovery_only"]
-            or job["config_hash"] != cfg.config_hash()
-            or job["rule_version"] != cfg.framework.rule_version
-        ):
-            continue
-        for row in ledger.list_scan_symbol_results(job["latest_attempt_id"]):
-            s = row.get("signal") or {}
-            if (
-                row["status"] != "SIGNAL_APPROVED"
-                or s.get("approved") is not True
-                or s.get("conviction_tier") not in live_tiers
-                or s.get("expired")
-                or s.get("block_reason")
-                or s.get("market") != market.value
-                or s.get("symbol") != row["symbol"]
-                or s.get("direction") not in ("LONG", "SHORT")
-                or not s.get("confirmed_at")
-                or not s.get("signal_date")
-                or not s.get("stop_price")
-                or s.get("timeframe")
-                != cfg.framework.execution_timeframes.get(market.value, "1D")
-                or not current_signal(s, market, Timeframe(s["timeframe"]))
-            ):
-                continue
-            confirmed = pd.to_datetime(s["confirmed_at"], utc=True, errors="coerce")
-            now = pd.Timestamp.now(tz="UTC")
-            if pd.isna(confirmed) or confirmed > now:
-                continue
-            if market in {
-                Market.BTC,
-                Market.COMMODITY,
-            } and now >= confirmed + pd.Timedelta(s["timeframe"].replace("H", "h")):
-                continue
-            yield {**s, "attempt_id": job["latest_attempt_id"]}
-
-
-def positive(value):
-    number = float(value)
-    require(math.isfinite(number) and number > 0, "账户、行情或合约规格异常")
-    return number
-
-
-def matched_contract(adapter, market, symbol):
-    result = adapter.discover_instruments([symbol])
-    ids = {
-        row["swap_inst_id"]
-        for row in result["mapped_watchlist"]
-        if row.get("symbol") == symbol and row.get("swap_inst_id")
-    }
-    inst = resolve_okx_inst_id(market, symbol, "SWAP", ids)
-    require(
-        inst in ids and inst.endswith("-USDT-SWAP"),
-        "OKX 未提供该标的的可交易 USDT 永续合约",
-    )
-    return inst
-
-
-def pending_closes(book):
-    with book._connect() as conn:
-        rows = conn.execute("""SELECT p.position_id FROM live_confirmations c
-            JOIN positions p ON p.position_id=json_extract(c.payload,'$.order.position_id')
-            WHERE p.status='OPEN' AND c.state IN ('SENDING','REDUCE_SUBMITTED','UNKNOWN')""")
-        return {r[0] for r in rows}
-
-
-def check_open(source, book, adapter, req, previous=None):
-    market = Market(req.market)
-    fw = book.config.framework
-    require(
-        not source.get_scan_drain()["active"]
-        and not source.get_safe_mode()["safe_mode"]
-        and not source.get_kill_switch()["active"]
-        and not book.get_kill_switch()["active"]
-        and not source.get_market_halt(market)["active"],
-        "系统风险锁生效，禁止新增实盘仓位",
-    )
-    signal = next(
-        (
-            s
-            for s in candidates(source)
-            if (s["market"], s["symbol"], s["direction"], s["attempt_id"])
-            == (req.market, req.symbol, req.direction.value, req.attempt_id)
-        ),
-        None,
-    )
-    require(
-        signal and req.symbol in book.config.markets[market].universe.all_symbols,
-        "该信号已失效、扫描不完整或不在交易池，请刷新",
-    )
-    last_exit = book.last_exits().get((req.market, req.symbol, req.direction.value))
-    require(
-        not last_exit
-        or pd.to_datetime(last_exit, utc=True)
-        < pd.to_datetime(signal["confirmed_at"], utc=True),
-        "已平仓，请等待新的同向信号",
-    )
-    require(
-        req.direction == Direction.LONG or book.config.markets[market].allow_short,
-        "该市场禁止做空",
-    )
-    require(
-        not any(
-            p["symbol"] == req.symbol
-            for p in book.list_positions(status="OPEN", market=market)
-        ),
-        "本标的已有实盘持仓，请核对后再操作",
-    )
-    require(
-        len(book.list_positions(status="OPEN", market=market))
-        < book.config.markets[market].max_open_positions,
-        "该市场已达持仓上限",
-    )
-    if market == Market.US_STOCK and fw.enforce_us_swap_liquidity_hours:
-        require(
-            is_session_open(market, pd.Timestamp.now(tz="UTC")), "美股非主力交易时段"
-        )
-    inst = matched_contract(adapter, market, req.symbol)
-    require(
-        adapter.get_pending_orders() == [] and not book.list_pending_oms_orders(),
-        "存在待确认委托，请先对账",
-    )
-    report = PositionReconciler(book.config, book, adapter).reconcile(
-        push_wechat=False, manual_live=True
-    )
-    require(
-        report["status"] == "MATCHED" and report.get("simulated") is False,
-        "实盘对账未通过，禁止新开仓",
-    )
-    require(
-        not any(p["inst_id"] == inst for p in adapter.get_open_positions()),
-        "已有同合约持仓，禁止重复开仓",
-    )
-    require(
-        not book.pending_exits() and not pending_closes(book), "有待退出仓位，请先核对"
-    )
-    balance = adapter.get_account_balance()
-    require(balance.get("simulated") is False, "账户环境不匹配")
-    equity = positive(balance["total_eq_usd"])
-    available = positive(
-        next((r["avail_bal"] for r in balance["details"] if r["ccy"] == "USDT"), 0)
-    )
-    drawdown = book.update_global_hwm(equity)["drawdown_pct"]
-    require(drawdown < fw.drawdown_halt_pct * 100, "实盘账户触发回撤限制")
-    spec = adapter.get_instrument_spec(inst)
-    ct, lot, minimum = [positive(spec[k]) for k in ("ct_val", "lot_sz", "min_sz")]
-    tick = spec["tick_sz_str"]
-    top = adapter.get_orderbook_top(inst, depth=5)
-    require(
-        top and 0 <= float(top["spread_bps"]) <= fw.max_orderbook_spread_bps,
-        "盘口缺失或价差过大",
-    )
-    require(
-        top.get("ts") and -5 <= time.time() - float(top["ts"]) / 1000 <= 30,
-        "盘口时间缺失或过期，请重新预检",
-    )
-    long = req.direction == Direction.LONG
-    price = positive(top["ask1" if long else "bid1"])
-    require(
-        not excessive_gap(
-            req.direction,
-            price,
-            positive(signal["entry_price"]),
-            float(signal.get("signal_atr") or 0),
-            fw.max_entry_gap_atr_for(market),
-        ),
-        "价格跳空超过策略限制",
-    )
-    limit = (
-        previous["limit"]
-        if previous
-        else OKXExecutionAdapter.compute_protected_limit_price(
-            req.direction,
-            price,
-            slippage_bps=fw.protected_limit_slippage_bps,
-            tick_sz_str=tick,
-        )
-    )
-    stop = positive(
-        OKXExecutionAdapter.format_to_step(positive(signal["stop_price"]), tick)
-    )
-    require(
-        (stop < price <= limit) if long else (stop > price >= limit),
-        "报价已越过限价或止损，请重新预检",
-    )
-    size = req.size if req.size is not None else minimum
-    require(
-        size >= minimum and Decimal(str(size)) % Decimal(str(lot)) == 0,
-        "数量不符合最小张数或步长",
-    )
-    notional = ct * size * max(price, limit)
-    require(notional <= available, "逐仓 1 倍所需资金超过可用 USDT")
-    settings = book.config.markets[market]
-    friction = 2 * notional * (settings.commission_rate + settings.slippage_bps / 10000)
-    loss = ct * size * abs(limit - stop) + friction
-    budget = min(fw.initial_risk_pct_for(market), fw.idea_max_risk_pct)
-    if signal.get("risk_budget_pct") is not None:
-        budget = min(budget, positive(signal["risk_budget_pct"]) / 100)
-    require(loss <= equity * budget, "超过实盘单笔风险上限")
-    positions = book.list_positions(status="OPEN")
-    risk = sum(
-        abs(float(p["avg_entry_price"]) - float(p["current_stop_price"]))
-        * float(p["quantity"])
-        for p in positions
-    )
-    require(loss + risk <= equity * fw.max_portfolio_risk_pct, "超过实盘组合风险上限")
-    gate = PreTradeRiskGate(book.config, book).check_order(
-        market=market,
-        symbol=req.symbol,
-        inst_id=inst,
-        direction=req.direction,
-        size=size,
-        leverage=1,
-        stop_loss_price=stop,
-        ref_price=price,
-        limit_price=limit,
-        ct_val=ct,
-        check_exchange_env=True,
-        simulated=False,
-    )
-    require(gate.passed, gate.reason)
-    return {
-        "inst_id": inst,
-        "size": size,
-        "price": price,
-        "stop": stop,
-        "limit": limit,
-        "ct": ct,
-        "notional": round(notional, 4),
-        "loss": round(loss, 4),
-        "signal_date": signal["signal_date"],
-        "strategy": signal.get("strategy", ""),
-        "reason": signal.get("reason", ""),
-    }
-
-
-def check_close(book, adapter, req):
-    owned = [
-        p
-        for p in book.list_positions(status="OPEN")
-        if p["market"] == req.market
-        and p["symbol"] == req.symbol
-        and p["direction"] == req.direction.value
-    ]
-    require(len(owned) == 1, "仅允许平掉本实盘账本已确认的仓位")
-    position_id = owned[0]["position_id"]
-    with book._connect() as conn:
-        previous = conn.execute(
-            """SELECT 1 FROM live_confirmations
-            WHERE state IN ('REDUCE_SUBMITTED','UNKNOWN') AND
-            json_extract(payload, '$.order.position_id')=?""",
-            (position_id,),
-        ).fetchone()
-    require(not previous, "该仓位已有平仓请求，请先在 OKX 核实最终状态")
-    inst = matched_contract(adapter, Market(req.market), req.symbol)
-    positions = [p for p in adapter.get_open_positions() if p["inst_id"] == inst]
-    require(
-        len(positions) == 1 and positions[0]["direction"] == req.direction.value,
-        "持仓已变化或存在多笔同合约仓位",
-    )
-    p = positions[0]
-    ct = positive(adapter.get_instrument_spec(inst)["ct_val"])
-    require(
-        math.isclose(
-            positive(p["quantity"]) * ct, positive(owned[0]["quantity"]), abs_tol=1e-8
-        ),
-        "交易所与账本持仓数量不一致，请先对账",
-    )
-    require(
-        p["mgn_mode"] == "isolated" and adapter.get_pending_orders(inst) == [],
-        "请先核对持仓模式和在途委托",
-    )
-    return {
-        "inst_id": inst,
-        "position_id": position_id,
-        "size": positive(p["quantity"]),
-        "price": positive(p["mark_price"]),
-        "pos_side": p["pos_side"],
-        "mgn_mode": p["mgn_mode"],
-    }
-
-
 def build_live_router(source, store, exclusive, adapter_factory=None):
-    router = APIRouter(prefix="/api/manual-live")
+    router = APIRouter(prefix="/api/manual-live", route_class=LiveRoute)
 
-    def context(request):
+    def context(request, *, read_only=False):
         if getattr(request.state, "authenticated_role", None) != ROLE_OPERATOR:
             raise HTTPException(403, "实盘需启用登录并使用操作员账户")
         require(
@@ -413,10 +107,30 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
         )
         creds = live_credentials(store)
         require(creds, "未配置独立 OKX 实盘密钥，模拟盘仍可使用")
-        book = live_book(source.config, creds)
+        book = live_book(source.config, creds, read_only=read_only)
         adapter = (adapter_factory or OKXExecutionAdapter)(creds)
         require(adapter.creds.simulated is False, "实盘通道不匹配")
         return book, adapter, request.state.authenticated_user
+
+    def locked(fn):
+        @wraps(fn)
+        def call(*args, **kwargs):
+            request = kwargs["request"]
+            try:
+                with manual_release_window(source.db_path.parent):
+                    account = context(request)
+                    with account_lock(account[0]), account[1].live_connection():
+                        request.state.live_account = account
+                        recover_interrupted(account[0])
+                        return fn(*args, **kwargs)
+            except AccountBlocked as exc:
+                raise HTTPException(409, str(exc)) from exc
+
+        return call
+
+    def scoped_ticket(request, ticket):
+        session = request.cookies.get("qsys_session") or "direct"
+        return ticket_digest(session + "|" + ticket)
 
     @router.get("")
     def overview(request: Request):
@@ -446,129 +160,151 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
             "closures": [],
             "orders": [],
             "confirmations": [],
-            "operator": getattr(request.state, "authenticated_role", None)
-            == ROLE_OPERATOR,
+            "operator": getattr(request.state, "authenticated_role", None) == ROLE_OPERATOR,
         }
+        info.update(server_time=time.time(), monitor_required=True, events=[], blockers=[])
+        try:
+            limits = LiveLimits.read(store)
+            info["limits"] = limits.public()
+        except AccountBlocked as exc:
+            limits = None
+            info["blockers"].append(str(exc))
         if not configured or not info["operator"]:
             return info
-        book, adapter, _ = context(request)
-        info["account"] = adapter.creds.masked_summary()["api_key_masked"]
-        positions = book.list_positions(status="OPEN")
-        closing = pending_closes(book)
-        for position in positions:
-            position["closing"] = position["position_id"] in closing
-        reserved = {
-            (p["market"], p["symbol"])
-            for p in positions + book.list_pending_oms_orders()
-        }
-        exits = book.last_exits()
+        book, adapter, _ = context(request, read_only=True)
+        return account_overview(source, book, adapter, info, limits)
 
-        def offered(signal):
-            key = (signal["market"], signal["symbol"])
-            closed = exits.get((*key, signal["direction"]))
-            return key not in reserved and (
-                not closed
-                or pd.to_datetime(closed, utc=True)
-                < pd.to_datetime(signal["confirmed_at"], utc=True)
-            )
-
-        info["signals"] = [s for s in signals if offered(s)]
+    @router.post("/pause")
+    def pause(request: Request):
+        # Never wait on a network operation to stop a new order.
+        book, _, owner = context(request)
+        book.set_kill_switch(True, "操作员已禁止实盘新开仓", mode="BLOCK_NEW_ORDERS")
         with book._connect() as conn:
-            rows = conn.execute("""SELECT c.payload,c.state, x.event_key AS settled, o.state AS order_state
-                FROM live_confirmations c LEFT JOIN exchange_closures x
-                ON x.position_id=json_extract(c.payload, '$.order.position_id')
-                LEFT JOIN oms_orders o ON o.cl_ord_id=c.result
-                WHERE c.state != 'PREVIEW' ORDER BY c.rowid DESC LIMIT 20""").fetchall()
-            closures = conn.execute("""SELECT p.symbol,p.direction,p.exit_time,p.exit_price,p.exit_reason,p.realized_pnl
-                FROM exchange_closures x JOIN positions p ON x.position_id=p.position_id
-                WHERE p.status='CLOSED' ORDER BY p.exit_time DESC LIMIT 20""").fetchall()
-        info.update(
-            positions=positions,
-            closures=[dict(row) for row in closures],
-            orders=book.list_oms_orders(limit=20),
-            confirmations=[
-                {
-                    **json.loads(row["payload"])["order"],
-                    "state": "CLOSED"
-                    if row["settled"]
-                    and row["state"] in {"REDUCE_SUBMITTED", "UNKNOWN"}
-                    else (
-                        row["order_state"]
-                        if row["state"]
-                        in {
-                            "PENDING_RECONCILIATION",
-                            "PARTIALLY_FILLED",
-                            "UNKNOWN_NEED_CHECK",
-                            "UNKNOWN",
-                        }
-                        and row["order_state"]
-                        else row["state"]
-                    ),
-                }
-                for row in rows
-            ],
-            reconcile=book.get_last_reconcile_report(),
-            blocked=book.get_kill_switch()["active"]
-            or source.get_kill_switch()["active"],
-        )
-        return info
+            conn.execute(
+                "DELETE FROM live_confirmations WHERE state='PREVIEW' AND json_extract(payload,'$.order.action')='OPEN'"
+            )
+        event(book, "PAUSED", owner)
+        return {"status": "PAUSED"}
+
+    @router.post("/resume")
+    @exclusive
+    @locked
+    def resume(req: Reopen, request: Request):
+        book, adapter, owner = request.state.live_account
+        require(book.get_kill_switch().get("lock_id") == req.lock_id, "风险锁已变化，请重新核对")
+        try:
+            limits = LiveLimits.read(store)
+            checked_account(book, adapter, trading=True, opening=True)
+            report = reconcile_live(book, adapter, account_verified=True)
+            require(
+                report["status"] == "MATCHED" and not venue_pending(book) and not book.pending_exits(),
+                "仍有未决实盘风险，请先核对",
+            )
+            balance = adapter.get_account_balance()
+            require(balance.get("simulated") is False, "实盘余额环境不符")
+            equity = positive(balance["total_eq_usd"])
+            risk = daily_risk(book, equity)
+            dd = book.get_global_hwm()
+            require(
+                risk["drawdown_pct"] < limits.max_daily_drawdown_pct
+                and dd["drawdown_pct"] < book.config.framework.drawdown_halt_pct * 100,
+                "账户仍在回撤限制内，不能解除风险锁",
+            )
+            require(
+                not source.get_kill_switch()["active"]
+                and not source.get_safe_mode()["safe_mode"]
+                and not source.get_scan_drain()["active"]
+                and not book.get_safe_mode()["safe_mode"]
+                and (monitor_fresh(book, source))
+                and live_credentials(store) == adapter.creds,
+                "系统限制或巡检异常，请先核查",
+            )
+            with book._connect() as conn:
+                updated = conn.execute(
+                    """UPDATE app_kv SET value_json=json_set(value_json,
+                        '$.active',json('false'),'$.mode','NONE','$.reason','','$.updated_at',strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                        updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                        WHERE key='kill_switch' AND json_extract(value_json,'$.active')=1
+                        AND json_extract(value_json,'$.lock_id')=?""",
+                    (req.lock_id,),
+                )
+                require(updated.rowcount == 1, "风险锁已变化，请重新核对")
+                conn.execute(
+                    "DELETE FROM live_confirmations WHERE state='PREVIEW' AND json_extract(payload,'$.order.action')='OPEN'"
+                )
+            event(book, "RESUMED", owner)
+            return {"status": "RESUMED"}
+        except (HTTPException, AccountBlocked):
+            raise
+        except Exception as exc:
+            raise HTTPException(502, "无法核实实盘账户，不解除风险锁") from exc
 
     @router.post("/reconcile")
     @exclusive
+    @locked
     def reconcile(request: Request):
-        book, adapter, _ = context(request)
+        book, adapter, owner = request.state.live_account
         try:
-            report = PositionReconciler(book.config, book, adapter).reconcile(
-                push_wechat=False, manual_live=True
-            )
-            issues = {d["type"] for d in report["discrepancies"]}
-            if issues == {"PENDING_ORDER"} or (
-                report["status"] == "MATCHED" and pending_closes(book)
-            ):
-                return {"status": "PENDING_RECONCILIATION"}
+            report = reconcile_live(book, adapter)
+            event(book, "RECONCILED", owner, status=report["status"])
             return {"status": report["status"]}
+        except AccountBlocked:
+            raise
         except Exception as exc:
+            book.set_kill_switch(True, "实盘对账失联，请核查 OKX 账户")
             raise HTTPException(502, "实盘对账失败，请到 OKX 核对持仓与止损") from exc
 
     @router.post("/preview")
     @exclusive
+    @locked
     def preview(req: Preview, request: Request):
-        book, adapter, owner = context(request)
+        book, adapter, owner = request.state.live_account
         try:
+            limits = LiveLimits.read(store) if req.action == "OPEN" else None
             order = (
-                check_open(source, book, adapter, req)
-                if req.action == "OPEN"
+                check_open(source, book, adapter, req, limits)
+                if limits
                 else check_close(book, adapter, req)
             )
-        except HTTPException:
+        except LiveBlocked as exc:
+            event(book, "PREVIEW_BLOCKED", owner, action=req.action, market=req.market)
+            raise HTTPException(409, str(exc)) from exc
+        except (HTTPException, AccountBlocked):
+            event(book, "PREVIEW_BLOCKED", owner, action=req.action, market=req.market)
             raise
         except Exception as exc:
-            raise HTTPException(
-                502, "无法核实实盘行情、账户或保护单，请稍后重新预检"
-            ) from exc
+            event(book, "PREVIEW_UNAVAILABLE", owner, action=req.action, market=req.market)
+            raise HTTPException(502, "无法核实实盘行情、账户或保护单，请稍后重新预检") from exc
         order.update(
-            action=req.action,
-            direction=req.direction.value,
-            symbol=req.symbol,
-            market=req.market,
+            action=req.action, direction=req.direction.value, symbol=req.symbol, market=req.market
         )
+        require(live_credentials(store) == adapter.creds, "账户已变化，请重新预检")
         payload = {
             "order": order,
             "input": req.model_dump(mode="json"),
             "config": source.config.config_hash(),
+            "limits": limits.public() if limits else None,
+            "version": 2,
+            "commit": os.getenv("DEPLOYMENT_COMMIT", "local"),
         }
         ticket = secrets.token_urlsafe(32)
-        expires = time.time() + TTL
+        now = time.time()
+        expires = now + TTL
         with book._connect() as conn:
-            conn.execute(
-                "DELETE FROM live_confirmations WHERE state='PREVIEW' AND expires < ?",
-                (time.time(),),
-            )
+            conn.execute("DELETE FROM live_confirmations WHERE state='PREVIEW' AND expires < ?", (now,))
             conn.execute(
                 "INSERT INTO live_confirmations VALUES (?,?,?,?,'PREVIEW',NULL)",
-                (ticket, owner, expires, json.dumps(payload, allow_nan=False)),
+                (scoped_ticket(request, ticket), owner, expires, json.dumps(payload, allow_nan=False)),
             )
-        return dict(ticket=ticket, expires=expires, **order)
+        event(book, "PREVIEW", owner, action=req.action, market=req.market, symbol=req.symbol)
+        return dict(
+            ticket=ticket,
+            expires=expires,
+            server_time=now,
+            attempt_id=req.attempt_id,
+            account=adapter.creds.masked_summary()["api_key_masked"],
+            **order,
+        )
 
     @router.post("/cancel")
     @exclusive
@@ -577,20 +313,23 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
         with book._connect() as conn:
             deleted = conn.execute(
                 "DELETE FROM live_confirmations WHERE ticket=? AND owner=? AND state='PREVIEW'",
-                (req.ticket, owner),
+                (scoped_ticket(request, req.ticket), owner),
             ).rowcount
             require(deleted == 1, "未找到可取消的预检，请核对实盘记录")
+        event(book, "PREVIEW_CANCELED", owner)
         return {"status": "CANCELED"}
 
     @router.post("/confirm")
     @exclusive
+    @locked
     def confirm(req: Confirmation, request: Request):
-        book, adapter, owner = context(request)
+        book, adapter, owner = request.state.live_account
+        key = scoped_ticket(request, req.ticket)
+        oms = OrderManagementSystem(book.config, book, adapter)
         with book._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT * FROM live_confirmations WHERE ticket=? AND owner=?",
-                (req.ticket, owner),
+                "SELECT * FROM live_confirmations WHERE ticket=? AND owner=?", (key, owner)
             ).fetchone()
             require(
                 row and row["state"] == "PREVIEW" and row["expires"] > time.time(),
@@ -599,93 +338,203 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
             payload = json.loads(row["payload"])
             order = payload["order"]
             require(
-                payload["config"] == source.config.config_hash(),
+                payload.get("version") == 2
+                and payload["config"] == source.config.config_hash()
+                and payload.get("commit") == os.getenv("DEPLOYMENT_COMMIT", "local"),
                 "配置已变化，请重新预检",
             )
-            require(
-                not conn.execute(
-                    "SELECT 1 FROM live_confirmations WHERE state='SENDING'"
-                ).fetchone(),
-                "上一笔实盘委托尚在处理中，请先核对",
-            )
-            payload["order"]["confirmed_at"] = time.time()
+            original = Preview(**payload["input"])
+            opening = original.action == "OPEN"
+            intent = None
+            if opening:
+                intent = f"live:{order['inst_id']}:{order['signal_date']}:{original.direction.value}:{order['attempt_serial']}:{key[:16]}"
+                env, account = oms._account_env_id()
+                client = oms.event_ledger.deterministic_cl_ord_id(env, account, intent)
+            else:
+                client = "QSC" + secrets.token_hex(12)
+            order["confirmed_at"] = time.time()
             conn.execute(
-                "UPDATE live_confirmations SET state='SENDING',payload=? WHERE ticket=?",
-                (json.dumps(payload), req.ticket),
+                "UPDATE live_confirmations SET state='VERIFYING',payload=?,result=? WHERE ticket=?",
+                (json.dumps(payload), client, key),
             )
-        original = Preview(**payload["input"])
-        submitted = False
-        intent = None
         state = "BLOCKED"
+        permit = None
         result = {}
         try:
+            limits = LiveLimits.read(store) if opening else None
+            require(not opening or payload["limits"] == limits.public(), "实盘限额已变化，请重新预检")
             check = (
-                check_open(source, book, adapter, original, order)
-                if original.action == "OPEN"
+                check_open(source, book, adapter, original, limits, order)
+                if opening
                 else check_close(book, adapter, original)
             )
+            changing = {
+                "price",
+                "notional",
+                "loss",
+                "mark",
+                "quoted_at",
+                "depth",
+                "friction",
+                "max_contracts",
+                "exposure",
+                "risk",
+                "equity",
+                "available",
+                "loss_cap",
+                "risk_fx_usd",
+            }
             require(
-                all(
-                    order[k] == check[k]
-                    for k in check
-                    if k not in {"price", "notional", "loss"}
-                ),
+                all(order[k] == v for k, v in check.items() if k not in changing),
                 "实盘预检内容已变化，请重新确认",
             )
-            require(
-                row["expires"] > time.time()
-                and live_credentials(store) == adapter.creds,
-                "预检已过期或账户已变化，请重新确认",
+            deadline = (
+                min(row["expires"], check["quoted_at"] + QUOTE_MAX_AGE) if opening else row["expires"]
             )
-            oms = OrderManagementSystem(book.config, book, adapter)
-            submitted = True
-            if original.action == "OPEN":
-                require(
-                    not source.get_kill_switch()["active"]
-                    and not source.get_safe_mode()["safe_mode"]
-                    and not source.get_scan_drain()["active"],
-                    "风险锁生效，禁止实盘开仓",
-                )
-                intent = f"live:{order['inst_id']}:{order['signal_date']}:{original.direction.value}"
-                result = oms.submit_okx_order(
-                    market=Market(original.market),
-                    symbol=original.symbol,
-                    inst_id=order["inst_id"],
-                    direction=original.direction,
-                    size=order["size"],
-                    leverage=1,
-                    order_type="limit",
-                    ref_price=check["price"],
-                    limit_price=order["limit"],
-                    stop_loss_price=order["stop"],
-                    ct_val=order["ct"],
-                    source="MANUAL_OKX",
-                    strategy_name=order["strategy"],
-                    plan={
-                        "signal_date": order["signal_date"],
-                        "reason": order["reason"],
-                    },
-                    intent_id=intent,
-                    verify_live_risk_and_protection=True,
-                    operator_authorized=True,
-                )
-            else:
-                result = oms.submit_reduce_order(
-                    inst_id=order["inst_id"],
-                    direction=original.direction,
-                    requested_qty=order["size"],
-                    mgn_mode=order["mgn_mode"],
-                    pos_side=order["pos_side"],
-                )
+
+            def check_local():
+                if not request.state.still_operator():
+                    raise LiveBlocked("操作员登录已失效，请重新登录")
+                if (
+                    time.time() >= deadline
+                    or live_credentials(store) != adapter.creds
+                    or not store.load_okx().simulated
+                    or source.config.system.environment != "paper"
+                    or source.config.config_hash() != payload["config"]
+                ):
+                    raise LiveBlocked("预检过期或账户已变更，请重新预检")
+                if opening:
+                    try:
+                        verify_open_locks(source, book, Market(original.market))
+                        if not any(
+                            (s["market"], s["symbol"], s["direction"], s["attempt_id"])
+                            == (
+                                original.market,
+                                original.symbol,
+                                original.direction.value,
+                                original.attempt_id,
+                            )
+                            for s in candidates(source)
+                        ):
+                            raise LiveBlocked("扫描信号已变化，请重新预检")
+                        if LiveLimits.read(store).public() != payload["limits"]:
+                            raise LiveBlocked("限额发生变化，请重新预检")
+                    except (HTTPException, AccountBlocked) as exc:
+                        raise LiveBlocked("风险限制已变化，禁止实盘开仓") from exc
+
+            def recheck():
+                check_local()
+                if not opening and permit is not None:
+                    try:
+                        final_close = check_close(book, adapter, original)
+                        require(
+                            all(order[k] == v for k, v in final_close.items() if k not in changing),
+                            "平仓请求已失效",
+                        )
+                        check_local()
+                    except Exception as exc:
+                        raise LiveBlocked("发送前持仓或权限已变化，未提交平仓") from exc
+                if opening and permit is not None and permit.leverage_sent:
+                    try:
+                        event(book, "LEVERAGE_CONFIRMED", owner, client, mode="isolated", leverage=1)
+                        final = check_open(
+                            source, book, adapter, original, limits, order, before_dispatch=client
+                        )
+                        require(
+                            all(order[k] == v for k, v in final.items() if k not in changing),
+                            "发送前核实的实盘参数已变化",
+                        )
+                        require(time.time() < final["quoted_at"] + QUOTE_MAX_AGE, "发送前行情过期")
+                    except (HTTPException, AccountBlocked) as exc:
+                        raise LiveBlocked("发送前账户、行情或风险限制已变化，未发出委托") from exc
+                    except Exception as exc:
+                        raise LiveBlocked("发送前实盘状态无法核实，未发出委托") from exc
+                    # A pause or logout may have arrived while waiting on the final GETs.
+                    check_local()
+
+            def mark_sending():
+                # Commit the client id and dispatch boundary before the only permitted order POST.
+                with book._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if opening:
+                        freeze = conn.execute(
+                            "SELECT value_json FROM app_kv WHERE key='kill_switch'"
+                        ).fetchone()
+                        if freeze and json.loads(freeze[0]).get("active"):
+                            raise LiveBlocked("实盘风险锁已生效")
+                    sent = conn.execute(
+                        """UPDATE live_confirmations SET state='SENDING'
+                        WHERE ticket=? AND state='VERIFYING' AND result=? AND expires>?""",
+                        (key, client, time.time()),
+                    )
+                    if sent.rowcount != 1 or time.time() >= deadline:
+                        raise LiveBlocked("确认已失效，未发送委托")
+                    conn.execute(
+                        "INSERT INTO live_events(recorded_at,name,actor,client_id,detail) VALUES(?,?,?,?,?)",
+                        (time.time(), "DISPATCH", owner, client, "{}"),
+                    )
+
+            recheck()
+            permit = LivePermit(adapter, order, client, deadline, recheck, mark_sending)
+            with confirmed_submission(permit):
+                if opening:
+                    result = oms.submit_okx_order(
+                        market=Market(original.market),
+                        symbol=original.symbol,
+                        inst_id=order["inst_id"],
+                        direction=original.direction,
+                        size=order["size"],
+                        leverage=1,
+                        order_type="fok",
+                        ref_price=check["price"],
+                        limit_price=order["limit"],
+                        stop_loss_price=order["stop"],
+                        ct_val=order["ct"],
+                        source="MANUAL_OKX",
+                        strategy_name=order["strategy"],
+                        plan={
+                            k: order[k]
+                            for k in (
+                                "signal_date",
+                                "reason",
+                                "strategy",
+                                "conviction_tier",
+                                "conviction_score",
+                                "pos_side",
+                                "fee_rate",
+                            )
+                        },
+                        intent_id=intent,
+                        verify_live_risk_and_protection=True,
+                        operator_authorized=True,
+                    )
+                else:
+                    result = oms.submit_reduce_order(
+                        inst_id=order["inst_id"],
+                        direction=original.direction,
+                        requested_qty=order["size"],
+                        mgn_mode=order["mgn_mode"],
+                        pos_side=order["pos_side"],
+                        client_id=client,
+                    )
             state = result["status"]
-            return {
-                "status": state,
-                "cl_ord_id": result.get("cl_ord_id"),
-                "protection": result.get("protection_check"),
-            }
-        except HTTPException:
+            if result.get("order_id"):
+                order["exchange_ord_id"] = result["order_id"]
+            return {"status": state, "cl_ord_id": client, "protection": result.get("protection_check")}
+        except (HTTPException, AccountBlocked):
             raise
+        except LiveBlocked as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OrderRejected as exc:
+            state = "REJECTED"
+            raise HTTPException(409, "交易所拒绝了委托，请核对记录再操作") from exc
         except Exception as exc:
+            recorded = book.get_oms_order(client) if opening else None
+            # A transport timeout is ambiguous. A failed pre-flight with no wire attempt isn't.
+            submitted = bool(
+                (permit and permit.dispatched)
+                or (recorded and recorded["state"] not in {"CREATED", "REJECTED"})
+            )
             state = "UNKNOWN" if submitted else "BLOCKED"
             raise HTTPException(
                 409,
@@ -695,17 +544,27 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
             ) from exc
         finally:
             with book._connect() as conn:
-                client_id = result.get("cl_ord_id")
-                if intent and not client_id:
-                    linked = conn.execute(
-                        "SELECT cl_ord_id FROM strategy_intents WHERE intent_id=?",
-                        (intent,),
-                    ).fetchone()
-                    if linked:
-                        client_id = linked["cl_ord_id"]
+                conn.execute("BEGIN IMMEDIATE")
+                if state == "BLOCKED" and opening:
+                    conn.execute(
+                        """UPDATE oms_orders SET state='REJECTED', error_msg='发送前风控或复核阻断',
+                                      updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                                      WHERE cl_ord_id=? AND state='CREATED' AND simulated=0""",
+                        (client,),
+                    )
+                    conn.execute(
+                        """UPDATE strategy_intents SET state='REJECTED', frozen_reason='before_dispatch',
+                                      updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                                      WHERE cl_ord_id=? AND state='SENDING'""",
+                        (client,),
+                    )
                 conn.execute(
-                    "UPDATE live_confirmations SET state=?, result=? WHERE ticket=?",
-                    (state, client_id, req.ticket),
+                    "UPDATE live_confirmations SET state=?, payload=? WHERE ticket=?",
+                    (state, json.dumps(payload, allow_nan=False), key),
+                )
+                conn.execute(
+                    "INSERT INTO live_events(recorded_at,name,actor,client_id,detail) VALUES(?,?,?,?,?)",
+                    (time.time(), state, owner, client, json.dumps({"action": order["action"]})),
                 )
 
     return router

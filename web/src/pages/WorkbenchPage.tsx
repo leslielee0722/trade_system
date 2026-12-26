@@ -1,4 +1,5 @@
-import type { LiveAccount } from "./ManualLivePage";
+import { LiveLimitsSummary } from "./LiveRecords";
+import type { LiveAccount } from "../hooks/useManualLive";
 import { LiveActivity, LiveCandidates, LiveHoldings, LiveMetrics, LiveRisk } from "../components/LiveAccountViews";
 import { displayCode } from "../utils/labels";
 import {
@@ -192,7 +193,7 @@ export function WorkbenchPage({
         <section aria-label="账户概况" className="panel overview-account">
           <div className="between account-health">
             {live ? <span className="row red"><ShieldCheck size={17}/>
-              {live.readable ? "OKX 实盘 · 逐笔人工确认" : "实盘账户待核验"}</span> : !events.hasActiveAlert && (
+              {live.readable ? "OKX 实盘 · "+live.desk?.account : "实盘账户待核验"}</span> : !events.hasActiveAlert && (
               <span className="row green" role="status"><ShieldCheck size={17} />
                 {events.banner.id === "LOCAL_READY" ? "本地账本就绪" : "保护核对一致 · 允许 OKX 增仓"}
               </span>
@@ -280,6 +281,7 @@ export function WorkbenchPage({
             {account ? <>
               <LiveActivity {...account} compact/>
               <LiveCandidates {...account}/>
+              {live?.readable && live.desk && <LiveLimitsSummary desk={live.desk} tz={tz}/>}
               {live?.readable && <LiveHoldings {...account} compact/>}
             </> : <>
             <PaperActivity compact data={data} tz={tz} onNavigate={onNavigate} />

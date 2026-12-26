@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Briefcase, CandlestickChart, LayoutGrid, Search } from "lucide-react";
 import type { DashboardPayload } from "../api";
 import { PAGE_LABELS, type CrossPageContext, type PrimaryPage } from "../types/navigation";
-import type { LiveAccount } from "../pages/ManualLivePage";
+import type { LiveAccount } from "../hooks/useManualLive";
 import { MARKET_LABELS, resolveDefaultInstId } from "../utils/format";
 import { displayCode } from "../utils/labels";
 import { Dialog } from "./Dialog";
@@ -44,7 +44,7 @@ function destinations(data: DashboardPayload, live?: LiveAccount): Destination[]
   }));
   const holdings = live
     ? (live.desk?.positions ?? []).map((p) => ({
-        inst_id: resolveDefaultInstId(p.market, p.symbol),
+        inst_id: p.inst_id || resolveDefaultInstId(p.market, p.symbol),
         direction: p.direction,
       }))
     : (data.global.okx_positions ?? []);

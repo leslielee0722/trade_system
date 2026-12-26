@@ -5,7 +5,7 @@ umask 077
 cd "$(dirname "$0")/.."
 root="$PWD"
 revision="$(git rev-parse HEAD)"
-cases=(tests/test_paper_e2e.py tests/test_round3_reliability.py tests/test_credit_paper.py tests/test_manual_live.py)
+cases=(tests/test_paper_e2e.py tests/test_round3_reliability.py tests/test_credit_paper.py tests/test_manual_live.py tests/test_live_safety.py tests/test_live_calendar.py)
 case "${1:-}" in
     --full) cases=(tests) ;;
     "") ;;

@@ -2350,3 +2350,82 @@ html { scroll-padding-block-start: 78px; }
 .live-evidence .queue-item > strong, .live-evidence .holding-quantities { margin-left: auto; }
 .live-evidence .queue-item:last-child { border-bottom: none; }
 .account-rows .candidate-prices { margin: 3px 0; font-variant-numeric: tabular-nums; }
+
+/* Verified live records share the normal account layout. */
+.live-limits { padding-block: 0; }
+.live-limits > summary {
+  display: grid;
+  grid-template-columns: auto 1fr 16px;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  list-style: none;
+  color: var(--muted);
+  min-height: 46px;
+  padding-block: 10px;
+}
+.live-limits > summary::-webkit-details-marker { display: none; }
+.live-limits > summary span:first-child { font-size: 14px; font-weight: 600; color: var(--text-0); }
+.live-limits[open] > summary svg { transform: rotate(180deg); }
+.live-limits[open] { padding-bottom: 15px; }
+.live-stats {
+  display: grid;
+  grid-template-columns: repeat(4,minmax(0,1fr));
+  gap: 14px;
+  margin: 12px 0;
+}
+.live-stats dt { color: var(--muted); font-size: 12px; }
+.live-stats dd { font-size: 15px; font-weight: 580; margin-top: 2px; }
+.live-holding .live-stats, .live-contract { border-radius: 7px; background: var(--bg-inset); padding: 14px; }
+.live-contract strong { font-size: 16px; }
+.live-contract p, .live-disclosure { font-size: 13px; color: var(--muted); }
+.live-contract .live-stats { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.live-contract .live-stats:last-child { margin-bottom: 0; }
+.live-check p.live-disclosure { margin: 0; color: var(--amber); }
+.live-records details { margin-top: 12px; }
+.live-records article small { margin-top: 4px; }
+.live-records p { font-size: 13px; }
+
+.live-contract .live-stats, .live-holding .live-stats { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.live-stats dd { margin-left: 0; }
+.live-records article small { display:block; }
+.live-records code { font-family: ui-monospace,monospace; font-size: 12px; user-select: all; }
+.live-limits, .live-stats, .live-records { overflow-wrap: anywhere; min-width: 0; }
+.live-limits > small { display:block; margin-top:4px; }
+.live-check input[aria-invalid=true] { border-color:var(--red); }
+.live-check small.red { color:var(--red); }
+.live-check summary, .account-notice .link-btn { min-height: 36px; line-height: 36px; }
+.live-check summary { color:var(--blue); }
+.live-check .live-contract { padding-block: 8px; }
+.live-check .live-contract strong { font-size:15px; }
+.live-desk .account-notice .row { gap:12px; flex-wrap: wrap; }
+@media(max-width:760px) {
+  .live-stats { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .live-limits { padding-inline: 14px; }
+  .live-limits > summary { gap: 1px 4px; grid-template-columns: 1fr 16px; }
+  .live-limits > summary span:nth-child(2) { grid-area: 2 / 1 / 3 / 3; }
+  .live-limits > summary svg { grid-area: 1 / 2; }
+
+  .live-contract, .live-holding .live-stats { padding: 12px; }
+  .live-check summary, .account-notice .link-btn { min-height:44px; line-height:44px; }
+}
+
+/* Fixed slot for the account action */
+.header-ops > .mode-switch + :is(.btn,.chip) { width: 112px; justify-content: center; }
+.live-check .live-contract + button { align-self: flex-start; min-height: 44px; }
+.account-rows article small > span { display:block; }
+@media(max-width:760px){
+  .header-ops > .mode-switch + :is(.btn,.chip) { width: 104px; }
+  .drawer-header:has(.chip.red) { gap: 6px; flex-wrap:wrap; }
+}
+@media(max-width:359px){
+  .header-ops > .mode-switch + :is(.btn,.chip) { width: 87px; }
+  .drawer-header:has(.chip.red) .row { flex-direction:column; gap:2px; }
+}
+
+.account-notice:has(.link-btn) { padding-block: 3px; }
+.account-notice > span { padding-block: 6px; }
+.account-notice .link-btn { flex-shrink: 0; }
+@media (max-width: 760px) {
+  .account-notice:has(.link-btn) { padding-block: 1px; }
+}

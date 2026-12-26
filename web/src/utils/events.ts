@@ -1,6 +1,6 @@
 /* Single Pure Priority Exception & Operational Status Engine (README Section 1 & Section 4) */
 
-import type { DashboardPayload, Direction, Market, ReconcileReport } from "../api";
+import type { DashboardPayload, Direction, Market, OMSOrderItem, ReconcileReport } from "../api";
 import { displayCode, scanGapLabel, workerReason } from "./labels";
 import type { CrossPageContext, DisplayTimezone, PrimaryPage, SnapshotLoadState } from "../types/navigation";
 import {
@@ -79,7 +79,7 @@ export interface OperationalEventsSummary {
   riskBadgeCount: number;
   reconcileFreshness: ReturnType<typeof evaluateFreshness>;
   monitorFreshness: ReturnType<typeof evaluateFreshness>;
-  pendingOmsList: ReturnType<typeof pendingOrders>;
+  pendingOmsList: OMSOrderItem[];
   pendingOmsCount: number;
   effectiveOkxAllowed: boolean;
   coverageRows: ProtectionEvidence[];

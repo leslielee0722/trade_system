@@ -209,9 +209,10 @@ try {
   await job.getByText("历史与未完结批次记录", {exact:false}).click();
   await button("earlier-run").click();
   await visible("历史待核查");
-  await job.getByText("12 / 69", {exact:true}).first().waitFor();
+  const currentCoverage = job.locator(".queue-list strong.mono");
+  await currentCoverage.filter({hasText: /^12 \/ 69$/}).waitFor();
   await button("返回最新批次").click();
-  await job.getByText("69 / 69", {exact:true}).waitFor();
+  await currentCoverage.filter({hasText: /^69 \/ 69$/}).waitFor();
   await page.setViewportSize({width:390,height:844});
   await nav("更多");
   await checkWidths("more");

@@ -327,11 +327,13 @@ try {
   await page.goto(base);
   await page.getByRole("button", { name: "美股合约扫描任务" }).click();
   const batch = page.getByRole("region", { name: "扫描任务批次详情" });
-  await batch.getByText("32 / 32", { exact: true }).waitFor();
+  // The history table can include the current job before the initial paint.
+  const currentCoverage = batch.locator(".queue-list strong.mono");
+  await currentCoverage.filter({ hasText: /^32 \/ 32$/ }).waitFor();
   await batch.getByText("历史与未完结批次记录", { exact: false }).click();
   await batch.getByRole("button", { name: "previous-US", exact: true }).click();
   await batch.getByText("美股休市日与全天交易的永续合约交易日不一致", { exact: false }).waitFor();
-  assert.equal(await batch.locator("strong").filter({ hasText: "25 / 25" }).count(), 1);
+  await currentCoverage.filter({ hasText: /^25 \/ 25$/ }).waitFor();
   assert.equal(await batch.getByText("尚有 0 个", { exact: false }).count(), 0);
   await batch.getByText("查看原始原因", { exact: true }).click();
   await batch.getByText(previousJob.end_reason, { exact: true }).waitFor();

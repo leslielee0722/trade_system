@@ -6,6 +6,7 @@
 | 手机概览 | [模拟账户](images/terminal-workbench-390.png) | [实盘账户](images/terminal-live-390.png) |
 | 信号与图表 | [电脑](images/terminal-signals-1440.png) · [手机](images/terminal-signals-390.png) | [电脑](images/terminal-live-signals-1440.png) · [手机](images/terminal-live-signals-390.png) |
 | 操作面板 | [放大图表](images/terminal-chart-390.png) | [逐笔确认](images/terminal-live-check-390.png) · [平仓核销](images/terminal-live-closed-390.png) |
+| 成交回执 | [模拟执行](images/terminal-paper-activity-390.png) | [核对本笔持仓与止损](images/terminal-live-receipt-390.png) |
 
 截图使用生产构建与虚构账户、行情和持仓。真实系统的操作步骤见[使用指南](README.md)。[早期原型](prototype.html)仅用于比较布局。
 

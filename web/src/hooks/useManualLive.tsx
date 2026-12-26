@@ -4,6 +4,7 @@ import { DecisionDialog } from "../components/DecisionDialog";
 import { pendingOrders } from "../utils/format";
 import { liveOrders, liveCandidates } from "../utils/account";
 import { api, type DashboardPayload, type LiveChoice, type LiveDesk } from "../api";
+import type { CrossPageContext } from "../types/navigation";
 
 import { isPositive } from "../utils/inputs";
 
@@ -27,7 +28,47 @@ type Props = {
   onExit: () => void;
 };
 type Operation = "preview" | "confirm" | "reconcile" | "resume";
-type Notice = { text: string; alarm?: boolean; verified?: boolean };
+type Notice = {
+  text: string;
+  alarm?: boolean;
+  verified?: boolean;
+  receipt?: { account: string; instId: string; clOrdId: string };
+};
+
+type Destination = {
+  page: "positions" | "orders" | "activity";
+  context: CrossPageContext;
+  label: string;
+};
+
+function receiptDestination(
+  notice: Notice | undefined,
+  desk: LiveDesk | undefined,
+  orders: ReturnType<typeof liveOrders>,
+): Destination | undefined {
+  const receipt = notice?.receipt;
+  if (!receipt || !desk || receipt.account !== desk.account) return;
+  const { clOrdId, instId } = receipt;
+  const execution = desk.confirmations.find((c) => c.client_id === clOrdId && c.inst_id === instId);
+  const order = orders.find((o) => o.cl_ord_id === clOrdId && o.inst_id === instId);
+  // Reduce-only requests can have an execution record before there is any OMS row.
+  if (execution && (execution.action === "CLOSE" || !order)) {
+    return {
+      page: "activity",
+      context: { market: execution.market, clOrdId },
+      label: execution.action === "CLOSE" ? "查看平仓进度" : "查看执行记录",
+    };
+  }
+  if (!order) return;
+  const position = notice.verified && execution && desk.positions.find(
+    (p) => p.inst_id === instId && p.market === execution.market &&
+      p.symbol === execution.symbol && p.direction === execution.direction && !p.closing,
+  );
+  if (position) {
+    return { page: "positions", context: { instId, direction: position.direction }, label: "查看持仓与止损" };
+  }
+  return { page: "orders", context: { section: "oms", clOrdId, instId }, label: "查看本笔委托" };
+}
 
 export function useManualLive({ enabled, snapshot, stale, onExit, onRetry }: Props) {
   const [updatedAt, setUpdatedAt] = useState<string | null>(null);
@@ -139,6 +180,7 @@ export function useManualLive({ enabled, snapshot, stale, onExit, onRetry }: Pro
         if (!active) return;
         if (!validDesk(info)) throw new Error("实盘数据缺失");
         setDesk(info);
+        setNotice((prev) => prev?.receipt && prev.receipt.account !== info.account ? undefined : prev);
         setUpdatedAt(new Date(info.server_time * 1000).toISOString());
         setAsOf(start);
         setLoadError(false);
@@ -338,21 +380,23 @@ export function useManualLive({ enabled, snapshot, stale, onExit, onRetry }: Pro
         const ticket = review.ticket;
         clearChoice();
         const reply = await api.liveConfirm(ticket.ticket);
-        if (!reply.cl_ord_id || !reply.status) throw new Error("委托回报不完整");
+        if (typeof reply.cl_ord_id !== "string" || !reply.cl_ord_id.trim() || !reply.status)
+          throw new Error("委托回报不完整");
+        // Only the returned order ID is navigable. Never put a submit token in history or notices.
+        const receipt = { account: ticket.account, instId: ticket.inst_id, clOrdId: reply.cl_ord_id };
         const protectedFill =
           ticket.action === "OPEN" && reply.status === "FILLED" && reply.protection?.state === "PROTECTED_OK";
-        setNotice(
-          protectedFill
-            ? { text: "已成交 · 本笔止损保护已核验，完整对账请查看持仓", verified: true }
-            : reply.status === "REDUCE_SUBMITTED"
-              ? { text: "平仓已提交，正在等待成交和持仓核对。" }
-              : reply.status === "CANCELED"
-                ? { text: "委托已取消，未成交。" }
-                : {
-                    alarm: true,
-                    text: status(reply.status) + " · 请立即核对 OKX 的成交和止损状态，切勿重复提交。",
-                  },
-        );
+        const result: Notice = protectedFill
+          ? { text: "已成交 · 本笔止损保护已核验", verified: true }
+          : reply.status === "REDUCE_SUBMITTED"
+            ? { text: "平仓已提交，正在等待成交和持仓核对。" }
+            : reply.status === "CANCELED"
+              ? { text: "委托已取消，未成交。" }
+              : {
+                  alarm: true,
+                  text: status(reply.status) + " · 请立即核对 OKX 的成交和止损状态，切勿重复提交。",
+                };
+        setNotice({ ...result, receipt });
       }
     } catch (e) {
       setNotice({
@@ -418,7 +462,12 @@ export function useManualLive({ enabled, snapshot, stale, onExit, onRetry }: Pro
     return noOpen ? "新增实盘仓位已暂停，请核查账户或系统风险锁。" : "";
   }
   const accountReason = explainStatus();
-  const feedback = (reviewPending?: () => void, reviewRisk?: () => void) => (
+  const destination = readable ? receiptDestination(notice, desk, orders) : undefined;
+  const feedback = (
+    reviewPending: (() => void) | undefined,
+    reviewRisk: (() => void) | undefined,
+    navigate: (page: Destination["page"], context: CrossPageContext) => void,
+  ) => (
     <>
       {accountReason && (
         <div
@@ -482,17 +531,23 @@ export function useManualLive({ enabled, snapshot, stale, onExit, onRetry }: Pro
                 ? "上次核验结果已失效，请刷新实盘状态。"
                 : error || message}
           </span>
-          {!busy && (
-            <button
-              className="link-btn"
-              aria-label="关闭操作结果"
-              onClick={() => {
-                setNotice(undefined);
-              }}
-            >
+          {!busy && <div className="receipt-actions">
+            {destination && (
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => {
+                  setNotice(undefined);
+                  navigate(destination.page, destination.context);
+                }}
+              >
+                {destination.label}
+              </button>
+            )}
+            <button type="button" className="link-btn" aria-label="关闭操作结果" onClick={() => setNotice(undefined)}>
               知道了
             </button>
-          )}
+          </div>}
         </div>
       )}
     </>

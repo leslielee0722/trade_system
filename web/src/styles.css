@@ -2321,6 +2321,8 @@ html { scroll-padding-block-start: 78px; }
 .account-result { position: sticky; top: 66px; z-index: 12; box-shadow: 0 3px 16px #17396610; }
 .account-result > span { overflow-wrap: anywhere; }
 .account-result button { flex-shrink: 0; }
+.receipt-actions { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.receipt-actions button:first-child:not(:only-child) { font-weight: 650; }
 
 .title-and-account { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; min-width: 0; }
 .chart-range button[aria-pressed="true"] { background: var(--accent-dim); color: #0645bf; font-weight: 620; }

@@ -414,7 +414,7 @@ export function LiveActivity({
         <div className="between activity-filter">
           <input
             type="search"
-            placeholder="搜索代码或合约"
+            placeholder="搜索代码、合约或单号"
             aria-label="搜索实盘标的"
             value={filter.query}
             maxLength={64}

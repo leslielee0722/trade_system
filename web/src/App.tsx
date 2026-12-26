@@ -583,7 +583,7 @@ export default function App() {
           ...prev,
           activityFilter: {
             venue: ctx.market ? (ctx.market === "A_SHARE" ? "AS01" : "OKX") : "ALL",
-            query: ctx.symbol ?? "",
+            query: ctx.clOrdId ?? ctx.symbol ?? "",
             signalMarket: ctx.market,
             signalDate: ctx.signalDate,
           },
@@ -983,6 +983,7 @@ export default function App() {
             ? undefined
             : () => handleNavigate("orders", { section: "oms", pendingOnly: true }),
           page === "risk" ? undefined : () => handleNavigate("risk", { section: "reconcile" }),
+          handleNavigate,
         )}
         {/* 4-State Snapshot Rendering Branch */}
         {snapshotState === "LOADING" && !data ? (

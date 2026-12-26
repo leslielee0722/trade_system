@@ -126,6 +126,15 @@ try {
   });
   await page.getByText(/止损保护已核验/).waitFor();
   assert.equal(sends.length, 1);
+  await button("查看持仓与止损").waitFor();
+  await checkWidths("live-receipt");
+  await click("查看持仓与止损");
+  await page.locator('[aria-label="持仓与委托总览"] .row-target-highlight').waitFor();
+  assert.equal(await button("关闭操作结果").count(), 0);
+  await page.goBack();
+  await page.locator('main[data-page="workbench"]').waitFor();
+  assert.equal(await button("确认实盘下单").count(), 0);
+  assert.equal(sends.length, 1);
   await click("核对实盘与保护单");
   await page.getByText("实盘持仓与止损核对一致", { exact: true }).waitFor();
   assert.equal(await button("核对开仓").count(), 0);
@@ -147,6 +156,16 @@ try {
     .first()
     .waitFor();
   assert.equal(sends.length, 2);
+  await click("查看平仓进度");
+  const closeKey = await page.getByLabel("搜索实盘标的").inputValue();
+  assert(closeKey && !page.url().includes(closeKey));
+  const closeRows = page.locator(".live-records article");
+  assert.equal(await closeRows.count(), 1);
+  assert((await closeRows.first().innerText()).includes(closeKey));
+  assert.equal(await button("关闭操作结果").count(), 0);
+  await page.goBack();
+  await page.locator('main[data-page="workbench"]').waitFor();
+  assert.equal(await button("确认实盘下单").count(), 0);
   await click("返回模拟盘");
   await click("切换到 OKX 实盘");
   await page

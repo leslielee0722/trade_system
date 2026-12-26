@@ -265,6 +265,73 @@ try {
   assert.equal(await view(), "signals");
   mark("K 线缩放和读数不重置，返回先关闭确认面板，前进不恢复委托草稿");
   await page.setViewportSize({ width: 390, height: 844 });
+  const previousDesk = structuredClone(manualDesk);
+  const previousNVDA = structuredClone(manualDesk.signals[0]);
+  await go("signals", ".price-canvas canvas");
+  manualDesk.signals[0].direction = "SHORT";
+  manualDesk.signals[0].stop_price = 150;
+  await liveMode();
+  await button("查看当前信号").waitFor();
+  assert.equal(await button("预检与下单").count(), 0);
+  await button("查看当前信号").click();
+  await button("预检与下单").waitFor();
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  await paperMode();
+  await button("查看当前信号").waitFor();
+  assert(await button("预检与下单").isDisabled());
+  await button("查看当前信号").click();
+  await button("查看同标的模拟记录").waitFor();
+
+  manualDesk.signals = manualDesk.signals.slice(1);
+  manualDesk.orders[0].state = "SUBMITTED";
+  manualDesk.confirmations[0].client_id = "DIFFERENT-ID";
+  await liveMode();
+  await page.getByText("当前标的没有可开仓的实盘候选。").waitFor();
+  assert.equal(await button("核对这笔实盘委托").count(), 0);
+  manualDesk.confirmations[0].client_id = manualDesk.orders[0].cl_ord_id;
+  await button("更新状态").click();
+  await button("核对这笔实盘委托").click();
+  const exactOrder = page.locator("#order-records tbody .row-target-highlight");
+  await exactOrder.first().waitFor();
+  assert.match(await exactOrder.first().innerText(), /REAL-REC-78/);
+  assert(!page.url().includes("REAL-REC-78"));
+  await page.goBack();
+  await button("核对这笔实盘委托").waitFor();
+
+  manualDesk.orders[0].state = "FILLED";
+  manualDesk.positions.push({
+    market: previousNVDA.market, symbol: previousNVDA.symbol, direction: previousNVDA.direction,
+    position_id: "local-test-2", inst_id: "NVDA-USDT-SWAP", contracts: 2, quantity: 2,
+    avg_entry_price: 147, current_stop_price: 138.11, closing: false,
+  });
+  await button("更新状态").click();
+  await button("查看当前持仓").waitFor();
+  assert.equal(await button("预检与下单").count(), 0);
+  assert.equal(await page.getByText(/原信号已变化/).count(), 0);
+  await button("查看当前持仓").click();
+  const held = page.locator('[aria-label="持仓与委托总览"] .row-target-highlight');
+  await held.waitFor();
+  assert.match(await held.innerText(), /NVDA/);
+  await page.goBack();
+  await button("查看当前持仓").waitFor();
+  manualDesk.positions.pop();
+  await button("更新状态").click();
+  await button("查看同标的实盘记录").click();
+  await activitySearch.waitFor();
+  assert.equal(await activitySearch.inputValue(), "NVDA");
+  Object.assign(manualDesk, previousDesk);
+  await go("signals", ".price-canvas canvas");
+  await liveMode();
+  await button("预检与下单 · MSFT · 做多").click();
+  await review.waitFor();
+  assert.match(await review.innerText(), /MSFT/);
+  await button("取消", review).click();
+  await review.waitFor({ state: "detached" });
+  await page.getByText("信号复核 · MSFT").waitFor();
+  await slider.waitFor();
+  await paperMode();
+  await slider.waitFor();
+  mark("换盘不默认采用反向信号，委托、持仓和历史只定位当前账户的对应记录");
   await button("筛选标的").click();
   const field = page.getByLabel("快速筛选标的", { exact: true });
   await field.fill("英伟达");

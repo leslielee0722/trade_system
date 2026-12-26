@@ -12,6 +12,7 @@ import {
   type PolicyIntelPayload,
 } from "../api";
 import { CandidateList } from "../components/CandidateList";
+import { ChartAccountStatus } from "../components/ChartAccountStatus";
 import { KlineChart } from "../components/KlineChart";
 import { OperationalBanner } from "../components/OperationalBanner";
 import type { OrderDrawerSeed } from "../components/OrderDrawer";
@@ -1044,19 +1045,12 @@ export function SignalsChartsPage({
                     <p>最迟有效至 <TimeText value={new Date(realSignal.signal_deadline * 1000).toISOString()} tz={tz} compact={false}/></p>}
                   {realSignal.reason && <p>{realSignal.reason}</p>}
                   {realSignal.confirmed_at && <small>信号确认 <TimeText value={realSignal.confirmed_at} tz={tz} compact={false}/></small>}
-                </> : <div className="empty-state">
-                  {state.selectedMarket==="A_SHARE"?"A 股仅支持模拟交易，当前可查看行情。"
-                  : !live.desk ? "正在核对实盘候选。" : expiredSelection ? "原信号已变化，请从列表重新选择。"
-                  : "当前标的没有可开仓的实盘候选。"}
-                </div>}
-                {!!live.desk?.positions.some(p=>p.symbol===state.selectedSymbol && p.market===state.selectedMarket) &&
-                  <button className="link-btn" onClick={()=>onNavigate("positions",{market:state.selectedMarket,
-                    symbol:state.selectedSymbol})}>查看当前持仓</button>}
+                </> : <ChartAccountStatus live={live} state={state} signals={allSignals}
+                  select={selectSymbolAndSignal} navigate={onNavigate} />}
               </section>
             )}
             {state.selectedSymbol && !live && (
             <section className="panel" aria-label="信号复核">
-              {expiredSelection && <p role="alert" className="warn-box">原信号已变化，请从列表重新选择。</p>}
               <div className="between" style={{ marginBottom: 10 }}>
                 <h2>信号复核 · {state.selectedSymbol}</h2>
                 <button aria-haspopup="dialog"
@@ -1085,6 +1079,8 @@ export function SignalsChartsPage({
                 </button>
               </div>
 
+              {expiredSelection && <ChartAccountStatus state={state} signals={filteredSignals}
+                select={selectSymbolAndSignal} navigate={onNavigate} />}
               {activeSignal?.approved && <button type="button" className="link-btn" onClick={() =>
                 onNavigate("activity", { market: activeSignal.market, symbol: activeSignal.symbol, signalDate: activeSignal.signal_date })}>
                 查看同标的模拟记录
@@ -1318,13 +1314,15 @@ export function SignalsChartsPage({
                           <button aria-haspopup="dialog"
                             type="button"
                             className="btn btn-sm"
+                            aria-label={`预检与下单 · ${sig.symbol} · ${side(sig.direction)}`}
                             disabled={!sig.approved || live?.busy || live?.noOpen || !!restricted}
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (!isSelected) selectSymbolAndSignal(sig);
                               openOrderFor(sig);
                             }}
                           >
-                            预览下单
+                            预检与下单
                           </button>
                         </div>
                       </div>

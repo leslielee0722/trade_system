@@ -7,9 +7,10 @@ import math
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from quant_system._vendor.ptrade import core, service, store
@@ -18,6 +19,7 @@ from quant_system._vendor.ptrade.datasource import DataUnavailable
 from quant_system._vendor.ptrade.engine import Engine, OrderRequest
 from quant_system.core.models import Market
 from quant_system.execution.credit_quotes import CreditQuotes
+from quant_system.execution.okx_adapter import resolve_okx_inst_id
 
 log = logging.getLogger(__name__)
 
@@ -45,8 +47,30 @@ def build_credit_router(data_dir: Path, cash: float, kill_switch, ledger=None):
     )
 
     @router.get("/automation")
-    def automation():
-        return {"enabled": ledger.credit_enabled(), "records": ledger.paper_records()}
+    def automation(
+        venue: Literal["AS01", "OKX"] | None = None,
+        q: Annotated[str, Query(max_length=64)] = "",
+        market: Market | None = None,
+    ):
+        query = q.strip().upper()
+        symbols = ()
+        if market:
+            expected = "AS01" if market == Market.A_SHARE else "OKX"
+            if not query or (venue and venue != expected):
+                raise HTTPException(422, "信号标的或模拟账户不匹配")
+            venue = expected
+            aliases = {query}
+            if market != Market.A_SHARE:
+                contract = resolve_okx_inst_id(market, query)
+                aliases.add(contract)
+                if market == Market.US_STOCK and not query.endswith("-SWAP"):
+                    aliases.add("X" + contract)
+            symbols = tuple(sorted(aliases))
+        limit = 60
+        records = ledger.paper_records(
+            limit + 1, venue=venue, query=query, symbols=symbols, market=market,
+        )
+        return {"enabled": ledger.credit_enabled(), "records": records[:limit], "has_more": len(records) > limit}
 
     @router.put("/automation")
     def configure(req: Automation):
@@ -67,7 +91,7 @@ def build_credit_router(data_dir: Path, cash: float, kill_switch, ledger=None):
                 if ledger.credit_in_doubt():
                     raise HTTPException(409, "存在待核对的模拟委托")
             ledger.set_credit_enabled(req.enabled)
-            return automation()
+            return automation(venue="AS01")
 
     def check(state, expected=None):
         audit = service.consistency(cfg)

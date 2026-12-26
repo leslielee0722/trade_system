@@ -106,7 +106,7 @@ export function SettingsPage({
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
   const [passphrase, setPassphrase] = useState("");
-  const [simulated, setSimulated] = useState(data.okx_config?.simulated ?? true);
+  const simulated = true;
   const [proxyUrl, setProxyUrl] = useState(data.okx_config?.proxy_url ?? "");
   const [tdMode, setTdMode] = useState<"cross" | "isolated">(data.okx_config?.td_mode ?? "cross");
   const [okxFeedback, setOkxFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
@@ -939,26 +939,7 @@ export function SettingsPage({
               密钥仅保存在服务端 <code>.env</code>（权限 600）；存在在途仓位或未确认委托时服务端禁止切换交易账户。
             </div>
 
-            <label
-              style={{
-                display: "flex",
-                alignItems: "flex-start",
-                gap: 8,
-                marginBottom: 12,
-                fontSize: 13,
-                cursor: "pointer",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={simulated}
-                onChange={(e) => setSimulated(e.target.checked)}
-                style={{ marginTop: 3 }}
-              />
-              <span>
-                使用 OKX 官方模拟盘（<code>x-simulated-trading: 1</code>；切换实盘将自动禁用自动交易并重置对账为待核对）
-              </span>
-            </label>
+            <p>这里只保存 OKX 模拟盘密钥。实盘使用服务端独立密钥，在顶部「模拟盘 ⇄ 实盘」逐笔确认。</p>
 
             <div className="form-grid">
               <div className="field">

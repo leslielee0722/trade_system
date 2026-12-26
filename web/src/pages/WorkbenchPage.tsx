@@ -8,6 +8,7 @@ import {
   Eye,
   Gauge,
   Shield,
+  ShieldCheck,
   TrendingDown,
   TrendingUp,
   Wallet,
@@ -17,6 +18,7 @@ import { ActionPlaybookPanel } from "../components/ActionPlaybookPanel";
 import { WatchPool } from "../components/Discipline";
 import { OperationalBanner } from "../components/OperationalBanner";
 import type { OrderDrawerSeed } from "../components/OrderDrawer";
+import { PaperActivity } from "../components/PaperActivity";
 import { MarketCapacity } from "../components/RiskMetrics";
 import { ScanCoveragePanel } from "../components/ScanCoveragePanel";
 import { TimeText } from "../components/TimeText";
@@ -42,6 +44,7 @@ import {
 export type { PrimaryPage };
 
 interface Props {
+  view: "workbench" | "budget" | "watch";
   data: DashboardPayload;
   events: OperationalEventsSummary;
   snapshotState: SnapshotLoadState;
@@ -71,6 +74,7 @@ function renderQueueIcon(kind: PriorityQueueItem["iconKind"]) {
 }
 
 export function WorkbenchPage({
+  view,
   data,
   events,
   snapshotState,
@@ -88,7 +92,7 @@ export function WorkbenchPage({
   const okxStatus =
     data.global.okx_status || (data.global.okx_demo_connected ? "CONNECTED_DEMO" : "DISCONNECTED");
   const isDemo = data.okx_config?.simulated ?? true;
-  const recStatus = data.execution_permission?.reconcile_status || data.last_reconcile?.status || "NEVER_RUN";
+  const recStatus = events.effectiveRecStatus;
   const recMeta = RECONCILE_STATUS_META[recStatus] || RECONCILE_STATUS_META.NEVER_RUN;
   const ddTier = pr?.dd_tier || "NORMAL";
   const ddMeta = DD_TIER_META[ddTier] || DD_TIER_META.NORMAL;
@@ -105,10 +109,10 @@ export function WorkbenchPage({
   const connected = okxStatus.startsWith("CONNECTED");
   const localOnly = !data.okx_config?.configured && okxStatus === "DISCONNECTED";
   const fundsFallback = "待核验";
-  const notification = events.fiveStatuses.find((item) => item.key === "notify");
   // Scan issues have their own market buttons. Keep other unresolved items visible.
   const urgent = events.priorityQueue.filter((item) =>
-    item.id !== "q-lost-verify" && !item.id.startsWith("q-scan-") &&
+    item.id !== "q-lost-verify" &&
+    !item.id.startsWith("q-scan-") &&
     !(events.banner.id === "RECONCILE_PROTECTION_GAP" && item.id.startsWith("q-cov-") &&
       item.context.instId === events.banner.context?.instId && item.context.direction === events.banner.context?.direction) &&
     (item.chipTone === "red" || item.chipTone === "amber")
@@ -133,15 +137,17 @@ export function WorkbenchPage({
 
   return (
     <div className="stack">
-      {/* 1. Single-Source Highest-Priority Event Banner (Answers: Where is the problem? What next?) */}
-      <OperationalBanner
-        banner={events.banner}
-        currentPage="workbench"
-        onNavigate={onNavigate}
-        onRetrySnapshot={onRetrySnapshot}
-        retrying={retryingSnapshot}
-      />
+      {events.hasActiveAlert && (
+        <OperationalBanner
+          banner={events.banner}
+          currentPage={view}
+          onNavigate={onNavigate}
+          onRetrySnapshot={onRetrySnapshot}
+          retrying={retryingSnapshot}
+        />
+      )}
 
+      {view === "workbench" && <>
       {urgent.length > 0 && (
         <section className="panel" aria-label="优先核查">
           <div className="between" style={{ marginBottom: 10 }}>
@@ -174,7 +180,23 @@ export function WorkbenchPage({
       )}
 
       {!isLost && (
-        <section aria-label="账户概况" className="panel daily-metrics">
+        <section aria-label="账户概况" className="panel overview-account">
+          <div className="between account-health">
+            {!events.hasActiveAlert && (
+              <span className="row green" role="status"><ShieldCheck size={17} />
+                {events.banner.id === "LOCAL_READY" ? "本地账本就绪" : "保护核对一致 · 允许 OKX 增仓"}
+              </span>
+            )}
+            <div className="row">
+              <button className="link-btn" onClick={() => onNavigate("watch", {})}>
+                观察池 <ChevronRight size={14} />
+              </button>
+              <button className="link-btn" onClick={() => onNavigate("budget", {})}>
+                风险预算 <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="daily-metrics">
           {localOnly ? (
             <>
               <button className="daily-link" onClick={() => onNavigate("positions")}>
@@ -225,18 +247,19 @@ export function WorkbenchPage({
               <i style={{ width: Math.min(100, reservedTotalPct / Math.max(0.01, maxBaseCapPct) * 100) + "%" }} />
             </div>}
           </div>
+          </div>
         </section>
       )}
 
       <div className="daily-grid">
-      <ActionPlaybookPanel
-        isLost={isLost}
-        refreshTrigger={JSON.stringify([data.scanned_at, data.position_monitors?.map((p) => [p.position_id, p.current_stop_price, p.quantity])])}
-        onNavigate={onNavigate}
-        onRefresh={onRefresh}
-        onToast={onToast}
-      />
-
+        {!isLost && <PaperActivity compact data={data} tz={tz} onNavigate={onNavigate} />}
+        <ActionPlaybookPanel
+          isLost={isLost}
+          refreshTrigger={JSON.stringify([data.scanned_at, data.position_monitors?.map((p) => [p.position_id, p.current_stop_price, p.quantity])])}
+          onNavigate={onNavigate}
+          onRefresh={onRefresh}
+          onToast={onToast}
+        />
         <ScanCoveragePanel
           snapshot={data}
           rows={events.scanRows}
@@ -246,11 +269,10 @@ export function WorkbenchPage({
           currentPage="workbench"
           onNavigate={onNavigate}
         />
-
       </div>
+      </>}
 
-      <details className="panel-disclosure">
-        <summary>运行状态与风险预算 · OKX {isLost ? "待核验" : data.okx_auto?.enabled ? "自动交易开启" : "自动交易关闭"} · 外部通知{notification?.value ?? "待核验"}</summary>
+      {view === "budget" && <>
       <section className="panel status-strip" aria-label="五项运行状态">
         {events.fiveStatuses.map((st) => (
           <div key={st.key}>
@@ -414,19 +436,9 @@ export function WorkbenchPage({
         </div>
       )}
 
-      </details>
+      </>}
 
-      {/* 5. Secondary Explanations & Quick Tables Collapsed Below the Fold (Preserves 100% Detail Without First-Screen Clutter!) */}
-      {!isLost && (
-        <details className="panel-disclosure">
-          <summary>
-            观察池与策略详情
-            <span className="muted" style={{ fontWeight: 400, marginLeft: 8, fontSize: 12.5 }}>
-              （候选 {approvedSignals.length} · 在途持仓 {(data.position_monitors || []).length} · 观察池{" "}
-              {data.watchlist?.length ?? 0}）
-            </span>
-          </summary>
-
+      {view === "watch" && !isLost && (
           <div className="stack" style={{ marginTop: 4 }}>
             {/* Quick Candidate Signals & Open Positions */}
             <div className="grid-2">
@@ -614,7 +626,6 @@ export function WorkbenchPage({
               }
             />
           </div>
-        </details>
       )}
     </div>
   );

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, ClipboardList, ShieldAlert, TrendingUp } from "lucide-react";
+import { CheckCircle2, ClipboardList, ShieldAlert } from "lucide-react";
 import { api, type Market } from "../api";
 import type { CrossPageContext, PrimaryPage } from "../types/navigation";
 import { fmtNum, fmtPrice, MARKET_LABELS } from "../utils/format";
@@ -127,7 +127,8 @@ export function ActionPlaybookPanel({
       aria-busy={loading}
     >
       <div className="between">
-        <h2 className="row"><ClipboardList size={17} /> 今日待办</h2>
+        <h2 className="row"><ClipboardList size={17} />
+          {!loading && !mustExit.length && !adjustments && topCands.length ? "策略候选" : "今日待办"}</h2>
         {loading ? <small role="status">正在核对…</small> : !playbook || candidatesUnknown ? (
           <button className="btn btn-sm" disabled={Boolean(busyKey)} onClick={() => void loadPlaybook()}>重试读取</button>
         ) : empty ? <small>暂无待办或新候选</small> : null}
@@ -231,74 +232,39 @@ export function ActionPlaybookPanel({
             </div>
         </div>}
 
-        {topCands.length > 0 && <div className="record-card candidate-tasks">
-          <div className="between">
-            <strong className="row" style={{ gap: 6 }}>
-              <TrendingUp size={15} /> 新候选
-            </strong>
-            <span className="chip blue">
-              {topCands.length} 个
-            </span>
-          </div>
-            <div className="task-candidates">
-              {topCands.map((cand) => (
-                <div
-                  key={`${cand.market}:${cand.symbol}:${cand.direction}:${cand.signal_date}`}
-                  className="task-candidate"
-                >
-                  <div className="between" style={{ flexWrap: "wrap", gap: 4 }}>
-                    <strong>
-                      {cand.rank_index ? `#${cand.rank_index} ` : ""}
-                      {cand.symbol} {cand.name}
-                    </strong>
-                    <span className="chip" style={{ whiteSpace: "normal" }}>
-                      {MARKET_LABELS[cand.market as Market]}{cand.industry ? " · " + cand.industry : ""}
-                      {cand.industry_max_slots
-                        ? ` (${cand.industry_occupied_slots}/${cand.industry_max_slots}席)`
-                        : ""}
-                    </span>
-                  </div>
-                  <div className="task-quotes">
-                    <span>参考价 <b>{fmtPrice(cand.planned_entry_price)}</b></span>
-                    <span className="amber">{entryLimit(cand.direction, cand.max_chase_open_price)}</span>
-                    <span>止损 <b>{fmtPrice(cand.initial_stop_price)}</b></span>
-                  </div>
-                  <div className="task-candidate-actions">
-                    <small>建议 {cand.suggested_lot_qty ?? "—"} {cand.lot_unit_label} · 约 {fmtNum(cand.estimated_notional_ccy)} {cand.currency}</small>
-                    {cand.is_manual_broker_market && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        onClick={() =>
-                          setFillDraft({
-                            cand,
-                            fillPrice: String(cand.planned_entry_price),
-                            qty: String(cand.suggested_lot_qty),
-                          })
-                        }
-                      >
-                        登记本地成交
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="link-btn"
-                      onClick={() =>
-                        onNavigate("signals", {
-                          section: "signals",
-                          market: cand.market,
-                          symbol: cand.symbol,
-                          direction: cand.direction,
-                          signalDate: cand.signal_date,
-                        })
-                      }
-                    >
-                      查看 K 线
-                    </button>
-                  </div>
+        {topCands.length > 0 && <div className="candidate-list">
+          {topCands.map(cand => (
+            <div key={[cand.market, cand.symbol, cand.direction, cand.signal_date].join(":")} className="candidate-item">
+              <div className="between">
+                <span className="row">
+                  <strong>{cand.symbol} {cand.name}</strong>
+                  <small>{MARKET_LABELS[cand.market as Market]} · 候选</small>
+                </span>
+                <button type="button" className="link-btn" onClick={() =>
+                  onNavigate("signals", { section: "signals", market: cand.market, symbol: cand.symbol,
+                    direction: cand.direction, signalDate: cand.signal_date })}>
+                  看K线
+                </button>
+              </div>
+              <div className="candidate-prices">
+                <span>参考 {fmtPrice(cand.planned_entry_price)}</span>
+                <span>止损 {fmtPrice(cand.initial_stop_price)}</span>
+                <span className="amber">{entryLimit(cand.direction, cand.max_chase_open_price)}</span>
+              </div>
+              <details>
+                <summary>仓位建议{cand.is_manual_broker_market ? "与本地登记" : "与行业名额"}</summary>
+                <div>
+                  {cand.rank_index ? "排名 " + cand.rank_index + " · " : ""}
+                  {cand.industry} {cand.industry_max_slots ? " (" + cand.industry_occupied_slots + "/" + cand.industry_max_slots + "席) · " : ""}
+                  建议 {cand.suggested_lot_qty} {cand.lot_unit_label} · 约 {fmtNum(cand.estimated_notional_ccy)} {cand.currency}
                 </div>
-              ))}
+                {cand.is_manual_broker_market && <button type="button" className="btn btn-sm" onClick={() =>
+                  setFillDraft({ cand, fillPrice: String(cand.planned_entry_price), qty: String(cand.suggested_lot_qty) })}>
+                  登记本地成交
+                </button>}
+              </details>
             </div>
+          ))}
         </div>}
       </div>
       )}

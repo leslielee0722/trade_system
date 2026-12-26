@@ -3,7 +3,10 @@ import {
   ArrowLeft,
   Briefcase,
   CandlestickChart,
+  ChevronRight,
+  Eye,
   FlaskConical,
+  Gauge,
   LayoutGrid,
   LogOut,
   MoreHorizontal,
@@ -17,6 +20,7 @@ import { OperationalBanner } from "./components/OperationalBanner";
 import { OrderDrawer, type OrderDrawerSeed } from "./components/OrderDrawer";
 import { TimeText } from "./components/TimeText";
 import { PositionsOrdersPage } from "./pages/PositionsOrdersPage";
+import { ManualLivePage } from "./pages/ManualLivePage";
 import { ResearchPage } from "./pages/ResearchPage";
 import { RiskReconcilePage } from "./pages/RiskReconcilePage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -54,15 +58,18 @@ function subscribeNav(onChange: () => void) {
   return () => compactNav.removeEventListener("change", onChange);
 }
 
-const VALID_PAGES = new Set<PrimaryPage>([
-  "workbench",
-  "signals",
-  "positions",
-  "risk",
-  "research",
-  "settings",
-  "more",
-]);
+const VALID_PAGES = new Set(Object.keys(PAGE_LABELS));
+const MORE_GROUPS = [
+  { title: "分析与研究", links: [
+    { page: "watch", icon: Eye, note: "观察池、候选与市场方向" },
+    { page: "research", icon: FlaskConical, note: "回测结果、成本和策略对照" },
+  ] },
+  { title: "运行与设置", links: [
+    { page: "budget", icon: Gauge, note: "账户、保护单、风险额度与通知状态" },
+    { page: "settings", icon: SlidersHorizontal, note: "时区、通知、账户连接与自动交易" },
+    { page: "settings", icon: Shield, note: "配置历史和交易规则", audit: true },
+  ] },
+] as const;
 const VALID_MARKETS = new Set<Market>(["A_SHARE", "US_STOCK", "COMMODITY", "BTC"]);
 
 function readSafeUrlState(): {
@@ -165,6 +172,7 @@ export default function App() {
     focusInstId: null,
     focusDirection: null,
     focusClOrdId: null,
+    activityFilter: { venue: "ALL", query: "" },
     showClosed: false,
   });
 
@@ -188,6 +196,7 @@ export default function App() {
   });
 
   const [orderSeed, setOrderSeed] = useState<OrderDrawerSeed | null>(null);
+  const [liveView, setLiveView] = useState(false);
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
 
   const snapshotReqSeqRef = useRef(0);
@@ -292,6 +301,7 @@ export default function App() {
   // Unified Navigate with Cross-Page Context, Scroll Memory & Focus Move
   const handleNavigate = useCallback(
     (nextPage: PrimaryPage, ctx?: CrossPageContext) => {
+      if (nextPage === "positions" && ctx?.section === "oms") nextPage = "orders";
       scrollAndFocusMemRef.current[page] = {
         scrollY: typeof window !== "undefined" ? window.scrollY : 0,
         triggerEl:
@@ -335,13 +345,23 @@ export default function App() {
             };
           });
         }
-      } else if (nextPage === "positions" && ctx) {
+      } else if (nextPage === "activity") {
+        setPositionsState(prev => ({
+          ...prev,
+          activityFilter: {
+            venue: ctx?.market ? (ctx.market === "A_SHARE" ? "AS01" : "OKX") : "ALL",
+            query: ctx?.symbol ?? "",
+            signalMarket: ctx?.market,
+            signalDate: ctx?.signalDate,
+          },
+        }));
+      } else if (nextPage === "positions" || nextPage === "orders") {
         setPositionsState((prev) => ({
           ...prev,
-          focusInstId: ctx.instId || (ctx.market && ctx.market !== "A_SHARE" && ctx.symbol
+          focusInstId: ctx?.instId || (ctx?.market && ctx.market !== "A_SHARE" && ctx.symbol
             ? resolveDefaultInstId(ctx.market, ctx.symbol) : null),
-          focusDirection: ctx.direction || null,
-          focusClOrdId: ctx.clOrdId || null,
+          focusDirection: ctx?.direction || null,
+          focusClOrdId: ctx?.clOrdId || null,
         }));
       } else if (nextPage === "risk" && ctx) {
         setRiskState((prev) => ({
@@ -448,10 +468,22 @@ export default function App() {
 
   const isLost = snapshotState === "STALE_LOST" || snapshotState === "INITIAL_ERROR";
   const isDemo = data?.okx_config?.simulated ?? true;
+  const inPositions = page === "positions" || page === "activity" || page === "orders";
+  const currentNav = inPositions ? "positions" :
+    page === "watch" || page === "budget" ? (mobile ? "more" : "workbench") :
+    mobile && (page === "research" || page === "settings") ? "more" : page;
   const ksActive = Boolean(data?.kill_switch?.active);
   const approvedSignalsCount = !isLost
     ? (data?.entry_signals || []).filter((s) => s.approved).length
     : 0;
+
+  if (liveView && data) return <>
+    <ManualLivePage snapshot={data} stale={isLost} onExit={() => {
+      setLiveView(false);
+      void loadSnapshot(false);
+    }} onFreeze={() => void handleQuickBlockNewOrders()} />
+    {toast && <div className={`toast ${toast.isError ? "error" : ""}`} role="status">{toast.msg}</div>}
+  </>;
 
   return (
     <div className="app-shell">
@@ -472,7 +504,7 @@ export default function App() {
             {NAV_ITEMS.map((item) => {
               if (mobile ? (item.id === "settings" || item.id === "research") : item.id === "more") return null;
               const Icon = item.icon;
-              const active = item.id === page || (item.id === "more" && (page === "research" || page === "settings"));
+              const active = currentNav === item.id;
               const labels = PAGE_LABELS[item.id];
               const badgeCount =
                 item.id === "risk" && data
@@ -504,37 +536,14 @@ export default function App() {
           </nav>
 
           <div className="header-ops">
-            <span
-              className={`chip ${
-                !data || isLost
-                  ? "amber"
-                  : data.okx_config?.configured
-                  ? isDemo
-                    ? "blue"
-                    : "red"
-                  : ""
-              }`}
-            >
-              {!data
-                ? snapshotState === "INITIAL_ERROR"
-                  ? "快照未就绪"
-                  : "加载中"
-                : isLost
-                ? "环境待核验"
-                : data.okx_config?.configured
-                ? isDemo
-                  ? "OKX 模拟盘"
-                  : "OKX 实盘"
-                : "仅本地账本"}
-            </span>
-
-            <small className="desktop-extra">
-              {!data || isLost
-                ? "自动交易待核验"
-                : data.okx_auto?.enabled
-                ? "自动交易开启"
-                : "自动交易关闭"}
-            </small>
+            <button className="btn btn-sm mode-switch" type="button" aria-label="切换到 OKX 实盘"
+              disabled={!data || isLost || !isDemo} onClick={() => {
+                setOrderSeed(null);
+                setLiveView(true);
+                window.scrollTo(0, 0);
+              }}>
+              {!data || isLost ? "环境待核验" : isDemo ? "模拟盘 ⇄ 实盘" : "请核对环境"}
+            </button>
 
             <button
               type="button"
@@ -575,7 +584,7 @@ export default function App() {
             )}
           </div>
 
-          {page === "workbench" && snapshotState === "READY" && (
+          {(page === "workbench" || page === "activity" || page === "orders") && snapshotState === "READY" && (
             <button className="btn btn-sm" disabled={retryingSnapshot} onClick={() => void loadSnapshot(false, true)}>
               <RefreshCw size={14} /> {retryingSnapshot ? "更新中…" : "更新状态"}
             </button>
@@ -611,32 +620,38 @@ export default function App() {
         ) : data ? (
           <>
             {(page === "more" || page === "research") && events.hasActiveAlert && (
-              <div className="page-notice">
+              <div style={{ marginBottom: 16 }}>
                 <OperationalBanner banner={events.banner} currentPage={page} onNavigate={handleNavigate}
                   onRetrySnapshot={() => void loadSnapshot(false, true)} retrying={retryingSnapshot} />
               </div>
             )}
             {page === "more" && (
-              <section className="panel queue-list tools-list" aria-label="研究和系统管理">
-                <button className="queue-item" onClick={() => handleNavigate("research", {})}>
-                  <FlaskConical size={18} />
-                  <span className="queue-item-main"><b>回测与研究</b><small>收益、风险、交易样本与策略总账</small></span>
-                </button>
-                <button className="queue-item" onClick={() => { setSettingsState({ subTab: "notifications" }); handleNavigate("settings", {}); }}>
-                  <SlidersHorizontal size={18} />
-                  <span className="queue-item-main"><b>设置</b><small>时区、通知、账户连接与自动交易</small></span>
-                </button>
-                <button className="queue-item" onClick={() => {
-                  setSettingsState({ subTab: "audit_rules" });
-                  handleNavigate("settings");
-                }}>
-                  <Shield size={18} />
-                  <span className="queue-item-main"><b>变更记录与规则</b><small>查看配置历史和交易规则</small></span>
-                </button>
-              </section>
+              <div className="grid-2 tool-menu">
+                {MORE_GROUPS.map(group => (
+                  <section className="panel" key={group.title}>
+                    <h2>{group.title}</h2>
+                    {group.links.map(link => {
+                      const audit = "audit" in link;
+                      const Icon = link.icon;
+                      const label = audit ? "变更记录与规则" : PAGE_LABELS[link.page].full;
+                      return (
+                        <button className="queue-item" key={label} onClick={() => {
+                          if (link.page === "settings") setSettingsState({ subTab: audit ? "audit_rules" : "notifications" });
+                          handleNavigate(link.page, {});
+                        }}>
+                          <span className="tile"><Icon size={18} /></span>
+                          <span className="queue-item-main"><b>{label}</b><small>{link.note}</small></span>
+                          <ChevronRight size={16} className="muted" />
+                        </button>
+                      );
+                    })}
+                  </section>
+                ))}
+              </div>
             )}
-            {page === "workbench" && (
+            {(page === "workbench" || page === "budget" || page === "watch") && (
               <WorkbenchPage
+                view={page}
                 data={data}
                 events={events}
                 snapshotState={snapshotState}
@@ -671,8 +686,9 @@ export default function App() {
               />
             )}
 
-            {page === "positions" && (
+            {inPositions && (
               <PositionsOrdersPage
+                view={page}
                 data={data}
                 events={events}
                 snapshotState={snapshotState}
@@ -761,6 +777,7 @@ export default function App() {
         <OrderDrawer
           seed={orderSeed}
           snapshot={data}
+          okxAllowed={events.effectiveOkxAllowed}
           tz={tz}
           onClose={() => setOrderSeed(null)}
           onSubmitted={(msg) => {

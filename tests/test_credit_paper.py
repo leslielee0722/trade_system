@@ -152,6 +152,7 @@ def test_dashboard_protects_credit_account(tmp_path, monkeypatch):
     app = create_app(enable_scheduler=False, env_path=tmp_path / ".env")
     with TestClient(app) as c:
         assert c.get(BASE).status_code == 401
+        assert c.get(BASE + "/automation?venue=OKX&q=BTC").status_code == 401
         assert c.post(BASE + "/init", auth=("reader", "reader-test")).status_code == 403
         operator = ("operator", "operator-test")
         assert (

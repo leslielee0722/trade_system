@@ -223,6 +223,7 @@ try {
     const fixtures = {
       "/api/snapshot": snapshot,
       "/api/playbook/today": playbook,
+      "/api/credit-paper/automation": { enabled: true, records: [], has_more: false },
       "/api/research/latest": research,
       "/api/positions": [],
       "/api/oms/orders": [],
@@ -259,7 +260,7 @@ try {
     await page.goto(base + "/?page=" + name);
     await page.locator(selector).first().waitFor();
     if (name === "risk") await page.getByText("当前限制与处理方法", { exact: false }).first().waitFor();
-    if (name === "workbench") await page.getByText("新候选", { exact: true }).waitFor();
+    if (name === "workbench") await page.getByText("策略候选", { exact: true }).waitFor();
     for (const width of [1440, 1024, 768, 390, 320]) {
       await page.setViewportSize({ width, height: width > 760 ? 900 : 844 });
       await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
@@ -300,6 +301,7 @@ try {
   await page.getByRole("button", { name: "美股合约候选信号" }).click();
   await page.getByText("信号复核 · NVDA").waitFor();
   await page.getByRole("button", { name: "近 30 根" }).click();
+  await page.getByText("切换标的与图表设置", { exact: true }).click();
   const overlay = page.getByRole("checkbox", { name: "均线 30/60" });
   const canvas = await page.locator(".price-canvas canvas").first().elementHandle();
   await overlay.uncheck();
@@ -325,11 +327,13 @@ try {
   await page.goto(base);
   await page.getByRole("button", { name: "美股合约扫描任务" }).click();
   const batch = page.getByRole("region", { name: "扫描任务批次详情" });
-  await batch.getByText("32 / 32", { exact: true }).waitFor();
+  // The history table can include the current job before the initial paint.
+  const currentCoverage = batch.locator(".queue-list strong.mono");
+  await currentCoverage.filter({ hasText: /^32 \/ 32$/ }).waitFor();
   await batch.getByText("历史与未完结批次记录", { exact: false }).click();
   await batch.getByRole("button", { name: "previous-US", exact: true }).click();
   await batch.getByText("美股休市日与全天交易的永续合约交易日不一致", { exact: false }).waitFor();
-  assert.equal(await batch.locator("strong").filter({ hasText: "25 / 25" }).count(), 1);
+  await currentCoverage.filter({ hasText: /^25 \/ 25$/ }).waitFor();
   assert.equal(await batch.getByText("尚有 0 个", { exact: false }).count(), 0);
   await batch.getByText("查看原始原因", { exact: true }).click();
   await batch.getByText(previousJob.end_reason, { exact: true }).waitFor();
@@ -337,6 +341,7 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(base + "/?page=positions");
   const trigger = page.getByRole("button", { name: "本地账本录单" });
+  await page.getByText("手工下单与本地录单", { exact: true }).click();
   await trigger.click();
   const drawer = page.getByRole("dialog", { name: "统一下单与风控预检" });
   await drawer.locator("[tabindex='-1']:focus").waitFor();

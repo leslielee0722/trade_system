@@ -34,6 +34,9 @@ try {
       return route.fulfill({ path: fileURLToPath(new URL("../dist" + asset, import.meta.url)) });
     }
     if (req.method() !== "GET") writes.push([req.method(), pathname]);
+    if (pathname === "/api/credit-paper/automation") return route.fulfill({ json: {
+      enabled: false, records: [], has_more: false,
+    } });
     if (pathname === "/api/ops/backup-status") return route.fulfill({ json: {
       encryption_configured: true, last_job_status: corruptBackup ? "COMPLETED" : "FAILED",
       checksum_ok: !corruptBackup,

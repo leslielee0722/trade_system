@@ -1,6 +1,6 @@
 /* Unified status dictionary, Beijing-first time formatting, close-date preservation & alert deduplication */
 
-import type { AlertItem, EntrySignal, FrameworkConfig, Market } from "../api";
+import type { AlertItem, DashboardPayload, EntrySignal, FrameworkConfig, Market } from "../api";
 import type { DisplayTimezone } from "../types/navigation";
 
 export const MARKET_LABELS: Record<Market, string> = {
@@ -100,10 +100,21 @@ export const DD_TIER_META: Record<string, { label: string; shortLabel: string; b
   HALT: { label: "触发回撤停机线", shortLabel: "停机熔断", badgeClass: "badge-danger" },
 };
 
+// The recent list is bounded. An older unresolved order may only appear in pending_oms.
+export function orderEnvironment(value: number) {
+  return value === 1 ? "模拟盘" : value === 0 ? "实盘" : "环境待核实";
+}
+
+export function snapshotOrders(data: DashboardPayload) {
+  const recent = data.oms_orders ?? [];
+  const known = new Set(recent.map(o => o.cl_ord_id));
+  return [...(data.pending_oms ?? []).filter(o => !known.has(o.cl_ord_id)), ...recent];
+}
+
 export const OMS_STATE_META: Record<string, { label: string; badgeClass: string }> = {
   FILLED: { label: "全部成交", badgeClass: "badge-ok" },
   PARTIALLY_FILLED: { label: "部分成交", badgeClass: "badge-accent" },
-  PARTIALLY_FILLED_CANCELED: { label: "部成已撤余量", badgeClass: "badge-warn" },
+  PARTIALLY_FILLED_CANCELED: { label: "部分成交已撤余", badgeClass: "badge-warn" },
   PENDING_RECONCILIATION: { label: "待确认对账", badgeClass: "badge-warn" },
   UNKNOWN_NEED_CHECK: { label: "回报未知待核对", badgeClass: "badge-warn" },
   CREATED: { label: "已创建待发送", badgeClass: "badge-warn" },

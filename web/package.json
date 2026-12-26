@@ -7,7 +7,7 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 5173",
-    "test:ui": "node tests/daily-ui.mjs && node tests/terminal-ui.mjs"
+    "test:ui": "node tests/daily-ui.mjs && node tests/terminal-ui.mjs && node tests/execution-ui.mjs"
   },
   "dependencies": {
     "lightweight-charts": "^4.2.1",

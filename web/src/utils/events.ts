@@ -1,6 +1,6 @@
 /* Single Pure Priority Exception & Operational Status Engine (README Section 1 & Section 4) */
 
-import type { DashboardPayload, Direction, Market } from "../api";
+import type { DashboardPayload, Direction, Market, ReconcileReport } from "../api";
 import { displayCode, scanGapLabel, workerReason } from "./labels";
 import type { CrossPageContext, DisplayTimezone, PrimaryPage, SnapshotLoadState } from "../types/navigation";
 import {
@@ -75,6 +75,8 @@ export interface OperationalEventsSummary {
   reconcileFreshness: ReturnType<typeof evaluateFreshness>;
   monitorFreshness: ReturnType<typeof evaluateFreshness>;
   effectiveOkxAllowed: boolean;
+  coverageRows: NonNullable<ReconcileReport["coverage"]>;
+  effectiveRecStatus: string;
 }
 
 const MARKETS_ORDER: Market[] = ["A_SHARE", "US_STOCK", "COMMODITY", "BTC"];
@@ -110,7 +112,7 @@ export function deriveOperationalEvents(
     (okxConfigured && rawRecStatus === "MATCHED" && reconcileFreshness.stale);
   const monitorIsStale = Boolean(monitor && okxConfigured && monitorFreshness.stale);
 
-  const effectiveRecStatus = !okxConfigured
+  const reportedStatus = !okxConfigured
     ? "SKIPPED_NOT_CONFIGURED"
     : rawRecStatus === "MATCHED" && (recIsStale || reconcileFreshness.unverified)
     ? reconcileFreshness.unverified
@@ -123,7 +125,28 @@ export function deriveOperationalEvents(
     : "待核验";
 
   // 2. Analyze stop-loss protection coverage (NEVER treat protected == null as 0!)
-  const coverageRows = rec?.coverage || [];
+  const expectedChannel = isDemo ? "CONNECTED_DEMO" : "CONNECTED_LIVE";
+  const channelMatches = data?.global.okx_status === expectedChannel &&
+    (!perm?.channel_status || perm.channel_status === expectedChannel) &&
+    (!perm?.environment || perm.environment === (isDemo ? "demo" : "live")) &&
+    (rec?.simulated == null || rec.simulated === isDemo);
+  const positions = data?.global.okx_positions;
+  // The exchange snapshot and the stop audit may have been taken at different times.
+  // A missing/mismatched audit has no known protected quantity, even with a MATCHED headline.
+  const coverageRows = (rec?.coverage ?? []).map(row => {
+    const match = positions?.find(p => p.inst_id === row.inst_id && p.direction === row.direction);
+    if (!channelMatches || !match || match.quantity !== row.contracts ||
+        !Number.isFinite(row.protected) || (row.protected ?? 0) < 0) {
+      return { ...row, contracts: match?.quantity ?? row.contracts, protected: null, verified: false };
+    }
+    return { ...row, verified: row.verified === true };
+  });
+  for (const p of positions ?? []) {
+    if (p.quantity > 0 && !coverageRows.some(r => r.inst_id === p.inst_id && r.direction === p.direction)) {
+      coverageRows.push({ inst_id: p.inst_id, direction: p.direction, contracts: p.quantity,
+        protected: null, verified: false });
+    }
+  }
   const gapCovRow = coverageRows.find((r) => {
     if (!(r.contracts > 0)) return false;
     if (r.protected === null || r.protected === undefined) return true;
@@ -131,12 +154,23 @@ export function deriveOperationalEvents(
   });
 
   const firstDiscrepancy = rec?.discrepancies?.[0] || null;
+  const effectiveRecStatus = reportedStatus === "MATCHED" && (
+    !channelMatches || !positions || !rec || rec.status !== "MATCHED" || gapCovRow || firstDiscrepancy
+  ) ? "UNKNOWN" : reportedStatus;
+  const pendingOmsList =
+    data?.pending_oms ??
+    (data?.oms_orders || []).filter((o) =>
+      ["CREATED", "UNKNOWN_NEED_CHECK", "PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"].includes(o.state)
+    );
+  const pendingOmsCount = Math.max(perm?.pending_oms_count ?? 0, pendingOmsList.length);
 
   // Effective OKX execution permission: NEVER green/allowed when lost, stale, or unverified!
   const effectiveOkxAllowed = Boolean(
     !isLost &&
       okxConfigured &&
-      perm?.okx_execution_allowed &&
+      perm?.okx_execution_allowed === true &&
+      !perm.blocking_reasons?.length && !pendingOmsCount && !data?.pending_exits?.length &&
+      !data?.kill_switch?.active && !data?.safe_mode?.safe_mode && !data?.portfolio_risk?.risk_halt_triggered &&
       effectiveRecStatus === "MATCHED" &&
       !recIsStale &&
       (!monitor || (monitor.state === "MATCHED" && !monitorIsStale))
@@ -400,12 +434,6 @@ export function deriveOperationalEvents(
     }
   }
 
-  const pendingOmsList =
-    data?.pending_oms ??
-    (data?.oms_orders || []).filter((o) =>
-      ["CREATED", "UNKNOWN_NEED_CHECK", "PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"].includes(o.state)
-    );
-  const pendingOmsCount = Math.max(perm?.pending_oms_count ?? 0, pendingOmsList.length);
   if (pendingOmsCount > 0) {
     const firstOms = pendingOmsList[0];
     const parsedOms = firstOms ? instIdToMarketSymbol(firstOms.inst_id || firstOms.symbol) : undefined;
@@ -769,5 +797,7 @@ export function deriveOperationalEvents(
     reconcileFreshness,
     monitorFreshness,
     effectiveOkxAllowed,
+    coverageRows,
+    effectiveRecStatus,
   };
 }

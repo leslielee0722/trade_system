@@ -32,7 +32,7 @@ try {
 
   const panel = page.locator("details.credit-paper");
   const account = page.waitForResponse(origin + "/api/credit-paper");
-  const automation = page.waitForResponse(origin + "/api/credit-paper/automation");
+  const automation = page.waitForResponse(origin + "/api/credit-paper/automation?venue=AS01");
   await panel.locator(":scope > summary").click();
   const { orders, positions } = await (await account).json();
   const { records } = await (await automation).json();
@@ -55,8 +55,29 @@ try {
     await panel.locator("h3 ~ p").filter({ hasText: order.trade_date }).filter({ hasText: order.code })
       .filter({ hasText: side + " " + order.qty + " 股" }).filter({ hasText: "成交 ¥" + order.price }).waitFor();
   }
+  await page.getByRole("button", { name: "模拟执行", exact: true }).click();
+  const activity = page.getByRole("region", { name: "模拟执行记录" });
+  await activity.getByText("仅显示符合条件的最近 60 条自动记录。").waitFor();
+  assert.equal(await activity.locator("details").count(), 60);
+  assert.equal(await activity.getByText("已成交").count(), 0);
+  await activity.getByLabel("搜索模拟标的").fill("600036");
+  await activity.getByText("已成交").first().waitFor();
+  assert.equal(await activity.getByText("已成交").count(), 2);
+  assert(!page.url().includes("600036"));
+  await activity.getByRole("button", { name: "清除筛选" }).click();
+  await activity.getByRole("button", { name: "A 股", exact: true }).click();
+  for (const order of orders) {
+    const side = order.side === "buy" ? "买入" : "卖出";
+    const row = activity.locator("details").filter({ hasText: side }).filter({ hasText: order.order_id });
+    const summary = row.locator("summary");
+    await summary.waitFor();
+    assert((await summary.innerText()).includes(order.qty + " 股 · 成交价 ¥" + order.price));
+    await summary.click();
+    await row.getByText("委托号　" + order.order_id, { exact: true }).waitFor();
+    assert(!page.url().includes(order.order_id));
+  }
   assert.deepEqual(errors, []);
-  console.log("Chrome verified login, AS01 closed position, both orders and automatic records");
+  console.log("Chrome verified login, AS01 closed position, both orders and automatic records behind 65 OKX checks");
 } finally {
   await browser.close();
 }

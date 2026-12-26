@@ -1,8 +1,8 @@
-"""Conservative reconciliation of fully closed, OMS-linked demo positions."""
+"""Conservative reconciliation of fully closed, OMS-linked positions."""
 
 import math
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 
 @dataclass(frozen=True)
@@ -22,11 +22,16 @@ class Closure:
         return asdict(self)
 
 
-def match_closure(position, order, fills, history):
+def match_closure(position, order, fills, history, *, manual_live=False):
     """Require a unique exchange lifecycle and an independently matched opening fill.
     Never infer a close from an empty positions response. Complex/partial cases remain frozen.
     """
-    if not order or not order["simulated"] or order["state"] != "FILLED":
+    if not order or order["state"] != "FILLED":
+        return None
+    if manual_live:
+        if order["simulated"] != 0 or order.get("source") != "MANUAL_OKX":
+            return None
+    elif not order["simulated"]:
         return None
     if (
         position["adds_count"]
@@ -97,9 +102,9 @@ def match_closure(position, order, fills, history):
     reason = {"2": "EXCHANGE_CLOSE", "3": "EXCHANGE_LIQUIDATION", "6": "EXCHANGE_ADL"}[
         r["type"]
     ]
-    closed = datetime.fromtimestamp(int(r["uTime"]) / 1000, timezone.utc).isoformat()
+    closed = datetime.fromtimestamp(int(r["uTime"]) / 1000, UTC).isoformat()
     return Closure(
-        f"demo:{inst}:{r['posId']}:{opened}",
+        f"{'live' if manual_live else 'demo'}:{inst}:{r['posId']}:{opened}",
         position["position_id"],
         position["quantity"],
         price,
@@ -112,20 +117,31 @@ def match_closure(position, order, fills, history):
     )
 
 
-def recover_closures(ledger, adapter, positions, exchange):
-    if not adapter.creds.simulated or ledger.list_pending_oms_orders():
+def recover_closures(ledger, adapter, positions, exchange, *, manual_live=False):
+    if manual_live:
+        if adapter.creds.simulated or ledger.config.system.environment != "live":
+            return []
+    elif not adapter.creds.simulated:
+        return []
+    if ledger.list_pending_oms_orders():
         return []
     known = {r["inst_id"] for r in exchange}
     receipts = []
     for pos in positions:
         row = ledger.linked_entry(pos["position_id"])
-        if not row or not row["simulated"] or row["inst_id"] in known:
+        if (
+            not row
+            or row["simulated"] != int(adapter.creds.simulated)
+            or row["inst_id"] in known
+        ):
+            continue
+        if manual_live and row["source"] != "MANUAL_OKX":
             continue
         try:
             fills, history = adapter.get_exit_evidence(
                 row["inst_id"], row["exchange_ord_id"]
             )
-            match = match_closure(pos, row, fills, history)
+            match = match_closure(pos, row, fills, history, manual_live=manual_live)
             if match and ledger.apply_closure(match):
                 receipts.append(match.evidence())
         except (

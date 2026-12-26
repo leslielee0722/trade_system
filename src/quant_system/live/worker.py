@@ -37,6 +37,7 @@ from quant_system.data.funding_archiver import archive_funding_rates, get_fundin
 from quant_system.data.fx_service import get_fx_snapshot_status, refresh_fx_rates_snapshot
 from quant_system.data.store import DataWarehouse
 from quant_system.execution.okx_adapter import EnvSecretStore, OKXExecutionAdapter
+from quant_system.execution.paper_mode import enable_paper_markets
 from quant_system.execution.credit_auto import CreditAuto
 from quant_system.execution.okx_auto_trader import OKXDemoAutoTrader
 from quant_system.execution.okx_ws_monitor import OKXPrivateWSMonitor
@@ -1369,6 +1370,11 @@ class QuantBackgroundWorker:
         return self._scheduler
 
     def serve_forever(self) -> None:
+        if self.cfg.system.environment == "paper":
+            try:
+                enable_paper_markets(self.ledger, self.env_store.load_okx())
+            except Exception as exc:
+                logger.warning("未自动初始化模拟交易，请核对风险锁与模拟账户 (%s)", type(exc).__name__)
         self.register_scheduled_jobs()
 
         def _handle_sig(_signum: int, _frame: Any) -> None:

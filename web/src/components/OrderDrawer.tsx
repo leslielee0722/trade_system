@@ -72,13 +72,14 @@ export interface OrderDrawerSeed {
 interface Props {
   seed: OrderDrawerSeed | null;
   snapshot: DashboardPayload;
+  okxAllowed: boolean;
   tz?: DisplayTimezone;
   onClose: () => void;
   onSubmitted: (msg: string) => void;
   onError: (msg: string) => void;
 }
 
-export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onSubmitted, onError }: Props) {
+export function OrderDrawer({ seed, snapshot, okxAllowed, tz = "Asia/Shanghai", onClose, onSubmitted, onError }: Props) {
   const isDemo = snapshot.okx_config?.simulated ?? true;
   const currentEnv: "demo" | "live" = isDemo ? "demo" : "live";
 
@@ -283,6 +284,11 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
         strategy_qty: signal?.suggested_qty ?? null,
       });
       if (seq !== reqSeqRef.current) return;
+      if (typeof res?.can_submit !== "boolean" || !Number.isFinite(res.contracts) ||
+          ![res.okx_added_risk_pct, res.post_order_portfolio_risk_pct, res.added_risk_pct].every(Number.isFinite) ||
+          ![res.strategy_diff, res.warnings, res.blocking_reasons].every(Array.isArray)) {
+        throw new Error("预检数据不完整，请刷新后重新核对");
+      }
       setPreview(res);
     } catch (e: any) {
       if (seq !== reqSeqRef.current) return;
@@ -310,6 +316,8 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
   }, [
     seed,
     channel,
+    okxAllowed,
+    currentEnv,
     market,
     symbol,
     instId,
@@ -383,6 +391,11 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
     ? [...preview.blocking_reasons]
     : [...(perm?.blocking_reasons || []), previewErr || "正在等待合约规格与报价核算"];
 
+  // The latest account check can revoke a previously valid quote while this drawer is open.
+  if (channel === "OKX" && !okxAllowed) {
+    const blocker = perm?.blocking_reasons?.[0] || "账户增仓许可未通过，请先核对通道、委托与止损保护";
+    if (!okxServerBlockers.includes(blocker)) okxServerBlockers.unshift(blocker);
+  }
   if (channel === "OKX" && preview && preview.contracts <= 0 && !okxServerBlockers.some((b) => b.includes("步长"))) {
     okxServerBlockers.push("换算后可提交张数为 0（低于最小下单步长），禁止提交");
   }
@@ -430,7 +443,8 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
     (!signal || signal.approved) &&
     (channel === "LOCAL"
       ? localBlockers.length === 0
-      : Boolean(preview && preview.can_submit && preview.contracts > 0 && quoteMatched && (isDemo || liveConfirmed)));
+      : Boolean(okxAllowed && !okxServerBlockers.length && preview?.can_submit &&
+          preview.contracts > 0 && quoteMatched && (isDemo || liveConfirmed)));
 
   const handleSubmit = async () => {
     if (!canSubmit || submitting || submitLockRef.current) return;

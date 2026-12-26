@@ -67,6 +67,7 @@ class PortfolioLedger:
                     reason TEXT NOT NULL, detail_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS paper_recent ON paper_decisions(created_at);
+                CREATE INDEX IF NOT EXISTS paper_venue_recent ON paper_decisions(venue, created_at);
                 CREATE TABLE IF NOT EXISTS exchange_closures (
                     event_key TEXT PRIMARY KEY,
                     position_id TEXT NOT NULL UNIQUE,
@@ -1167,9 +1168,34 @@ class PortfolioLedger:
                             WHERE event_key=? AND status='SUBMITTING'""",
                          (order["status"], order["reason"], json.dumps(order), position_id, key))
 
-    def paper_records(self, limit=60):
+    def paper_records(
+        self, limit=60, *, venue: str | None = None, query: str = "",
+        symbols: tuple[str, ...] = (), market: Market | None = None,
+    ):
+        """Filter the full ledger before limiting, including legacy contract names."""
+        where = []
+        args: list[Any] = []
+        if venue:
+            where.append("venue = ?")
+            args.append(venue)
+        if symbols:
+            where.append("symbol COLLATE NOCASE IN (" + ",".join("?" for _ in symbols) + ")")
+            args.extend(symbols)
+            if market:
+                # Newer OKX entries carry the originating signal. Reject ambiguous aliases
+                # (e.g. XABC as a ticker in its own right) whenever that evidence exists.
+                where.append("COALESCE(json_extract(detail_json, '$.market'), ?) = ?")
+                args.extend((market.value, market.value))
+                where.append("COALESCE(json_extract(detail_json, '$.signal_symbol'), ?) = ? COLLATE NOCASE")
+                args.extend((query, query))
+        elif query:
+            where.append("instr(upper(symbol), upper(?)) > 0")
+            args.append(query)
+        sql = "SELECT * FROM paper_decisions"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM paper_decisions ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute(sql + " ORDER BY created_at DESC, rowid DESC LIMIT ?", (*args, limit)).fetchall()
         records = [dict(row) for row in rows]
         for record in records:
             record["detail"] = json.loads(record.pop("detail_json"))

@@ -380,8 +380,10 @@ class OKXDemoAutoTrader:
             for action in result.get("actions", []):
                 detail = {k: action[k] for k in (
                     "order_id", "cl_ord_id", "avg_fill_price", "direction", "size",
-                    "qty", "leverage", "stop_price", "signal_date", "strategy"
+                    "qty", "leverage", "stop_price", "signal_date", "strategy", "market"
                 ) if k in action}
+                if action.get("symbol") and action.get("signal_date"):
+                    detail["signal_symbol"] = action["symbol"]
                 self.ledger.paper_record(
                     uuid.uuid4().hex, "OKX", action.get("inst_id") or action.get("symbol") or "-",
                     action.get("action") or "CHECK", action.get("status") or ("skipped" if action.get("action", "").startswith(("SKIP","PAUSE")) else result["status"]),
@@ -1031,31 +1033,45 @@ class OKXDemoAutoTrader:
                 continue
             if not sig.get("approved"):
                 continue
+            entry = {
+                "action": "SKIP_ENTRY", "market": m_str, "symbol": sig["symbol"],
+                "signal_date": sig.get("signal_date"), "direction": sig.get("direction"),
+                "strategy": sig.get("strategy"),
+            }
             if not complete(m_str):
-                actions.append({"action":"SKIP_ENTRY", "symbol":sig["symbol"], "reason":"扫描不完整或版本不符"})
+                actions.append({**entry, "reason": "扫描不完整或版本不符"})
                 continue
             if current_open_count >= max_positions or daily_sent + orders_sent >= max_daily_orders:
+                reason = "已达持仓数量上限" if current_open_count >= max_positions else "已达当日委托上限"
+                actions.append({**entry, "action": "PAUSE_ENTRY", "reason": reason + "，暂停本轮开仓"})
                 break
 
             m_enum = Market(m_str)
             tf = Timeframe(self.fw.execution_timeframes.get(m_str, "1D"))
             tiers = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
-            if not current_signal(sig,m_enum,tf) or tiers.get(sig.get("conviction_tier","MEDIUM"),-1)<tiers.get(auto_cfg.get("min_tier"),1):
-                actions.append({"action":"SKIP_ENTRY","reason":"信号已过期或未达到最低等级","symbol":sig["symbol"]})
+            if not current_signal(sig, m_enum, tf):
+                actions.append({**entry, "reason": "信号已过期，请等待新一轮扫描"})
+                continue
+            tier = sig.get("conviction_tier", "MEDIUM")
+            threshold = auto_cfg.get("min_tier", "MEDIUM")
+            if tiers.get(tier, -1) < tiers.get(threshold, 1):
+                labels = {"LOW": "低", "MEDIUM": "中", "HIGH": "高"}
+                reason = f"信号等级为{labels.get(tier, '未知')}，低于模拟自动交易最低等级（{labels.get(threshold, '中')}）"
+                actions.append({**entry, "reason": reason})
                 continue
             inst_id = resolve_okx_inst_id(m_enum, sig["symbol"], "SWAP", available_inst_ids)
+            entry["inst_id"] = inst_id
             if available_inst_ids is not None and inst_id not in available_inst_ids:
                 actions.append(
                     {
-                        "action": "DEMO_VENUE_UNLISTED",
+                        **entry, "action": "DEMO_VENUE_UNLISTED",
                         "status": "skipped",
-                        "inst_id": inst_id,
-                        "symbol": sig["symbol"],
                         "reason": "当前 OKX 模拟盘未上架该永续合约，已自动隔离跳过",
                     }
                 )
                 continue
             if inst_id in open_inst_map:
+                # A repeat poll after a delayed fill must not relabel the entry as skipped.
                 continue
 
             # Liquidity window guard for US_STOCK perpetual swaps (prevents dark-hours weekend/overnight wide-spread fills)
@@ -1064,9 +1080,7 @@ class OKXDemoAutoTrader:
                     if not is_session_open(Market.US_STOCK, pd.Timestamp.now(tz="UTC")):
                         actions.append(
                             {
-                                "action": "SKIP_OFF_HOURS_SPREAD_GUARD",
-                                "inst_id": inst_id,
-                                "symbol": sig["symbol"],
+                                **entry, "action": "SKIP_OFF_HOURS_SPREAD_GUARD",
                                 "reason": "美股非主力交易时段，已拦截新增开仓以规避暗盘流动性滑点",
                             }
                         )
@@ -1083,8 +1097,7 @@ class OKXDemoAutoTrader:
             if isinstance(book_top, dict) and float(book_top.get("spread_bps", 0.0)) > self.fw.max_orderbook_spread_bps:
                 actions.append(
                     {
-                        "action": "SKIP_WIDE_SPREAD",
-                        "inst_id": inst_id,
+                        **entry, "action": "SKIP_WIDE_SPREAD",
                         "spread_bps": book_top["spread_bps"],
                         "reason": f"盘口买一卖一点差 {book_top['spread_bps']:.1f} bps 超过上限 {self.fw.max_orderbook_spread_bps:.1f} bps",
                     }
@@ -1096,19 +1109,21 @@ class OKXDemoAutoTrader:
                 else self.adapter.get_ticker_price(inst_id)
             )
             if not live_px or live_px <= 0 or not math.isfinite(live_px):
-                actions.append({"action": "SKIP_ENTRY", "inst_id": inst_id, "reason": "实时行情不可用"})
+                actions.append({**entry, "reason": "实时行情不可用"})
                 continue
             if excessive_gap(Direction(sig["direction"]), live_px, entry_px,
                              float(sig.get("signal_atr") or 0), self.fw.max_entry_gap_atr_for(m_enum)):
-                actions.append({"action": "SKIP_ENTRY", "inst_id": inst_id, "reason": "跳空超过策略上限"})
+                actions.append({**entry, "reason": "跳空超过策略上限"})
                 continue
             entry_px = live_px
             stop_px = float(sig["stop_price"])
             tp_px = float(sig["target_price"]) if sig.get("target_price") else None
             stop_dist = abs(entry_px - stop_px)
             if stop_dist <= 1e-9 or entry_px <= 0:
+                actions.append({**entry, "reason": "止损距离或入场价无效"})
                 continue
             if (sig["direction"] == "LONG" and stop_px >= entry_px) or (sig["direction"] == "SHORT" and stop_px <= entry_px):
+                actions.append({**entry, "reason": "止损价已越过当前入场价"})
                 continue
 
             # Take the MINIMUM across all active risk budgets (auto_cfg, framework trial cap, signal budget) + fees/slippage!
@@ -1141,21 +1156,20 @@ class OKXDemoAutoTrader:
                 spec = self.adapter.get_instrument_spec(inst_id)
                 ct_val, lot_sz, min_sz = spec["ct_val"], spec["lot_sz"], spec["min_sz"]
             except Exception as exc:
-                actions.append({"action": "SKIP_ENTRY", "inst_id": inst_id, "reason": f"合约规格不可用 {exc}"})
+                actions.append({**entry, "reason": f"合约规格不可用 {exc}"})
                 continue
             okx_sz = self.adapter.convert_base_qty_to_okx_sz(base_qty, ct_val, lot_sz, min_sz)
             if okx_sz <= 0:
+                actions.append({**entry, "reason": "按风险预算折算后不足最小下单量"})
                 continue
             # Final pre-submit risk re-verification after lot rounding
             if okx_sz * ct_val * stop_dist > risk_dollars + 1e-6:
+                actions.append({**entry, "reason": "张数取整后超过单笔风险预算"})
                 continue
 
             act = {
+                **entry,
                 "action": "AUTO_ENTRY_OCO",
-                "market": m_str,
-                "symbol": sig["symbol"],
-                "inst_id": inst_id,
-                "direction": sig["direction"],
                 "size": okx_sz,
                 "base_qty": round(okx_sz * ct_val, 6),
                 "ct_val": ct_val,

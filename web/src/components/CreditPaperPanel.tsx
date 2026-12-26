@@ -1,3 +1,5 @@
+import { TimeText } from "./TimeText";
+import type { DisplayTimezone } from "../types/navigation";
 import { useState } from "react";
 import { api, type CreditPaper, type PaperAutomation, type EntrySignal, type PaperSide } from "../api";
 
@@ -7,7 +9,7 @@ const sides: Record<PaperSide, string> = {
 };
 const money = (n: number) => n.toLocaleString("zh-CN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 
-export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
+export function CreditPaperPanel({ signals, tz }: { signals: EntrySignal[]; tz: DisplayTimezone }) {
   const [auto, setAuto] = useState<PaperAutomation>();
   const [account, setAccount] = useState<CreditPaper>();
   const [busy, setBusy] = useState(false);
@@ -16,6 +18,7 @@ export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
   const [qty, setQty] = useState("");
   const [side, setSide] = useState<PaperSide>("buy");
   const approved = signals.filter(s => s.market === "A_SHARE" && s.approved);
+  const records = auto?.records?.filter(r => r.venue === "AS01");
   const opening = ["buy", "margin_buy", "short_sell"].includes(side);
 
   async function run(action: "toggle" | "refresh" | "init" | "settle" | "order") {
@@ -25,7 +28,7 @@ export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
     setError("");
     try {
       if (action === "toggle" || action === "refresh") {
-        setAuto(await api.paperAutomation(action === "toggle" ? !auto?.enabled : undefined));
+        setAuto(action === "toggle" ? await api.setPaperAutomation(!auto?.enabled) : await api.paperRecords("AS01"));
       }
       const revision = account?.initialized ? account.revision : undefined;
       const next = action === "refresh" || action === "toggle" ? await api.creditPaper() : await api.paperAction(action,
@@ -34,6 +37,7 @@ export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
       if (action === "order") setQty("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "读取失败，请刷新核对模拟流水");
+      setAuto(undefined);
       setAccount(undefined);
     } finally {
       setBusy(false);
@@ -57,10 +61,10 @@ export function CreditPaperPanel({ signals }: { signals: EntrySignal[] }) {
     </div>
     {auto && <p>A 股自动模拟 · {auto.enabled ? "已开启，次日开盘按策略执行，无需逐笔确认" : "已关闭，自动开仓和退出均暂停"}</p>}
     {auto && <details>
-      <summary>自动执行记录 · A 股与 OKX 模拟盘</summary>
-      {!auto.records?.length && <p>暂无执行记录。OKX 委托和成交详情见订单流水。</p>}
-      {auto.records?.map(r => <p key={r.event_key}>
-        {new Date(r.created_at).toLocaleString("zh-CN")}　{r.venue}　{r.symbol}　
+      <summary>A 股自动执行记录{auto.has_more && " · 最近 60 条"}</summary>
+      {!records?.length && <p>近期暂无 A 股自动执行记录。</p>}
+      {records?.map(r => <p key={r.event_key}>
+        <TimeText value={r.created_at} tz={tz} />　{r.venue}　{r.symbol}　
         {sides[r.action as PaperSide] || r.action}　{r.status === "filled" ? "成交" : r.status === "rejected" ? "拒单" : r.status === "skipped" ? "跳过" : r.status}
         {r.detail.order && " · " + r.detail.order.qty + " 股 @ " + r.detail.order.price}
         {r.detail.size && " · " + r.detail.size + " 张"}

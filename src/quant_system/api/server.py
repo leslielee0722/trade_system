@@ -502,6 +502,8 @@ def create_app(
         if scan_res.get("recovery_only"):
             logger.info("Recovery-only scan completed: skipping automated execution queue.")
             return
+        if cfg.system.environment == "paper" and ledger.credit_enabled():
+            CreditAuto(ledger).protect(scan_res)
 
         # P0-3: Independent EMERGENCY_FLATTEN MUST run BEFORE Kill Switch early return!
         if ks.get("active") and ks.get("mode") == "EMERGENCY_FLATTEN":
@@ -565,6 +567,16 @@ def create_app(
             import threading
 
             sched = BackgroundScheduler()
+            if cfg.system.environment == "paper":
+                try:
+                    enable_paper_markets(ledger, env_store.load_okx())
+                except Exception as exc:
+                    logger.warning("模拟账户未自动初始化，请检查风险锁与账本 (%s)", type(exc).__name__)
+                sched.add_job(
+                    lambda: CreditAuto(ledger).run(), "cron", day_of_week="mon-fri", hour="9-11,13-14",
+                    minute="1-56/5", timezone="Asia/Shanghai", id="credit_auto",
+                    max_instances=1, coalesce=True, replace_existing=True,
+                )
             interval_min = int(ledger.get_webhook_config().get("scan_interval_minutes", 60))
             sched.add_job(_run_scheduled_scan, "interval", minutes=max(5, interval_min), id="live_scan")
             if cfg.markets[Market.A_SHARE].enabled and cfg.markets[Market.A_SHARE].universe.dynamic_full_market:
@@ -2223,6 +2235,8 @@ def create_app(
     @app.put("/api/okx/config")
     @exclusive(ops.execution)
     def save_okx_config(req: OKXConfigReq) -> dict[str, Any]:
+        if not req.simulated:
+            raise HTTPException(409, "模拟盘配置不能切换为实盘，请使用独立的 OKX 实盘确认页")
         previous=env_store.load_okx()
         if (req.simulated!=previous.simulated or req.api_key and req.api_key!=previous.api_key) and (
             any(p["market"]!="A_SHARE" for p in ledger.list_positions(status="OPEN")) or ledger.list_pending_oms_orders()):
@@ -2231,7 +2245,15 @@ def create_app(
             creds = env_store.save_okx(req.model_dump())
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from exc
-        ledger.save_okx_auto_config({"enabled":False})
+        # First-time paper setup follows the worker defaults. Replacing a key
+        # still requires a fresh reconciliation before the operator resumes.
+        if not previous.is_configured and creds.is_configured and cfg.system.environment == "paper":
+            try:
+                enable_paper_markets(ledger, creds)
+            except ValueError:
+                ledger.save_okx_auto_config({"enabled": False})
+        else:
+            ledger.save_okx_auto_config({"enabled": False})
         ledger.save_reconcile_report({"status":"NEVER_RUN","summary":"配置已修改，请重新对账","discrepancies":[]})
         ops.monitor={"state":"WAITING"}
         state["okx_funds_cache"] = None
@@ -2470,6 +2492,8 @@ def create_app(
     def update_okx_exchange_stop(req: OKXUpdateStopReq) -> dict[str, Any]:
         """Explicitly update the OKX EXCHANGE protective stop-loss algo order (distinct from local ledger stop edit)."""
         adapter = _okx_adapter()
+        if not adapter.creds.simulated:
+            raise HTTPException(409, "禁止在模拟通道改动实盘保护单")
         if not adapter.creds.is_configured:
             raise HTTPException(status_code=400, detail="OKX API 密钥未配置，无法修改交易所保护单")
         if req.simulated != adapter.creds.simulated:
@@ -2546,6 +2570,8 @@ def create_app(
     @exclusive(ops.execution)
     def place_okx_order(req: OKXOrderReq, request: Request) -> dict[str, Any]:
         adapter = _okx_adapter()
+        if not adapter.creds.simulated:
+            raise HTTPException(409, "实盘必须从独立确认页逐笔预检与确认")
         if req.simulated!=adapter.creds.simulated:
             raise HTTPException(409,"账户环境已变化，请重新预览")
         # Server-side re-check: block OKX risk-increasing orders when reconcile has explicit discrepancy or unknown protection
@@ -2672,6 +2698,8 @@ def create_app(
     @exclusive(ops.execution)
     def close_okx_pos(req: OKXCloseReq) -> dict[str, Any]:
         adapter = _okx_adapter()
+        if not adapter.creds.simulated:
+            raise HTTPException(409, "实盘平仓必须从独立确认页逐笔预检与确认")
         if req.simulated!=adapter.creds.simulated:
             raise HTTPException(409,"账户环境已变化，请核实持仓")
         try:
@@ -2933,6 +2961,26 @@ def create_app(
         return payload
 
     from quant_system.api.credit_paper import build_credit_router
+    from quant_system.api.manual_live import build_live_router
+    from quant_system.execution.credit_auto import CreditAuto
+    from quant_system.execution.paper_mode import enable_paper_markets
+
+    app.include_router(build_live_router(ledger, env_store, exclusive(ops.execution)))
+
+    @app.post("/api/paper/enable-all")
+    @exclusive(ops.execution)
+    def enable_all_paper():
+        creds = env_store.load_okx()
+        if creds.simulated and creds.is_configured and cfg.system.environment == "paper":
+            if ledger.pending_exits() or ledger.list_pending_oms_orders():
+                raise HTTPException(409, "请先核实待退出持仓与未决模拟委托")
+            ops.watch()
+            if ops.monitor["state"] != "MATCHED":
+                raise HTTPException(409, "模拟账户或保护单尚未核实，无法恢复自动交易")
+        try:
+            return enable_paper_markets(ledger, creds, resume=True)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     app.include_router(
         build_credit_router(

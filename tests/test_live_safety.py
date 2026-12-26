@@ -920,6 +920,8 @@ def test_closed_position_requires_its_own_final_manual_receipt(desk, monkeypatch
     assert submit(c, preview(c, body)).json()["status"] == "REDUCE_SUBMITTED"
     fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC"))
     real = fake.get_order_detail
+    if fault == "canceled":
+        fake.bills[-1].update(ordId="EXCHANGE-STOP", clOrdId="")
 
     def alter(*args, **kwargs):
         d = real(*args, **kwargs)
@@ -1469,3 +1471,151 @@ def test_legacy_unit_face_cannot_mark_btc_protected_or_close_it(desk, monkeypatc
     else:
         assert watch(worker, fake)["status"] == "MATCHED" and holdings_verified(book)
     assert not fake.closes and len(fake.placed_orders) == 1
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unavailable",
+        "empty",
+        "missing_funding",
+        "missing_exit",
+        "reused_bill",
+        "wrong_order",
+        "entry_trade",
+        "wrong_exit_fill",
+        "exit_size",
+        "exit_fee",
+        "exit_average",
+        "funding",
+        "liquidation",
+        "adl",
+        "wrong_symbol",
+        "wrong_mode",
+        "nan",
+        "account_change",
+    ],
+)
+def test_ordinary_close_waits_for_independent_bills_and_keeps_risk_lock(desk, fault):
+    c, worker, fake, _ = desk
+    opened(c)
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC"))
+    originals = [dict(x) for x in fake.bills]
+    first, funding, last = fake.bills
+    bad = {
+        "entry_trade": (first, {"tradeId": "different"}),
+        "wrong_order": (first, {"ordId": "other"}),
+        "reused_bill": (last, {"billId": first["billId"]}),
+        "wrong_exit_fill": (last, {"tradeId": first["tradeId"]}),
+        "exit_size": (last, {"sz": last["sz"] * 2}),
+        "exit_fee": (last, {"fee": -0.9}),
+        "exit_average": (last, {"px": last["px"] + 1}),
+        "funding": (funding, {"pnl": -1}),
+        "liquidation": (last, {"type": "5", "subType": "100"}),
+        "adl": (last, {"type": "9", "subType": "125"}),
+        "wrong_symbol": (last, {"instId": "XAU-USDT-SWAP"}),
+        "wrong_mode": (last, {"mgnMode": "cross"}),
+        "nan": (last, {"fee": "nan"}),
+        "account_change": (last, {"ccy": "USDC"}),
+    }
+    if fault in bad:
+        row, edits = bad[fault]
+        row.update(edits)
+    elif fault == "empty":
+        fake.bills = []
+    elif fault == "unavailable":
+        fake.bills = None
+    elif fault == "missing_funding":
+        fake.bills.remove(funding)
+    else:
+        fake.bills.remove(last)
+    result = watch(worker, fake)
+    assert result["status"] == "MISMATCH"
+    issue = "UNEXPECTED_FORCED_BILL" if fault in {"liquidation", "adl"} else "CLOSURE_BILLS_UNVERIFIED"
+    assert issue in result["issues"]
+    state = info(c)
+    assert not state["closures"] and state["lock"]["active"] and len(state["positions"]) == 1
+    fake.bills = originals
+    assert watch(worker, fake)["status"] == "MATCHED"
+    status = info(c)
+    assert status["lock"]["active"] and not status["positions"]
+    assert len(status["closures"]) == 1 and status["closures"][0]["bill_count"] == 3
+    assert len(fake.placed_orders) == 1 and not fake.closes
+
+
+@pytest.mark.parametrize(
+    "other", ["venue", "client", "stop", "split_orders", "split_fills", "cancel_conflict"]
+)
+def test_identical_exit_prices_do_not_prove_a_manual_order(desk, monkeypatch, other):
+    c, worker, fake, _ = desk
+    body = opened(c)
+    assert submit(c, preview(c, body)).json()["status"] == "REDUCE_SUBMITTED"
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC"))
+    last = fake.bills[-1]
+    if other in {"split_orders", "split_fills"}:
+        last.update(sz=last["sz"] / 2, pnl=last["pnl"] / 2, fee=last["fee"] / 2)
+        second = {**last, "tradeId": "EXIT-2", "billId": "104"}
+        if other == "split_orders":
+            second.update(ordId="OTHER-CLOSE", clOrdId="")
+        fake.bills.append(second)
+    elif other == "venue":
+        last["ordId"] = "OTHER-CLOSE"
+    elif other == "client":
+        last["clOrdId"] = "OTHER-CLIENT"
+    elif other == "stop":
+        last.update(ordId="STOP", clOrdId="")
+    else:
+        detail = fake.get_order_detail
+
+        def cancel(*args, **kwargs):
+            row = detail(*args, **kwargs)
+            row.update(state="canceled", acc_fill_sz=0, avg_px=0, fee=0)
+            row["raw"].update(state="canceled", accFillSz="0", avgPx="", fee="0")
+            return row
+
+        monkeypatch.setattr(fake, "get_order_detail", cancel)
+    for _ in range(2):
+        verdict = watch(worker, fake)
+        desk_state = info(c)
+        assert not desk_state["positions"] and len(desk_state["closures"]) == 1
+        assert len(fake.closes) == 1
+        if other == "split_fills":
+            assert verdict["status"] == "MATCHED"
+            assert desk_state["confirmations"][0]["state"] == "CLOSED"
+            assert desk_state["closures"][0]["exit_trade_ids"] == ["EXIT-1", "EXIT-2"]
+        else:
+            assert verdict["status"] == "MISMATCH"
+            assert "CLOSE_RECEIPT_MISMATCH" in verdict["issues"]
+            assert desk_state["lock"]["active"]
+            assert desk_state["confirmations"][0]["state"] != "CLOSED"
+
+
+@pytest.mark.parametrize("response", ["ok", "duplicate", "missing", "invalid", "too_many"])
+def test_live_bill_window_pages_once_per_cursor_and_rejects_incomplete_data(monkeypatch, response):
+    from quant_system.execution.okx_adapter import OKXCredentials
+
+    adapter = OKXExecutionAdapter(OKXCredentials("test", "test", "test", simulated=False))
+    calls = []
+
+    def request(method, path, params, auth):
+        assert method == "GET" and auth and path == "/api/v5/account/bills-archive"
+        assert params["instType"] == "SWAP" and params["instId"] == "BTC-USDT-SWAP"
+        assert params["begin"] == "95000" and params["end"] == "140000"
+        assert params.get("after") == (str(10000 - len(calls) * 100) if calls else None)
+        base = 10000 - len(calls) * 100
+        calls.append(params)
+        if len(calls) == 1 or response == "too_many":
+            return {"data": [{"billId": str(base - i)} for i in range(1, 101)]}
+        if response == "invalid":
+            return {"data": None}
+        if response == "missing":
+            return {"data": [{}]}
+        return {"data": [{"billId": str(base if response == "duplicate" else base - 1)}]}
+
+    monkeypatch.setattr(adapter, "_request", request)
+    if response == "ok":
+        assert len(adapter.get_exit_bills("BTC-USDT-SWAP", 100000, 110000)) == 101
+    else:
+        with pytest.raises(ValueError):
+            adapter.get_exit_bills("BTC-USDT-SWAP", 100000, 110000)
+    assert len(calls) == (8 if response == "too_many" else 2)

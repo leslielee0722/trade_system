@@ -44,6 +44,8 @@ const words: Record<string, string> = {
   QTY_OR_DIR_MISMATCH: "持仓数量或方向不同",
   AVG_PRICE_DRIFT: "持仓均价不一致",
   QUERY_UNAVAILABLE: "账户查询失败",
+  UNEXPECTED_FORCED_BILL: "账单出现强平或自动减仓，需立即核对",
+  CLOSURE_BILLS_UNVERIFIED: "平仓账单缺失或与持仓历史不一致",
   EXCHANGE_LIQUIDATION: "强平",
   EXCHANGE_LIQUIDATION_PENALTY: "已平仓，曾产生强平罚金",
   EXCHANGE_ADL: "自动减仓",
@@ -106,7 +108,10 @@ export function validDesk(d: LiveDesk) {
         !d.events.length)) &&
     (!d.reconcile || !("simulated" in d.reconcile) || d.reconcile.simulated === false) &&
     d.confirmations.every((r) => validItem(r) && ["OPEN", "CLOSE"].includes(r.action)) &&
-    d.closures.every((r) => r && Number.isFinite(r.realized_pnl)) &&
+    d.closures.every((r) => r && Number.isFinite(r.realized_pnl) &&
+      [r.entry_trade_ids, r.exit_order_ids, r.exit_trade_ids].every(
+        (ids) => ids == null || (Array.isArray(ids) && ids.every((id) => typeof id === "string" && !!id)),
+      ) && (r.bill_count == null || (Number.isSafeInteger(r.bill_count) && r.bill_count >= 0))) &&
     (!d.operator ||
       !d.configured ||
       (typeof d.account === "string" &&

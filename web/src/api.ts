@@ -1075,7 +1075,8 @@ export type LiveDesk = {
   confirmations:(LiveChoice & {inst_id:string;state:string;confirmed_at?:number;client_id?:string;
     exchange_ord_id?:string;filled_sz?:number;avg_fill_price?:number;fee_paid?:number;limit?:number;stop?:number})[];
   closures:{symbol:string;direction:Direction;exit_time:string;exit_price:number;exit_reason:string;
-    realized_pnl:number;fee?:number;funding?:number;penalty?:number;gross?:number;settled?:number;entry_order_id?:string;entry_trade_ids?:string[]}[];
+    realized_pnl:number;fee?:number;funding?:number;penalty?:number;gross?:number;settled?:number;entry_order_id?:string;entry_trade_ids?:string[];
+    exit_order_ids?:string[];exit_trade_ids?:string[];bill_count?:number|null}[];
   orders:Pick<OMSOrderItem, "cl_ord_id" | "exchange_ord_id" | "state" | "inst_id" | "filled_sz" | "requested_sz" |
     "avg_fill_price" | "fee_paid" | "created_at" | "simulated">[];
   reconcile?:{checked_at?:string;status?:string;matched_count?:number;discrepancies:{type:string;symbol?:string}[]};

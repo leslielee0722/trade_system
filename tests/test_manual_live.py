@@ -19,6 +19,53 @@ OP = ("operator", "test-operator-key")
 READER = ("reader", "test-reader-key")
 
 
+def bill_fixture(fill, closed, close_id, close_client, *, short=False):
+    common = {
+        "instId": fill["instId"],
+        "instType": "SWAP",
+        "ccy": "USDT",
+        "mgnMode": "isolated",
+        "type": "2",
+        "sz": fill["fillSz"],
+    }
+    return [
+        {
+            **common,
+            "billId": "101",
+            "subType": "4" if short else "3",
+            "ts": fill["fillTime"],
+            "fillTime": fill["fillTime"],
+            "ordId": fill["ordId"],
+            "tradeId": fill["tradeId"],
+            "clOrdId": fill["clOrdId"],
+            "fee": fill["fee"],
+            "px": fill["fillPx"],
+            "pnl": "0",
+        },
+        {
+            **common,
+            "billId": "102",
+            "type": "8",
+            "subType": "173",
+            "ts": closed["uTime"],
+            "pnl": closed["fundingFee"],
+        },
+        {
+            **common,
+            "billId": "103",
+            "subType": "6" if short else "5",
+            "ts": closed["uTime"],
+            "fillTime": closed["uTime"],
+            "ordId": close_id,
+            "tradeId": "EXIT-1",
+            "clOrdId": close_client,
+            "fee": closed["fee"] - float(fill["fee"]),
+            "px": closed["closeAvgPx"],
+            "pnl": closed["pnl"],
+        },
+    ]
+
+
 class Exchange(_DemoGateway):
     def __init__(self, price):
         super().__init__(price, True, False)
@@ -75,6 +122,11 @@ class Exchange(_DemoGateway):
             fundingFee=-0.0001,
             realizedPnl=history["pnl"] - 0.005,
         )
+        self.bills = bill_fixture(fill, history, "DEMO-CLOSE-2", self.close_client)
+
+    def get_exit_bills(self, inst_id, opened_ms, closed_ms):
+        assert inst_id == self.bills[0]["instId"] and opened_ms == self.opened_ms
+        return self.bills
 
     def get_order_detail(self, inst_id, ord_id=None, cl_ord_id=None):
         o = self.placed_orders[0]
@@ -976,6 +1028,32 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
                     "fillPx": price,
                 }
             ]
+        elif path == "account/bills-archive":
+            assert method == "GET" and "instType=SWAP" in url and f"instId={inst}" in url
+            assert "begin=" in url and "end=" in url and "limit=100" in url
+            assert request_closed and len(writes) == 3
+            rows = bill_fixture(
+                {
+                    "instId": inst,
+                    "fillSz": order["sz"],
+                    "fillTime": opened_at,
+                    "ordId": "123",
+                    "tradeId": "991",
+                    "clOrdId": order["clOrdId"],
+                    "fee": entry_fee,
+                    "fillPx": price,
+                },
+                {
+                    "uTime": int(time.time() * 1000),
+                    "closeAvgPx": price + (-10 if short else 10),
+                    "fundingFee": -0.0001,
+                    "fee": float(entry_fee) - 0.001,
+                    "pnl": 10 * float(order["sz"]) * 0.01,
+                },
+                "456",
+                writes[-1][1]["clOrdId"],
+                short=short,
+            )
         elif path == "account/positions-history":
             gross = 10 * float(order["sz"]) * 0.01
             fee = float(entry_fee) - 0.001
@@ -1252,3 +1330,6 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
             assert closed["closures"][0]["realized_pnl"] == pytest.approx(float(entry_fee) - 0.0001)
             assert closed["confirmations"][0]["state"] == "CLOSED"
             assert closed["confirmations"][0]["filled_sz"] == 0.01 and len(writes) == 3
+            assert closed["closures"][0]["bill_count"] == 3
+            assert closed["closures"][0]["exit_order_ids"] == ["456"]
+            assert closed["closures"][0]["exit_trade_ids"] == ["EXIT-1"]

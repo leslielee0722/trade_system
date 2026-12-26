@@ -923,6 +923,32 @@ class OKXExecutionAdapter(ExecutionAdapter):
                 return rows
         return []
 
+    def get_exit_bills(self, inst_id: str, opened_ms: int, closed_ms: int) -> list[dict]:
+        """Read the bounded position window, without caching balances or accepting a truncated page."""
+        if not inst_id.endswith("-USDT-SWAP") or not 0 < opened_ms <= closed_ms:
+            raise ValueError("账单查询范围异常")
+        params = {
+            "instType": "SWAP", "instId": inst_id, "limit": "100",
+            "begin": str(opened_ms - 5000), "end": str(closed_ms + 30000),
+        }
+        rows, seen = [], set()
+        for _ in range(8):
+            page = self._request(
+                "GET", "/api/v5/account/bills-archive", params=dict(params), auth=True
+            ).get("data")
+            if not isinstance(page, list) or len(page) > 100:
+                raise ValueError("实盘账单查询失败")
+            for row in page:
+                key = row.get("billId")
+                if not isinstance(key, str) or not key.isdigit() or key in seen:
+                    raise ValueError("实盘账单分页重复或缺号")
+                seen.add(key)
+                rows.append(row)
+            if len(page) < 100:
+                return rows
+            params["after"] = page[-1]["billId"]
+        raise ValueError("实盘账单过多，需单独核实完整性")
+
     def get_exit_evidence(self, inst_id: str, order_id: str):
         fills=self._request("GET","/api/v5/trade/fills-history",
             params={"instType":"SWAP","instId":inst_id,"ordId":order_id},auth=True)["data"]

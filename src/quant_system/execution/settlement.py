@@ -3,8 +3,10 @@
 import json
 import math
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+
+from quant_system.execution.live_bills import ForcedBill, verify_close_bills
 
 
 # OKX history.type describes the *last* reduction. liqPenalty is cumulative.
@@ -33,6 +35,10 @@ class Closure:
     entry_order_id: str = ""
     entry_client_id: str = ""
     entry_trade_ids: tuple[str, ...] = ()
+    exit_order_ids: tuple[str, ...] = ()
+    exit_trade_ids: tuple[str, ...] = ()
+    exit_client_ids: tuple[str, ...] = ()
+    bill_ids: tuple[str, ...] = ()
 
     def evidence(self):
         return asdict(self)
@@ -279,7 +285,7 @@ def match_closure(position, order, fills, history, *, manual_live=False, binding
     )
 
 
-def recover_closures(ledger, adapter, positions, exchange, *, manual_live=False):
+def recover_closures(ledger, adapter, positions, exchange, *, manual_live=False, issues=None):
     if manual_live:
         if adapter.creds.simulated or ledger.config.system.environment != "live":
             return []
@@ -303,6 +309,23 @@ def recover_closures(ledger, adapter, positions, exchange, *, manual_live=False)
 
                 binding = get_state(ledger, "live_position:" + row["cl_ord_id"])
             match = match_closure(pos, row, fills, history, manual_live=manual_live, binding=binding)
+            if manual_live and match and match.reason == "EXCHANGE_CLOSE":
+                # An ordinary close needs independent bills. Never delay a forced-exit
+                # lock while waiting for the bills endpoint to catch up.
+                try:
+                    opened = binding["opened"] if binding else min(int(f["fillTime"]) for f in fills)
+                    closed = round(datetime.fromisoformat(match.closed_at).timestamp() * 1000)
+                    bills = adapter.get_exit_bills(row["inst_id"], opened, closed)
+                    match = replace(match, **verify_close_bills(row, match, bills, opened))
+                except Exception as exc:
+                    if issues is not None:
+                        forced = isinstance(exc, ForcedBill)
+                        issues.append({
+                            "symbol": pos["symbol"],
+                            "type": "UNEXPECTED_FORCED_BILL" if forced else "CLOSURE_BILLS_UNVERIFIED",
+                            "detail": "账单含异常减仓，请立即核对 OKX" if forced else "退出账单不全或存在差异",
+                        })
+                    continue
             if match and ledger.apply_closure(match):
                 receipts.append(match.evidence())
         except (

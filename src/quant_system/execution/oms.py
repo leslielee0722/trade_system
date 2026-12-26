@@ -1022,11 +1022,13 @@ class PositionReconciler:
             if is_okx_swap_market(p["market"])
         ]
 
+        discrepancies: list[dict[str, Any]] = []
         closures = (
             []
             if before_dispatch is not None
             else recover_closures(
-                self.ledger, self.adapter, local_positions, okx_positions, manual_live=manual_live
+                self.ledger, self.adapter, local_positions, okx_positions,
+                manual_live=manual_live, issues=discrepancies
             )
         )
         if closures:
@@ -1127,7 +1129,6 @@ class PositionReconciler:
                 algo_check_error = "实盘条件单查询失败" if manual_live else str(algo_exc)
 
         all_keys = sorted(set(ex_map.keys()) | set(loc_map.keys()))
-        discrepancies: list[dict[str, Any]] = []
         matched = 0
 
         for k in all_keys:

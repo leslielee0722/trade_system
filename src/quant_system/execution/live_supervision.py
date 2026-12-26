@@ -113,15 +113,22 @@ def verify_closed_requests(book):
     """A venue stop can beat a manual close. Never attribute the exit to an unproven request."""
     conflicts = []
     with book._connect() as conn:
-        rows = conn.execute("""SELECT c.payload,c.ticket,c.result,x.evidence FROM live_confirmations c
+        rows = conn.execute("""SELECT c.payload,c.ticket,c.result,c.state,x.evidence FROM live_confirmations c
             JOIN exchange_closures x ON x.position_id=json_extract(c.payload,'$.order.position_id')
-            WHERE c.state IN ('UNKNOWN','REDUCE_SUBMITTED') AND json_extract(c.payload,'$.version')=2""").fetchall()
+            WHERE c.state IN ('UNKNOWN','REDUCE_SUBMITTED','CANCELED') AND json_extract(c.payload,'$.version')=2""").fetchall()
         for row in rows:
             order = json.loads(row["payload"])["order"]
             receipt = order.get("receipt_state")
             if receipt not in {"filled", "canceled", "mmp_canceled"}:
                 continue
             history = json.loads(row["evidence"])
+            if (
+                row["state"] == "CANCELED"
+                and order.get("exchange_ord_id") not in (history.get("exit_order_ids") or [])
+                and row["result"] not in (history.get("exit_client_ids") or [])
+            ):
+                # A zero-fill cancellation is consistent with a different stop or manual exit.
+                continue
             entry = conn.execute(
                 """SELECT exchange_ord_id,fee_paid,filled_sz FROM oms_orders
                                 WHERE mirror_position_id=? AND simulated=0 AND source='MANUAL_OKX'""",
@@ -132,6 +139,9 @@ def verify_closed_requests(book):
                 or receipt != "filled"
                 or history["reason"] != "EXCHANGE_CLOSE"
                 or history.get("penalty") != 0
+                or history.get("exit_order_ids") != [order.get("exchange_ord_id")]
+                or history.get("exit_client_ids") != [row["result"]]
+                or not history.get("exit_trade_ids")
                 or history["entry_order_id"] != entry[0]["exchange_ord_id"]
                 or order["entry_exchange_ord_id"] != entry[0]["exchange_ord_id"]
                 or datetime.fromisoformat(history["closed_at"]).timestamp() < order["confirmed_at"] - 5

@@ -167,6 +167,9 @@ def account_overview(source, book, adapter, info, limits):
             json_extract(x.evidence, '$.gross') AS gross,json_extract(x.evidence, '$.settled') AS settled,
             json_extract(x.evidence, '$.entry_order_id') AS entry_order_id,
             json_extract(x.evidence, '$.entry_trade_ids') AS entry_trade_ids,
+            json_extract(x.evidence, '$.exit_order_ids') AS exit_order_ids,
+            json_extract(x.evidence, '$.exit_trade_ids') AS exit_trade_ids,
+            json_array_length(x.evidence, '$.bill_ids') AS bill_count,
             json_extract(x.evidence, '$.fee') AS fee,json_extract(x.evidence, '$.funding') AS funding,
             json_extract(x.evidence, '$.penalty') AS penalty
             FROM exchange_closures x JOIN positions p ON x.position_id=p.position_id
@@ -191,7 +194,10 @@ def account_overview(source, book, adapter, info, limits):
             for p in positions
         ],
         closures=[
-            {**dict(row), "entry_trade_ids": json.loads(row["entry_trade_ids"] or "[]")}
+            {
+                **dict(row),
+                **{k: json.loads(row[k] or "[]") for k in ("entry_trade_ids", "exit_order_ids", "exit_trade_ids")},
+            }
             for row in closures
         ],
         orders=[

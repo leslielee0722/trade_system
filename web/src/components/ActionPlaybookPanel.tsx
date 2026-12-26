@@ -121,7 +121,7 @@ export function ActionPlaybookPanel({
 
   return (
     <section
-      className={empty ? "panel quiet-playbook" : "panel"}
+      className={`panel playbook ${empty ? "quiet-playbook" : ""} ${mustExit.length || adjustments ? "has-actions" : ""}`}
       aria-label="今日待执行动作清单"
       data-testid="morning-action-playbook"
       aria-busy={loading}
@@ -137,7 +137,7 @@ export function ActionPlaybookPanel({
       {!loading && playbook && !empty && (
       <div className="task-grid">
         {mustExit.length > 0 && <div className="record-card">
-          <div className="between" style={{ marginBottom: 8 }}>
+          <div className="between">
             <strong className="row" style={{ gap: 6 }}>
               <ShieldAlert size={15} /> 待核对离场
             </strong>
@@ -171,7 +171,7 @@ export function ActionPlaybookPanel({
         </div>}
 
         {adjustments > 0 && <div className="record-card">
-          <div className="between" style={{ marginBottom: 8 }}>
+          <div className="between">
             <strong className="row" style={{ gap: 6 }}>
               <CheckCircle2 size={15} /> 保本与加仓提醒
             </strong>
@@ -231,8 +231,8 @@ export function ActionPlaybookPanel({
             </div>
         </div>}
 
-        {topCands.length > 0 && <div className="record-card">
-          <div className="between" style={{ marginBottom: 8 }}>
+        {topCands.length > 0 && <div className="record-card candidate-tasks">
+          <div className="between">
             <strong className="row" style={{ gap: 6 }}>
               <TrendingUp size={15} /> 新候选
             </strong>
@@ -240,16 +240,11 @@ export function ActionPlaybookPanel({
               {topCands.length} 个
             </span>
           </div>
-            <div style={{ display: "grid", gap: 8, maxHeight: 280, overflowY: "auto" }}>
+            <div className="task-candidates">
               {topCands.map((cand) => (
                 <div
                   key={`${cand.market}:${cand.symbol}:${cand.direction}:${cand.signal_date}`}
-                  style={{
-                    border: "1px solid var(--line, rgba(148,163,184,0.2))",
-                    borderRadius: 8,
-                    padding: 8,
-                    fontSize: 12.5,
-                  }}
+                  className="task-candidate"
                 >
                   <div className="between" style={{ flexWrap: "wrap", gap: 4 }}>
                     <strong>
@@ -257,24 +252,19 @@ export function ActionPlaybookPanel({
                       {cand.symbol} {cand.name}
                     </strong>
                     <span className="chip" style={{ whiteSpace: "normal" }}>
-                      {MARKET_LABELS[cand.market as Market]} · {cand.industry}
+                      {MARKET_LABELS[cand.market as Market]}{cand.industry ? " · " + cand.industry : ""}
                       {cand.industry_max_slots
                         ? ` (${cand.industry_occupied_slots}/${cand.industry_max_slots}席)`
                         : ""}
                     </span>
                   </div>
-                  <div className="mono" style={{ marginTop: 4 }}>
-                    参考价 {fmtPrice(cand.planned_entry_price)} ·{" "}
-                    <span className="amber">
-                      {entryLimit(cand.direction, cand.max_chase_open_price)}
-                    </span>{" "}
-                    · 止损 {fmtPrice(cand.initial_stop_price)}
+                  <div className="task-quotes">
+                    <span>参考价 <b>{fmtPrice(cand.planned_entry_price)}</b></span>
+                    <span className="amber">{entryLimit(cand.direction, cand.max_chase_open_price)}</span>
+                    <span>止损 <b>{fmtPrice(cand.initial_stop_price)}</b></span>
                   </div>
-                  <div className="mono muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-                    建议 {cand.suggested_lot_qty} ({cand.lot_unit_label}) · 约{" "}
-                    {fmtNum(cand.estimated_notional_ccy)} {cand.currency}
-                  </div>
-                  <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                  <div className="task-candidate-actions">
+                    <small>建议 {cand.suggested_lot_qty ?? "—"} {cand.lot_unit_label} · 约 {fmtNum(cand.estimated_notional_ccy)} {cand.currency}</small>
                     {cand.is_manual_broker_market && (
                       <button
                         type="button"
@@ -292,7 +282,7 @@ export function ActionPlaybookPanel({
                     )}
                     <button
                       type="button"
-                      className="btn btn-sm"
+                      className="link-btn"
                       onClick={() =>
                         onNavigate("signals", {
                           section: "signals",
@@ -303,7 +293,7 @@ export function ActionPlaybookPanel({
                         })
                       }
                     >
-                      看K线
+                      查看 K 线
                     </button>
                   </div>
                 </div>

@@ -1,5 +1,7 @@
-import { useEffect, useRef } from "react";
-import { ColorType, createChart, LineStyle } from "lightweight-charts";
+import { useEffect, useRef, useState } from "react";
+import { createChart, LineStyle } from "lightweight-charts";
+import { fmtNum } from "../utils/format";
+import { chartColors, chartDate, chartOptions } from "./chartTheme";
 
 interface Point {
   time: string;
@@ -11,67 +13,75 @@ interface Point {
 }
 
 export function EquityChart({ data, exposure = false }: { data: Point[]; exposure?: boolean }) {
-  const height = exposure ? 210 : 300;
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [date, setDate] = useState<string | null>(null);
+  const hasActive = data.some((p) => (exposure ? p.net_leverage : p.active_equity) != null);
+  const hasVault = !exposure && data.some((p) => (p.vault_balance ?? 0) > 0);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el || !data.length) return;
-
-    const chart = createChart(el, {
-      width: el.clientWidth,
-      height,
-      layout: {
-        background: { type: ColorType.Solid, color: "#0c1118" },
-        textColor: "#a1afc1",
-      },
-      grid: {
-        vertLines: { color: "rgba(38, 49, 63, 0.55)" },
-        horzLines: { color: "rgba(38, 49, 63, 0.55)" },
-      },
-      rightPriceScale: { borderColor: "#26313f" },
-      timeScale: { borderColor: "#26313f" },
-    });
-
+    const chart = createChart(el, chartOptions);
     const totalSeries = chart.addAreaSeries({
-      lineColor: "#53e1c2",
-      topColor: "rgba(83, 225, 194, 0.25)",
-      bottomColor: "rgba(83, 225, 194, 0.02)",
+      lineColor: chartColors.blue,
+      topColor: "#d5e6ff",
+      bottomColor: "#ffffff00",
       lineWidth: 2,
-      title: exposure ? "总杠杆 ×" : "全局总财富 (CNY)",
+      priceLineVisible: false,
     });
-    totalSeries.setData(data.map((p) => ({ time: p.time, value: exposure ? p.gross_leverage! : p.total_wealth })));
-
-    if (exposure || data[0].active_equity !== undefined) {
-      const activeSeries = chart.addLineSeries({
-        color: "#86baff",
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        title: exposure ? "净杠杆 ×" : "活跃净值",
+    const values = (field: keyof Omit<Point, "time">) =>
+      data.map((p) => {
+        const value = p[field];
+        return value == null ? { time: p.time } : { time: p.time, value };
       });
-      activeSeries.setData(data.map((p) => ({ time: p.time, value: exposure ? p.net_leverage! : p.active_equity! })));
-    }
-
-    if (!exposure && data.some((d) => (d.vault_balance ?? 0) > 0)) {
-      const vaultSeries = chart.addLineSeries({
-        color: "#ffc46e",
+    totalSeries.setData(values(exposure ? "gross_leverage" : "total_wealth"));
+    if (hasActive) {
+      const series = chart.addLineSeries({
+        color: chartColors.up,
         lineWidth: 2,
-        title: "安全金库锁利",
+        lineStyle: LineStyle.Dashed,
+        priceLineVisible: false,
+        lastValueVisible: false,
       });
-      vaultSeries.setData(data.map((p) => ({ time: p.time, value: p.vault_balance ?? 0 })));
+      series.setData(values(exposure ? "net_leverage" : "active_equity"));
     }
-
+    if (hasVault) {
+      const series = chart.addLineSeries({
+        color: chartColors.gold,
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      series.setData(values("vault_balance"));
+    }
+    chart.subscribeCrosshairMove(({ time }) => setDate(time == null ? null : chartDate(time)));
     chart.timeScale().fitContent();
+    return () => chart.remove();
+  }, [data, exposure, hasActive, hasVault]);
 
-    const onResize = () => {
-      if (containerRef.current) chart.applyOptions({ width: containerRef.current.clientWidth });
-    };
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.removeEventListener("resize", onResize);
-      chart.remove();
-    };
-  }, [data, exposure, height]);
-
-  return <div ref={containerRef} style={{ width: "100%", height, borderRadius: 8, overflow: "hidden" }} />;
+  const point = data.find((p) => p.time === date) ?? data[data.length - 1];
+  if (!point) return <div className="empty-state">暂无曲线数据</div>;
+  return (
+    <div className="chart-frame">
+      <div className="chart-readout">
+        <strong>{point.time}</strong>
+        <span className="blue">
+          {exposure ? "总杠杆 " + fmtNum(point.gross_leverage) + " 倍" : "总权益 ¥" + fmtNum(point.total_wealth)}
+        </span>
+        {hasActive && (
+          <span className="green">
+            {exposure
+              ? "净杠杆 " + fmtNum(point.net_leverage) + " 倍"
+              : "活跃净值 ¥" + fmtNum(point.active_equity)}
+          </span>
+        )}
+        {hasVault && <span className="amber">锁定收益 ¥{fmtNum(point.vault_balance)}</span>}
+      </div>
+      <div
+        ref={containerRef}
+        className={exposure ? "exposure-canvas" : "equity-canvas"}
+        aria-label={exposure ? "杠杆变化" : "组合净值变化"}
+      />
+    </div>
+  );
 }

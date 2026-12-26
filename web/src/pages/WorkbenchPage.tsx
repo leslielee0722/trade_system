@@ -1,3 +1,4 @@
+import { displayCode } from "../utils/labels";
 import {
   Activity,
   AlertTriangle,
@@ -107,7 +108,7 @@ export function WorkbenchPage({
   const notification = events.fiveStatuses.find((item) => item.key === "notify");
   // Scan issues have their own market buttons. Keep other unresolved items visible.
   const urgent = events.priorityQueue.filter((item) =>
-    !item.id.startsWith("q-scan-") &&
+    item.id !== "q-lost-verify" && !item.id.startsWith("q-scan-") &&
     !(events.banner.id === "RECONCILE_PROTECTION_GAP" && item.id.startsWith("q-cov-") &&
       item.context.instId === events.banner.context?.instId && item.context.direction === events.banner.context?.direction) &&
     (item.chipTone === "red" || item.chipTone === "amber")
@@ -192,13 +193,14 @@ export function WorkbenchPage({
           ) : (
             <>
           <div>
-            <small>OKX 权益 · USD</small>
+            <small>OKX 账户权益 · 美元</small>
             <strong>{connected && data.global.okx_demo_total_eq_usd != null
               ? fmtNum(data.global.okx_demo_total_eq_usd) : fundsFallback}</strong>
           </div>
           <div>
-            <small>未实现盈亏 · USD</small>
-            <strong>{connected && data.global.okx_demo_unrealized_pnl_usd != null
+            <small>浮动盈亏 · 美元</small>
+            <strong className={!connected || !data.global.okx_demo_unrealized_pnl_usd ? "" :
+              data.global.okx_demo_unrealized_pnl_usd > 0 ? "green" : "red"}>{connected && data.global.okx_demo_unrealized_pnl_usd != null
               ? fmtSignedNum(data.global.okx_demo_unrealized_pnl_usd) : fundsFallback}</strong>
           </div>
           <button className="daily-link" onClick={() => onNavigate("positions")}>
@@ -214,6 +216,15 @@ export function WorkbenchPage({
               {pr?.current_drawdown_pct == null ? "待核算" : fmtPct(-Math.abs(pr.current_drawdown_pct))}
             </strong>
           </div>
+          <div className="overview-budget">
+            <small>风险占用 / 基础上限</small>
+            <strong>{hasRisk ? reservedTotalPct.toFixed(2) + "%" : "待核算"}
+              {hasRisk && <small> / {maxBaseCapPct.toFixed(2)}%</small>}
+            </strong>
+            {hasRisk && <div className="track" aria-hidden="true">
+              <i style={{ width: Math.min(100, reservedTotalPct / Math.max(0.01, maxBaseCapPct) * 100) + "%" }} />
+            </div>}
+          </div>
         </section>
       )}
 
@@ -227,6 +238,7 @@ export function WorkbenchPage({
       />
 
         <ScanCoveragePanel
+          snapshot={data}
           rows={events.scanRows}
           scanCoverage={data.scan_coverage}
           dataGaps={data.data_gaps}
@@ -286,7 +298,7 @@ export function WorkbenchPage({
                 <div className="value muted">
                   未接入 <span>USD</span>
                 </div>
-                <small>大宗商品、美股与 BTC 永续合约共用 OKX 资金池仅计一次；未配置密钥时不与本地 CNY 账本混加。</small>
+                <small>大宗商品、美股与 BTC 永续合约共用 OKX 资金池，单独核算，与人民币账本分开展示。</small>
               </>
             ) : okxStatus === "SYNC_FAILED" ? (
               <>
@@ -380,7 +392,7 @@ export function WorkbenchPage({
                   <i
                     style={{
                       width: `${Math.min(100, (committedPct / Math.max(maxBaseCapPct, 0.01)) * 100)}%`,
-                      background: "var(--aqua)",
+                      background: "var(--green)",
                     }}
                   />
                   <i
@@ -392,7 +404,7 @@ export function WorkbenchPage({
                 </div>
                 <small>
                   <span className="green" style={{ marginRight: 10 }}>
-                    已承诺(含待确认) {committedPct.toFixed(2)}%
+                    已承诺（含待确认） {committedPct.toFixed(2)}%
                   </span>
                   <span className="blue">新增预留 {scanNewReservedPct.toFixed(2)}%</span> · 预算不代表可下单金额
                 </small>
@@ -451,7 +463,7 @@ export function WorkbenchPage({
                               <strong>{sig.symbol}</strong>
                               {sig.symbol_name && <small>{sig.symbol_name}</small>}
                               <span className={`chip ${sig.direction === "LONG" ? "green" : "red"}`}>
-                                {sig.direction}
+                                {displayCode(sig.direction)}
                               </span>
                               {blockedByAccount && <span className="chip red">账户限制增仓</span>}
                             </div>
@@ -496,7 +508,7 @@ export function WorkbenchPage({
               <div className="card" style={{ background: "var(--bg-inset)" }}>
                 <div className="card-header">
                   <div className="card-title">
-                    <TrendingUp size={15} /> 四市场日线方向与执行摘要
+                    <TrendingUp size={15} /> 方向指标与执行摘要
                   </div>
                   <button type="button" className="btn btn-sm" onClick={() => onNavigate("risk")}>
                     进入风控页
@@ -540,7 +552,7 @@ export function WorkbenchPage({
                             {MARKET_LABELS[m]} <small>({reg.benchmark})</small>
                           </td>
                           <td data-label="方向过滤">
-                            <span className={`chip ${tone}`}>{reg.direction_state || reg.regime}</span>
+                            <span className={`chip ${tone}`} title={reg.direction_state || reg.regime}>{displayCode(reg.direction_state || reg.regime)}</span>
                           </td>
                           <td data-label="基准 / MA60" className="mono">
                             {fmtPrice(reg.benchmark_close)} / {fmtPrice(reg.daily_ma60)}
@@ -576,14 +588,14 @@ export function WorkbenchPage({
                             .badgeClass
                         }`}
                       >
-                        {data.last_flatten.status}（剩余 {data.last_flatten.remaining_positions_count ?? "未核实"}）
+                        {displayCode(data.last_flatten.status)}（剩余 {data.last_flatten.remaining_positions_count ?? "未核实"}）
                       </span>
                     </div>
                   )}
                   <small style={{ display: "block", marginTop: 6 }}>
                     策略版本 <span className="mono">{data.runtime_meta?.rule_version || fw?.rule_version || "—"}</span> ·
                     配置哈希 <span className="mono">{data.runtime_meta?.config_hash || "—"}</span> · 组合回撤{" "}
-                    <span className="mono">{fmtPct(-(pr?.current_drawdown_pct ?? 0), true)}</span>
+                    <span className="mono">{pr?.current_drawdown_pct == null ? "待核算" : fmtPct(-Math.abs(pr.current_drawdown_pct))}</span>
                   </small>
                 </div>
               </div>

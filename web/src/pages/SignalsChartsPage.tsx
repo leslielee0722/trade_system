@@ -1,3 +1,4 @@
+import { displayCode } from "../utils/labels";
 import { selectMarket } from "../types/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Newspaper, RefreshCw, ShieldAlert } from "lucide-react";
@@ -78,6 +79,8 @@ export function SignalsChartsPage({
   scanning,
 }: Props) {
   const isLost = snapshotState === "STALE_LOST";
+  const chartPanelRef = useRef<HTMLElement>(null);
+  const [listSearch, setListSearch] = useState("");
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [loadedChart, setChart] = useState<ChartPayload | null>(null);
@@ -95,7 +98,8 @@ export function SignalsChartsPage({
 
   // Scan job detail state (for scan-gap inspection path)
   const [jobDetail, setJobDetail] = useState<any | null>(null);
-  const [recentJobs, setRecentJobs] = useState<any[]>([]);
+  const [jobHistory, setJobHistory] = useState<{ market: Market; jobs: any[] } | null>(null);
+  const recentJobs = jobHistory?.market === state.inspectMarket ? jobHistory.jobs : [];
   const [jobLoading, setJobLoading] = useState(false);
 
   const [universe, setUniverse] = useState<Record<string, { symbols: string[] }>>({});
@@ -165,7 +169,7 @@ export function SignalsChartsPage({
     ])
       .then(([jobsRes, detailRes]) => {
         if (!active) return;
-        setRecentJobs(jobsRes?.jobs || []);
+        setJobHistory({ market: state.inspectMarket, jobs: jobsRes?.jobs || [] });
         setJobDetail(detailRes);
       })
       .finally(() => {
@@ -288,6 +292,7 @@ export function SignalsChartsPage({
   const changeMarket = (market: SignalsPageState["marketFilter"]) => {
     onClearContext();
     setAShareQuery("");
+    setListSearch("");
     setState((prev) => selectMarket({ ...prev, viewMode: "signals" }, market, allSignals));
   };
 
@@ -368,7 +373,17 @@ export function SignalsChartsPage({
     });
   };
 
+  const query = listSearch.trim().toLowerCase();
+  const listSignals = query ? filteredSignals.filter((s) =>
+    [s.symbol, s.symbol_name, MARKET_LABELS[s.market]].some((text) => text?.toLowerCase().includes(query))
+  ) : filteredSignals;
   const quickSwitchSignals = filteredSignals.slice(0, 6);
+
+  const reviewSignal = (signal: EntrySignal) => {
+    selectSymbolAndSignal(signal);
+    chartPanelRef.current?.scrollIntoView({ block: "start" });
+    chartPanelRef.current?.focus({ preventScroll: true });
+  };
 
   const symbolsInMarket = Array.from(
     new Set([
@@ -408,8 +423,18 @@ export function SignalsChartsPage({
 
   // Active scan coverage & job detail for state.inspectMarket
   const inspectCov = data.scan_coverage?.markets?.[state.inspectMarket];
-  const inspectRow = events.scanRows.find((r) => r.market === state.inspectMarket) || events.scanRows[0];
-  const effectiveJob = jobDetail || inspectCov?.latest_job || null;
+  // Never show the latest job's counts or status as if they belonged to a selected historical batch.
+  const latest = inspectCov?.latest_job;
+  const targetId = state.inspectJobId || latest?.job_id;
+  const effectiveJob = !targetId ? null : jobDetail?.job_id === targetId
+    ? jobDetail : latest?.job_id === targetId ? latest : null;
+  const classified = effectiveJob?.classified_total;
+  const total = effectiveJob?.universe_known ? effectiveJob.universe_count : null;
+  const missing = total != null && classified != null ? Math.max(0, total - classified) : null;
+  const complete = effectiveJob?.status === "COMPLETED" && effectiveJob.is_complete_coverage && missing === 0;
+  const jobSummary = !effectiveJob ? (jobLoading ? "正在读取批次" : "暂无批次记录")
+    : complete ? "完整" : effectiveJob.status === "COMPLETED" ? "覆盖不完整" : displayCode(effectiveJob.status);
+  const endReason = effectiveJob?.end_reason;
   const calMeta = MARKET_CALENDAR_META[state.inspectMarket];
   const activeQuote = singleQuote && singleQuote.symbolKey === currentSymbolKey ? singleQuote : null;
 
@@ -449,7 +474,7 @@ export function SignalsChartsPage({
       )}
 
       {/* Mode Switch & Task Batch Strip (Always first!) */}
-      <section className="panel" style={{ padding: "14px 18px" }}>
+      <section className="panel signal-tools" aria-label="信号工具栏">
         <div className="between">
           <div className="row" style={{ gap: 10 }}>
             <div className="segment" role="group" aria-label="信号页视图切换">
@@ -479,6 +504,7 @@ export function SignalsChartsPage({
                 return (
                   <button
                     key={m}
+                    aria-label={m === "ALL" ? "全部市场" : MARKET_LABELS[m]}
                     type="button"
                     aria-pressed={active}
                     onClick={() => {
@@ -490,14 +516,15 @@ export function SignalsChartsPage({
                       }
                     }}
                   >
-                    {m === "ALL" ? "全部市场" : MARKET_LABELS[m]}
+                    <span className="market-full">{m === "ALL" ? "全部市场" : MARKET_LABELS[m]}</span>
+                    <span className="market-short" aria-hidden="true">{{ALL: "全部", A_SHARE: "A 股", US_STOCK: "美股", COMMODITY: "商品", BTC: "BTC"}[m]}</span>
                   </button>
                 );
               })}
             </div>
           </div>
 
-          <div className="row" style={{ gap: 10 }}>
+          <div className="row scan-controls">
             {state.viewMode === "signals" && (
               <label
                 style={{
@@ -566,33 +593,40 @@ export function SignalsChartsPage({
             <div className="queue-list">
               <div className="queue-item">
                 <div className="queue-item-main">
-                  <b>任务批次 {effectiveJob?.job_id || "尚无任务记录"}</b>
+                  <b>任务批次 {targetId || "尚无任务记录"}</b>
                   <small>
                     {calMeta.tzName} · 目标收盘日{" "}
-                    {fmtCloseDate(effectiveJob?.target_close_date || inspectCov?.expected_close_date, false, "—")}
-                    {effectiveJob?.trigger_type ? ` · 触发方式 ${effectiveJob.trigger_type}` : ""}
+                    {fmtCloseDate(effectiveJob?.target_close_date, false, "—")}
+                    {effectiveJob?.trigger_type ? ` · 触发方式 ${displayCode(effectiveJob.trigger_type)}` : ""}
                     {effectiveJob?.attempt_count != null ? ` · 已尝试 ${effectiveJob.attempt_count} 次` : ""}
                   </small>
                 </div>
-                <span className={`chip ${inspectRow.tone === "neutral" ? "" : inspectRow.tone}`}>
-                  {inspectRow.statusLabel}
+                <span className={`chip ${complete ? "green" : effectiveJob?.status === "FAILED" ? "red" : "amber"}`}>
+                  {jobSummary}
                 </span>
               </div>
 
               <div className="queue-item">
                 <div className="queue-item-main">
-                  <b>分类覆盖（已分类 / 标的池总分母）</b>
+                  <b>本批次分类覆盖（已分类 / 标的总数）</b>
                   <small>
-                    {!effectiveJob
-                      ? "当前尚无该市场扫描任务记录，不能视为完整。"
-                      : !effectiveJob.universe_known || effectiveJob.universe_count == null
-                      ? "标的池总分母未知，严禁当成完整覆盖。"
-                      : inspectRow.hasGap
-                      ? `尚有 ${Math.max(0, effectiveJob.universe_count - effectiveJob.classified_total)} 个标的未完成有效分类，当前批次结果不完整。`
-                      : "本批次已完成标的池全部标的分类。"}
+                    {!effectiveJob ? (jobLoading ? "正在读取本批次记录…" : "未取得本批次记录，覆盖情况待核验。")
+                      : missing == null ? "标的总数或分类数未知，覆盖情况待核验。"
+                      : missing > 0 ? `仍有 ${missing} 个标的未完成分类。`
+                      : complete ? "全部标的已分类，本批次覆盖完整。"
+                      : "已完成标的分类，批次覆盖尚未确认。"}
                   </small>
+                  {endReason && endReason !== "OK" && (
+                    <div className="scan-reason">
+                      {displayCode(endReason)}
+                      {displayCode(endReason) !== endReason && <details>
+                        <summary>查看原始原因</summary>
+                        <code>{endReason}</code>
+                      </details>}
+                    </div>
+                  )}
                 </div>
-                <strong className="mono">{inspectRow.ratioText}</strong>
+                <strong className="mono">{classified ?? "—"} / {total ?? "未知"}</strong>
               </div>
 
               <div className="queue-item">
@@ -621,11 +655,10 @@ export function SignalsChartsPage({
                     <b>标的分类统计明细</b>
                     <small>
                       {Object.entries(effectiveJob.status_counts)
-                        .map(([k, v]) => `${k}: ${v}`)
+                        .map(([k, v]) => `${displayCode(k)} ${v}`)
                         .join(" · ")}
                     </small>
                   </div>
-                  <span className="chip">{effectiveJob.end_reason || effectiveJob.status}</span>
                 </div>
               )}
             </div>
@@ -648,7 +681,7 @@ export function SignalsChartsPage({
                         <tr key={g.symbol}>
                           <td className="mono">{g.symbol}</td>
                           <td data-label="分类状态">
-                            <span className="chip amber">{g.status}</span>
+                            <span className="chip amber">{displayCode(g.status)}</span>
                           </td>
                           <td data-label="K线 / 末根日期" className="mono">
                             {g.bar_count ?? "—"} / {g.last_bar_date || "—"}
@@ -684,14 +717,20 @@ export function SignalsChartsPage({
                           style={{ cursor: "pointer" }}
                           onClick={() => setState((p) => ({ ...p, inspectJobId: j.job_id }))}
                         >
-                          <td className="mono">{j.job_id}</td>
+                          <td className="mono">
+                            <button className="link-btn" type="button" aria-pressed={targetId === j.job_id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setState((p) => ({ ...p, inspectJobId: j.job_id }));
+                              }}>{j.job_id}</button>
+                          </td>
                           <td data-label="目标收盘日" className="mono">
                             {fmtCloseDate(j.target_close_date)}
                           </td>
                           <td data-label="分类 / 分母" className="mono">
                             {j.universe_known === false || j.universe_count == null
                               ? j.classified_total != null
-                                ? `${j.classified_total} / 分母未知`
+                                ? `${j.classified_total} / 范围未知`
                                 : "未记录"
                               : `${j.classified_total ?? 0} / ${j.universe_count}`}
                           </td>
@@ -701,7 +740,7 @@ export function SignalsChartsPage({
                                 j.status === "COMPLETED" && j.is_complete_coverage ? "green" : "amber"
                               }`}
                             >
-                              {j.status}
+                              {displayCode(j.status)}
                             </span>
                           </td>
                         </tr>
@@ -774,9 +813,9 @@ export function SignalsChartsPage({
           )}
 
           {/* Top Chart + Signal Review Grid (Matches prototype's fast symbol review & K-line pairing) */}
-          <div className="split-pane-chart-first">
+          <div className="split-pane-chart-first signal-review">
             {/* Left: Selected Symbol Chart */}
-            <section className="panel" aria-label="选中标的图表">
+            <section ref={chartPanelRef} tabIndex={-1} className="panel chart-panel" aria-label="选中标的图表">
               <div className="between" style={{ marginBottom: 12 }}>
                 <div className="row" style={{ gap: 8 }}>
                   <h2>
@@ -792,14 +831,14 @@ export function SignalsChartsPage({
                           : "amber"
                       }`}
                     >
-                      方向 {chart.direction_state || "—"}
+                      {displayCode(chart.direction_state, "方向待核验")}
                     </span>
                   )}
                 </div>
 
                 {/* Quick Candidate Switcher Tabs (e.g. NVDA / MSFT 1-click toggle) */}
                 {quickSwitchSignals.length > 0 && (
-                  <div className="segment" role="group" aria-label="快速切换候选标的">
+                  <div className="segment quick-symbols" role="group" aria-label="快速切换候选标的">
                     {quickSwitchSignals.map((qs) => {
                       const pressed =
                         qs === activeSignal;
@@ -819,7 +858,7 @@ export function SignalsChartsPage({
               </div>
 
               {/* Arbitrary Market / Symbol Selector & Chart Overlay Toggles */}
-              <div className="between" style={{ marginBottom: 10 }}>
+              <div className="between chart-controls">
                 <div className="row" style={{ gap: 8 }}>
                   <select
                     aria-label="选择图表市场"
@@ -854,6 +893,7 @@ export function SignalsChartsPage({
                       <input
                         type="text"
                         className="control-input"
+                        aria-label="搜索 A 股代码或简称"
                         placeholder="搜全市场代码/简称..."
                         value={aShareQuery}
                         onChange={(e) => setAShareQuery(e.target.value)}
@@ -904,7 +944,7 @@ export function SignalsChartsPage({
                       checked={state.showMA}
                       onChange={(e) => setState((p) => ({ ...p, showMA: e.target.checked }))}
                     />
-                    MA{fw?.pullback_ma_period ?? 30}/MA{fw?.direction_ma_period ?? 60}
+                    均线 {fw?.pullback_ma_period ?? 30}/{fw?.direction_ma_period ?? 60}
                   </label>
                   <label style={{ fontSize: 12, color: "var(--muted)", display: "inline-flex", gap: 4, alignItems: "center" }}>
                     <input
@@ -928,13 +968,14 @@ export function SignalsChartsPage({
                 </div>
               ) : chart ? (
                 <>
-                  <KlineChart data={chart} showMA={state.showMA} showMarkers={state.showMarkers} />
+                  <KlineChart key={currentSymbolKey} data={chart} showMA={state.showMA} showMarkers={state.showMarkers}
+                    directionPeriod={fw?.direction_ma_period} />
                   <div className="between" style={{ marginTop: 8 }}>
                     <small>
-                      实线 = 已确认持仓均价/止损 · 虚线 = 信号计划价/计划止损 · 箭头 = 历史回测标记
+                      实线 = 已确认持仓均价/止损 · 虚线 = 信号计划价/计划止损 · 箭头 = 历史信号标记
                     </small>
                     <small className="mono">
-                      末根 {chart.last_bar_time || "—"} · {chart.timeframe || "1D"} ·{" "}
+                      末根 {chart.last_bar_time || "—"} · {displayCode(chart.timeframe, "日线")} ·{" "}
                       {MARKET_CALENDAR_META[state.selectedMarket].tzName}
                     </small>
                   </div>
@@ -986,18 +1027,17 @@ export function SignalsChartsPage({
                     </b>
                     <small>
                       {activeSignal
-                        ? `${activeSignal.strategy} · ${activeSignal.direction === "LONG" ? "多头" : "空头"} · 收盘日 ${fmtCloseDate(activeSignal.signal_date)}`
+                        ? `${displayCode(activeSignal.strategy)} · ${activeSignal.direction === "LONG" ? "多头" : "空头"} · 收盘日 ${fmtCloseDate(activeSignal.signal_date)}`
                         : "可在左侧查看历史 K 线或手工打开预检抽屉试算风险"}
                     </small>
                   </div>
                   {activeSignal && (
                     <span className={`chip ${activeSignal.approved ? "blue" : "amber"}`}>
-                      {Math.round(
+                      {activeSignal.conviction_score == null ? "得分未记录" : Math.round(
                         activeSignal.conviction_score <= 1
                           ? activeSignal.conviction_score * 100
                           : activeSignal.conviction_score
-                      )}{" "}
-                      分 · {activeSignal.conviction_tier}
+                      ) + " 分"} · {displayCode(activeSignal.conviction_tier)}
                     </span>
                   )}
                 </div>
@@ -1134,7 +1174,7 @@ export function SignalsChartsPage({
                       ) : (
                         "未记录"
                       )}{" "}
-                      · 信号有效期：未记录 · 归属历史批次号：未单独记录（请对照扫描任务批次表）。
+                      · 有效期和历史批次未单独记录，请核对扫描任务。
                     </p>
                   </div>
                 ) : (
@@ -1146,18 +1186,20 @@ export function SignalsChartsPage({
           </div>
 
           {/* Full Candidate & Rejected Signals List (Preserves scroll position in App memory) */}
-          <section className="panel" aria-label="候选与被拒信号列表">
+          <section className="panel signal-list" aria-label="候选与被拒信号列表">
             <div className="between" style={{ marginBottom: 12 }}>
               <div>
-                <h2>{state.showBlocked ? "全部信号" : "候选信号"} ({filteredSignals.length})</h2>
-                <small>点击任意行同步更新上方 K 线图、排名与信号复核面板，同时清除上个标的的单笔报价</small>
+                <h2>{state.showBlocked ? "全部信号" : "候选信号"} ({query ? listSignals.length + " / " : ""}{filteredSignals.length})</h2>
+                <small>选择标的联动图表与信号复核，切换时清除上一笔报价。</small>
               </div>
+              <input className="control-input signal-search" type="search" aria-label="筛选候选列表"
+                value={listSearch} onChange={(e) => setListSearch(e.target.value)} placeholder="搜索代码、简称或市场" />
             </div>
 
             {!data.has_scan ? (
               <div className="empty-state">尚未执行行情扫描，当前仅展示只读状态快照。</div>
-            ) : filteredSignals.length === 0 ? (
-              <div className="empty-state">当前市场与筛选条件下无触发信号。</div>
+            ) : listSignals.length === 0 ? (
+              <div className="empty-state">{query ? "列表中没有匹配的标的，请更改搜索词。" : "当前市场与筛选条件下无触发信号。"}</div>
             ) : (
               <div
                 ref={listContainerRef}
@@ -1167,7 +1209,7 @@ export function SignalsChartsPage({
                 }}
                 style={{ maxHeight: 480, overflowY: "auto", display: "grid", gap: 8, paddingRight: 2 }}
               >
-                {filteredSignals.map((sig) => {
+                {listSignals.map((sig) => {
                   const isSelected =
                     state.selectedMarket === sig.market &&
                     state.selectedSymbol === sig.symbol &&
@@ -1179,18 +1221,21 @@ export function SignalsChartsPage({
                       key={`${sig.market}-${sig.symbol}-${sig.signal_date}-${sig.direction}`}
                       className={`record-card ${isSelected ? "active" : ""}`}
                       style={{ cursor: "pointer" }}
-                      onClick={() => selectSymbolAndSignal(sig)}
+                      onClick={() => reviewSignal(sig)}
                     >
                       <div className="between">
                         <div className="row" style={{ gap: 7 }}>
-                          <strong>{sig.symbol}</strong>
+                          <button className="signal-name" type="button" aria-pressed={isSelected}
+                            onClick={(e) => { e.stopPropagation(); reviewSignal(sig); }}>
+                            {sig.symbol}
+                          </button>
                           {sig.symbol_name && <small>{sig.symbol_name}</small>}
                           <span className="chip">{MARKET_LABELS[sig.market]}</span>
                           <span className={`chip ${sig.direction === "LONG" ? "green" : "red"}`}>
-                            {sig.direction}
+                            {displayCode(sig.direction)}
                           </span>
                           <span className={`chip ${sig.approved ? "blue" : "amber"}`}>
-                            {sig.approved ? `候选 · ${sig.conviction_tier}` : `被拒: ${sig.block_reason || "风控拦截"}`}
+                            {sig.approved ? `候选 · ${displayCode(sig.conviction_tier)}` : `被拒: ${sig.block_reason || "风控拦截"}`}
                           </span>
                           {sig.market === "A_SHARE" && sig.strength_score != null && (
                             <span className="chip blue mono">强度 {sig.strength_score.toFixed(2)}</span>
@@ -1204,7 +1249,7 @@ export function SignalsChartsPage({
                           </span>
                           <button
                             type="button"
-                            className="btn btn-primary btn-sm"
+                            className="btn btn-sm"
                             disabled={!sig.approved}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1273,7 +1318,7 @@ export function SignalsChartsPage({
 
             {state.policyOpen &&
               (policyLoading && !policyIntel ? (
-                <div className="empty-state">正在加载三市场参考情报...</div>
+                <div className="empty-state">正在加载四市场参考情报...</div>
               ) : policyIntel ? (
                 <div className="grid-4">
                   {(["A_SHARE", "US_STOCK", "COMMODITY", "BTC"] as Market[]).map((m) => {

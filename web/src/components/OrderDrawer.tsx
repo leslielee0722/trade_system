@@ -1,3 +1,4 @@
+import { displayCode } from "../utils/labels";
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw, ShieldAlert, X } from "lucide-react";
 import {
@@ -128,6 +129,8 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
   useEffect(() => {
     if (!seed) return;
     triggerElRef.current = document.activeElement as HTMLElement | null;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const raf = window.requestAnimationFrame(() => {
       dialogHeadingRef.current?.focus({ preventScroll: true });
     });
@@ -136,9 +139,22 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
         ev.preventDefault();
         closeAndRestoreFocus();
       }
+      if (ev.key !== "Tab") return;
+      const drawer = dialogHeadingRef.current?.closest('[role="dialog"]');
+      if (!drawer) return;
+      // The precheck and channel can change which fields are available while the drawer is open.
+      const focusable = Array.from(drawer.querySelectorAll<HTMLElement>(
+        'button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], [tabindex="0"]',
+      )).filter((element) => element.tabIndex >= 0 && element.getClientRects().length > 0);
+      const index = focusable.findIndex((element) => element === document.activeElement);
+      if (index === -1 || (ev.shiftKey ? index === 0 : index === focusable.length - 1)) {
+        ev.preventDefault();
+        focusable[ev.shiftKey ? focusable.length - 1 : 0]?.focus();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
+      document.body.style.overflow = overflow;
       window.cancelAnimationFrame(raf);
       window.removeEventListener("keydown", onKeyDown);
     };
@@ -466,7 +482,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
           clearDraftIntentId(draftKey);
         }
         onSubmitted(
-          `已提交 OKX ${isDemo ? "模拟盘" : "实盘"}委托：${preview.inst_id} ${preview.contracts} ${preview.inst_type === "SWAP" ? "张" : preview.ct_val_ccy} · 状态 ${res.status} · 意图 ${activeIntentId}`
+          `已提交 OKX ${isDemo ? "模拟盘" : "实盘"}委托：${preview.inst_id} ${preview.contracts} ${preview.inst_type === "SWAP" ? "张" : preview.ct_val_ccy} · 状态 ${displayCode(res.status)} · 意图 ${activeIntentId}`
         );
         closeAndRestoreFocus();
       }
@@ -499,7 +515,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
               {channel === "LOCAL"
                 ? "本地手工账本（仅写本地库，绝不发往任何交易所）"
                 : isDemo
-                ? "OKX 官方模拟盘通道 (Demo)"
+                ? "OKX 官方模拟盘通道"
                 : "OKX 实盘交易通道（真实资金）"}
             </div>
           </div>
@@ -520,6 +536,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
             <div className="pill-group" style={{ marginTop: 6 }}>
               <button
                 type="button"
+                aria-pressed={channel === "OKX"}
                 className={`pill-btn ${channel === "OKX" ? "active" : ""}`}
                 disabled={market === "A_SHARE"}
                 onClick={() => {
@@ -532,6 +549,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
               </button>
               <button
                 type="button"
+                aria-pressed={channel === "LOCAL"}
                 className={`pill-btn ${channel === "LOCAL" ? "active" : ""}`}
                 onClick={() => {
                   reqSeqRef.current += 1;
@@ -539,7 +557,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
                   setChannel("LOCAL");
                 }}
               >
-                仅写本地账本
+                本地账本通道
               </button>
             </div>
             {market === "A_SHARE" && (
@@ -554,8 +572,8 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
             </div>
             <div className="form-grid" style={{ marginTop: 6 }}>
               <div className="field">
-                <label>市场</label>
-                <select value={market} onChange={(e) => handleMarketChange(e.target.value as Market)}>
+                <label htmlFor="drawer-market">市场</label>
+                <select id="drawer-market" value={market} onChange={(e) => handleMarketChange(e.target.value as Market)}>
                   <option value="BTC">{MARKET_LABELS.BTC}</option>
                   <option value="COMMODITY">{MARKET_LABELS.COMMODITY}</option>
                   <option value="US_STOCK">{MARKET_LABELS.US_STOCK}</option>
@@ -563,25 +581,25 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
                 </select>
               </div>
               <div className="field">
-                <label>内部标的</label>
-                <input value={symbol} onChange={(e) => setSymbol(e.target.value)} />
+                <label htmlFor="drawer-symbol">内部标的</label>
+                <input id="drawer-symbol" value={symbol} onChange={(e) => setSymbol(e.target.value)} />
               </div>
               {channel === "OKX" && (
                 <div className="field">
-                  <label>OKX 永续合约 instId</label>
-                  <input value={instId} onChange={(e) => handleInstChange(e.target.value)} />
+                  <label htmlFor="drawer-instrument">OKX 永续合约代码</label>
+                  <input id="drawer-instrument" value={instId} onChange={(e) => handleInstChange(e.target.value)} />
                 </div>
               )}
               <div className="field">
-                <label>方向</label>
-                <select value={direction} onChange={(e) => setDirection(e.target.value as Direction)}>
-                  <option value="LONG">做多 (LONG)</option>
-                  {market !== "A_SHARE" && <option value="SHORT">做空 (SHORT)</option>}
+                <label htmlFor="drawer-direction">方向</label>
+                <select id="drawer-direction" value={direction} onChange={(e) => setDirection(e.target.value as Direction)}>
+                  <option value="LONG">做多</option>
+                  {market !== "A_SHARE" && <option value="SHORT">做空</option>}
                 </select>
               </div>
               <div className="field">
-                <label>杠杆 {market === "A_SHARE" ? "(1x)" : "(≤15x · 按合约限幅)"}</label>
-                <input
+                <label htmlFor="drawer-leverage">杠杆 {market === "A_SHARE" ? "(1x)" : "(≤15x · 按合约限幅)"}</label>
+                <input id="drawer-leverage"
                   type="number"
                   min={1}
                   max={market === "A_SHARE" ? 1 : 15}
@@ -593,9 +611,9 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
               </div>
               {channel === "OKX" && (
                 <div className="field">
-                  <label>品种类型（仅限合约）</label>
-                  <select value={instType} onChange={() => setInstType("SWAP")} disabled>
-                    <option value="SWAP">永续合约 (SWAP · 仅做合约 · 支持多空)</option>
+                  <label htmlFor="drawer-product">品种类型（仅限合约）</label>
+                  <select id="drawer-product" value={instType} onChange={() => setInstType("SWAP")} disabled>
+                    <option value="SWAP">永续合约（支持多空）</option>
                   </select>
                 </div>
               )}
@@ -638,8 +656,8 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
             <div className="form-grid">
               {channel === "LOCAL" || sizeMode === "BASE" ? (
                 <div className="field">
-                  <label>{channel === "LOCAL" ? "数量（股 / 币）" : `目标资产数量 (${symbol.split("/")[0]})`}</label>
-                  <input
+                  <label htmlFor="drawer-base-quantity">{channel === "LOCAL" ? "数量（股 / 币）" : `目标资产数量 (${symbol.split("/")[0]})`}</label>
+                  <input id="drawer-base-quantity"
                     type="number"
                     min={0}
                     step="any"
@@ -650,8 +668,8 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
                 </div>
               ) : (
                 <div className="field">
-                  <label>直接提交数量 ({instType === "SWAP" ? "合约张数" : "现货数量"})</label>
-                  <input
+                  <label htmlFor="drawer-size">直接提交数量 ({instType === "SWAP" ? "合约张数" : "现货数量"})</label>
+                  <input id="drawer-size"
                     type="number"
                     min={0}
                     step="any"
@@ -662,8 +680,8 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
               )}
               {channel === "LOCAL" && (
                 <div className="field">
-                  <label>入场成交价</label>
-                  <input
+                  <label htmlFor="drawer-entry">入场成交价</label>
+                  <input id="drawer-entry"
                     type="number"
                     min={0}
                     step="any"
@@ -738,17 +756,17 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
             <div className="form-grid" style={{ marginTop: 6 }}>
               {channel === "OKX" && (
                 <div className="field">
-                  <label>委托类型</label>
-                  <select value={orderType} onChange={(e) => setOrderType(e.target.value as "market" | "limit")}>
-                    <option value="market">市价单 (market)</option>
-                    <option value="limit">限价单 (limit · 校验市价偏离)</option>
+                  <label htmlFor="drawer-order-type">委托类型</label>
+                  <select id="drawer-order-type" value={orderType} onChange={(e) => setOrderType(e.target.value as "market" | "limit")}>
+                    <option value="market">市价单</option>
+                    <option value="limit">限价单（校验市价偏离）</option>
                   </select>
                 </div>
               )}
               {channel === "OKX" && orderType === "limit" && (
                 <div className="field">
-                  <label>限价价格</label>
-                  <input
+                  <label htmlFor="drawer-limit">限价价格</label>
+                  <input id="drawer-limit"
                     type="number"
                     min={0}
                     step="any"
@@ -758,8 +776,8 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
                 </div>
               )}
               <div className="field">
-                <label>{channel === "OKX" ? "交易所条件止损价（必填）" : "本地初始止损价（必填）"}</label>
-                <input
+                <label htmlFor="drawer-stop">{channel === "OKX" ? "交易所条件止损价（必填）" : "本地初始止损价（必填）"}</label>
+                <input id="drawer-stop"
                   type="number"
                   min={0}
                   step="any"
@@ -783,8 +801,8 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
 
             {channel === "LOCAL" && (
               <div className="field" style={{ marginTop: 8 }}>
-                <label>备注</label>
-                <input value={localNotes} onChange={(e) => setLocalNotes(e.target.value)} />
+                <label htmlFor="drawer-note">备注</label>
+                <input id="drawer-note" value={localNotes} onChange={(e) => setLocalNotes(e.target.value)} />
               </div>
             )}
           </div>
@@ -915,7 +933,7 @@ export function OrderDrawer({ seed, snapshot, tz = "Asia/Shanghai", onClose, onS
         {/* Submit Footer: Blocking Reasons Placed Directly Above Submit Buttons! */}
         <div className="drawer-footer">
           {combinedBlockers.length > 0 && (
-            <div className="blocker-box" role="status" style={{ maxHeight: 120, overflowY: "auto" }}>
+            <div className="blocker-box" role="status" tabIndex={0} style={{ maxHeight: 120, overflowY: "auto" }}>
               <div className="row" style={{ gap: 6, fontWeight: 650, marginBottom: 4 }}>
                 <ShieldAlert size={14} /> 当前阻断原因（共 {combinedBlockers.length} 项，满足前禁止提交）
               </div>

@@ -1,3 +1,4 @@
+import { displayCode, workerReason } from "../utils/labels";
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -355,7 +356,7 @@ export function SettingsPage({
       }
     };
     checkSecretChannel("企业微信 Webhook", whBaseline.wecom_url, wh.wecom_url);
-    checkSecretChannel("Server酱 SendKey", whBaseline.serverchan_key, wh.serverchan_key);
+    checkSecretChannel("Server酱 推送密钥（SendKey）", whBaseline.serverchan_key, wh.serverchan_key);
     checkSecretChannel("PushPlus Token", whBaseline.pushplus_token, wh.pushplus_token);
     return diffs;
   }, [wh, whBaseline]);
@@ -467,7 +468,7 @@ export function SettingsPage({
     try {
       const r = await api.runOKXAuto(false);
       onToast(
-        `模拟盘自动检查完成：${r.status} · ${r.message}`,
+        `模拟盘自动检查完成：${displayCode(r.status)} · ${r.message}`,
         r.status.includes("FAIL") || r.status.includes("BLOCK")
       );
       onRefresh();
@@ -738,33 +739,33 @@ export function SettingsPage({
               const chipText = dw?.present
                 ? dw.healthy
                   ? dw.health_grade === "TRANSIENT_LEASE_BUSY"
-                    ? "Worker 在线 (租约暂缓)"
-                    : "独立 Worker 健康"
-                  : `Worker 异常 (${dw.health_grade || "DEGRADED"})`
+                    ? "后台在线（等待租约）"
+                    : "后台运行正常"
+                  : `后台异常（${displayCode(dw.health_grade, "运行降级")}）`
                 : infraStatus.worker?.web_in_process_scheduler
                 ? "单进程内置调度"
-                : "Worker 待启动";
+                : "后台待启动";
               return (
                 <>
                   <div className="queue-item" data-testid="infra-health-summary">
                     <div className="queue-item-main">
-                      <b>双容器守护、资金费归档、动态汇率与美股现金通道</b>
+                      <b>后台任务与数据通道</b>
                       <small>
                         汇率 USD/CNY={infraStatus.fx?.rates?.USD ?? "7.20"} ({infraStatus.fx?.source || "默认"}) ·
                         资金费已归档 {infraStatus.funding?.archived_contracts ?? 0} 合约 ·
-                        OKX 私有WS: {wsInfo?.all_channels_ready
-                          ? "普通单+条件单双通道已订阅(443)"
-                          : wsInfo?.ws_health_state || wsInfo?.auth_state || "未鉴权"} ·
-                        美股现金适配器(Alpaca): {infraStatus.usCash?.configured ? "已配置" : "未配置(草稿模式)"}
+                        OKX 私有连接 {wsInfo?.all_channels_ready
+                          ? "已订阅普通单和条件单"
+                          : displayCode(wsInfo?.ws_health_state || wsInfo?.auth_state, "未鉴权")} ·
+                        美股现金账户（Alpaca）{infraStatus.usCash?.configured ? "已配置" : "未配置（草稿模式）"}
                       </small>
                       {dw?.present && !dw.healthy && dw?.health_reason && (
                         <small style={{ color: "var(--red)", display: "block", marginTop: 4 }}>
-                          未解除降级/异常原因: {dw.health_reason}
+                          尚未恢复的异常　{workerReason(dw.health_reason)}
                         </small>
                       )}
                       {Array.isArray(dw?.recent_resolutions) && dw.recent_resolutions.length > 0 && (
                         <small style={{ display: "block", marginTop: 2, opacity: 0.85 }}>
-                          最近闭环恢复: {dw.recent_resolutions[0].job_name} → <code>{dw.recent_resolutions[0].resolved_by_run_id}</code>
+                          最近恢复任务 {displayCode(dw.recent_resolutions[0].job_name)} → <code>{dw.recent_resolutions[0].resolved_by_run_id}</code>
                           {dw.recent_resolutions[0].original_latency_seconds != null
                             ? `（原始延迟 ${dw.recent_resolutions[0].original_latency_seconds}s）`
                             : ""}
@@ -776,19 +777,27 @@ export function SettingsPage({
                   {dw?.present && axes && (
                     <div className="queue-item" data-testid="worker-four-axes-summary">
                       <div className="queue-item-main">
-                        <b>Worker 四轴健康门禁（与 Docker HEALTHCHECK 同源）</b>
+                        <b>后台健康检查</b>
                         <small style={{ display: "block", marginTop: 2 }}>
-                          1) 进程运行: {axes.process_running ? "正常" : "异常"} ({sources?.process_running || "worker_heartbeat"})
+                          进程运行　{axes.process_running ? "正常" : "异常"}
                         </small>
                         <small style={{ display: "block" }}>
-                          2) 扫描与恢复: {axes.scan_jobs_healthy ? "正常" : "存在降级/缺口"} ({sources?.scan_jobs_healthy || "worker_job_runs"})
+                          扫描与恢复　{axes.scan_jobs_healthy ? "正常" : "存在降级或缺口"}
                         </small>
                         <small style={{ display: "block" }}>
-                          3) 交易所保护: {axes.protection_effective ? "有效" : axes.protection_reason || "未核实"} ({sources?.protection_effective || "last_reconcile"})
+                          交易所保护　{axes.protection_effective ? "有效" : displayCode(axes.protection_reason, "未核实")}
                         </small>
                         <small style={{ display: "block" }}>
-                          4) 外部告警送达: {axes.external_alert_delivered} ({sources?.external_alert_delivered || "webhooks"})
+                          外部告警送达　{displayCode(axes.external_alert_delivered)}
                         </small>
+                        {sources && <details className="health-evidence">
+                          <summary>查看原始状态与核查依据</summary>
+                          <p>状态　{dw.health_reason || "—"}</p>
+                          <p>进程　{sources.process_running || "—"}</p>
+                          <p>扫描　{sources.scan_jobs_healthy || "—"}</p>
+                          <p>保护　{sources.protection_effective || "—"}</p>
+                          <p>通知　{sources.external_alert_delivered || "—"}</p>
+                        </details>}
                       </div>
                     </div>
                   )}
@@ -799,7 +808,7 @@ export function SettingsPage({
         </section>
 
         <section className="panel" aria-label="配置生效范围">
-          <h2 style={{ marginBottom: 10 }}>配置生效范围（严格区分临时参数与持久配置）</h2>
+          <h2 style={{ marginBottom: 10 }}>配置生效范围</h2>
           <div className="queue-list">
             <div className="queue-item">
               <div className="queue-item-main">
@@ -887,7 +896,7 @@ export function SettingsPage({
       </details>
 
       {/* 3. Persistent Server Configuration Sub-Navigation */}
-      <div className="segment" role="group" aria-label="持久配置分区">
+      <div className="segment settings-tabs" role="group" aria-label="持久配置分区">
         <button
           type="button"
           aria-pressed={state.subTab === "connection"}
@@ -923,7 +932,7 @@ export function SettingsPage({
         <div className="grid-2">
           <section className="panel">
             <div className="between" style={{ marginBottom: 10 }}>
-              <h2>OKX v5 API 通道持久配置（服务端 .env）</h2>
+              <h2>OKX 接口配置（保存在服务器）</h2>
               <span className="chip blue">持久配置</span>
             </div>
             <div className="info-box" style={{ marginBottom: 12 }}>
@@ -953,34 +962,34 @@ export function SettingsPage({
 
             <div className="form-grid">
               <div className="field">
-                <label>OKX API Key（留空保持原密钥不变）</label>
-                <input
+                <label htmlFor="settings-api-key">接口标识（API Key，留空不变）</label>
+                <input id="settings-api-key"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder={okxBaseline?.api_key_masked || "输入新 API Key"}
                 />
               </div>
               <div className="field">
-                <label>OKX Secret Key（留空保持不变）</label>
-                <input
+                <label htmlFor="settings-api-secret">接口密钥（Secret Key，留空不变）</label>
+                <input id="settings-api-secret"
                   type="password"
                   value={apiSecret}
                   onChange={(e) => setApiSecret(e.target.value)}
-                  placeholder={okxBaseline?.has_secret ? "已保存" : "输入 Secret"}
+                  placeholder={okxBaseline?.has_secret ? "已保存" : "输入接口密钥"}
                 />
               </div>
               <div className="field">
-                <label>OKX Passphrase（留空保持不变）</label>
-                <input
+                <label htmlFor="settings-passphrase">接口口令（Passphrase，留空不变）</label>
+                <input id="settings-passphrase"
                   type="password"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder={okxBaseline?.has_passphrase ? "已保存" : "输入 Passphrase"}
+                  placeholder={okxBaseline?.has_passphrase ? "已保存" : "输入接口口令"}
                 />
               </div>
               <div className="field">
-                <label>代理地址（海外主机可留空）</label>
-                <input
+                <label htmlFor="settings-proxy">代理地址（海外主机可留空）</label>
+                <input id="settings-proxy"
                   type="password"
                   autoComplete="new-password"
                   value={proxyUrl}
@@ -989,8 +998,8 @@ export function SettingsPage({
                 />
               </div>
               <div className="field">
-                <label>保证金模式</label>
-                <select value={tdMode} onChange={(e) => setTdMode(e.target.value as "cross" | "isolated")}>
+                <label htmlFor="settings-margin">保证金模式</label>
+                <select id="settings-margin" value={tdMode} onChange={(e) => setTdMode(e.target.value as "cross" | "isolated")}>
                   <option value="cross">全仓 (cross)</option>
                   <option value="isolated">逐仓 (isolated)</option>
                 </select>
@@ -1034,7 +1043,7 @@ export function SettingsPage({
                   <span className="mono">{data.runtime_meta?.config_hash || "—"}</span>
                 </div>
                 <div className="metric-row">
-                  <span>部署提交 (Git Commit)</span>
+                  <span>部署版本</span>
                   <span className="mono">{data.runtime_meta?.deployment_commit || "—"}</span>
                 </div>
                 <div className="metric-row">
@@ -1106,8 +1115,8 @@ export function SettingsPage({
 
             <div className="form-grid">
               <div className="field">
-                <label>定时全自动开关（物理隔离实盘）</label>
-                <select
+                <label htmlFor="settings-auto">定时全自动开关（物理隔离实盘）</label>
+                <select id="settings-auto"
                   value={autoCfg.enabled ? "on" : "off"}
                   onChange={(e) => setAutoCfg({ ...autoCfg, enabled: e.target.value === "on" })}
                 >
@@ -1118,8 +1127,8 @@ export function SettingsPage({
                 </select>
               </div>
               <div className="field">
-                <label>最大同时持仓数</label>
-                <input
+                <label htmlFor="settings-max-positions">最大同时持仓数</label>
+                <input id="settings-max-positions"
                   type="number"
                   min={1}
                   max={10}
@@ -1128,8 +1137,8 @@ export function SettingsPage({
                 />
               </div>
               <div className="field">
-                <label>单日最大自动单数</label>
-                <input
+                <label htmlFor="settings-max-orders">单日最大自动单数</label>
+                <input id="settings-max-orders"
                   type="number"
                   min={1}
                   max={20}
@@ -1138,8 +1147,8 @@ export function SettingsPage({
                 />
               </div>
               <div className="field">
-                <label>自动最大杠杆 (≤15x)</label>
-                <input
+                <label htmlFor="settings-leverage">自动最大杠杆 (≤15x)</label>
+                <input id="settings-leverage"
                   type="number"
                   min={1}
                   max={15}
@@ -1148,8 +1157,8 @@ export function SettingsPage({
                 />
               </div>
               <div className="field">
-                <label>单笔首仓风险上限 (0.030 = 3.00%)</label>
-                <input
+                <label htmlFor="settings-max-risk">单笔首仓风险上限 (0.030 = 3.00%)</label>
+                <input id="settings-max-risk"
                   type="number"
                   step="0.0005"
                   min={0.001}
@@ -1159,8 +1168,8 @@ export function SettingsPage({
                 />
               </div>
               <div className="field">
-                <label>自动正金字塔 4:2:1 滚仓（v3.2 三大 OKX 市场默认开启）</label>
-                <select
+                <label htmlFor="settings-addon">自动正金字塔 4:2:1 滚仓（v3.2 三大 OKX 市场默认开启）</label>
+                <select id="settings-addon"
                   value={autoCfg.auto_pyramiding ? "on" : "off"}
                   onChange={(e) => setAutoCfg({ ...autoCfg, auto_pyramiding: e.target.value === "on" })}
                 >
@@ -1225,8 +1234,8 @@ export function SettingsPage({
 
             <div className="form-grid">
               <div className="field">
-                <label>趋势离场模式</label>
-                <select
+                <label htmlFor="settings-exit">趋势离场模式</label>
+                <select id="settings-exit"
                   value={exitMode}
                   onChange={(e) => setExitMode(e.target.value as "MA20_TRAILING" | "FIXED_2R")}
                 >
@@ -1237,8 +1246,8 @@ export function SettingsPage({
                 </select>
               </div>
               <div className="field">
-                <label>开盘跳空拒单上限 (ATR 倍数)</label>
-                <input
+                <label htmlFor="settings-gap-limit">开盘跳空拒单上限 (ATR 倍数)</label>
+                <input id="settings-gap-limit"
                   type="number"
                   step="0.1"
                   min={0}
@@ -1323,13 +1332,13 @@ export function SettingsPage({
               checked={wh.quiet_routine_noise ?? true}
               onChange={(e) => setWh({ ...wh, quiet_routine_noise: e.target.checked })}
             />
-            启用两轨降噪值守模式（7×24 实时推送 P0 红警 + 每日 08:10 / 15:25 两次定时作战卡，屏蔽日常 INFO 噪音）
+            仅实时推送紧急预警，每日 08:10、15:25 定时发送简报，关闭普通提示推送
           </label>
 
           <div className="form-grid">
             <div className="field">
-              <label>企业微信机器人 Webhook URL</label>
-              <input
+              <label htmlFor="settings-wecom">企业微信机器人接收地址</label>
+              <input id="settings-wecom"
                 type="password"
                 autoComplete="new-password"
                 value={wh.wecom_url}
@@ -1338,8 +1347,8 @@ export function SettingsPage({
               />
             </div>
             <div className="field">
-              <label>Server酱 SendKey</label>
-              <input
+              <label htmlFor="settings-sendkey">Server酱 推送密钥（SendKey）</label>
+              <input id="settings-sendkey"
                 type="password"
                 autoComplete="new-password"
                 value={wh.serverchan_key}
@@ -1347,8 +1356,8 @@ export function SettingsPage({
               />
             </div>
             <div className="field">
-              <label>PushPlus Token</label>
-              <input
+              <label htmlFor="settings-pushplus">PushPlus Token</label>
+              <input id="settings-pushplus"
                 type="password"
                 autoComplete="new-password"
                 value={wh.pushplus_token}
@@ -1356,8 +1365,8 @@ export function SettingsPage({
               />
             </div>
             <div className="field">
-              <label>后台定时扫描间隔（分钟）</label>
-              <input
+              <label htmlFor="settings-interval">后台定时扫描间隔（分钟）</label>
+              <input id="settings-interval"
                 type="number"
                 min={5}
                 max={1440}

@@ -1,3 +1,4 @@
+import { MarketBoard } from "./MarketBoard";
 import { ArrowRight } from "lucide-react";
 import type { DashboardPayload, Market } from "../api";
 import type { CrossPageContext, PrimaryPage } from "../types/navigation";
@@ -5,6 +6,7 @@ import type { ScanCoverageRow } from "../utils/events";
 
 interface Props {
   rows: ScanCoverageRow[];
+  snapshot?: DashboardPayload;
   scanCoverage?: DashboardPayload["scan_coverage"];
   dataGaps?: string[];
   isLost?: boolean;
@@ -16,6 +18,7 @@ interface Props {
 
 export function ScanCoveragePanel({
   rows,
+  snapshot,
   scanCoverage,
   dataGaps,
   isLost = false,
@@ -40,14 +43,14 @@ export function ScanCoveragePanel({
     });
   };
 
-  const compact = currentPage === "workbench";
+  const compact = currentPage === "workbench" && snapshot && !isLost;
   return (
-    <section className="panel" aria-label="四市场扫描覆盖">
+    <section className="panel scan-panel" aria-label="四市场扫描覆盖">
       <div className="between" style={{ marginBottom: 12 }}>
         <div className="row" style={{ gap: 8 }}>
           <h2>四市场扫描覆盖</h2>
           {drainActive && (
-            <span className="chip amber">排水暂停中 · {scanCoverage?.drain?.reason || "维护中"}</span>
+            <span className="chip amber">发布维护中 · {scanCoverage?.drain?.reason || "维护中"}</span>
           )}
         </div>
         {currentPage === "signals" ? (
@@ -67,76 +70,70 @@ export function ScanCoveragePanel({
         )}
       </div>
 
-      {compact && (
-        <div className="market-summary">
-          {rows.map((r) => (
-            <button key={r.market} disabled={isLost} onClick={() => handleInspectRow(r)}
-              title={r.detailText}>
-              <strong>{({ A_SHARE: "A 股", US_STOCK: "美股", COMMODITY: "商品", BTC: "BTC" })[r.market]}</strong>
-              <small className={r.tone}>{isLost ? "待核验" : r.statusLabel}</small>
-            </button>
-          ))}
-        </div>
-      )}
-      <details open={!compact}>
-        <summary>查看覆盖数量与交易日</summary>
-      <table className="resp-table">
-        <thead>
-          <tr>
-            <th>市场</th>
-            <th>应跑收盘日</th>
-            <th>最近完整日</th>
-            <th>分类 / 总数</th>
-            <th style={{ textAlign: "right" }}>状态</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr
-              key={r.market}
-              style={{ cursor: isLost ? "default" : "pointer" }}
-              onClick={() => {
-                if (!isLost) handleInspectRow(r);
-              }}
-              title={isLost ? undefined : `点击核查 ${r.marketLabel} 扫描任务详情`}
-            >
-              <td>
-                <button
-                  type="button"
-                  className="link-btn"
-                  style={{ color: "var(--text-0)", fontWeight: 600, padding: 0, minHeight: "unset" }}
-                  disabled={isLost}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (!isLost) handleInspectRow(r);
-                  }}
-                >
-                  {r.marketLabel}
-                </button>
-              </td>
-              <td className="mono" data-label="应跑收盘日" title={r.expectedCloseFull}>
-                {r.expectedCloseShort}
-              </td>
-              <td className="mono" data-label="最近完整日" title={r.lastCompleteFull}>
-                {r.lastCompleteShort}
-              </td>
-              <td className="mono" data-label="分类 / 总数">
-                {r.ratioText}
-              </td>
-              <td style={{ textAlign: "right" }}>
-                <span className={`chip ${r.tone === "neutral" ? "" : r.tone}`}>{r.statusLabel}</span>
-              </td>
+      {compact ? (
+        <MarketBoard rows={rows} snapshot={snapshot} onInspect={handleInspectRow}
+          onSignals={(row) => onNavigate("signals", { section: "signals", market: row.market })} />
+      ) : (
+        <details open>
+          <summary>查看覆盖数量与交易日</summary>
+        <table className="resp-table">
+          <thead>
+            <tr>
+              <th>市场</th>
+              <th>应跑收盘日</th>
+              <th>最近完整日</th>
+              <th>分类 / 总数</th>
+              <th style={{ textAlign: "right" }}>状态</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
-      </details>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr
+                key={r.market}
+                style={{ cursor: isLost ? "default" : "pointer" }}
+                onClick={() => {
+                  if (!isLost) handleInspectRow(r);
+                }}
+                title={isLost ? undefined : `点击核查 ${r.marketLabel} 扫描任务详情`}
+              >
+                <td>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    style={{ color: "var(--text-0)", fontWeight: 600, padding: 0, minHeight: "unset" }}
+                    disabled={isLost}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!isLost) handleInspectRow(r);
+                    }}
+                  >
+                    {r.marketLabel}
+                  </button>
+                </td>
+                <td className="mono" data-label="应跑收盘日" title={r.expectedCloseFull}>
+                  {r.expectedCloseShort}
+                </td>
+                <td className="mono" data-label="最近完整日" title={r.lastCompleteFull}>
+                  {r.lastCompleteShort}
+                </td>
+                <td className="mono" data-label="分类 / 总数">
+                  {r.ratioText}
+                </td>
+                <td style={{ textAlign: "right" }}>
+                  <span className={`chip ${r.tone === "neutral" ? "" : r.tone}`}>{r.statusLabel}</span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        </details>
+      )}
 
       <details>
         <summary>查看收盘日口径与任务详情</summary>
         <div style={{ display: "grid", gap: 6, marginTop: 6 }}>
           <p>
-            按上海（A 股）、纽约（美股科技）和 UTC（BTC 永续）各自市场日历计算应跑收盘日，纯收盘日期不做跨时区换算。分母未知或缺记录绝不标记为完整。
+            按上海（A 股）、纽约（美股科技）和 UTC（商品和 BTC 永续）各自市场日历计算应跑收盘日，纯收盘日期不做跨时区换算。缺少市场范围或任务记录时，覆盖状态待核验。
           </p>
           {isLost ? (
             <p className="amber">快照已失联，无法获取最新任务批次明细。</p>

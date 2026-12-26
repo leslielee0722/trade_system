@@ -1,3 +1,4 @@
+import { displayCode } from "../utils/labels";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Download, FlaskConical, Play } from "lucide-react";
 import { api, type DashboardPayload, type Market, type ResearchPayload, type Venue } from "../api";
@@ -183,14 +184,14 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
               <h2>回测参数</h2>
               {research && (
                 <span className="chip blue mono">
-                  当前批次：{runId || "缓存批次（无 run_id）"}
+                  当前批次：{runId || "缓存批次（无编号）"}
                 </span>
               )}
             </div>
-            <small>研究批次独立于当前实盘/模拟账户快照；切换参数后必须重算，绝不沿用上一批次结果</small>
+            <small>研究数据独立于账户快照。更改参数后请重新计算。</small>
           </div>
 
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row research-controls">
             <input
               type="date"
               aria-label="回测起始日期"
@@ -229,9 +230,9 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
               }
             >
               <option value="MA20_TRAILING">
-                MA{data?.framework_config?.pullback_ma_period ?? 30} 跟踪（主方案）
+                均线 {data?.framework_config?.pullback_ma_period ?? 30} 跟踪
               </option>
-              <option value="FIXED_2R">固定 2R 对照组</option>
+              <option value="FIXED_2R">固定 2R 对照</option>
             </select>
 
             <button
@@ -264,7 +265,7 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
             <span>
               <strong>参数已切换但尚未重算：</strong>上方输入已改为{" "}
               <span className="mono">
-                {state.start} ~ {state.end} · {state.venue} · {state.exitMode}
+                {state.start} ~ {state.end} · {displayCode(state.venue)} · {displayCode(state.exitMode)}
               </span>
               ，下方展示的仍是已载入批次{" "}
               <span className="mono">
@@ -310,7 +311,7 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
                 {fmtCloseDate(research.start)} ~ {fmtCloseDate(research.end)}
               </strong>
               <small className="mono">
-                批次 {runId || "未记录"} · 规则 {research.rule_version || "—"} · 离场 {research.exit_mode || "—"}
+                批次 {runId || "未记录"} · 规则 {research.rule_version || "—"} · 离场 {displayCode(research.exit_mode)}
               </small>
             </div>
 
@@ -381,7 +382,7 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
       ) : running ? (
         <section className="panel">
           <div className="empty-state">
-            正在按参数（{state.start} ~ {state.end} · {state.venue} · {state.exitMode}）重新计算研究批次，请稍候...
+            正在按参数（{state.start} ~ {state.end} · {displayCode(state.venue)} · {displayCode(state.exitMode)}）重新计算研究批次，请稍候...
           </div>
         </section>
       ) : !research ? (
@@ -538,9 +539,9 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
                           <td>
                             <strong>{tr.symbol}</strong>{" "}
                             <span className={`chip ${tr.direction === "LONG" ? "green" : "red"}`}>
-                              {tr.direction}
+                              {displayCode(tr.direction)}
                             </span>{" "}
-                            <small>{tr.conviction_tier}</small>
+                            <small>{displayCode(tr.conviction_tier)}</small>
                           </td>
                           <td data-label="周期" className="mono" style={{ fontSize: 11.5 }}>
                             {String(tr.entry_time || "").slice(0, 10)} ~{" "}
@@ -898,7 +899,7 @@ export function ResearchPage({ data, tz, state, setState, onToast }: Props) {
                               </td>
                               <td data-label="区间" className="mono" style={{ fontSize: 12 }}>
                                 {e.window || [e.start, e.end].filter(Boolean).join(" ~ ")}
-                                {e.venue && <div className="muted">{e.venue}</div>}
+                                {e.venue && <div className="muted">{displayCode(e.venue)}</div>}
                               </td>
                               <td data-label="收益 / 回撤" className="mono">
                                 <span className={Number(e.total_return_pct ?? e.return_pct ?? 0) >= 0 ? "green" : "red"}>

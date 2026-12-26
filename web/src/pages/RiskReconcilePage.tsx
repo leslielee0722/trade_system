@@ -1,3 +1,4 @@
+import { displayCode } from "../utils/labels";
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertOctagon,
@@ -68,7 +69,7 @@ function inferUnlockCondition(reason: string): string {
     return "前往「持仓与订单」核实委托最终回报并执行一次重新对账。";
   }
   if (reason.includes("差异") || reason.includes("MISMATCH") || reason.includes("过期") || reason.includes("未执行") || reason.includes("UNKNOWN")) {
-    return "补齐或修正交易所条件止损单与仓位数量，点击「立即重新对账」直至状态为核对一致 (MATCHED) 且未超 5 分钟。";
+    return "补齐或修正交易所条件止损单与仓位数量，点击「立即重新对账」直至状态为核对一致且未超 5 分钟。";
   }
   if (reason.includes("未配置") || reason.includes("同步失败")) {
     return "在「设置」页检查 OKX 密钥、代理连通性并通过连通测试，再重新对账。";
@@ -245,7 +246,7 @@ export function RiskReconcilePage({
     setBusy(true);
     try {
       const r = await api.runReconcile();
-      onToast(`对账完成：${r.status} · ${r.summary}`, r.status !== "MATCHED");
+      onToast(`对账完成：${displayCode(r.status)} · ${r.summary}`, r.status !== "MATCHED");
       onRefresh();
     } catch (e: any) {
       onToast(e?.message || "对账请求失败", true);
@@ -581,7 +582,7 @@ export function RiskReconcilePage({
                         <strong>{d.symbol}</strong>
                       </td>
                       <td data-label="差异类型">
-                        <span className="chip red">{d.type}</span>
+                        <span className="chip red" title={d.type}>{displayCode(d.type)}</span>
                       </td>
                       <td data-label="详情">
                         <div>{d.detail}</div>
@@ -607,7 +608,7 @@ export function RiskReconcilePage({
               {pendingOms.map((o) => (
                 <div key={o.cl_ord_id} className="between" style={{ marginTop: 4, fontSize: 12 }}>
                   <span className="mono">
-                    {o.cl_ord_id} · {o.inst_id} {o.direction} ({o.filled_sz}/{o.requested_sz})
+                    {o.cl_ord_id} · {o.inst_id} {displayCode(o.direction)} ({o.filled_sz}/{o.requested_sz})
                   </span>
                   <button
                     type="button"
@@ -694,7 +695,7 @@ export function RiskReconcilePage({
                 <b>02　比对仓位、成交和止损单</b>
                 <small>
                   {primaryCoverageRow
-                    ? `进入 ${primaryCoverageRow.inst_id} (${primaryCoverageRow.direction}) 持仓核对与委托时间线`
+                    ? `进入 ${primaryCoverageRow.inst_id} （${displayCode(primaryCoverageRow.direction)}） 持仓核对与委托时间线`
                     : "比对本地账本、OKX 持仓和委托记录"}
                 </small>
               </div>
@@ -727,7 +728,7 @@ export function RiskReconcilePage({
           <div className="between" style={{ marginBottom: 8 }}>
             <h2>① 禁止新开仓</h2>
             <span className={`chip ${isLost ? "amber" : ks?.active ? "red" : "green"}`}>
-              {isLost ? "待核验" : ks?.active ? ks.mode || "已激活" : "未限制"}
+              {isLost ? "待核验" : ks?.active ? displayCode(ks.mode, "已激活") : "未限制"}
             </span>
           </div>
           <small style={{ display: "block", marginBottom: 10 }}>
@@ -821,8 +822,8 @@ export function RiskReconcilePage({
                 <div className="warn-box">当前环境不可用（仅限已连接且未失联的 OKX 模拟盘）。</div>
               )}
               <div className="field">
-                <label>紧急全平原因（写入审计日志）</label>
-                <input
+                <label htmlFor="risk-flatten-reason">紧急全平原因（写入审计日志）</label>
+                <input id="risk-flatten-reason"
                   disabled={!canFlatten}
                   value={flattenReason}
                   onChange={(e) => setFlattenReason(e.target.value)}
@@ -890,7 +891,7 @@ export function RiskReconcilePage({
                   style={{
                     borderColor:
                       g.unresolvedCount > 0 && ["CRITICAL", "HIGH"].includes(g.latest.severity)
-                        ? "#754447"
+                        ? "var(--red-line)"
                         : undefined,
                   }}
                 >
@@ -905,7 +906,7 @@ export function RiskReconcilePage({
                             : ""
                         }`}
                       >
-                        {g.latest.severity}
+                        {displayCode(g.latest.severity)}
                       </span>
                       <strong>{g.latest.title}</strong>
                       {g.count > 1 && <span className="chip blue">合并 ×{g.count}</span>}
@@ -944,7 +945,7 @@ export function RiskReconcilePage({
                     {g.latest.message}
                   </div>
                   <small>
-                    {g.latest.market} · {g.latest.symbol} · <TimeText value={g.latest.created_at} tz={tz} />
+                    {displayCode(g.latest.market)} · {g.latest.symbol} · <TimeText value={g.latest.created_at} tz={tz} />
                   </small>
                 </div>
               ))}
@@ -1108,7 +1109,7 @@ export function RiskReconcilePage({
                                 g.status === "PASSED" ? "green" : g.status === "FAILED" ? "red" : "amber"
                               }`}
                             >
-                              {g.status}
+                              {displayCode(g.status)}
                             </span>
                           </td>
                           <td data-label="说明">{g.failure_reason || "无"}</td>
@@ -1196,7 +1197,7 @@ export function RiskReconcilePage({
                       {quality.reports.slice(0, 15).map((r) => (
                         <tr key={`${r.market}-${r.symbol}`}>
                           <td>
-                            {r.market} · <strong>{r.symbol}</strong>
+                            {displayCode(r.market)} · <strong>{r.symbol}</strong>
                           </td>
                           <td data-label="K线 / 范围" className="mono">
                             {r.bars_count} 根 ({r.start_date} ~ {r.end_date})
@@ -1210,7 +1211,7 @@ export function RiskReconcilePage({
                                 r.status === "HEALTHY" ? "green" : r.status === "WARNING" ? "amber" : "red"
                               }`}
                             >
-                              {r.status}
+                              {displayCode(r.status)}
                             </span>
                             {r.issues.length > 0 && (
                               <div className="muted" style={{ fontSize: 11.5 }}>

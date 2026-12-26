@@ -1,6 +1,7 @@
 /* Single Pure Priority Exception & Operational Status Engine (README Section 1 & Section 4) */
 
 import type { DashboardPayload, Direction, Market } from "../api";
+import { displayCode, scanGapLabel, workerReason } from "./labels";
 import type { CrossPageContext, DisplayTimezone, PrimaryPage, SnapshotLoadState } from "../types/navigation";
 import {
   evaluateFreshness,
@@ -141,7 +142,7 @@ export function deriveOperationalEvents(
       (!monitor || (monitor.state === "MATCHED" && !monitorIsStale))
   );
 
-  // 3. Evaluate 3-market Scan Coverage (NEVER mark unknown denominator or missing record as complete!)
+  // 3. Evaluate four-market Scan Coverage (NEVER mark unknown denominator or missing record as complete!)
   const scanRows: ScanCoverageRow[] = MARKETS_ORDER.map((m) => {
     const cov = data?.scan_coverage?.markets?.[m];
     const job = cov?.latest_job || null;
@@ -262,7 +263,7 @@ export function deriveOperationalEvents(
         ? `仍有 ${missingCount} 个标的未分类`
         : cov.missing_or_incomplete_expected
         ? `应跑收盘日 ${expectedCloseFull} 尚未完整覆盖`
-        : job.end_reason || `状态 ${job.status}`;
+        : displayCode(job.end_reason, `状态 ${displayCode(job.status)}`);
     return {
       market: m,
       marketLabel: MARKET_LABELS[m],
@@ -452,16 +453,17 @@ export function deriveOperationalEvents(
   const workerHb = data?.worker_health;
   if (workerHb?.present && !workerHb.healthy) {
     const wAxes = workerHb.axes;
+    const gap = workerHb.scan_gap_markets?.[0];
     const issues = wAxes ? [
       !wAxes.process_running && "后台进程异常",
-      !wAxes.scan_jobs_healthy && "扫描不完整",
+      !wAxes.scan_jobs_healthy && (gap ? "扫描不完整 · " + scanGapLabel(gap) : "扫描不完整"),
       !wAxes.protection_effective && "持仓保护待核验",
     ].filter(Boolean).join(" · ") : "";
     blockingEvents.push({
       id: "WORKER_HEALTH_DEGRADED",
       tone: "danger",
       heading: "后台任务异常，请核查",
-      detail: issues || workerHb.health_reason || "存在未解决的任务异常",
+      detail: issues || workerReason(workerHb.health_reason || "存在未解决的任务异常"),
       ctaLabel: "查看运行详情",
       targetPage: "settings",
       context: { section: "worker_health" },
@@ -710,7 +712,7 @@ export function deriveOperationalEvents(
           sr.statusLabel === "分母未知"
             ? `${sr.expectedCloseFull} · 标的池总分母未知，需核查扫描任务`
             : sr.hasGap
-            ? `${sr.expectedCloseFull} · ${unclass && unclass > 0 ? `${unclass} 个标的未分类` : job?.end_reason || "尚未完成应跑收盘日覆盖"}`
+            ? `${sr.expectedCloseFull} · ${unclass && unclass > 0 ? `${unclass} 个标的未分类` : displayCode(job?.end_reason, "尚未完成应跑收盘日覆盖")}`
             : `${sr.expectedCloseFull} · 已完成完整分类 (${sr.ratioText})`,
         chipText: sr.hasGap ? sr.statusLabel : "已完成",
         chipTone: sr.tone,
@@ -735,7 +737,7 @@ export function deriveOperationalEvents(
       subtitle: !data?.has_scan
         ? "当前仅加载只读快照，点击查看信号页或手动触发扫描"
         : topSig
-        ? `${MARKET_LABELS[topSig.market]} · 首选 ${topSig.symbol} (${topSig.direction}) 等共 ${approvedSignals.length} 个候选`
+        ? `${MARKET_LABELS[topSig.market]} · 首选 ${topSig.symbol} （${displayCode(topSig.direction)}） 等共 ${approvedSignals.length} 个候选`
         : "最近一次扫描无新触发入场候选，可查看被拒信号与观察池",
       chipText: !data?.has_scan ? "未扫描" : `${approvedSignals.length} 个候选`,
       chipTone: approvedSignals.length > 0 ? "blue" : "neutral",

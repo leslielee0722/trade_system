@@ -29,7 +29,7 @@ try {
     const req = route.request();
     const { pathname, origin } = new URL(req.url());
     if (origin !== "http://dashboard.test") return route.abort();
-    if (pathname === "/" || pathname.startsWith("/assets/")) {
+    if (pathname === "/" || pathname === "/yc.svg" || pathname.startsWith("/assets/")) {
       const asset = pathname === "/" ? "/index.html" : pathname;
       return route.fulfill({ path: fileURLToPath(new URL("../dist" + asset, import.meta.url)) });
     }
@@ -102,13 +102,13 @@ try {
   await tab("信号与图表");
   const filter = page.getByRole("group", { name: "市场筛选" });
   await visible("信号复核 · BTC/USDT");
-  await filter.getByText("A 股", { exact: true }).click();
+  await filter.getByRole("button", { name: "A 股", exact: true }).click();
   await visible("信号复核 · 510300.SH");
   assert.equal(await page.getByLabel("选择图表市场").inputValue(), "A_SHARE");
   assert.equal(await page.getByLabel("选择标的代码").inputValue(), "510300.SH");
   assert.equal(await page.getByText("包含被拒信号").locator("input").isChecked(), false);
   assert.equal(await page.getByText("600519.SH").filter({ visible: true }).count(), 0);
-  await filter.getByText("大宗商品合约", { exact: true }).click();
+  await filter.getByRole("button", { name: "大宗商品合约", exact: true }).click();
   await visible("暂无选中的候选");
   assert.equal(await page.getByText("预检与下单", { exact: true }).count(), 0);
   await tab("持仓与订单");

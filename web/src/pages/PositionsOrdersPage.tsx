@@ -1,3 +1,4 @@
+import { displayCode } from "../utils/labels";
 import { CreditPaperPanel } from "../components/CreditPaperPanel";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -368,7 +369,7 @@ export function PositionsOrdersPage({
     if (diffs.length > 0) {
       return {
         qtyText: "存在对账差异",
-        chipText: diffs[0].type,
+        chipText: displayCode(diffs[0].type),
         tone: "red" as const,
         note: diffs[0].detail,
       };
@@ -472,7 +473,7 @@ export function PositionsOrdersPage({
   };
 
   const handleCloseExchangePos = async (exPos: NonNullable<UnifiedRow["exPos"]>) => {
-    if (!window.confirm(`确认向 OKX 提交市价平仓 ${exPos.inst_id} (${exPos.direction} ${exPos.quantity} 张)？`))
+    if (!window.confirm(`确认向 OKX 提交市价平仓 ${exPos.inst_id} (${displayCode(exPos.direction)} ${exPos.quantity} 张)？`))
       return;
     setBusy(true);
     try {
@@ -619,9 +620,9 @@ export function PositionsOrdersPage({
                   <div className="queue-list" style={{ marginTop: 6 }}>
                     <div className="queue-item">
                       <div className="queue-item-main">
-                        <b>交易所持仓 vs 本地账本数量</b>
+                        <b>交易所与本地持仓对比</b>
                         <small>
-                          OKX {data.okx_config?.simulated ? "模拟盘" : "实盘"}合约张数 vs 本地记录（绝不混用回退）
+                          OKX {data.okx_config?.simulated ? "模拟盘" : "实盘"}合约张数与本地记录分别列示
                         </small>
                       </div>
                       <div style={{ textAlign: "right" }}>
@@ -705,7 +706,7 @@ export function PositionsOrdersPage({
                       {renderProtectionSummary(activeContractRow).chipText}
                     </span>
                   ) : (
-                    <span className="chip">{data.last_reconcile?.status || "未记录"}</span>
+                    <span className="chip">{displayCode(data.last_reconcile?.status, "未记录")}</span>
                   )}
                 </div>
 
@@ -714,7 +715,7 @@ export function PositionsOrdersPage({
                   <div className="queue-item">
                     <div className="queue-item-main">
                       <b>委托受理 / 成交 / 撤余 / 费用</b>
-                      <small>当前合约在 OMS 委托表中未记录委托事件</small>
+                      <small>当前合约在委托表中未记录委托事件</small>
                     </div>
                     <span className="chip">未记录</span>
                   </div>
@@ -728,9 +729,9 @@ export function PositionsOrdersPage({
                       <div key={ord.cl_ord_id} style={{ borderTop: "1px solid var(--line)", padding: "10px 4px" }}>
                         <div className="between">
                           <b style={{ fontSize: 13.5 }}>
-                            <TimeText value={ord.updated_at} tz={tz} /> · {st.label}
+                            <TimeText value={ord.updated_at} tz={tz} />
                           </b>
-                          <span className={`badge ${st.badgeClass}`}>{ord.state}</span>
+                          <span className={`badge ${st.badgeClass}`} title={ord.state}>{st.label}</span>
                         </div>
                         <div style={{ display: "grid", gap: 3, marginTop: 5, fontSize: 12.5, color: "var(--muted)" }}>
                           <div>
@@ -745,7 +746,7 @@ export function PositionsOrdersPage({
                             <span className="mono">
                               {ord.avg_fill_price > 0 ? fmtPrice(ord.avg_fill_price) : "未记录"}
                             </span>{" "}
-                            · 分笔成交明细：未记录（OMS 仅保存汇总）
+                            · 分笔成交明细：未记录（仅保存汇总）
                           </div>
                           <div>
                             • <strong style={{ color: "var(--text-1)" }}>撤余：</strong>
@@ -810,7 +811,7 @@ export function PositionsOrdersPage({
           <summary>损益和费用明细 · 在途 {posAttr.open_positions?.length ?? 0} 笔</summary>
           <div className="between" style={{ marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
             <div>
-              <h2>持仓三元损益拆解（价差 vs 费用税费 vs 累计资金费）与 {posAttr.trailing_ma_label || "MA30"} 安全垫</h2>
+              <h2>持仓损益（价差、税费、资金费）与 {posAttr.trailing_ma_label || "MA30"} 安全垫</h2>
               <small>透明拆解每一笔在途/已平仓交易的价格损益、摩擦成本、OKX 8h 资金费侵蚀与理论入场滑点偏差</small>
             </div>
             <span className="chip blue">
@@ -842,7 +843,7 @@ export function PositionsOrdersPage({
                         <tr key={row.position_id}>
                           <td data-label="标的">
                             <strong>{row.symbol}</strong> {row.name}{" "}
-                            <span className={`chip ${row.status === "OPEN" ? "blue" : ""}`}>{row.status}</span>
+                            <span className={`chip ${row.status === "OPEN" ? "blue" : ""}`} title={row.status}>{displayCode(row.status)}</span>
                             <div className="muted" style={{ fontSize: 11.5 }}>
                               {row.industry} · {row.recommended_action}
                             </div>
@@ -971,7 +972,7 @@ export function PositionsOrdersPage({
                             <div>
                               <strong>{row.instId}</strong>{" "}
                               <span className={`chip ${row.direction === "LONG" ? "green" : "red"}`}>
-                                {row.direction}
+                                {displayCode(row.direction)}
                               </span>
                               <div className="muted" style={{ fontSize: 11.5 }}>
                                 {row.symbol} · {MARKET_LABELS[row.market]}
@@ -1178,7 +1179,7 @@ export function PositionsOrdersPage({
                 >
                   <div className="between">
                     <strong>
-                      {row.instId} ({row.direction})
+                      {row.instId}（{displayCode(row.direction)}）
                     </strong>
                     <span className={`chip ${prot.tone}`}>{prot.chipText}</span>
                   </div>
@@ -1317,7 +1318,7 @@ export function PositionsOrdersPage({
                 return (
                   <tr key={row.key}>
                     <td>
-                      <strong>{lp.symbol}</strong> <span className="chip green">LONG</span>
+                      <strong>{lp.symbol}</strong> <span className="chip green">多头</span>
                     </td>
                     <td data-label="数量（股）" className="mono">
                       {lp.quantity}
@@ -1390,7 +1391,7 @@ export function PositionsOrdersPage({
           <summary>委托记录 ({omsOrders.length}) · 未确认 {pendingOms.length} 笔</summary>
           <div className="between" style={{ marginBottom: 12 }}>
             <div>
-              <h2>OMS 委托、部分成交与撤余记录 ({omsOrders.length})</h2>
+              <h2>委托、部分成交与撤余记录 ({omsOrders.length})</h2>
               <small>未确认委托优先置顶；部分成交后撤余量完整保留已成交张数</small>
             </div>
           </div>
@@ -1418,7 +1419,7 @@ export function PositionsOrdersPage({
                       <td>
                         <strong>{o.inst_id}</strong>{" "}
                         <span className={`chip ${o.direction === "LONG" ? "green" : "red"}`}>
-                          {o.direction}
+                          {displayCode(o.direction)}
                         </span>
                         <div className="mono muted" style={{ fontSize: 11.5 }}>
                           {o.cl_ord_id}
@@ -1484,7 +1485,7 @@ export function PositionsOrdersPage({
                       <td>
                         {MARKET_LABELS[c.market as Market] || c.market} · <strong>{c.symbol}</strong>{" "}
                         <span className={`chip ${c.direction === "LONG" ? "green" : "red"}`}>
-                          {c.direction}
+                          {displayCode(c.direction)}
                         </span>
                       </td>
                       <td data-label="均价 / 数量" className="mono">
@@ -1548,10 +1549,10 @@ export function PositionsOrdersPage({
               注意：此操作仅更新本地账本记录，<strong>不会</strong>向 OKX 发送或修改交易所保护单！
             </div>
             <div className="field">
-              <label>
-                新本地止损价（{localStopModal.pos.symbol} {localStopModal.pos.direction}）
+              <label htmlFor="position-local-stop">
+                新本地止损价（{localStopModal.pos.symbol} {displayCode(localStopModal.pos.direction)}）
               </label>
-              <input
+              <input id="position-local-stop"
                 type="number"
                 step="any"
                 value={localStopModal.price}
@@ -1603,8 +1604,8 @@ export function PositionsOrdersPage({
               <div>核实新止损覆盖全仓后，再撤销系统管理的旧止损单。本地账本止损保持独立。</div>
             </div>
             <div className="field">
-              <label>新交易所止损触发价（{exStopModal.direction}）</label>
-              <input
+              <label htmlFor="position-okx-stop">新交易所止损触发价（{displayCode(exStopModal.direction)}）</label>
+              <input id="position-okx-stop"
                 type="number"
                 step="any"
                 value={exStopModal.price}
@@ -1642,7 +1643,7 @@ export function PositionsOrdersPage({
           >
             <div className="card-header">
               <div className="card-title">
-                记录本地正金字塔加仓（{addModal.pos.symbol} {addModal.pos.direction}）
+                记录本地正金字塔加仓（{addModal.pos.symbol} {displayCode(addModal.pos.direction)}）
               </div>
             </div>
             <div className="info-box" style={{ marginBottom: 10 }}>
@@ -1651,8 +1652,8 @@ export function PositionsOrdersPage({
             </div>
             <div className="form-grid">
               <div className="field">
-                <label>加仓成交价</label>
-                <input
+                <label htmlFor="position-add-price">加仓成交价</label>
+                <input id="position-add-price"
                   type="number"
                   step="any"
                   value={addModal.price}
@@ -1660,8 +1661,8 @@ export function PositionsOrdersPage({
                 />
               </div>
               <div className="field">
-                <label>加仓数量</label>
-                <input
+                <label htmlFor="position-add-quantity">加仓数量</label>
+                <input id="position-add-quantity"
                   type="number"
                   step="any"
                   value={addModal.qty}
@@ -1669,8 +1670,8 @@ export function PositionsOrdersPage({
                 />
               </div>
               <div className="field">
-                <label>同步移动后的全仓止损价</label>
-                <input
+                <label htmlFor="position-add-stop">同步移动后的全仓止损价</label>
+                <input id="position-add-stop"
                   type="number"
                   step="any"
                   value={addModal.newStop}
@@ -1710,8 +1711,8 @@ export function PositionsOrdersPage({
             </div>
             <div className="form-grid">
               <div className="field">
-                <label>平仓成交价</label>
-                <input
+                <label htmlFor="position-close-price">平仓成交价</label>
+                <input id="position-close-price"
                   type="number"
                   step="any"
                   value={closeModal.price}
@@ -1719,8 +1720,8 @@ export function PositionsOrdersPage({
                 />
               </div>
               <div className="field">
-                <label>平仓比例 (0 ~ 1)</label>
-                <input
+                <label htmlFor="position-close-fraction">平仓比例 (0 ~ 1)</label>
+                <input id="position-close-fraction"
                   type="number"
                   step="0.1"
                   min={0.1}
@@ -1730,8 +1731,8 @@ export function PositionsOrdersPage({
                 />
               </div>
               <div className="field">
-                <label>平仓原因</label>
-                <input
+                <label htmlFor="position-close-reason">平仓原因</label>
+                <input id="position-close-reason"
                   value={closeModal.reason}
                   onChange={(e) => setCloseModal({ ...closeModal, reason: e.target.value })}
                 />

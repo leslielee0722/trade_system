@@ -298,63 +298,51 @@ _LOGIN_PAGE_HTML = """<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="robots" content="noindex,nofollow,noarchive" />
-  <title>访问验证 · 安全登录</title>
+  <title>安全登录 · YC 量化终端</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      min-height: 100vh; display: flex; align-items: center; justify-content: center;
-      background: #060911; color: #e2e8f0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh; min-height: 100dvh; display: grid; place-items: center;
+      background: #fff; color: #11243f; padding: 18px;
+      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
     }
-    .box {
-      width: 100%; max-width: 380px; padding: 32px 28px; border-radius: 14px;
-      background: #0d1322; border: 1px solid #1e293b;
-      box-shadow: 0 20px 50px rgba(0,0,0,0.55);
-    }
-    .icon {
-      width: 42px; height: 42px; border-radius: 10px; margin-bottom: 16px;
-      background: linear-gradient(135deg,#0284c7,#2563eb);
-      display: flex; align-items: center; justify-content: center;
-      font-weight: 800; font-size: 16px; color: #fff;
-    }
-    h1 { font-size: 19px; font-weight: 700; margin-bottom: 6px; color: #f8fafc; }
-    p { font-size: 12.5px; color: #94a3b8; margin-bottom: 22px; line-height: 1.5; }
-    label { display: block; font-size: 12px; color: #cbd5e1; margin-bottom: 6px; }
-    input {
-      width: 100%; padding: 10px 12px; margin-bottom: 14px; border-radius: 8px;
-      border: 1px solid #25324a; background: #070b14; color: #f8fafc; font-size: 14px;
-      outline: none;
-    }
-    input:focus { border-color: #38bdf8; }
-    button {
-      width: 100%; padding: 11px; border: 0; border-radius: 8px; cursor: pointer;
-      background: #0284c7; color: #fff; font-size: 14px; font-weight: 600;
-    }
-    button:hover { background: #0369a1; }
-    button:disabled { opacity: 0.6; cursor: not-allowed; }
-    .err {
-      display: none; margin-top: 14px; padding: 10px 12px; border-radius: 8px;
-      background: rgba(239,68,68,0.12); border: 1px solid #7f1d1d; color: #fca5a5;
-      font-size: 12.5px; line-height: 1.4;
-    }
-    .foot { margin-top: 18px; font-size: 11px; color: #64748b; text-align: center; }
+    .box { width: min(100%, 398px); padding: clamp(20px, 6vw, 36px); border-radius: 12px;
+      border: 1px solid #dce3ed; box-shadow: 0 12px 44px #11243f0d; }
+    .brand { display: flex; gap: 10px; align-items: center; font-weight: 650; font-size: 18px; }
+    h1 { margin: 26px 0 6px; font-size: 22px; font-weight: 650; }
+    p { color: #53657c; margin-bottom: 22px; }
+    label { display: block; font-weight: 550; margin-bottom: 6px; }
+    input, button { width: 100%; min-height: 44px; border-radius: 6px; font: inherit; }
+    input { padding: 9px 12px; margin-bottom: 16px; background: white;
+      color: #11243f; font-size: 16px; border: 1px solid #b7c5d7; }
+    input:focus, button:focus-visible { outline: 3px solid #d1e3ff; border-color: #1454c4; }
+    button { border: 0; cursor: pointer; margin-top: 6px; background: #1454c4; color: white; font-weight: 600; }
+    button:hover { background: #0e419b; }
+    button:disabled { opacity: 0.65; cursor: wait; }
+    .err { display: none; margin-top: 14px; padding: 10px 12px; border-radius: 6px;
+      background: #fff1f1; color: #ba2938; font-size: 13px; overflow-wrap: anywhere; }
+    .foot { margin-top: 18px; font-size: 12px; color: #53657c; text-align: center; }
   </style>
 </head>
 <body>
-  <div class="box">
-    <div class="icon">🔒</div>
+  <main class="box">
+    <div class="brand"><svg aria-hidden="true" width="34" height="34" viewBox="0 0 34 34" fill="none">
+  <rect width="34" height="34" rx="8" fill="#1454c4"/>
+  <path d="M6 10l9 10v7m0-7 12-14" stroke="white" stroke-width="3.3" stroke-linejoin="round"/>
+  <path d="m20 21 7-8v11" stroke="#8ee0fb" stroke-width="3" stroke-linejoin="round"/>
+</svg>量化终端</div>
     <h1>私有系统安全登录</h1>
-    <p>本系统受访问控制保护。未经身份验证无法查看任何页面、资产或数据。</p>
+    <p>登录后查看账户、信号和研究报告。</p>
     <form id="f" autocomplete="on">
       <label for="u">用户名</label>
       <input id="u" name="username" type="text" required autocomplete="username" autofocus />
       <label for="p">密码</label>
       <input id="p" name="password" type="password" required autocomplete="current-password" />
       <button id="b" type="submit">验证并登录</button>
-      <div id="e" class="err"></div>
+      <div id="e" class="err" role="alert"></div>
     </form>
-    <div class="foot">HttpOnly 会话保护 · 失败超限自动锁定 · 12 小时自动过期</div>
-  </div>
+    <div class="foot">连续验证失败将暂时锁定。</div>
+  </main>
   <script>
     const f = document.getElementById("f"), b = document.getElementById("b"), e = document.getElementById("e");
     f.addEventListener("submit", async (ev) => {

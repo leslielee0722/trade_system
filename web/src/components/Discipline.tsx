@@ -1,3 +1,4 @@
+import { displayCode } from "../utils/labels";
 import { useState } from "react";
 import { api, type DashboardPayload, type Market } from "../api";
 import { fmtNum, fmtPrice, MARKET_LABELS } from "../utils/format";
@@ -60,7 +61,7 @@ export function WatchPool({
                 {items.slice(0, expanded ? items.length : 5).map((w) => (
                   <tr key={[w.market, w.symbol, w.kind].join("-")}>
                     <td>
-                      <strong>{w.symbol}</strong> · {w.side} · {w.timeframe}
+                      <strong>{w.symbol}</strong> · {displayCode(w.side)} · {displayCode(w.timeframe)}
                     </td>
                     <td data-label="形态">
                       <span className={w.stage === "READY" ? "chip amber" : "chip"}>
@@ -196,7 +197,7 @@ export function TradeReview({
         <div className="metric-row">
           <span>最终平仓价 / 原因</span>
           <span className="mono">
-            {fmtPrice(trade.exit_price)} · {trade.exit_reason}
+            {fmtPrice(trade.exit_price)} · {displayCode(trade.exit_reason)}
           </span>
         </div>
         <div className="metric-row">

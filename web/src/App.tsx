@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowLeft,
   Briefcase,
@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { api, type DashboardPayload, type Market } from "./api";
+import { OperationalBanner } from "./components/OperationalBanner";
 import { OrderDrawer, type OrderDrawerSeed } from "./components/OrderDrawer";
 import { TimeText } from "./components/TimeText";
 import { PositionsOrdersPage } from "./pages/PositionsOrdersPage";
@@ -42,8 +43,16 @@ const NAV_ITEMS: { id: PrimaryPage; icon: typeof LayoutGrid }[] = [
   { id: "signals", icon: CandlestickChart },
   { id: "positions", icon: Briefcase },
   { id: "risk", icon: Shield },
+  { id: "research", icon: FlaskConical },
+  { id: "settings", icon: SlidersHorizontal },
   { id: "more", icon: MoreHorizontal },
 ];
+
+const compactNav = window.matchMedia("(max-width: 760px)");
+function subscribeNav(onChange: () => void) {
+  compactNav.addEventListener("change", onChange);
+  return () => compactNav.removeEventListener("change", onChange);
+}
 
 const VALID_PAGES = new Set<PrimaryPage>([
   "workbench",
@@ -109,11 +118,16 @@ function writeSafeUrlState(
 }
 
 export default function App() {
+  const mobile = useSyncExternalStore(subscribeNav, () => compactNav.matches);
   const initialUrl = useMemo(() => readSafeUrlState(), []);
 
   const [page, setPage] = useState<PrimaryPage>(initialUrl.page);
   const [tz, setTz] = useState<DisplayTimezone>(initialUrl.tz);
   const [navContext, setNavContext] = useState<CrossPageContext | null>(null);
+
+  useEffect(() => {
+    document.title = PAGE_LABELS[page].full + " · YC 量化终端";
+  }, [page]);
 
   // 4-State Snapshot Machine: LOADING | READY | INITIAL_ERROR | STALE_LOST
   const [data, setData] = useState<DashboardPayload | null>(null);
@@ -441,31 +455,24 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      {/* Top Header with 5-Item Navigation (Converts to Fixed Bottom Safe-Area Bar on <=760px) */}
+      <a className="skip-link" href="#page-title">跳至当前页面</a>
       <header className="top-header">
         <div className="wrap top-header-inner">
           <button
             type="button"
             className="brand"
             onClick={() => handleNavigate("workbench")}
-            aria-label="YC Trading 返回工作台"
+            aria-label="YC 量化终端，返回今日概览"
           >
-            <svg aria-hidden="true" width="32" height="32" viewBox="0 0 34 34" fill="none">
-              <rect width="34" height="34" rx="9" fill="#53e1c2" />
-              <path
-                d="M6 12l9 10v6m0-6L27 7M8 6l7 8 6-8"
-                stroke="#0b1a20"
-                strokeWidth="3"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <span>YC Trading</span>
+            <img src="/yc.svg" width="31" height="31" alt="" />
+            <span>量化终端</span>
           </button>
 
           <nav className="primary-nav" aria-label="主导航">
             {NAV_ITEMS.map((item) => {
+              if (mobile ? (item.id === "settings" || item.id === "research") : item.id === "more") return null;
               const Icon = item.icon;
-              const active = page === item.id || (item.id === "more" && (page === "settings" || page === "research"));
+              const active = item.id === page || (item.id === "more" && (page === "research" || page === "settings"));
               const labels = PAGE_LABELS[item.id];
               const badgeCount =
                 item.id === "risk" && data
@@ -481,15 +488,15 @@ export default function App() {
                   className="nav-tab"
                   aria-current={active ? "page" : undefined}
                   aria-label={labels.full}
+                  aria-description={badgeCount > 0 ? badgeCount + (item.id === "risk" ? " 项待核查" : " 个候选信号") : undefined}
                   onClick={() => handleNavigate(item.id)}
                 >
                   <Icon size={16} className="nav-icon" aria-hidden="true" />
                   <span className="nav-full">{labels.full}</span>
                   <span className="nav-short">{labels.short}</span>
                   {badgeCount > 0 && (
-                    <span className={`tab-count ${item.id === "risk" ? "danger" : ""}`}>
-                      {badgeCount}
-                    </span>
+                    <span className={`tab-count ${item.id === "risk" ? "danger" : ""}`}
+                      data-count={badgeCount} aria-hidden="true" />
                   )}
                 </button>
               );
@@ -537,24 +544,24 @@ export default function App() {
               title="暂停自动交易并阻止新开仓，保留已有持仓（紧急全平仅在风控页独立确认）"
             >
               <ShieldOff size={13} />
-              <span>{ksActive ? "已禁新开仓(保仓)" : "禁止新开仓"}</span>
+              <span>{ksActive ? "已禁止新开仓" : "禁止新开仓"}</span>
             </button>
           </div>
         </div>
       </header>
 
       {/* Main Content Container */}
-      <main className="wrap main-wrap">
+      <main className="wrap main-wrap" data-page={page}>
         {/* Page Heading + Timestamp + Return Context + Explicit Read/Scan Controls */}
         <div className="page-heading">
           <div className="page-heading-left">
             <h1 id="page-title" ref={pageTitleRef} tabIndex={-1} style={{ outline: "none" }}>
               {PAGE_LABELS[page].full}
             </h1>
-            <span className="muted">
+            <span className="snapshot-time">
               {lastSuccessAt ? (
                 <>
-                  {snapshotState === "STALE_LOST" ? "上次成功快照 " : "快照 "}
+                  {snapshotState === "STALE_LOST" ? "上次更新 " : "更新于 "}
                   <TimeText value={lastSuccessAt} tz={tz} />
                 </>
               ) : (
@@ -578,7 +585,7 @@ export default function App() {
         {/* 4-State Snapshot Rendering Branch */}
         {snapshotState === "LOADING" && !data ? (
           <section className="panel" role="status">
-            <div className="empty-state">正在加载 YC Trading 只读状态快照（不触发扫描或推送）...</div>
+            <div className="empty-state">正在读取账户快照…</div>
           </section>
         ) : snapshotState === "INITIAL_ERROR" && !data ? (
           <section className="alert-card" role="alert">
@@ -603,13 +610,19 @@ export default function App() {
           </section>
         ) : data ? (
           <>
+            {(page === "more" || page === "research") && events.hasActiveAlert && (
+              <div className="page-notice">
+                <OperationalBanner banner={events.banner} currentPage={page} onNavigate={handleNavigate}
+                  onRetrySnapshot={() => void loadSnapshot(false, true)} retrying={retryingSnapshot} />
+              </div>
+            )}
             {page === "more" && (
-              <section className="panel queue-list" aria-label="研究和系统管理">
-                <button className="queue-item" onClick={() => handleNavigate("research")}>
+              <section className="panel queue-list tools-list" aria-label="研究和系统管理">
+                <button className="queue-item" onClick={() => handleNavigate("research", {})}>
                   <FlaskConical size={18} />
                   <span className="queue-item-main"><b>回测与研究</b><small>收益、风险、交易样本与策略总账</small></span>
                 </button>
-                <button className="queue-item" onClick={() => handleNavigate("settings")}>
+                <button className="queue-item" onClick={() => { setSettingsState({ subTab: "notifications" }); handleNavigate("settings", {}); }}>
                   <SlidersHorizontal size={18} />
                   <span className="queue-item-main"><b>设置</b><small>时区、通知、账户连接与自动交易</small></span>
                 </button>
@@ -729,7 +742,7 @@ export default function App() {
 
         <footer className="app-footer">
           <span>
-            YC Trading · {data?.runtime_meta?.rule_version || "版本待核验"} · 禁止新开仓保留已有持仓，紧急全平仅在风控页单独确认
+            YC 量化终端 · {data?.runtime_meta?.rule_version || "版本待核验"} · 禁止新开仓保留已有持仓，紧急全平仅在风控页单独确认
           </span>
           <span>每 30 秒只读更新</span>
           {authInfo.auth_enabled && (

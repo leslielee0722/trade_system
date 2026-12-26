@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { OMSOrderItem } from "../api";
-import type { DisplayTimezone } from "../types/navigation";
+import type { DisplayTimezone, OrderFilter } from "../types/navigation";
 import { fmtNum, fmtPrice, OMS_STATE_META, orderEnvironment } from "../utils/format";
 import { displayCode } from "../utils/labels";
 import { TimeText } from "./TimeText";
@@ -11,15 +11,17 @@ interface Props {
   pendingCount: number;
   tz: DisplayTimezone;
   focusId: string | null;
+  value: OrderFilter;
+  onChange: (value: OrderFilter) => void;
+  live?: boolean;
 }
 
 const filters = { all: "全部", pending: "待确认", filled: "有成交", canceled: "撤单或拒单" } as const;
 type Filter = keyof typeof filters;
 
-export function OrderRecords({ orders, pending, pendingCount, tz, focusId }: Props) {
+export function OrderRecords({ orders, pending, pendingCount, tz, focusId, value, onChange, live }: Props) {
   const panel = useRef<HTMLDetailsElement>(null);
-  const [term, setTerm] = useState("");
-  const [filter, setFilter] = useState<Filter>("all");
+  const { term, filter } = value;
   const query = term.trim().toUpperCase();
   const pendingIds = new Set(pending.map((order) => order.cl_ord_id));
   const visible = orders.filter((o) => {
@@ -40,8 +42,6 @@ export function OrderRecords({ orders, pending, pendingCount, tz, focusId }: Pro
 
   useEffect(() => {
     if (!panel.current || !focusId) return;
-    setTerm("");
-    setFilter("all");
     panel.current.open = true;
     const frame = window.requestAnimationFrame(() => {
       const target =
@@ -75,7 +75,12 @@ export function OrderRecords({ orders, pending, pendingCount, tz, focusId }: Pro
           <div className="between order-tools">
             <div className="segment" role="group" aria-label="委托状态筛选">
               {(Object.keys(filters) as Filter[]).map((key) => (
-                <button type="button" key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>
+                <button
+                  type="button"
+                  key={key}
+                  aria-pressed={filter === key}
+                  onClick={() => onChange({ term, filter: key })}
+                >
                   {filters[key]}
                 </button>
               ))}
@@ -86,7 +91,7 @@ export function OrderRecords({ orders, pending, pendingCount, tz, focusId }: Pro
               placeholder="搜索合约、单号或状态"
               aria-label="搜索委托记录"
               value={term}
-              onChange={(e) => setTerm(e.target.value)}
+              onChange={(e) => onChange({ filter, term: e.target.value })}
               autoComplete="off"
             />
           </div>
@@ -94,7 +99,10 @@ export function OrderRecords({ orders, pending, pendingCount, tz, focusId }: Pro
             <small role="status">
               显示 {visible.length} / {orders.length} 笔 · 待确认优先
             </small>
-            <small>最近 40 笔及更早的未确认委托。部分成交后撤单同时计入两类。</small>
+            <small>
+              {live ? "仅显示本账户最近的实盘委托。" : "最近 40 笔及更早的未确认委托。"}
+              部分成交后撤单同时计入两类。
+            </small>
           </div>
         </>
       )}
@@ -103,14 +111,7 @@ export function OrderRecords({ orders, pending, pendingCount, tz, focusId }: Pro
           {orders.length ? (
             <>
               没有匹配的委托。
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() => {
-                  setFilter("all");
-                  setTerm("");
-                }}
-              >
+              <button type="button" className="link-btn" onClick={() => onChange({ term: "", filter: "all" })}>
                 清除筛选
               </button>
             </>
@@ -160,7 +161,7 @@ export function OrderRecords({ orders, pending, pendingCount, tz, focusId }: Pro
                     成 {o.filled_sz ?? "—"} / 委 {o.requested_sz ?? "—"} / 余 {remaining}
                   </td>
                   <td data-label="均价 / 费用" className="mono">
-                    {o.avg_fill_price > 0 ? fmtPrice(o.avg_fill_price) : "—"} ·{" "}
+                    {o.filled_sz > 0 && o.avg_fill_price > 0 ? fmtPrice(o.avg_fill_price) : "—"} ·{" "}
                     {o.fee_paid != null && o.fee_paid !== 0 ? fmtNum(o.fee_paid, 4) : "费用待核验"}
                   </td>
                   <td data-label="更新时间">

@@ -1052,8 +1052,8 @@ export type LiveTicket = LiveChoice & {
 };
 export type LiveDesk = {
   configured: boolean; operator: boolean; blocked?: boolean; account?: string;
-  signals: (Omit<LiveChoice,"action"> & { signal_date:string; stop_price:number; entry_price?: number; confirmed_at?: string; reason:string })[];
-  positions: (Omit<LiveChoice,"action"> & {position_id:string; quantity:number; avg_entry_price:number; closing:boolean})[];
+  signals: (Omit<LiveChoice,"action"> & { signal_date:string; stop_price:number; entry_price?: number; confirmed_at?: string; strategy?: string; reason:string })[];
+  positions: (Omit<LiveChoice,"action"> & {position_id:string; quantity:number; avg_entry_price:number; current_stop_price?:number; closing:boolean})[];
   confirmations: (LiveChoice & {inst_id:string; state:string; confirmed_at?:number})[];
   closures: {symbol:string; direction:Direction; exit_time:string; exit_price:number; exit_reason:string; realized_pnl:number}[];
   orders: OMSOrderItem[]; reconcile?: ReconcileReport;
@@ -1061,7 +1061,7 @@ export type LiveDesk = {
 
 export const api = {
   enableAllPaper: () => request<{credit:boolean;okx:boolean;configured:boolean}>("/api/paper/enable-all", {method:"POST"}),
-  liveDesk: () => readStatus<LiveDesk>("/api/manual-live"),
+  liveDesk: (controller?:AbortController) => readStatus<LiveDesk>("/api/manual-live",controller),
   livePreview: (choice: LiveChoice) => request<LiveTicket>("/api/manual-live/preview", {
     method: "POST", body: JSON.stringify(choice),
   }),

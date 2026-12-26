@@ -1,10 +1,21 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { createChart, LineStyle, type IChartApi, type Time } from "lightweight-charts";
 import type { ChartPayload } from "../api";
 import { fmtNum, fmtPct, fmtPrice } from "../utils/format";
 import { ChartFrame, ChartRanges, cursorProps, bindCursor, showBars } from "./ChartTools";
 import { chartColors, chartDate, chartOptions } from "./chartTheme";
 
+const noIndicators: NonNullable<ChartPayload["indicators"]> = [];
+const noMarkers: ChartPayload["markers"] = [];
+const noLines: ChartPayload["price_lines"] = [];
+// Volatile chart state contains only market data. Never persist account overlays or orders.
+interface Viewport {
+  from: number;
+  to: number;
+  lastBar: string | number;
+  selected?: string | number;
+}
+const recentViews = new Map<string, Viewport>();
 interface Props {
   data: ChartPayload;
   showMA: boolean;
@@ -22,16 +33,17 @@ export function KlineChart({ data, showMA, showMarkers, directionPeriod = 60 }: 
     pinned.current = null;
   };
   const chartRef = useRef<IChartApi | null>(null);
+  const updatePriceLines = useRef<((lines: ChartPayload["price_lines"]) => void) | null>(null);
   const setOverlays = useRef<((averages: boolean, signals: boolean) => void) | null>(null);
   const [hoverTime, setHoverTime] = useState<string | null>(null);
-  const { candles, indicators = [], markers = [], price_lines = [] } = data;
+  const { candles, indicators = noIndicators, markers = noMarkers, price_lines = noLines } = data;
   const barByTime = useMemo(
     () => new Map(candles.map((bar, index) => [chartDate(bar.time as Time), index])),
     [candles],
   );
   const indicatorByTime = useMemo(() => new Map(indicators.map((d) => [d.time, d])), [indicators]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el || !candles.length) return;
     const chart = createChart(el, {
@@ -58,20 +70,26 @@ export function KlineChart({ data, showMA, showMarkers, directionPeriod = 60 }: 
       text: m.text,
       color: m.shape === "arrowUp" ? chartColors.up : chartColors.down,
     }));
-    for (const line of price_lines) {
-      series.createPriceLine({
-        price: line.price,
-        color: line.title.includes("止损")
-          ? chartColors.down
-          : line.kind === "confirmed"
-            ? chartColors.blue
-            : chartColors.muted,
-        lineWidth: 1,
-        lineStyle: line.style === "solid" ? LineStyle.Solid : LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: line.title.replace("LONG", "多头").replace("SHORT", "空头"),
-      });
-    }
+    // Changing an account must remove the previous ledger's levels before paint
+    // while keeping the visible candle range, crosshair and user-selected overlays.
+    let levels: ReturnType<typeof series.createPriceLine>[] = [];
+    updatePriceLines.current = (lines) => {
+      for (const level of levels) series.removePriceLine(level);
+      levels = lines.map((line) =>
+        series.createPriceLine({
+          price: line.price,
+          color: line.title.includes("止损")
+            ? chartColors.down
+            : line.kind === "confirmed"
+              ? chartColors.blue
+              : chartColors.muted,
+          lineWidth: 1,
+          lineStyle: line.style === "solid" ? LineStyle.Solid : LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: line.title.replace("LONG", "多头").replace("SHORT", "空头"),
+        }),
+      );
+    };
 
     const volume = chart.addHistogramSeries({
       priceFormat: { type: "volume" },
@@ -120,19 +138,46 @@ export function KlineChart({ data, showMA, showMarkers, directionPeriod = 60 }: 
       tracking.show(i);
       setHoverTime(chartDate(candles[i].time as Time));
     };
-    showBars(chart, candles.length, 120);
+    const key = [data.market, data.symbol, data.timeframe].join("/");
+    const lastBar = candles[candles.length - 1].time;
+    const view = recentViews.get(key);
+    if (view && view.lastBar === lastBar && view.from < view.to && view.to >= 0 && view.from < candles.length) {
+      chart.timeScale().setVisibleLogicalRange({ from: view.from, to: view.to });
+      if (view.selected != null) {
+        const index = candles.findIndex((c) => c.time === view.selected);
+        if (index >= 0) cursor.current(index);
+      }
+    } else {
+      showBars(chart, candles.length, 120);
+      setHoverTime(null);
+    }
     return () => {
+      const range = chart.timeScale().getVisibleLogicalRange();
+      if (range && Number.isFinite(range.from) && Number.isFinite(range.to)) {
+        recentViews.delete(key);
+        recentViews.set(key, {
+          ...range,
+          lastBar,
+          selected: pinned.current == null ? undefined : candles[pinned.current]?.time,
+        });
+        if (recentViews.size > 24) recentViews.delete(recentViews.keys().next().value!);
+      }
+      updatePriceLines.current = null;
       setOverlays.current = null;
       tracking.dispose();
       cursor.current = null;
       chartRef.current = null;
       chart.remove();
     };
-  }, [data]);
+  }, [candles, indicators, markers, data.market, data.symbol, data.timeframe]);
+
+  useLayoutEffect(() => {
+    updatePriceLines.current?.(price_lines);
+  }, [candles, indicators, markers, price_lines]);
 
   useEffect(() => {
     setOverlays.current?.(showMA, showMarkers);
-  }, [data, showMA, showMarkers]);
+  }, [candles, indicators, markers, showMA, showMarkers]);
 
   if (!candles.length) return <div className="empty-state">尚无可展示的 K 线记录</div>;
   const index = barByTime.get(hoverTime ?? "") ?? candles.length - 1;
@@ -154,6 +199,8 @@ export function KlineChart({ data, showMA, showMarkers, directionPeriod = 60 }: 
       }
       ranges={
         <ChartRanges
+          chart={chartRef}
+          data={candles}
           count={candles.length}
           unit="根"
           label="K 线显示范围"

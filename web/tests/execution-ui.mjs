@@ -320,9 +320,10 @@ try {
   await button("更新状态").click();
   await button("核查未确认委托").click();
   await page.locator(".order-list .row-target-highlight").getByText("older-pending").waitFor();
-  assert.equal(await page.locator(".order-list tbody tr").count(), 2);
+  assert.equal(await page.locator(".order-list tbody tr").count(), 1);
   await page.locator(".order-list .row-target-highlight").getByText("模拟盘", {exact:true}).waitFor();
-  await page.locator(".order-list tbody tr").filter({hasText:order.cl_ord_id}).getByText("实盘", {exact:true}).waitFor();
+  await visible("已隔离与当前账户环境不符的委托");
+  assert.equal(await page.locator(".order-list tbody tr").filter({hasText:order.cl_ord_id}).count(),0);
   assert(!page.url().includes("older-pending"));
   // Only the mock preview is allowed. Any actual submit attempt fails this test.
   allowPreview = true;

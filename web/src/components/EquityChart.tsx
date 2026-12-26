@@ -99,6 +99,7 @@ export function EquityChart({ data, exposure = false }: { data: Point[]; exposur
       readout={<strong className="chart-readout">{point.time}</strong>}
       ranges={
         <ChartRanges
+          chart={chartRef} data={data}
           count={data.length}
           label={exposure ? "杠杆显示范围" : "净值显示范围"}
           unit="点"

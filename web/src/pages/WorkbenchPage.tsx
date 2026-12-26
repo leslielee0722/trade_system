@@ -1,3 +1,5 @@
+import type { LiveAccount } from "./ManualLivePage";
+import { LiveActivity, LiveCandidates, LiveHoldings, LiveMetrics, LiveRisk } from "../components/LiveAccountViews";
 import { displayCode } from "../utils/labels";
 import {
   Activity,
@@ -44,6 +46,9 @@ import {
 export type { PrimaryPage };
 
 interface Props {
+  live?:LiveAccount;
+  scanDates:boolean;
+  onScanDates:(active:boolean)=>void;
   view: "workbench" | "budget" | "watch";
   data: DashboardPayload;
   events: OperationalEventsSummary;
@@ -74,6 +79,7 @@ function renderQueueIcon(kind: PriorityQueueItem["iconKind"]) {
 }
 
 export function WorkbenchPage({
+  live,scanDates,onScanDates,
   view,
   data,
   events,
@@ -86,6 +92,7 @@ export function WorkbenchPage({
   onRefresh,
   onToast,
 }: Props) {
+  const account = live && {live,onNavigate,tz};
   const isLost = snapshotState === "STALE_LOST";
   const pr = data.portfolio_risk;
   const fw = data.framework_config;
@@ -139,7 +146,7 @@ export function WorkbenchPage({
 
   return (
     <div className="stack">
-      {events.hasActiveAlert && (
+      {!live && events.hasActiveAlert && (
         <OperationalBanner
           banner={events.banner}
           currentPage={view}
@@ -150,7 +157,7 @@ export function WorkbenchPage({
       )}
 
       {view === "workbench" && <>
-      {urgent.length > 0 && (
+      {!live && urgent.length > 0 && (
         <section className="panel" aria-label="优先核查">
           <div className="between" style={{ marginBottom: 10 }}>
             <h2>优先核查</h2>
@@ -184,7 +191,8 @@ export function WorkbenchPage({
       {!isLost && (
         <section aria-label="账户概况" className="panel overview-account">
           <div className="between account-health">
-            {!events.hasActiveAlert && (
+            {live ? <span className="row red"><ShieldCheck size={17}/>
+              {live.readable ? "OKX 实盘 · 逐笔人工确认" : "实盘账户待核验"}</span> : !events.hasActiveAlert && (
               <span className="row green" role="status"><ShieldCheck size={17} />
                 {events.banner.id === "LOCAL_READY" ? "本地账本就绪" : "保护核对一致 · 允许 OKX 增仓"}
               </span>
@@ -199,6 +207,7 @@ export function WorkbenchPage({
             </div>
           </div>
           <div className="daily-metrics">
+          {account ? <LiveMetrics {...account}/> : <>
           {localOnly ? (
             <>
               <button className="daily-link" onClick={() => onNavigate("positions")}>
@@ -249,6 +258,7 @@ export function WorkbenchPage({
               <i style={{ width: Math.min(100, reservedTotalPct / Math.max(0.01, maxBaseCapPct) * 100) + "%" }} />
             </div>}
           </div>
+          </>}
           </div>
         </section>
       )}
@@ -256,6 +266,8 @@ export function WorkbenchPage({
       <div className="daily-grid">
         <ScanCoveragePanel
           snapshot={data}
+          scanDates={scanDates} onScanDates={onScanDates}
+          accountSignals={live ? live.desk ? live.signals : null : undefined}
           rows={events.scanRows}
           scanCoverage={data.scan_coverage}
           dataGaps={data.data_gaps}
@@ -265,6 +277,11 @@ export function WorkbenchPage({
         />
         {!isLost && (
           <div className="daily-side">
+            {account ? <>
+              <LiveActivity {...account} compact/>
+              <LiveCandidates {...account}/>
+              {live?.readable && <LiveHoldings {...account} compact/>}
+            </> : <>
             <PaperActivity compact data={data} tz={tz} onNavigate={onNavigate} />
             <ActionPlaybookPanel
               isLost={isLost}
@@ -273,12 +290,14 @@ export function WorkbenchPage({
               onRefresh={onRefresh}
               onToast={onToast}
             />
+            </>}
           </div>
         )}
       </div>
       </>}
 
-      {view === "budget" && <>
+      {view === "budget" && account && <LiveRisk {...account} budget/>}
+      {view === "budget" && !account && <>
       <section className="panel status-strip" aria-label="五项运行状态">
         {events.fiveStatuses.map((st) => (
           <div key={st.key}>
@@ -447,7 +466,7 @@ export function WorkbenchPage({
           <div className="stack" style={{ marginTop: 4 }}>
             {/* Quick Candidate Signals & Open Positions */}
             <div className="grid-2">
-              <div className="card" style={{ background: "var(--bg-inset)" }}>
+              {account ? <LiveCandidates {...account}/> : <div className="card" style={{ background: "var(--bg-inset)" }}>
                 <div className="card-header">
                   <div className="card-title">今日策略候选信号 ({approvedSignals.length})</div>
                   <button
@@ -519,7 +538,7 @@ export function WorkbenchPage({
                     })}
                   </div>
                 )}
-              </div>
+              </div>}
 
               {/* Direction Filter & Latest Execution Summary */}
               <div className="card" style={{ background: "var(--bg-inset)" }}>
@@ -581,7 +600,9 @@ export function WorkbenchPage({
                   </tbody>
                 </table>
 
-                <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--line)" }}>
+                {live ? <div className="metric-row"><span>最近实盘对账</span>
+                    <TimeText value={live.desk?.reconcile?.checked_at} tz={tz} emptyLabel="尚未对账"/></div>
+                  : <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--line)" }}>
                   <div className="metric-row">
                     <span>最近对账状态</span>
                     <span className={`badge ${recMeta.badgeClass}`}>{recMeta.label}</span>
@@ -614,13 +635,14 @@ export function WorkbenchPage({
                     配置哈希 <span className="mono">{data.runtime_meta?.config_hash || "—"}</span> · 组合回撤{" "}
                     <span className="mono">{pr?.current_drawdown_pct == null ? "待核算" : fmtPct(-Math.abs(pr.current_drawdown_pct))}</span>
                   </small>
-                </div>
+                </div>}
               </div>
             </div>
 
-            <MarketCapacity slots={pr?.market_slots} />
+            {!live && <MarketCapacity slots={pr?.market_slots} />}
 
             <WatchPool
+              marketOnly={!!live}
               data={data}
               inspect={(item) =>
                 onNavigate("signals", {

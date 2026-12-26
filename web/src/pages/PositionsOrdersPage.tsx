@@ -1,3 +1,4 @@
+import { PositionsTabs } from "../components/AccountNavigation";
 import { OrderRecords } from "../components/OrderRecords";
 import { Dialog } from "../components/Dialog";
 import { isPositive, isFraction } from "../utils/inputs";
@@ -11,7 +12,6 @@ import {
   ChevronDown,
   ChevronRight,
   Plus,
-  RefreshCw,
 } from "lucide-react";
 import {
   api,
@@ -291,6 +291,7 @@ export function PositionsOrdersPage({
   const okxRows = useMemo(() => allRows.filter((r) => r.isExchangeHosted), [allRows]);
   const ashareRows = useMemo(() => allRows.filter((r) => !r.isExchangeHosted), [allRows]);
   const omsOrders = useMemo(() => snapshotOrders(data), [data]);
+  const mixedOrders = [...(data.oms_orders??[]),...(data.pending_oms??[])].some(o=>o.simulated!==Number(data.okx_config?.simulated));
   const { pendingOmsList: pendingOms, pendingOmsCount } = events;
 
   const pendingIds = new Set(pendingOms.map(o => o.cl_ord_id));
@@ -591,14 +592,7 @@ export function PositionsOrdersPage({
         </div>
       )}
 
-      <div className="segment view-tabs" role="group" aria-label="持仓与订单分区">
-        {([["positions", "持仓概况"], ["activity", "模拟执行"], ["orders", "OKX 委托"]] as const)
-          .map(([id, label]) => (
-            <button key={id} aria-pressed={view === id} onClick={() => { if (view !== id) onNavigate(id); }}>
-              {label}{id === "orders" && !isLost && pendingOmsCount > 0 && " (" + pendingOmsCount + ")"}
-            </button>
-          ))}
-      </div>
+      <PositionsTabs view={view} pending={isLost ? 0 : pendingOmsCount} onNavigate={onNavigate} />
 
       {view === "activity" && !isLost && (
         <PaperActivity data={data} tz={tz} filter={state.activityFilter} onNavigate={onNavigate} onRefresh={onRefresh}
@@ -621,15 +615,12 @@ export function PositionsOrdersPage({
               {isLost ? "保护待核验" : protectionGapCount > 0 ? `${protectionGapCount} 项保护缺口/差异` : protectionUnknown ? "保护待核验" : "保护核对正常"}
             </span>
             <button className={`chip jump-orders ${pendingOmsCount > 0 ? "amber" : ""}`}
-              type="button" disabled={isLost} onClick={() => onNavigate("orders", {section:"oms"})}>
-              未确认委托 {isLost ? "—" : pendingOmsCount} 笔 <ChevronDown size={13} aria-hidden="true" />
+              type="button" disabled={isLost} onClick={() => onNavigate("orders", {section:"oms",pendingOnly:pendingOmsCount>0})}>
+              未确认委托 {isLost ? "—" : pendingOmsCount} 笔 <ChevronRight size={13} aria-hidden="true" />
             </button>
           </div>
 
           <div className="row" style={{ gap: 8 }}>
-            <button type="button" className="btn btn-sm" disabled={updating} onClick={onRetrySnapshot}>
-              <RefreshCw size={12} className={updating ? "spin" : ""} /> {updating ? "正在更新…" : "刷新只读快照"}
-            </button>
             {!isLost && data.okx_config?.configured && (
               <button type="button" className="btn btn-sm" disabled={updating} onClick={onRefresh}
                 title="直接读取 OKX 余额和持仓，不执行扫描或下单">
@@ -1558,8 +1549,15 @@ export function PositionsOrdersPage({
 
       </>}
 
+      {view === "orders" && !isLost && mixedOrders &&
+        <p className="warn-box" role="status">已隔离与当前账户环境不符的委托。请切换到对应账户核对记录。</p>}
       {view === "orders" && !isLost && (
         <OrderRecords orders={[...omsOrders].sort((a, b) => priority(a) - priority(b))}
+          value={state.orderFilter}
+          onChange={orderFilter => {
+            if (state.focusClOrdId) onClearContext();
+            setState(prev => ({ ...prev, orderFilter, focusClOrdId:null }));
+          }}
           pending={pendingOms} pendingCount={pendingOmsCount} tz={tz} focusId={state.focusClOrdId} />
       )}
 

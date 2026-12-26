@@ -18,6 +18,7 @@ export interface CrossPageContext {
   jobId?: string;
   closeDate?: string;
   clOrdId?: string;
+  pendingOnly?: boolean;
   section?:
     | "scan_job"
     | "signals"
@@ -59,7 +60,13 @@ export interface ActivityFilter {
   signalDate?: string;
 }
 
+export interface OrderFilter {
+  term: string;
+  filter: "all" | "pending" | "filled" | "canceled";
+}
+
 export interface PositionsPageState {
+  orderFilter: OrderFilter;
   activityFilter: ActivityFilter;
   marketFilter: "ALL" | "OKX" | "A_SHARE";
   expandedKey: string | null;
@@ -107,9 +114,9 @@ export const PAGE_LABELS: Record<PrimaryPage, { full: string; short: string }> =
 export function selectMarket(
   state: SignalsPageState,
   market: SignalsPageState["marketFilter"],
-  signals: EntrySignal[],
+  signals: readonly Pick<EntrySignal, "market" | "symbol" | "direction" | "signal_date" | "approved">[],
 ): SignalsPageState {
-  const match = (s: EntrySignal) => market === "ALL" || s.market === market;
+  const match = (s: typeof signals[number]) => market === "ALL" || s.market === market;
   const first = signals.find((s) => match(s) && s.approved)
     ?? (state.showBlocked ? signals.find(match) : undefined);
   return {

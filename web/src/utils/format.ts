@@ -107,14 +107,16 @@ export function orderEnvironment(value: number) {
 // Recent orders are bounded. The separate pending list can contain older rows
 // and is read later by the server. Prefer its version of a matching order.
 export function snapshotOrders(data: DashboardPayload) {
-  const pending = data.pending_oms ?? [];
+  // Scope to the visible account first. The same client ID can exist in both environments.
+  const current=Number(data.okx_config?.simulated);
+  const pending = (data.pending_oms ?? []).filter(o=>o.simulated===current);
   const ids = new Set(pending.map(o => o.cl_ord_id));
-  return [...pending, ...(data.oms_orders ?? []).filter(o => !ids.has(o.cl_ord_id))];
+  return [...pending, ...(data.oms_orders ?? []).filter(o => o.simulated===current && !ids.has(o.cl_ord_id))];
 }
 
 const pendingStates = new Set(["CREATED", "UNKNOWN_NEED_CHECK", "PENDING_RECONCILIATION", "SUBMITTED", "PARTIALLY_FILLED"]);
 
-export function pendingOrders(data: DashboardPayload) {
+export function pendingOrders(data: Pick<DashboardPayload,"pending_oms"|"oms_orders">) {
   const pending = data.pending_oms ?? [];
   const ids = new Set(pending.map(o => o.cl_ord_id));
   return [...pending, ...(data.oms_orders ?? []).filter(o => !ids.has(o.cl_ord_id) && pendingStates.has(o.state))];

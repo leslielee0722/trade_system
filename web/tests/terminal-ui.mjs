@@ -52,7 +52,7 @@ try {
       }));
       if (result.overflow > 0) errors.push({ name, width, overflow: result.overflow });
       assert.equal(result.background, "rgb(255, 255, 255)");
-      assert.equal(result.nav, name === "live" ? 0 : width > 760 ? 6 : 5);
+      assert.equal(result.nav, width > 760 ? 6 : 5);
       if (name === "workbench" && width === 1440) {
         const box = await page.locator(".playbook").boundingBox();
         assert(

@@ -1,5 +1,5 @@
 import type { IChartApi, Time } from "lightweight-charts";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Maximize2, Minimize2 } from "lucide-react";
 import { useModalFocus } from "./Dialog";
 
@@ -60,19 +60,56 @@ export function showBars(chart: IChartApi, length: number, count: number) {
 }
 
 interface RangeProps {
+  chart: RefObject<IChartApi | null>;
+  data: unknown[];
   count: number;
   label: string;
   unit: "根" | "点";
   onChange: (range: number) => void;
 }
 
-export function ChartRanges({ count, label, unit, onChange }: RangeProps) {
+const candleWindows = [30, 60, 120];
+const equityWindows = [30, 90, 250];
+export function ChartRanges({ chart, data, count, label, unit, onChange }: RangeProps) {
+  const windows = unit === "根" ? candleWindows : equityWindows;
+  const [active, setActive] = useState<number>();
+  useEffect(() => {
+    // Observe the chart, not the last button press. Panning away clears a preset.
+    let release: (() => void) | undefined;
+    const frame = requestAnimationFrame(() => {
+      const scale = chart.current?.timeScale();
+      if (!scale) return;
+      const update = () => {
+        const range = scale.getVisibleLogicalRange();
+        if (!range) return;
+        const all = range.from <= 0.5 && range.to >= count - 1.5;
+        setActive(
+          all
+            ? count
+            : windows.find(
+                (n) =>
+                  n < count &&
+                  Math.abs(range.from - (count - n - 0.5)) < 0.75 &&
+                  Math.abs(range.to - (count + 1)) < 0.75,
+              ),
+        );
+      };
+      scale.subscribeVisibleLogicalRangeChange(update);
+      update();
+      release = () => {
+        if (chart.current?.timeScale() === scale) scale.unsubscribeVisibleLogicalRangeChange(update);
+      };
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      release?.();
+    };
+  }, [chart, data, windows, count]);
   if (count <= 30) return null;
-  const windows = unit === "根" ? [30, 60, 120] : [30, 90, 250];
   return (
     <div className="chart-range" role="group" aria-label={label}>
       {[...windows.filter((n) => n < count), count].map((n) => (
-        <button key={n} type="button" onClick={() => onChange(n)}>
+        <button key={n} type="button" aria-pressed={active === n} onClick={() => onChange(n)}>
           {n === count ? "全部" : "近 " + n + " " + unit}
         </button>
       ))}

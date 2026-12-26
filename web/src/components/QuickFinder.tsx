@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Briefcase, CandlestickChart, LayoutGrid, Search } from "lucide-react";
 import type { DashboardPayload } from "../api";
 import { PAGE_LABELS, type CrossPageContext, type PrimaryPage } from "../types/navigation";
-import { MARKET_LABELS } from "../utils/format";
+import type { LiveAccount } from "../pages/ManualLivePage";
+import { MARKET_LABELS, resolveDefaultInstId } from "../utils/format";
 import { displayCode } from "../utils/labels";
 import { Dialog } from "./Dialog";
 
@@ -33,22 +34,28 @@ const normalize = (text: string) =>
     .toLowerCase()
     .replace(/[\s./_-]+/g, "");
 
-function destinations(data: DashboardPayload): Destination[] {
+function destinations(data: DashboardPayload, live?: LiveAccount): Destination[] {
   const pages = (Object.keys(shortcuts) as PrimaryPage[]).map((page) => ({
     id: page,
-    title: PAGE_LABELS[page].full,
+    title: live && page === "activity" ? "实盘执行记录" : PAGE_LABELS[page].full,
     detail: "页面",
-    keywords: shortcuts[page],
+    keywords: live && page === "activity" ? "实盘 逐笔 人工 确认" : shortcuts[page],
     page,
   }));
-  const positions: Destination[] = (data.global.okx_positions ?? []).map((p) => ({
+  const holdings = live
+    ? (live.desk?.positions ?? []).map((p) => ({
+        inst_id: resolveDefaultInstId(p.market, p.symbol),
+        direction: p.direction,
+      }))
+    : (data.global.okx_positions ?? []);
+  const positions: Destination[] = holdings.map((p) => ({
     id: `pos:${p.inst_id}:${p.direction}`,
     page: "positions",
     title: p.inst_id,
     detail: "持仓 · " + displayCode(p.direction),
     ctx: { instId: p.inst_id, direction: p.direction, expectedRecordKey: `pos:${p.inst_id}:${p.direction}` },
   }));
-  const signals: Destination[] = (data.entry_signals ?? [])
+  const signals: Destination[] = (live?.signals ?? data.entry_signals ?? [])
     .filter((s) => s.approved)
     .map((s) => {
       const id = `sig:${s.market}:${s.symbol}:${s.direction}:${s.signal_date}`;
@@ -85,16 +92,17 @@ function destinations(data: DashboardPayload): Destination[] {
 }
 
 interface Props {
+  live?: LiveAccount;
   data: DashboardPayload;
   onClose: () => void;
   onNavigate: (page: PrimaryPage, ctx?: CrossPageContext) => void;
 }
 
-export function QuickFinder({ data, onClose, onNavigate }: Props) {
+export function QuickFinder({ live, data, onClose, onNavigate }: Props) {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState("");
   const list = useRef<HTMLDivElement>(null);
-  const items = useMemo(() => destinations(data), [data]);
+  const items = useMemo(() => destinations(data, live), [data, live]);
   const results = useMemo(() => {
     const terms = query.trim().split(/\s+/).map(normalize).filter(Boolean);
     if (!terms.length) return items;

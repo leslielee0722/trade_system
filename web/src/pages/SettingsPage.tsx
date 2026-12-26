@@ -2,14 +2,9 @@ import { displayCode, workerReason } from "../utils/labels";
 import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  Bell,
-  BookOpen,
   CheckCircle2,
-  KeyRound,
   Play,
-  RefreshCw,
   Save,
-  Sliders,
 } from "lucide-react";
 import {
   api,
@@ -18,9 +13,10 @@ import {
   type Market,
   type OKXAutoConfig,
   type OKXConfigSummary,
-  type SystemLogicPayload,
   type WebhookConfig,
 } from "../api";
+import { RuleHistory } from "../components/RuleHistory";
+import { SettingsTabs, DisplayPreferences } from "../components/AccountNavigation";
 import { OperationalBanner } from "../components/OperationalBanner";
 import { TimeText } from "../components/TimeText";
 import type {
@@ -45,7 +41,7 @@ interface Props {
   state: SettingsPageState;
   setState: React.Dispatch<React.SetStateAction<SettingsPageState>>;
   onNavigate: (page: PrimaryPage, ctx?: CrossPageContext) => void;
-  onDirtyChange: (changed: boolean) => void;
+  onDirtyChange: (changed: boolean, saving?:boolean) => void;
   onRefresh: (refreshOkx?: boolean) => void;
   onRetrySnapshot: () => void;
   onToast: (msg: string, isError?: boolean) => void;
@@ -148,11 +144,6 @@ export function SettingsPage({
   const [wh, setWh] = useState(() => hookDraft(data.webhooks));
   const [whFeedback, setWhFeedback] = useState<FormSaveFeedback>({ status: "IDLE", message: "" });
 
-  // Server-queryable Config Audit History, System Logic & Infrastructure Health
-  const [auditLogs, setAuditLogs] = useState<any[]>([]);
-  const [auditHash, setAuditHash] = useState<string>("");
-  const [auditLoading, setAuditLoading] = useState(false);
-  const [logic, setLogic] = useState<SystemLogicPayload | null>(null);
   const [infraStatus, setInfraStatus] = useState<{
     worker?: any;
     funding?: any;
@@ -188,30 +179,6 @@ export function SettingsPage({
       document.removeEventListener("visibilitychange", refreshVisible);
     };
   }, [isLost]);
-
-  const loadConfigAudit = async () => {
-    if (isLost) return;
-    setAuditLoading(true);
-    try {
-      const res = await api.getConfigAudit(30);
-      setAuditLogs(res?.changes || []);
-      setAuditHash(res?.config_hash || "");
-    } catch {
-      // Keep existing list if audit endpoint fails
-    } finally {
-      setAuditLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (state.subTab === "audit_rules" && !isLost) {
-      void loadConfigAudit();
-      if (!logic) {
-        api.getSystemLogic().then(setLogic).catch(() => {});
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.subTab, isLost]);
 
   // Compute Redacted Pre-Save Diffs (Never exposes raw secrets!)
   const okxDiffs = useMemo<DiffEntry[]>(() => {
@@ -388,8 +355,8 @@ export function SettingsPage({
   ].filter(Boolean);
   const dirty = pendingSections.length > 0;
   useLayoutEffect(() => {
-    onDirtyChange(dirty);
-    if (!dirty) return;
+    onDirtyChange(dirty,busy);
+    if (!dirty && !busy) return;
     const preventLoss = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = true;
@@ -399,7 +366,7 @@ export function SettingsPage({
       onDirtyChange(false);
       window.removeEventListener("beforeunload", preventLoss);
     };
-  }, [dirty, onDirtyChange]);
+  }, [dirty, busy, onDirtyChange]);
 
   const intervalValid = validCount(wh.scan_interval_minutes, 5, 1440);
   const gapValid = Boolean(maxGapAtr.trim()) && inRange(Number(maxGapAtr), 0, 3);
@@ -571,10 +538,6 @@ export function SettingsPage({
         throw new Error("回读确认不一致：服务端策略框架配置与提交值不符");
       }
       setFwBaseline(readback);
-      if (auditRes) {
-        setAuditLogs(auditRes.changes || []);
-        setAuditHash(auditRes.config_hash || "");
-      }
       setFwFeedback({
         status: "VERIFIED",
         message: `已保存并回读确认生效${auditRes?.config_hash ? `（新配置哈希 ${auditRes.config_hash}）` : ""}`,
@@ -725,7 +688,7 @@ export function SettingsPage({
         </div>
       )}
       <details className="panel-disclosure" open={isLost || Boolean(data.worker_health?.present && !data.worker_health.healthy)}>
-        <summary>账户权限、后台运行与配置说明 · {isLost ? "待核验" : data.okx_auto?.enabled ? "自动交易开启" : "自动交易关闭"}</summary>
+        <summary>账户与运行状态 · {isLost ? "待核验" : data.okx_auto?.enabled ? "自动交易开启" : "自动交易关闭"}</summary>
       <div className="grid-2">
         <section className="panel" aria-label="账户与权限概览">
           <h2 style={{ marginBottom: 10 }}>账户环境、权限与开关状态</h2>
@@ -918,92 +881,10 @@ export function SettingsPage({
       </details>
 
       {/* 2. Temporary Session Parameters Box (Explicitly separated from persistent server configs!) */}
-      <details className="panel-disclosure" aria-label="临时会话参数">
-        <summary>界面与扫描偏好 · {tz === "Asia/Shanghai" ? "北京时间" : "UTC"} · {pushOnScan ? "手动扫描推送" : "手动扫描不推送"}</summary>
-        <div className="between" style={{ marginBottom: 10 }}>
-          <div>
-            <h2>临时会话参数</h2>
-            <small>仅在当前网页会话内立即生效，绝不触发服务端配置写入</small>
-          </div>
-          <span className="chip amber">不写服务端</span>
-        </div>
-
-        <div className="grid-2">
-          <div className="record-card">
-            <div className="between">
-              <div>
-                <strong>界面操作时间显示时区</strong>
-                <div className="muted" style={{ fontSize: 12.5 }}>
-                  默认北京时间；市场纯收盘日（上海/纽约/UTC）始终保持原日历日期不跨时区换算
-                </div>
-              </div>
-              <div className="segment" role="group" aria-label="切换操作时区">
-                <button
-                  type="button"
-                  aria-pressed={tz === "Asia/Shanghai"}
-                  onClick={() => onChangeTz("Asia/Shanghai")}
-                >
-                  北京时间 (UTC+8)
-                </button>
-                <button type="button" aria-pressed={tz === "UTC"} onClick={() => onChangeTz("UTC")}>
-                  UTC
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="record-card">
-            <div className="between">
-              <div>
-                <strong>手动「刷新行情并扫描」同步推送选项</strong>
-                <div className="muted" style={{ fontSize: 12.5 }}>
-                  默认关闭；普通打开、轮询、切页和重试只读快照在任何情况下都不会触发扫描或推送
-                </div>
-              </div>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
-                <input
-                  type="checkbox"
-                  checked={pushOnScan}
-                  onChange={(e) => onChangePushOnScan(e.target.checked)}
-                />
-                {pushOnScan ? "已勾选推送" : "默认不推送"}
-              </label>
-            </div>
-          </div>
-        </div>
-      </details>
+      <DisplayPreferences tz={tz} onChangeTz={onChangeTz} pushOnScan={pushOnScan} onChangePushOnScan={onChangePushOnScan} />
 
       {/* 3. Persistent Server Configuration Sub-Navigation */}
-      <div className="segment settings-tabs" role="group" aria-label="持久配置分区">
-        <button
-          type="button"
-          aria-pressed={state.subTab === "connection"}
-          onClick={() => setState({ subTab: "connection" })}
-        >
-          <KeyRound size={14} /> 账户连接
-        </button>
-        <button
-          type="button"
-          aria-pressed={state.subTab === "automation"}
-          onClick={() => setState({ subTab: "automation" })}
-        >
-          <Sliders size={14} /> 自动交易
-        </button>
-        <button
-          type="button"
-          aria-pressed={state.subTab === "notifications"}
-          onClick={() => setState({ subTab: "notifications" })}
-        >
-          <Bell size={14} /> 通知与扫描
-        </button>
-        <button
-          type="button"
-          aria-pressed={state.subTab === "audit_rules"}
-          onClick={() => setState({ subTab: "audit_rules" })}
-        >
-          <BookOpen size={14} /> 变更记录
-        </button>
-      </div>
+      <SettingsTabs state={state} setState={setState} />
 
       {dirty && (
         <div role="status" className="settings-dirty">
@@ -1024,7 +905,7 @@ export function SettingsPage({
               密钥保存在服务端。保存连接配置会关闭自动交易并要求重新对账。存在在途仓位或未确认委托时禁止切换交易账户。
             </div>
 
-            <p>这里只保存 OKX 模拟盘密钥。实盘使用服务端独立密钥，在顶部「模拟盘 ⇄ 实盘」逐笔确认。</p>
+            <p>这里只保存 OKX 模拟盘密钥。实盘使用独立密钥，在顶部切换账户。</p>
 
             <div className="form-grid">
               <div className="field">
@@ -1386,8 +1267,8 @@ export function SettingsPage({
         <section className="panel">
           <div className="between" style={{ marginBottom: 10 }}>
             <div>
-              <h2>外部微信通知与后台定时扫描（持久配置）</h2>
-              <small>已保存密钥以星号脱敏返回；留空提交会清除对应通道密钥</small>
+              <h2>通知与扫描</h2>
+              <small>星号表示密钥已保存。清空并保存会移除该通道密钥。</small>
             </div>
             <span className="chip blue">持久配置</span>
           </div>
@@ -1490,137 +1371,7 @@ export function SettingsPage({
 
       </fieldset>
 
-      {/* Tab 4: Server-Queryable Config Audit History + System Logic Rulebook */}
-      {state.subTab === "audit_rules" && (
-        <div className="stack">
-          <section className="panel" aria-label="服务端配置变更审计记录">
-            <div className="between" style={{ marginBottom: 10 }}>
-              <div>
-                <h2>服务端配置变更审计历史 ({auditLogs.length})</h2>
-                <small>
-                  仅展示服务端 <code>/api/config/audit</code> 实际可查的策略框架变更记录；密钥(.env)、通知与自动交易开关未在该表留存历史快照，前端不伪造本地历史。
-                </small>
-              </div>
-              <div className="row" style={{ gap: 8 }}>
-                {auditHash && <span className="chip mono">当前哈希 {auditHash}</span>}
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={auditLoading || isLost}
-                  onClick={() => void loadConfigAudit()}
-                >
-                  <RefreshCw size={12} /> {auditLoading ? "查询中..." : "刷新审计表"}
-                </button>
-              </div>
-            </div>
-
-            {isLost ? (
-              <div className="warn-box">快照失联，无法读取服务端配置审计历史。</div>
-            ) : auditLogs.length === 0 ? (
-              <div className="empty-state">服务端 config_audit_log 表暂无策略参数变更记录。</div>
-            ) : (
-              <table className="resp-table">
-                <thead>
-                  <tr>
-                    <th>变更编号 / 时间</th>
-                    <th>操作员 / 作用范围</th>
-                    <th>哈希变更</th>
-                    <th style={{ textAlign: "right" }}>字段差异与锁状态</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {auditLogs.map((log: any) => (
-                    <tr key={log.change_id}>
-                      <td>
-                        <strong className="mono">{log.change_id}</strong>
-                        <div style={{ fontSize: 12 }}>
-                          <TimeText value={log.changed_at} tz={tz} />
-                        </div>
-                      </td>
-                      <td data-label="操作员">
-                        {log.operator} ({log.role}) · <span className="chip">{log.scope}</span>
-                      </td>
-                      <td data-label="哈希变更" className="mono">
-                        {log.old_hash} → {log.new_hash}
-                      </td>
-                      <td data-label="差异">
-                        <div style={{ fontSize: 12 }}>
-                          {Object.entries(log.diff || {})
-                            .map(([k, v]: [string, any]) => `${k}: ${String(v.before)} → ${String(v.after)}`)
-                            .join("；") || "无字段变化"}
-                        </div>
-                        {Boolean(log.open_positions_locked) && (
-                          <span className="chip amber">已触发持仓安全锁</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </section>
-
-          {logic && (
-            <details className="panel-disclosure" open>
-              <summary>展开交易系统核心逻辑与版本演进手册</summary>
-              <div className="stack" style={{ marginTop: 8 }}>
-                <div className="record-card">
-                  <strong>{logic.philosophy.core_motto}</strong>
-                  <div className="grid-2" style={{ marginTop: 8 }}>
-                    {logic.philosophy.constitution.map((c, i) => (
-                      <div key={i} className="info-box">
-                        <div style={{ fontWeight: 650, marginBottom: 3 }}>{c.title}</div>
-                        <small>{c.detail}</small>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="record-card">
-                  <strong>PYR2 滚仓三大铁律（AS0 · US2 · CM2 · BTC2）</strong>
-                  <div className="grid-3" style={{ marginTop: 8 }}>
-                    {logic.addon_triggers.map((t, i) => (
-                      <div key={i} className="info-box">
-                        <strong>{t.name}</strong>
-                        <div>
-                          <small>{t.rule}</small>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <table className="resp-table">
-                  <thead>
-                    <tr>
-                      <th>版本轮次</th>
-                      <th>核心迭代</th>
-                      <th>收益 / 最大回撤</th>
-                      <th style={{ textAlign: "right" }}>夏普比率 / 盈利因子</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {logic.evolution_history.map((e, i) => (
-                      <tr key={i}>
-                        <td>
-                          <strong>{e.round}</strong>
-                        </td>
-                        <td data-label="核心迭代">{e.change}</td>
-                        <td data-label="收益 / 回撤" className="mono">
-                          {e.global_return} / <span className="red">{e.max_dd}</span>
-                        </td>
-                        <td data-label="夏普 / 盈利因子" className="mono">
-                          {e.sharpe ?? "—"} · {e.pf ?? "—"}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </details>
-          )}
-        </div>
-      )}
+      {state.subTab === "audit_rules" && <RuleHistory tz={tz} isLost={isLost}/>}
     </div>
   );
 }

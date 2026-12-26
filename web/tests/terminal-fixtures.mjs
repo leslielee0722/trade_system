@@ -319,6 +319,7 @@ export async function interceptTerminal(page, errors, unavailable = () => false)
       "/api/scan/jobs": { jobs: searchParams.get("market") === "US_STOCK" ? [usJob, previousJob] : [] },
       "/api/scan/jobs/scan-US_STOCK": usJob,
       "/api/scan/jobs/previous-US": previousJob,
+      "/api/config/audit":{changes:[],config_hash:"sample-config"},
       "/api/system-logic": {
         philosophy: { core_motto: "演示数据", constitution: [] },
         addon_triggers: [],

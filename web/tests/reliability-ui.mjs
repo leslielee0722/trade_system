@@ -350,7 +350,7 @@ try {
   ];
   await go("positions", "[aria-label='A 股本地账本']");
   const localRead = page.waitForResponse((r) => r.url().includes("/api/snapshot?refresh_okx=false"));
-  await button("刷新只读快照").click();
+  await button("更新状态").click();
   await localRead;
   assert.equal(accountReads, 0);
   allowAccountRead = true;
@@ -500,8 +500,11 @@ try {
   const rows = records.locator("tbody tr");
   await button("未确认委托 1 笔").click();
   await rows.first().waitFor();
-  assert.equal(await rows.count(), 3);
+  assert.equal(await rows.count(), 1);
+  assert.equal(await button("待确认").getAttribute("aria-pressed"),"true");
   assert.match(await rows.first().textContent(), /older/);
+  await records.getByRole("button", { name:"全部",exact:true }).click();
+  assert.equal(await rows.count(), 3);
   await button("待确认").click();
   await records.getByText("显示 1 / 3 笔 · 待确认优先").waitFor();
   await records.getByRole("button", { name: "有成交" }).click();
@@ -584,8 +587,8 @@ try {
   assert(await save.isDisabled());
   await interval.fill("45");
   await page.locator(".settings-dirty").waitFor();
-  page.once("dialog", (d) => d.dismiss());
   await button("今日概览").click();
+  await button("继续编辑").click();
   assert.equal(await interval.inputValue(), "45");
   page.once("dialog", (d) => d.dismiss());
   await page.goBack();

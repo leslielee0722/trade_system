@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { ownBack } from "../utils/history";
 import { createPortal } from "react-dom";
 
 interface Props {
@@ -26,19 +27,24 @@ export function useModalFocus(
     const node = panel.current;
     if (!active || !node) return;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const hidden: HTMLElement[] = [];
+    const hidden = new Map<HTMLElement, string | null>();
     for (let item = node; item.parentElement && item !== document.body; item = item.parentElement) {
       for (const sibling of Array.from(item.parentElement.children)) {
         if (sibling !== item && sibling instanceof HTMLElement && !sibling.inert) {
           sibling.inert = true;
-          hidden.push(sibling);
+          hidden.set(sibling, sibling.getAttribute("aria-hidden"));
         }
       }
     }
+    const releaseBack = ownBack(
+      () => dismissal.current.onDismiss(),
+      () => dismissal.current.busy,
+    );
     const overflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const initial = node.querySelector<HTMLElement>("[data-dialog-focus]") ?? node;
     initial.focus({ preventScroll: true });
+    for (const item of hidden.keys()) item.setAttribute("aria-hidden", "true");
 
     const handleKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
@@ -61,9 +67,14 @@ export function useModalFocus(
     };
     document.addEventListener("keydown", handleKey);
     return () => {
+      releaseBack();
       document.removeEventListener("keydown", handleKey);
       document.body.style.overflow = overflow;
-      for (const item of hidden) item.inert = false;
+      for (const [item, previous] of hidden) {
+        if (previous === null) item.removeAttribute("aria-hidden");
+        else item.setAttribute("aria-hidden", previous);
+        item.inert = false;
+      }
       if (trigger?.isConnected) trigger.focus({ preventScroll: true });
     };
   }, [active, panel]);

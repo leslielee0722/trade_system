@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { ArrowRight, ChevronRight, LineChart } from "lucide-react";
 import type { DashboardPayload } from "../api";
 import type { ScanCoverageRow } from "../utils/events";
@@ -6,23 +5,34 @@ import { fmtPct, fmtNum } from "../utils/format";
 import { displayCode } from "../utils/labels";
 
 interface Props {
+  showDates: boolean;
+  setShowDates?: (value: boolean) => void;
+  accountSignals?: readonly Pick<DashboardPayload["entry_signals"][number], "market" | "approved">[] | null;
   rows: ScanCoverageRow[];
   snapshot: DashboardPayload;
   onInspect: (row: ScanCoverageRow) => void;
   onSignals: (row: ScanCoverageRow) => void;
 }
 
-export function MarketBoard({ rows, snapshot, onInspect, onSignals }: Props) {
-  const [showDates, setShowDates] = useState(false);
+export function MarketBoard({
+  rows,
+  snapshot,
+  onInspect,
+  onSignals,
+  showDates,
+  setShowDates,
+  accountSignals = snapshot.entry_signals,
+}: Props) {
   const directionPeriod = snapshot.framework_config?.direction_ma_period ?? 60;
   const markets = rows.map((row) => {
     const regime = snapshot.regimes?.[row.market];
     const price = regime?.benchmark_close;
     const average = regime?.daily_ma60;
     const deviation = price != null && average != null && average > 0 ? (price / average - 1) * 100 : null;
-    const count = snapshot.has_scan
-      ? snapshot.entry_signals?.filter((s) => s.approved && s.market === row.market).length
-      : null;
+    const count =
+      snapshot.has_scan || accountSignals?.length
+        ? accountSignals?.filter((s) => s.approved && s.market === row.market).length
+        : null;
     return { row, regime, price, average, deviation, count };
   });
   const scale = Math.max(1, ...markets.map(({ deviation }) => Math.abs(deviation ?? 0)));
@@ -30,10 +40,10 @@ export function MarketBoard({ rows, snapshot, onInspect, onSignals }: Props) {
     <div className="market-summary">
       <div className="between market-toolbar">
         <div className="segment" role="group" aria-label="四市场数据视图">
-          <button aria-pressed={!showDates} onClick={() => setShowDates(false)}>
+          <button aria-pressed={!showDates} onClick={() => setShowDates?.(false)}>
             行情概览
           </button>
-          <button aria-pressed={showDates} onClick={() => setShowDates(true)}>
+          <button aria-pressed={showDates} onClick={() => setShowDates?.(true)}>
             扫描进度
           </button>
         </div>

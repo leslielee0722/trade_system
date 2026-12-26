@@ -5,16 +5,18 @@ import { api, type DashboardPayload, type Market } from "../api";
 import { fmtNum, fmtPrice, MARKET_LABELS } from "../utils/format";
 
 export function WatchPool({
+  marketOnly,
   data,
   inspect,
 }: {
+  marketOnly?:boolean;
   data: DashboardPayload;
   inspect: (item: { market: Market; symbol: string }) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const items = data.watchlist ?? [];
   const gaps = data.data_gaps ?? [];
-  const cooling = data.global.accounts.filter((a) => a.cooldown_until);
+  const cooling = marketOnly ? [] : data.global.accounts.filter((a) => a.cooldown_until);
   return (
     <section className="card" style={{ background: "var(--bg-inset)" }}>
       <div className="card-header">

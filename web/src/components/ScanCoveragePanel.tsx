@@ -5,6 +5,9 @@ import type { CrossPageContext, PrimaryPage } from "../types/navigation";
 import type { ScanCoverageRow } from "../utils/events";
 
 interface Props {
+  scanDates?:boolean;
+  onScanDates?:(value:boolean)=>void;
+  accountSignals?: readonly Pick<DashboardPayload["entry_signals"][number], "market"|"approved">[] | null;
   rows: ScanCoverageRow[];
   snapshot?: DashboardPayload;
   scanCoverage?: DashboardPayload["scan_coverage"];
@@ -19,6 +22,7 @@ interface Props {
 export function ScanCoveragePanel({
   rows,
   snapshot,
+  accountSignals,scanDates,onScanDates,
   scanCoverage,
   dataGaps,
   isLost = false,
@@ -71,7 +75,7 @@ export function ScanCoveragePanel({
       </div>
 
       {compact ? (
-        <MarketBoard rows={rows} snapshot={snapshot} onInspect={handleInspectRow}
+        <MarketBoard showDates={scanDates??false} setShowDates={onScanDates} accountSignals={accountSignals} rows={rows} snapshot={snapshot} onInspect={handleInspectRow}
           onSignals={(row) => onNavigate("signals", { section: "signals", market: row.market })} />
       ) : (
         <details open>

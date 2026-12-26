@@ -167,8 +167,14 @@ export function deriveOperationalEvents(
   const effectiveRecStatus = reportedStatus === "MATCHED" && (
     !channelMatches || !positions || !rec || rec.status !== "MATCHED" || gapCovRow || firstDiscrepancy
   ) ? "UNKNOWN" : reportedStatus;
-  const pendingOmsList = data ? pendingOrders(data) : [];
-  const pendingOmsCount = Math.max(perm?.pending_oms_count ?? 0, pendingOmsList.length);
+  // Keep every unresolved order in the safety count, but never link to another account's order.
+  const allPending = data ? pendingOrders(data) : [];
+  const current=Number(data?.okx_config?.simulated);
+  const pendingOmsList = data ? pendingOrders({
+    pending_oms:data.pending_oms?.filter(o=>o.simulated===current),
+    oms_orders:data.oms_orders?.filter(o=>o.simulated===current)
+  }) : [];
+  const pendingOmsCount = Math.max(perm?.pending_oms_count ?? 0, allPending.length, pendingOmsList.length);
 
   const protectionConflict = Boolean(gapCovRow || firstDiscrepancy ||
     (rec?.status && rec.status !== "MATCHED" && effectiveRecStatus === "MATCHED"));

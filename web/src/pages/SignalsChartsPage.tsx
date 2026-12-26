@@ -1,3 +1,5 @@
+import type { LiveAccount } from "./ManualLivePage";
+import { amount, liveChart, openChoice, side, isLiveSignal, type ReviewSignal } from "../utils/account";
 import { displayCode } from "../utils/labels";
 import { selectMarket } from "../types/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -6,7 +8,6 @@ import {
   api,
   type ChartPayload,
   type DashboardPayload,
-  type EntrySignal,
   type Market,
   type PolicyIntelPayload,
 } from "../api";
@@ -35,6 +36,7 @@ import {
 } from "../utils/format";
 
 interface Props {
+  live?:LiveAccount;
   data: DashboardPayload;
   events: OperationalEventsSummary;
   snapshotState: SnapshotLoadState;
@@ -62,6 +64,7 @@ interface SingleQuoteState {
 }
 
 export function SignalsChartsPage({
+  live,
   data,
   events,
   snapshotState,
@@ -89,8 +92,10 @@ export function SignalsChartsPage({
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [loadedChart, setChart] = useState<ChartPayload | null>(null);
-  const chart = loadedChart?.market === state.selectedMarket && loadedChart.symbol === state.selectedSymbol
-    ? loadedChart : null;
+  const chart = useMemo(()=>{
+    if(loadedChart?.market!==state.selectedMarket || loadedChart.symbol!==state.selectedSymbol) return null;
+    return live ? liveChart(loadedChart,live.desk) : loadedChart;
+  },[loadedChart, state.selectedMarket, state.selectedSymbol, !!live, live?.desk]);
   const [chartLoading, setChartLoading] = useState(false);
   const [chartErr, setChartErr] = useState("");
   const chartSeqRef = useRef(0);
@@ -130,7 +135,7 @@ export function SignalsChartsPage({
   }, []);
 
   // Immediately clear old quote whenever selected market or symbol changes!
-  const environment = data.okx_config?.simulated ? "demo" : "live";
+  const environment = !live && data.okx_config?.simulated ? "demo" : "live";
   const currentSymbolKey = [state.selectedMarket, state.selectedSymbol, state.selectedDirection,
     state.selectedSignalDate, environment, data.scanned_at, state.viewMode, isLost].join(":");
   useEffect(() => {
@@ -151,7 +156,7 @@ export function SignalsChartsPage({
   }, [singleQuote]);
 
   const fetchSingleQuote = async () => {
-    if (state.selectedMarket === "A_SHARE" || isLost) return;
+    if (live || state.selectedMarket === "A_SHARE" || isLost) return;
     const seq = ++quoteSeqRef.current;
     const instId = resolveDefaultInstId(state.selectedMarket, state.selectedSymbol);
     setQuoteLoading(true);
@@ -283,6 +288,7 @@ export function SignalsChartsPage({
   }, [state.policyOpen]);
 
   const handleSyncAShare = async () => {
+    if (live) return;
     setAShareSyncing(true);
     setAShareSyncMsg("");
     try {
@@ -301,7 +307,7 @@ export function SignalsChartsPage({
 
   const perm = data.execution_permission;
   const fw = data.framework_config;
-  const allSignals = data.entry_signals || [];
+  const allSignals:ReviewSignal[] = live?.signals ?? data.entry_signals ?? [];
   const approvedSignals = useMemo(() => allSignals.filter((s) => s.approved), [allSignals]);
 
   const filteredSignals = useMemo(
@@ -315,12 +321,14 @@ export function SignalsChartsPage({
   );
 
   // Never silently substitute a different direction or trading day.
-  const activeSignal = allSignals.find((s) =>
+  const selected = allSignals.find((s) =>
     s.market === state.selectedMarket && s.symbol === state.selectedSymbol &&
     (!state.selectedDirection || s.direction === state.selectedDirection) &&
     (!state.selectedSignalDate || s.signal_date === state.selectedSignalDate)
   ) ?? null;
-  const expiredSelection = Boolean(state.selectedSignalDate && !activeSignal);
+  const activeSignal = selected && !isLiveSignal(selected) ? selected : null;
+  const realSignal = selected && isLiveSignal(selected) ? selected : null;
+  const expiredSelection = Boolean(state.selectedSignalDate && !selected);
 
   const changeMarket = (market: SignalsPageState["marketFilter"]) => {
     onClearContext();
@@ -365,7 +373,7 @@ export function SignalsChartsPage({
     return null;
   }, [navContext?.expectedRecordKey, isLost, data.scan_coverage, state.inspectMarket, jobLoading, jobDetail, allSignals]);
 
-  const selectSymbolAndSignal = (sig: EntrySignal) => {
+  const selectSymbolAndSignal = (sig: ReviewSignal) => {
     onClearContext();
     setState((prev) => ({
       ...prev,
@@ -391,7 +399,12 @@ export function SignalsChartsPage({
     }));
   };
 
-  const openOrderFor = (sig: EntrySignal) => {
+  const openOrderFor = (sig: ReviewSignal) => {
+    if (isLiveSignal(sig)) {
+      live?.choose(openChoice(sig));
+      return;
+    }
+    if (live) return;
     onOpenOrder({
       channel: sig.market === "A_SHARE" ? "LOCAL" : "OKX",
       market: sig.market,
@@ -411,7 +424,7 @@ export function SignalsChartsPage({
     [s.symbol, s.symbol_name, MARKET_LABELS[s.market]].some((text) => text?.toLowerCase().includes(query))
   ) : filteredSignals;
 
-  const reviewSignal = (signal: EntrySignal) => {
+  const reviewSignal = (signal: ReviewSignal) => {
     selectSymbolAndSignal(signal);
     chartPanelRef.current?.scrollIntoView({ block: "start" });
     chartPanelRef.current?.focus({ preventScroll: true });
@@ -429,12 +442,12 @@ export function SignalsChartsPage({
   if (isLost) {
     return (
       <div className="stack">
-        <OperationalBanner
+        {!live && <OperationalBanner
           banner={events.banner}
           currentPage="signals"
           onNavigate={onNavigate}
           onRetrySnapshot={onRetrySnapshot}
-        />
+        />}
         <ScanCoveragePanel
           rows={events.scanRows}
           scanCoverage={data.scan_coverage}
@@ -480,7 +493,7 @@ export function SignalsChartsPage({
   return (
     <div className="stack">
       {/* Conditional Alert Banner when abnormal/blocking issue exists */}
-      {events.hasActiveAlert && (
+      {!live && events.hasActiveAlert && (
         <OperationalBanner
           banner={events.banner}
           currentPage="signals"
@@ -566,7 +579,7 @@ export function SignalsChartsPage({
             </div>
           </div>
 
-          <div className="row scan-controls">
+          {!live && <div className="row scan-controls">
             {state.viewMode === "signals" && (
               <label
                 style={{
@@ -603,7 +616,7 @@ export function SignalsChartsPage({
               <RefreshCw size={12} /> {scanning ? "扫描中..." : "刷新行情并扫描"}
             </button>
             </>}
-          </div>
+          </div>}
         </div>
       </section>
 
@@ -629,7 +642,7 @@ export function SignalsChartsPage({
                   </span>
                   {aShareSyncMsg && <span className="chip blue">{aShareSyncMsg}</span>}
                 </div>
-                <button
+                {!live && <button
                   type="button"
                   className="btn btn-sm"
                   onClick={handleSyncAShare}
@@ -639,7 +652,7 @@ export function SignalsChartsPage({
                   {aUni.running
                     ? `同步中 ${aUni.backfill_done}/${aUni.backfill_total || aUni.eligible_count}`
                     : "同步 A 股行情池"}
-                </button>
+                </button>}
               </div>
             </section>
           )}
@@ -850,7 +863,7 @@ export function SignalsChartsPage({
           {/* Top Chart + Signal Review Grid (Matches prototype's fast symbol review & K-line pairing) */}
           <div className={`split-pane-chart-first signal-review ${filteredSignals.length ? "with-candidates" : ""}`}>
             {filteredSignals.length > 0 && (
-              <CandidateList candidates={listSignals} active={activeSignal} total={filteredSignals.length}
+              <CandidateList candidates={listSignals} active={selected} total={filteredSignals.length}
                 query={listSearch} onSearch={setListSearch} onSelect={selectSymbolAndSignal} />
             )}
             {/* Left: Selected Symbol Chart */}
@@ -993,11 +1006,12 @@ export function SignalsChartsPage({
                 <div className="empty-state">暂无 K 线数据</div>
               ) : chart ? (
                 <>
-                  <KlineChart key={currentSymbolKey} data={chart} showMA={state.showMA} showMarkers={state.showMarkers}
+                  <KlineChart key={state.selectedMarket+":"+state.selectedSymbol} data={chart} showMA={state.showMA} showMarkers={state.showMarkers}
                     directionPeriod={fw?.direction_ma_period} />
                   <div className="between" style={{ marginTop: 8 }}>
                     <small>
-                      实线 = 已确认持仓均价/止损 · 虚线 = 信号计划价/计划止损 · 箭头 = 历史信号标记
+                      {live ? "实线为实盘账本均价和止损，虚线为实盘候选计划价，箭头为历史策略信号。" :
+                      "实线 = 已确认持仓均价/止损 · 虚线 = 信号计划价/计划止损 · 箭头 = 历史信号标记"}
                     </small>
                     <small className="mono">
                       末根 {chart.last_bar_time || "—"} · {displayCode(chart.timeframe, "日线")} ·{" "}
@@ -1009,7 +1023,36 @@ export function SignalsChartsPage({
             </section>
 
             {/* Right: Signal Review Panel (Strictly distinguishes Signal Ref Price vs Precheck Quote vs Block Reason vs Strategy Diff) */}
-            {state.selectedSymbol && (
+            {state.selectedSymbol && live && (
+              <section className="panel account-rows" aria-label="信号复核">
+                <div className="between">
+                  <h2>信号复核 · {state.selectedSymbol}</h2>
+                  {realSignal && <button type="button" aria-haspopup="dialog" className="btn btn-primary btn-sm"
+                    disabled={live.noOpen || live.busy} onClick={()=>openOrderFor(realSignal)}>预检与下单</button>}
+                </div>
+                {realSignal ? <>
+                  <button type="button" className="link-btn" onClick={()=>onNavigate("activity",{
+                    market:realSignal.market,symbol:realSignal.symbol,signalDate:realSignal.signal_date})}>
+                    查看同标的实盘记录</button>
+                  <div className="metric-row"><span>策略候选 · {fmtCloseDate(realSignal.signal_date)}</span>
+                    <strong className={realSignal.direction==="LONG"?"green":"red"}>{side(realSignal.direction)}</strong></div>
+                  <div className="metric-row">信号参考价 / 止损
+                    <strong className="mono">{amount(realSignal.entry_price)} / {amount(realSignal.stop_price)}</strong></div>
+                  <div className="metric-row">实盘报价<b>预检时获取</b></div>
+                  <div className="metric-row">交易方式<b>逐笔人工确认</b></div>
+                  {realSignal.reason && <p>{realSignal.reason}</p>}
+                  {realSignal.confirmed_at && <small>信号确认 <TimeText value={realSignal.confirmed_at} tz={tz} compact={false}/></small>}
+                </> : <div className="empty-state">
+                  {state.selectedMarket==="A_SHARE"?"A 股仅支持模拟交易，当前可查看行情。"
+                  : !live.desk ? "正在核对实盘候选。" : expiredSelection ? "原信号已变化，请从列表重新选择。"
+                  : "当前标的没有可开仓的实盘候选。"}
+                </div>}
+                {!!live.desk?.positions.some(p=>p.symbol===state.selectedSymbol && p.market===state.selectedMarket) &&
+                  <button className="link-btn" onClick={()=>onNavigate("positions",{market:state.selectedMarket,
+                    symbol:state.selectedSymbol})}>查看当前持仓</button>}
+              </section>
+            )}
+            {state.selectedSymbol && !live && (
             <section className="panel" aria-label="信号复核">
               {expiredSelection && <p role="alert" className="warn-box">原信号已变化，请从列表重新选择。</p>}
               <div className="between" style={{ marginBottom: 10 }}>
@@ -1217,7 +1260,7 @@ export function SignalsChartsPage({
                 value={listSearch} onChange={(e) => setListSearch(e.target.value)} placeholder="搜索代码、简称或市场" />
             </div>
 
-            {!data.has_scan ? (
+            {!live && !data.has_scan ? (
               <div className="empty-state">尚未执行行情扫描，当前仅展示只读状态快照。</div>
             ) : listSignals.length === 0 ? (
               <div className="empty-state">{query ? "列表中没有匹配的标的，请更改搜索词。" : "当前市场与筛选条件下无触发信号。"}</div>
@@ -1236,7 +1279,7 @@ export function SignalsChartsPage({
                     state.selectedSymbol === sig.symbol &&
                     (!state.selectedDirection || state.selectedDirection === sig.direction) &&
                     (!state.selectedSignalDate || state.selectedSignalDate === sig.signal_date);
-                  const accountBlocked = sig.market !== "A_SHARE" && !events.effectiveOkxAllowed;
+                  const accountBlocked = live ? live.noOpen : sig.market !== "A_SHARE" && !events.effectiveOkxAllowed;
                   return (
                     <div
                       key={`${sig.market}-${sig.symbol}-${sig.signal_date}-${sig.direction}`}
@@ -1256,7 +1299,7 @@ export function SignalsChartsPage({
                             {displayCode(sig.direction)}
                           </span>
                           <span className={`chip ${sig.approved ? "blue" : "amber"}`}>
-                            {sig.approved ? `候选 · ${displayCode(sig.conviction_tier)}` : `被拒: ${sig.block_reason || "风控拦截"}`}
+                            {isLiveSignal(sig) ? "实盘候选" : sig.approved ? `候选 · ${displayCode(sig.conviction_tier)}` : `被拒: ${sig.block_reason || "风控拦截"}`}
                           </span>
                           {sig.market === "A_SHARE" && sig.strength_score != null && (
                             <span className="chip blue mono">强度 {sig.strength_score.toFixed(2)}</span>
@@ -1271,7 +1314,7 @@ export function SignalsChartsPage({
                           <button aria-haspopup="dialog"
                             type="button"
                             className="btn btn-sm"
-                            disabled={!sig.approved}
+                            disabled={!sig.approved || live?.busy || live?.noOpen}
                             onClick={(e) => {
                               e.stopPropagation();
                               openOrderFor(sig);
@@ -1283,7 +1326,7 @@ export function SignalsChartsPage({
                       </div>
                       <small>
                         {sig.reason} · 收盘日 <span className="mono">{fmtCloseDate(sig.signal_date)}</span> ·{" "}
-                        {fmtRRDisplay(sig, fw?.exit_mode, fw?.pullback_ma_period)}
+                        {isLiveSignal(sig) ? "逐笔确认" : fmtRRDisplay(sig, fw?.exit_mode, fw?.pullback_ma_period)}
                       </small>
                     </div>
                   );

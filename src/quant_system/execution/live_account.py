@@ -16,6 +16,7 @@ from pathlib import Path
 
 from quant_system.core.models import Market
 from quant_system.execution.okx_adapter import OKXCredentials
+from quant_system.execution.settlement import FORCED_EXIT_LOCKS
 from quant_system.live.ledger import PortfolioLedger
 from quant_system.risk.account_risk import key_version_fingerprint
 
@@ -385,6 +386,18 @@ def monitor_fresh(book, source):
     )
 
 
+def face_matches(position, entry, proof):
+    """Bind contracts to the actual base quantity. A default face of 1 is unsafe for BTC."""
+    face = entry.get("ct_val")
+    return (
+        type(face) in (float, int)
+        and math.isfinite(face)
+        and face > 0
+        and proof.get("ct_val") == face
+        and math.isclose(position["quantity"], entry["filled_sz"] * face, rel_tol=1e-10)
+    )
+
+
 def holdings_verified(book):
     """A check of the previously flat account is not evidence for a new position."""
     positions = book.list_positions(status="OPEN")
@@ -409,6 +422,7 @@ def holdings_verified(book):
             or proof.get("verified") is not True
             or proof.get("inst_id") != entry["inst_id"]
             or proof.get("direction") != position["direction"]
+            or not face_matches(position, entry, proof)
             or proof.get("leverage") != 1
             or proof.get("contracts") != entry["filled_sz"]
             or proof.get("protected") != entry["filled_sz"]
@@ -418,7 +432,7 @@ def holdings_verified(book):
     return True
 
 
-def dashboard_watch(source, store):
+def dashboard_watch(source, store, *, operator=False):
     """One read-only, account-free badge for embedded and dedicated schedulers alike."""
     try:
         creds = live_credentials(store)
@@ -439,8 +453,13 @@ def dashboard_watch(source, store):
             config=source.config.config_hash(),
             configured=True,
         )
+        lock = book.get_kill_switch()
+        if operator and lock["active"] and lock.get("incident") in FORCED_EXIT_LOCKS:
+            # Later flat polls are normal after a forced exit. Keep the incident visible
+            # until the operator has completed a new reconciliation and explicit resume.
+            return {"status": lock["incident"]}
         if status == "MATCHED":
-            if book.get_kill_switch()["active"]:
+            if lock["active"]:
                 status = "PAUSED"
             elif venue_pending(book) or book.list_pending_oms_orders():
                 status = "PENDING_RECONCILIATION"

@@ -16,6 +16,7 @@ from quant_system.execution.live_account import (
     LiveLimits,
     dashboard_watch,
     drawdown_lock,
+    face_matches,
     get_state,
     holdings_verified,
     live_book,
@@ -94,7 +95,7 @@ def offered_signals(source, book, signals, positions):
 
 def dashboard_live(source, store, *, operator):
     """Never query the exchange, issue tickets, disclose symbols or expose balances here."""
-    state = dashboard_watch(source, store)
+    state = dashboard_watch(source, store, operator=operator)
     if not operator or state["status"] != "MATCHED":
         return state
     try:
@@ -151,7 +152,10 @@ def account_overview(source, book, adapter, info, limits):
             position["contracts"] = entry["filled_sz"]
             proof = coverage.get(entry["inst_id"])
             if proof and proof.get("position_id") == position["position_id"]:
-                position["protection"] = proof
+                position["protection"] = {
+                    **proof,
+                    "verified": proof.get("verified") is True and face_matches(position, entry, proof),
+                }
     info["signals"] = offered_signals(source, book, signals, positions)
     with book._connect() as conn:
         rows = conn.execute("""SELECT c.payload,c.state, c.result AS client_id, x.event_key AS settled, o.state AS order_state
@@ -163,6 +167,9 @@ def account_overview(source, book, adapter, info, limits):
             json_extract(x.evidence, '$.gross') AS gross,json_extract(x.evidence, '$.settled') AS settled,
             json_extract(x.evidence, '$.entry_order_id') AS entry_order_id,
             json_extract(x.evidence, '$.entry_trade_ids') AS entry_trade_ids,
+            json_extract(x.evidence, '$.exit_order_ids') AS exit_order_ids,
+            json_extract(x.evidence, '$.exit_trade_ids') AS exit_trade_ids,
+            json_array_length(x.evidence, '$.bill_ids') AS bill_count,
             json_extract(x.evidence, '$.fee') AS fee,json_extract(x.evidence, '$.funding') AS funding,
             json_extract(x.evidence, '$.penalty') AS penalty
             FROM exchange_closures x JOIN positions p ON x.position_id=p.position_id
@@ -187,7 +194,10 @@ def account_overview(source, book, adapter, info, limits):
             for p in positions
         ],
         closures=[
-            {**dict(row), "entry_trade_ids": json.loads(row["entry_trade_ids"] or "[]")}
+            {
+                **dict(row),
+                **{k: json.loads(row[k] or "[]") for k in ("entry_trade_ids", "exit_order_ids", "exit_trade_ids")},
+            }
             for row in closures
         ],
         orders=[

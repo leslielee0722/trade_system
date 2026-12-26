@@ -27,6 +27,7 @@ from quant_system.execution.live_account import (
 from quant_system.execution.live_receipts import check_receipt
 from quant_system.execution.okx_adapter import OKXExecutionAdapter
 from quant_system.execution.oms import PositionReconciler
+from quant_system.execution.settlement import FORCED_EXIT_LOCKS
 
 
 def recover_interrupted(book):
@@ -112,15 +113,22 @@ def verify_closed_requests(book):
     """A venue stop can beat a manual close. Never attribute the exit to an unproven request."""
     conflicts = []
     with book._connect() as conn:
-        rows = conn.execute("""SELECT c.payload,c.ticket,c.result,x.evidence FROM live_confirmations c
+        rows = conn.execute("""SELECT c.payload,c.ticket,c.result,c.state,x.evidence FROM live_confirmations c
             JOIN exchange_closures x ON x.position_id=json_extract(c.payload,'$.order.position_id')
-            WHERE c.state IN ('UNKNOWN','REDUCE_SUBMITTED') AND json_extract(c.payload,'$.version')=2""").fetchall()
+            WHERE c.state IN ('UNKNOWN','REDUCE_SUBMITTED','CANCELED') AND json_extract(c.payload,'$.version')=2""").fetchall()
         for row in rows:
             order = json.loads(row["payload"])["order"]
             receipt = order.get("receipt_state")
             if receipt not in {"filled", "canceled", "mmp_canceled"}:
                 continue
             history = json.loads(row["evidence"])
+            if (
+                row["state"] == "CANCELED"
+                and order.get("exchange_ord_id") not in (history.get("exit_order_ids") or [])
+                and row["result"] not in (history.get("exit_client_ids") or [])
+            ):
+                # A zero-fill cancellation is consistent with a different stop or manual exit.
+                continue
             entry = conn.execute(
                 """SELECT exchange_ord_id,fee_paid,filled_sz FROM oms_orders
                                 WHERE mirror_position_id=? AND simulated=0 AND source='MANUAL_OKX'""",
@@ -130,6 +138,10 @@ def verify_closed_requests(book):
                 len(entry) != 1
                 or receipt != "filled"
                 or history["reason"] != "EXCHANGE_CLOSE"
+                or history.get("penalty") != 0
+                or history.get("exit_order_ids") != [order.get("exchange_ord_id")]
+                or history.get("exit_client_ids") != [row["result"]]
+                or not history.get("exit_trade_ids")
                 or history["entry_order_id"] != entry[0]["exchange_ord_id"]
                 or order["entry_exchange_ord_id"] != entry[0]["exchange_ord_id"]
                 or datetime.fromisoformat(history["closed_at"]).timestamp() < order["confirmed_at"] - 5
@@ -170,11 +182,8 @@ def reconcile_live(book, adapter, *, account_verified=False):
     findings = report["discrepancies"]
     findings.extend(verify_closed_requests(book))
     for settled in report.get("settled", []):
-        event(book, "CLOSED", "RECONCILE", reason=settled["reason"], position_id=settled["position_id"])
-        if settled["reason"] in {"EXCHANGE_LIQUIDATION", "EXCHANGE_ADL"}:
-            findings.append(
-                {"type": settled["reason"], "detail": "交易所强平或自动减仓，请复核账户和止损"}
-            )
+        if reason := FORCED_EXIT_LOCKS.get(settled["reason"]):
+            findings.append({"type": settled["reason"], "detail": reason})
     pending = venue_pending(book)
     seen = {o["cl_ord_id"] for o in book.list_pending_oms_orders()}
     for row in pending:

@@ -92,6 +92,17 @@ export function LiveRecords({
                   开仓成交编号 <code>{p.entry_trade_ids.join("、")}</code>
                 </p>
               )}
+              {!!p.exit_order_ids?.length && (
+                <p>平仓订单号 <code>{p.exit_order_ids.join("、")}</code></p>
+              )}
+              {!!p.exit_trade_ids?.length && (
+                <p>平仓成交编号 <code>{p.exit_trade_ids.join("、")}</code></p>
+              )}
+              {p.bill_count && p.bill_count > 0 ? (
+                <p>已核对 {p.bill_count} 条 OKX 账单</p>
+              ) : (
+                <p>尚未独立核验账单，请在 OKX 复核。</p>
+              )}
             </details>
           )}
         </article>

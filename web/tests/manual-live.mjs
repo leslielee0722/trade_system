@@ -184,6 +184,9 @@ try {
   await checkWidths("live-closed");
   await page.getByText("查看损益明细", { exact: true }).click();
   await page.getByText("OPEN-1", { exact: true }).waitFor();
+  await page.getByText("EXIT-1", { exact: true }).waitFor();
+  await page.getByText("已核对 3 条 OKX 账单", { exact: true }).waitFor();
+  await checkWidths("live-bills");
   await page.getByText(/负数为支出/).waitFor();
   assert(!page.url().includes("ticket"));
   assert.deepEqual(errors, []);

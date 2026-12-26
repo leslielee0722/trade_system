@@ -84,6 +84,8 @@ def check_receipt(order: dict, detail: dict, *, closing=False) -> str:
 
 
 def unsafe_position(pos: dict, stop: float) -> str:
+    if float(pos.get("liquidation_penalty") or 0) != 0:
+        return "实盘仓位有强平罚金或罚金数据异常，请核实原始持仓"
     if (
         pos.get("inst_type", "SWAP") != "SWAP"
         or pos.get("direction") not in {"LONG", "SHORT"}

@@ -3,8 +3,19 @@
 import json
 import math
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+
+from quant_system.execution.live_bills import ForcedBill, verify_close_bills
+
+
+# OKX history.type describes the *last* reduction. liqPenalty is cumulative.
+# A final ordinary close cannot erase an earlier forced reduction.
+FORCED_EXIT_LOCKS = {
+    "EXCHANGE_LIQUIDATION": "交易所发生强平，请核实仓位历史、成交和保护单",
+    "EXCHANGE_LIQUIDATION_PENALTY": "仓位历史存在强平罚金，请核实此前的减仓及保护单",
+    "EXCHANGE_ADL": "交易所发生自动减仓，请核实仓位历史、成交和保护单",
+}
 
 
 @dataclass(frozen=True)
@@ -24,6 +35,10 @@ class Closure:
     entry_order_id: str = ""
     entry_client_id: str = ""
     entry_trade_ids: tuple[str, ...] = ()
+    exit_order_ids: tuple[str, ...] = ()
+    exit_trade_ids: tuple[str, ...] = ()
+    exit_client_ids: tuple[str, ...] = ()
+    bill_ids: tuple[str, ...] = ()
 
     def evidence(self):
         return asdict(self)
@@ -109,6 +124,9 @@ def owned_live_position(ledger, adapter, entry, position):
             or entry["source"] != "MANUAL_OKX"
             or entry["state"] != "FILLED"
             or adapter.creds.simulated
+            # A partially liquidated position may have been topped up outside the desk.
+            # Even if its size and average now match, it is not the untouched original.
+            or float(position.get("liquidation_penalty") or 0) != 0
             or not position.get("venue_position_id")
             or position["inst_id"] != entry["inst_id"]
             or position["direction"] != entry["direction"]
@@ -221,6 +239,21 @@ def match_closure(position, order, fills, history, *, manual_live=False, binding
     if manual_live and (penalty > 0 or int(r["uTime"]) > time.time() * 1000 + 5000):
         return None
     gross, settled = float(r["pnl"]), float(r.get("settledPnl") or 0)
+    if not math.isfinite(gross) or not math.isfinite(settled):
+        return None
+    if manual_live:
+        # Only isolated, linear USDT swaps with a 1x contract multiplier are admitted.
+        # The USDT difference between two rounded averages must be small.
+        unit_qty = float(position["quantity"])
+        entry = float(r["openAvgPx"])
+        signed_qty = unit_qty if position["direction"] == "LONG" else -unit_qty
+        tolerance = max(1e-6, max(entry, price) * unit_qty * 1e-7)
+        if (
+            settled != 0
+            or (r["type"] == "2" and r.get("triggerPx") not in ("", None, "0", 0))
+            or not math.isclose((price - entry) * signed_qty, gross, abs_tol=tolerance, rel_tol=0)
+        ):
+            return None
     if not math.isclose(
         gross + fee + funding + penalty + settled,
         net,
@@ -230,6 +263,8 @@ def match_closure(position, order, fills, history, *, manual_live=False, binding
     if opened <= 0 or int(r["uTime"]) < max(int(f.get("fillTime") or f["ts"]) for f in entries):
         return None
     reason = {"2": "EXCHANGE_CLOSE", "3": "EXCHANGE_LIQUIDATION", "5": "EXCHANGE_ADL"}[r["type"]]
+    if manual_live and r["type"] == "2" and penalty < 0:
+        reason = "EXCHANGE_LIQUIDATION_PENALTY"
     closed = datetime.fromtimestamp(int(r["uTime"]) / 1000, UTC).isoformat()
     return Closure(
         f"{'live' if manual_live else 'demo'}:{inst}:{r['posId']}:{opened}",
@@ -250,7 +285,7 @@ def match_closure(position, order, fills, history, *, manual_live=False, binding
     )
 
 
-def recover_closures(ledger, adapter, positions, exchange, *, manual_live=False):
+def recover_closures(ledger, adapter, positions, exchange, *, manual_live=False, issues=None):
     if manual_live:
         if adapter.creds.simulated or ledger.config.system.environment != "live":
             return []
@@ -274,6 +309,23 @@ def recover_closures(ledger, adapter, positions, exchange, *, manual_live=False)
 
                 binding = get_state(ledger, "live_position:" + row["cl_ord_id"])
             match = match_closure(pos, row, fills, history, manual_live=manual_live, binding=binding)
+            if manual_live and match and match.reason == "EXCHANGE_CLOSE":
+                # An ordinary close needs independent bills. Never delay a forced-exit
+                # lock while waiting for the bills endpoint to catch up.
+                try:
+                    opened = binding["opened"] if binding else min(int(f["fillTime"]) for f in fills)
+                    closed = round(datetime.fromisoformat(match.closed_at).timestamp() * 1000)
+                    bills = adapter.get_exit_bills(row["inst_id"], opened, closed)
+                    match = replace(match, **verify_close_bills(row, match, bills, opened))
+                except Exception as exc:
+                    if issues is not None:
+                        forced = isinstance(exc, ForcedBill)
+                        issues.append({
+                            "symbol": pos["symbol"],
+                            "type": "UNEXPECTED_FORCED_BILL" if forced else "CLOSURE_BILLS_UNVERIFIED",
+                            "detail": "账单含异常减仓，请立即核对 OKX" if forced else "退出账单不全或存在差异",
+                        })
+                    continue
             if match and ledger.apply_closure(match):
                 receipts.append(match.evidence())
         except (

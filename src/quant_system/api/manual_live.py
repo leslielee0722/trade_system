@@ -231,7 +231,8 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
             with book._connect() as conn:
                 updated = conn.execute(
                     """UPDATE app_kv SET value_json=json_set(value_json,
-                        '$.active',json('false'),'$.mode','NONE','$.reason','','$.updated_at',strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                        '$.active',json('false'),'$.mode','NONE','$.reason','','$.incident',NULL,
+                        '$.updated_at',strftime('%Y-%m-%dT%H:%M:%SZ','now')),
                         updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
                         WHERE key='kill_switch' AND json_extract(value_json,'$.active')=1
                         AND json_extract(value_json,'$.lock_id')=?""",

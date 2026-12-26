@@ -10,17 +10,19 @@ Verifies encrypted/checksummed SQLite backups in an isolated environment with sc
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
-import json
-from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
 import time
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
+
+from quant_system.ops.restore_safety import rehearse_controls
 
 PROTECTED_REPORT_DIRS = {"release_eb85e49", "audit_20261222_ba7350c", "m1_t01_t03", "review_737ddba"}
 
@@ -128,7 +130,7 @@ def rehearse_isolated_restore(
             }
 
         try:
-            with sqlite3.connect(restored_db) as conn:
+            with closing(sqlite3.connect(restored_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
                 conn.row_factory = sqlite3.Row
                 ic = [tuple(r) for r in conn.execute("PRAGMA integrity_check").fetchall()]
                 if ic != [("ok",)]:
@@ -148,16 +150,7 @@ def rehearse_isolated_restore(
                 )
                 fills_cnt = int(conn.execute("SELECT COUNT(*) FROM order_fills").fetchone()[0]) if "order_fills" in tables else 0
                 cashflows_cnt = int(conn.execute("SELECT COUNT(*) FROM account_cashflows").fetchone()[0]) if "account_cashflows" in tables else 0
-                # Ensure auto-trading stays forced OFF in restored copy!
-                if "app_kv" in tables:
-                    row = conn.execute("SELECT value_json FROM app_kv WHERE key='okx_auto_config'").fetchone()
-                    auto_cfg = json.loads(row[0]) if row else {}
-                    auto_cfg["enabled"] = False
-                    conn.execute(
-                        "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('okx_auto_config', ?, ?)",
-                        (json.dumps(auto_cfg), now_iso),
-                    )
-                    conn.commit()
+            controls = rehearse_controls(restored_db)
         except sqlite3.DatabaseError as exc:
             return {
                 "verified": False,
@@ -165,7 +158,7 @@ def rehearse_isolated_restore(
                 "rto_seconds": round(time.monotonic() - t0, 3),
             }
 
-        ok = pos_cnt >= expected_min_positions
+        ok = controls["controls_verified"] and pos_cnt >= expected_min_positions
         return {
             "verified": ok,
             "rehearsed_at_utc": now_iso,
@@ -177,6 +170,7 @@ def rehearse_isolated_restore(
             "order_fills_total": fills_cnt,
             "account_cashflows_total": cashflows_cnt,
             "unfinished_scans_detected": unfinished_scans,
-            "auto_trading_forced_off": True,
+            **controls,
+            **({} if ok else {"error": "UNSAFE_RESTORE" if not controls["controls_verified"] else "POSITION_COUNT"}),
             "tables_count": len(tables),
         }

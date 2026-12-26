@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
-from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import sqlite3
 import tempfile
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 
 def _sha256(path: Path) -> str:
@@ -35,6 +35,25 @@ def backup(source, target, *, encrypt_key_env: str | None = None):
             with closing(sqlite3.connect(name)) as copy:
                 db.backup(copy, pages=128)
                 copy.execute("PRAGMA journal_mode=DELETE")
+                # Only the temporary backup is modified. Never carry a revoked login to another host.
+                tables = {row[0] for row in copy.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                copy.execute("PRAGMA secure_delete=ON")
+                if "auth_sessions" in tables:
+                    copy.execute("DELETE FROM auth_sessions")
+                if "live_confirmations" in tables:
+                    copy.execute("DELETE FROM live_confirmations WHERE state='PREVIEW'")
+                copy.execute("DELETE FROM app_kv WHERE key='live_monitor'")
+                copy.commit()
+                if (
+                    ("auth_sessions" in tables and copy.execute("SELECT 1 FROM auth_sessions LIMIT 1").fetchone())
+                    or ("live_confirmations" in tables and copy.execute(
+                        "SELECT 1 FROM live_confirmations WHERE state='PREVIEW' LIMIT 1"
+                    ).fetchone())
+                    or copy.execute("SELECT 1 FROM app_kv WHERE key='live_monitor'").fetchone()
+                ):
+                    raise RuntimeError("Snapshot still contains operator authorizations")
+                if copy.execute("PRAGMA foreign_key_check").fetchone():
+                    raise RuntimeError("Invalid ledger references")
                 if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise RuntimeError("Invalid ledger snapshot")
                 count = copy.execute("SELECT count(*) FROM positions").fetchone()[0]

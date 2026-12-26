@@ -527,7 +527,7 @@ export interface WorkerHealthSummary {
 export interface DashboardPayload {
   scan_coverage?: ScanCoveragePayload;
   worker_health?: WorkerHealthSummary;
-  manual_live_monitor?: {status: string};
+  manual_live_monitor?: {status: string; candidate_count?: number};
   operations?: {
     monitor: { state: string; checked_at?: string; drawdown_pct?: number };
     scan: { state: string; completed_at?: string; gaps?: number };
@@ -1051,6 +1051,7 @@ export type LiveTicket = LiveChoice & {
   ticket: string; expires: number; server_time: number; account: string;
   size: number; inst_id: string; price: number; pos_side:string; ct: number; notional: number;
   stop?: number; limit?: number; loss?: number; mark?: number; friction?: number; loss_cap?: number; risk_fx_usd?: number;
+  available?: number; risk_equity?: number; signal_deadline?: number;
   min_size?: number; lot?: number; tick?:string; fee_rate?:number; max_contracts?:number; exposure?: number; depth?: number; position_id?: string; signal_date?:string;
 };
 export type LiveLimits = {
@@ -1068,7 +1069,7 @@ export type LiveDesk = {
   blockers:string[]; limits?:LiveLimits;
   daily?:{day:string;equity?:number;peak?:number;entries:number;drawdown_pct?:number;checked_at?:number};
   events:{name:string;recorded_at:number;client_id?:string}[];
-  signals:(Omit<LiveChoice,"action"> & {signal_date:string;stop_price:number;entry_price:number;confirmed_at?:string;strategy?:string;reason:string})[];
+  signals:(Omit<LiveChoice,"action"> & {signal_date:string;stop_price:number;entry_price:number;confirmed_at?:string;strategy?:string;reason:string;signal_deadline:number;restriction?:string})[];
   positions:(Omit<LiveChoice,"action"> & {position_id:string;quantity:number;avg_entry_price:number;
     closing:boolean;inst_id?:string;contracts?:number;current_stop_price:number;protection?:LiveProof})[];
   confirmations:(LiveChoice & {inst_id:string;state:string;confirmed_at?:number;client_id?:string;

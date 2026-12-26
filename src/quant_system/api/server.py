@@ -62,7 +62,7 @@ from quant_system.execution.legacy_audit import (
     audit_btc_legacy_position,
     audit_nvda_legacy_position,
 )
-from quant_system.execution.live_account import dashboard_watch
+from quant_system.api.live_overview import dashboard_live
 from quant_system.execution.okx_adapter import (
     EnvSecretStore,
     OKXExecutionAdapter,
@@ -1534,7 +1534,7 @@ def create_app(
 
     # --- Dashboard, Read-Only Snapshot & Live Scanner ---
 
-    def _build_state_payload(scan: dict[str, Any] | None, *, force_okx_refresh: bool = False) -> dict[str, Any]:
+    def _build_state_payload(request: Request, scan: dict[str, Any] | None, *, force_okx_refresh: bool = False) -> dict[str, Any]:
         accounts = ledger.get_market_accounts()
         okx_funds = _fetch_okx_demo_funds(force=force_okx_refresh)
         global_acct = _compute_global_summary({"accounts": accounts}, force_okx_refresh=False)
@@ -1564,7 +1564,9 @@ def create_app(
             "webhooks": redact_hooks(ledger.get_webhook_config()),
             "operations": ops.summary(),
             "worker_health": worker_hb,
-            "manual_live_monitor": dashboard_watch(ledger, env_store),
+            "manual_live_monitor": dashboard_live(
+                ledger, env_store, operator=getattr(request.state, "authenticated_role", None) == ROLE_OPERATOR
+            ),
             "scan_coverage": scan_coordinator.coverage_summary(),
             "kill_switch": ledger.get_kill_switch(),
             "safe_mode": ledger.get_safe_mode(),
@@ -1591,17 +1593,18 @@ def create_app(
         }
 
     @app.get("/api/snapshot")
-    def get_snapshot(refresh_okx: bool = Query(default=False)) -> dict[str, Any]:
+    def get_snapshot(request: Request, refresh_okx: bool = Query(default=False)) -> dict[str, Any]:
         """Strictly read-only status snapshot for polling & initial render (NEVER runs a scan or pushes alerts)."""
-        return _build_state_payload(state["last_scan"], force_okx_refresh=refresh_okx)
+        return _build_state_payload(request, state["last_scan"], force_okx_refresh=refresh_okx)
 
     @app.get("/api/dashboard")
     def get_dashboard(
+        request: Request,
         refresh: bool = Query(default=False),
         scan: bool = Query(default=False),
     ) -> dict[str, Any]:
         """Strictly read-only dashboard snapshot (T17/T26: GET never triggers scans or mutates storage)."""
-        return _build_state_payload(state["last_scan"], force_okx_refresh=False)
+        return _build_state_payload(request, state["last_scan"], force_okx_refresh=False)
 
     @app.get("/api/framework/config")
     def get_framework_config() -> dict[str, Any]:

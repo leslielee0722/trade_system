@@ -363,6 +363,11 @@ svg {
   border-color: var(--red-line);
 }
 
+.alert-card.live-candidate-note {
+  background: var(--accent-dim);
+  border-color: var(--border-strong);
+  color: var(--blue);
+}
 .alert-card.ok {
   background: var(--green-dim);
   border-color: var(--green-line);

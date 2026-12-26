@@ -67,7 +67,17 @@ export function useManualLive({ enabled, snapshot, stale, onExit, onRetry }: Pro
   const orders = useMemo(() => liveOrders(desk), [desk]);
   const pending = useMemo(() => pendingOrders({ oms_orders: orders }), [orders]);
   const awaiting = !!pending.length || !!desk?.positions.some((p) => p.closing);
-  const signals = useMemo(() => liveCandidates(desk, snapshot), [desk, snapshot]);
+  const rawSignals = useMemo(() => liveCandidates(desk, snapshot), [desk, snapshot]);
+  const expiredThrough = rawSignals.reduce(
+    (last, s) => s.signal_deadline <= now ? Math.max(last, s.signal_deadline) : last,
+    0,
+  );
+  const signals = useMemo(
+    () => rawSignals.map((s) =>
+      s.signal_deadline <= expiredThrough ? { ...s, restriction: "信号已过期" } : s
+    ),
+    [rawSignals, expiredThrough],
+  );
   const frozen = desk?.lock?.active;
   const noOpen =
     blocked ||
@@ -96,7 +106,10 @@ export function useManualLive({ enabled, snapshot, stale, onExit, onRetry }: Pro
   const invalid = !!(
     selected &&
     desk &&
-    (sourceKey(desk, selected) !== original.current || !stillAvailable(desk, selected, review?.ticket))
+    (sourceKey(desk, selected) !== original.current || !stillAvailable(desk, selected, review?.ticket) ||
+      (selected.action === "OPEN" && !signals.some((s) => !s.restriction &&
+        s.attempt_id === selected.attempt_id && s.symbol === selected.symbol &&
+        s.direction === selected.direction && s.market === selected.market)))
   );
 
   useEffect(() => {
@@ -330,7 +343,7 @@ export function useManualLive({ enabled, snapshot, stale, onExit, onRetry }: Pro
           ticket.action === "OPEN" && reply.status === "FILLED" && reply.protection?.state === "PROTECTED_OK";
         setNotice(
           protectedFill
-            ? { text: "已成交 · 止损保护已核验", verified: true }
+            ? { text: "已成交 · 本笔止损保护已核验，完整对账请查看持仓", verified: true }
             : reply.status === "REDUCE_SUBMITTED"
               ? { text: "平仓已提交，正在等待成交和持仓核对。" }
               : reply.status === "CANCELED"

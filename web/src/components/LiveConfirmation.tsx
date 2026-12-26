@@ -60,7 +60,8 @@ function TicketSummary({ review }: { review: Review }) {
             <p>
               预计往返成本 {amount(t.friction)} USDT · 本笔预计损失上限 {amount(t.loss_cap)} USDT
             </p>
-            {t.risk_fx_usd != null && <p>权益预算按每 USDT {amount(t.risk_fx_usd)} 美元折算</p>}
+            <p>自有可用资金 {amount(t.available)} USDT · 计入风险预算的权益 {amount(t.risk_equity)} 美元</p>
+            <p>权益预算按每 USDT {amount(t.risk_fx_usd)} 美元折算</p>
             <p>已持仓名义敞口 {amount(t.exposure)} USDT · 本笔尚未计入</p>
           </details>
         ) : null}

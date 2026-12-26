@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from quant_system.api.live_checks import (
     QUOTE_MAX_AGE,
+    SignalUnavailable,
     candidates,
     check_close,
     check_open,
@@ -37,6 +38,7 @@ from quant_system.execution.live_account import (
     live_credentials,
     manual_release_window,
     monitor_fresh,
+    own_funds,
     ticket_digest,
     venue_pending,
 )
@@ -135,6 +137,12 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
     @router.get("")
     def overview(request: Request):
         configured = live_credentials(store) is not None
+        blockers = []
+        try:
+            current = candidates(source)
+        except SignalUnavailable as exc:
+            current = []
+            blockers.append(str(exc))
         signals = [
             {
                 k: s.get(k)
@@ -144,6 +152,7 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
                     "direction",
                     "attempt_id",
                     "signal_date",
+                    "signal_deadline",
                     "confirmed_at",
                     "entry_price",
                     "stop_price",
@@ -151,7 +160,7 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
                     "reason",
                 )
             }
-            for s in candidates(source)
+            for s in current
         ]
         info = {
             "configured": configured,
@@ -162,7 +171,7 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
             "confirmations": [],
             "operator": getattr(request.state, "authenticated_role", None) == ROLE_OPERATOR,
         }
-        info.update(server_time=time.time(), monitor_required=True, events=[], blockers=[])
+        info.update(server_time=time.time(), monitor_required=True, events=[], blockers=blockers)
         try:
             limits = LiveLimits.read(store)
             info["limits"] = limits.public()
@@ -194,14 +203,14 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
         require(book.get_kill_switch().get("lock_id") == req.lock_id, "风险锁已变化，请重新核对")
         try:
             limits = LiveLimits.read(store)
-            checked_account(book, adapter, trading=True, opening=True)
+            identity = checked_account(book, adapter, trading=True, opening=True)
             report = reconcile_live(book, adapter, account_verified=True)
             require(
                 report["status"] == "MATCHED" and not venue_pending(book) and not book.pending_exits(),
                 "仍有未决实盘风险，请先核对",
             )
             balance = adapter.get_account_balance()
-            require(balance.get("simulated") is False, "实盘余额环境不符")
+            own_funds(balance, identity)
             equity = positive(balance["total_eq_usd"])
             risk = daily_risk(book, equity)
             dd = book.get_global_hwm()
@@ -290,6 +299,9 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
         ticket = secrets.token_urlsafe(32)
         now = time.time()
         expires = now + TTL
+        if req.action == "OPEN":
+            expires = min(expires, order["signal_deadline"])
+            require(expires > now, "信号已过期，请刷新")
         with book._connect() as conn:
             conn.execute("DELETE FROM live_confirmations WHERE state='PREVIEW' AND expires < ?", (now,))
             conn.execute(
@@ -383,6 +395,7 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
                 "available",
                 "loss_cap",
                 "risk_fx_usd",
+                "risk_equity",
             }
             require(
                 all(order[k] == v for k, v in check.items() if k not in changing),
@@ -414,6 +427,7 @@ def build_live_router(source, store, exclusive, adapter_factory=None):
                                 original.direction.value,
                                 original.attempt_id,
                             )
+                            and s["signal_revision"] == order.get("signal_revision")
                             for s in candidates(source)
                         ):
                             raise LiveBlocked("扫描信号已变化，请重新预检")

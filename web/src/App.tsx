@@ -65,6 +65,15 @@ const OrderDrawer = lazy(() =>
   import("./components/OrderDrawer").then((module) => ({ default: module.OrderDrawer })),
 );
 
+const LIVE_WARNINGS = new Map([
+  ["PAUSED", "实盘已禁止新开仓"],
+  ["PENDING_RECONCILIATION", "实盘委托待核实，请勿重复下单"],
+  ["ORPHANED_BOOK", "实盘仍有持仓或未决委托，但凭据已失效"],
+  ["PROTECTION_PENDING", "实盘持仓已变化，当前仓位的保护仍待完整核对"],
+  ["SIGNAL_UNAVAILABLE", "实盘信号无法核实，暂停新增仓位。仍可核对已有持仓"],
+  ["ACCESS_BLOCKED", "请核对实盘账户权限、资金和交易模式"],
+]);
+
 const NAV_ITEMS: { id: PrimaryPage; icon: typeof LayoutGrid }[] = [
   { id: "workbench", icon: LayoutGrid },
   { id: "signals", icon: CandlestickChart },
@@ -720,6 +729,10 @@ export default function App() {
   const refreshAccount = () => void loadSnapshot(false, true);
   const updateDisabled = updating || live?.busy;
   const supervision = data?.manual_live_monitor?.status;
+  const promptCount = data?.manual_live_monitor?.candidate_count;
+  const remind =
+    supervision === "MATCHED" && isDemo && !isLost && !ksActive && !data?.safe_mode?.safe_mode &&
+    typeof promptCount === "number" && Number.isSafeInteger(promptCount) && promptCount > 0;
   const issue = supervision && !["MATCHED", "NOT_CONFIGURED"].includes(supervision);
   const liveContext = live && { live, onNavigate: handleNavigate, tz };
 
@@ -927,19 +940,29 @@ export default function App() {
           )}
         </div>
 
+        {!live && page === "workbench" && remind && (
+          <section role="status" className="alert-card live-candidate-note">
+            <div className="alert-card-body">
+              <strong>OKX 实盘有 {promptCount} 个候选信号待查看</strong>
+            </div>
+            <div className="alert-card-actions">
+              <button
+                className="btn btn-sm"
+                type="button"
+                disabled={blockingNew || snapshotState !== "READY"}
+                onClick={() => switchAccount(true)}
+              >
+                查看实盘信号
+              </button>
+            </div>
+          </section>
+        )}
+
         {!live && issue && !isLost && isDemo && (
           <section role="alert" className="alert-card">
             <div className="alert-card-body red">
               <strong>
-                {supervision === "PAUSED"
-                  ? "实盘已禁止新开仓"
-                  : supervision === "PENDING_RECONCILIATION"
-                    ? "实盘委托待核实，请勿重复下单"
-                    : supervision === "ORPHANED_BOOK"
-                      ? "实盘仍有持仓或未决委托，但凭据已失效"
-                      : supervision === "ACCESS_BLOCKED"
-                        ? "实盘账户权限或模式需要核对"
-                        : "实盘巡检未通过，请到 OKX 核对持仓和止损"}
+                {LIVE_WARNINGS.get(supervision) ?? "实盘巡检未通过，请到 OKX 核对持仓和止损"}
               </strong>
             </div>
             <div className="alert-card-actions">

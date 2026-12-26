@@ -168,7 +168,7 @@ class CreditAuto:
                         "sell" if selling else "buy",
                         "skipped",
                         "行情缺失，未执行",
-                        {},
+                        {} if selling else {"signal_date": item.get("signal_date")},
                     )
         if missing:
             raise RuntimeError("无法核验模拟行情 " + ", ".join(missing))

@@ -621,6 +621,11 @@ class OrderManagementSystem:
                 detail = self.adapter.get_order_detail(inst_id, ord_id=ack.order_id, cl_ord_id=cl_ord_id)
                 if detail.get("cl_ord_id") and detail["cl_ord_id"] != cl_ord_id:
                     raise ValueError("委托编号不一致")
+                if source == "MANUAL_OKX" and not self.adapter.creds.simulated and (
+                    detail.get("cl_ord_id") != cl_ord_id
+                    or (detail.get("ord_id") or detail.get("order_id")) != ack.order_id
+                ):
+                    raise ValueError("实盘回报与原委托编号未匹配")
                 ex_state = detail.get("state", "")
                 if detail.get("avg_px", 0.0) > 0:
                     fill_px = float(detail["avg_px"])
@@ -778,6 +783,18 @@ class PositionReconciler:
             ).fetchone()
             if intent and (intent["environment"], intent["account_id"]) != (env, account):
                 raise ValueError("委托与对账账户不一致")
+            if not self.adapter.creds.simulated and order["source"] == "MANUAL_OKX":
+                if not intent or not exchange_id or detail.get("cl_ord_id") != client_id:
+                    raise ValueError("实盘委托缺少匹配的意图、客户单号或交易所单号")
+                # A lost POST response leaves no exchange ID. Bind it only in
+                # the same transaction as the verified fill and position.
+                updated = conn.execute(
+                    """UPDATE oms_orders SET exchange_ord_id=?
+                       WHERE cl_ord_id=? AND (exchange_ord_id IS NULL OR exchange_ord_id=?)""",
+                    (exchange_id, client_id, exchange_id),
+                )
+                if not updated.rowcount:
+                    raise ValueError("对账期间交易所委托编号已变化")
             settled = self.ledger.settle_entry(
                 client_id, target, float(detail["acc_fill_sz"]), float(detail["avg_px"]),
                 float(detail["fee"]), _transaction=conn,
@@ -802,13 +819,16 @@ class PositionReconciler:
                 (settled["state"], now, client_id),
             )
 
-    def recover_pending_entries(self) -> None:
+    def recover_pending_entries(self, *, manual_live: bool = False) -> None:
         """Re-query cumulative quantities. Never resubmit, guess an exit or replay a pyramid fill."""
         oms = OrderManagementSystem(self.config, self.ledger, self.adapter)
-        try:
-            oms.recover_frozen_intents()
-        except Exception as exc:
-            logger.warning("冻结意图恢复检查异常（保留冻结态）: %s", exc)
+        # Manual live supports initial entries only. Use the atomic settlement
+        # below, never the general recovery which can amend pyramid stops.
+        if not manual_live:
+            try:
+                oms.recover_frozen_intents()
+            except Exception as exc:
+                logger.warning("冻结意图恢复检查异常（保留冻结态）: %s", exc)
         for order in self.ledger.list_pending_oms_orders():
             if not order["mirror_entry"] or bool(order["simulated"]) != self.adapter.creds.simulated:
                 continue
@@ -834,7 +854,7 @@ class PositionReconciler:
             except Exception as exc:
                 logger.warning("保留委托冻结，成交回报暂不可用 %s: %s", order["cl_ord_id"], exc)
 
-    def reconcile(self, push_wechat: bool = True) -> dict[str, Any]:
+    def reconcile(self, push_wechat: bool = True, *, manual_live: bool = False) -> dict[str, Any]:
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if not self.adapter.creds.is_configured:
             report = {
@@ -848,7 +868,7 @@ class PositionReconciler:
             self.ledger.save_reconcile_report(report)
             return report
 
-        self.recover_pending_entries()
+        self.recover_pending_entries(manual_live=manual_live)
         try:
             okx_positions = self.adapter.get_open_positions()
             if not isinstance(okx_positions, list):
@@ -866,7 +886,9 @@ class PositionReconciler:
             if is_okx_swap_market(p["market"])
         ]
 
-        closures=recover_closures(self.ledger,self.adapter,local_positions,okx_positions)
+        closures = recover_closures(
+            self.ledger, self.adapter, local_positions, okx_positions, manual_live=manual_live
+        )
         if closures:
             closed={r["position_id"] for r in closures}
             local_positions=[p for p in local_positions if p["position_id"] not in closed]

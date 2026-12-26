@@ -35,6 +35,7 @@ import {
   instIdToMarketSymbol,
   MARKET_LABELS,
   mergeAlertsByEvent,
+  orderEnvironment,
   RECONCILE_STATUS_META,
 } from "../utils/format";
 
@@ -123,7 +124,7 @@ export function RiskReconcilePage({
 
   const perm = data.execution_permission;
   const rec = data.last_reconcile;
-  const recStatus = perm?.reconcile_status || rec?.status || "NEVER_RUN";
+  const recStatus = events.effectiveRecStatus;
   const recMeta = RECONCILE_STATUS_META[recStatus] || RECONCILE_STATUS_META.NEVER_RUN;
   const ks = data.kill_switch;
   const sm = data.safe_mode;
@@ -147,7 +148,7 @@ export function RiskReconcilePage({
       )
     );
 
-  const coverageRows = rec?.coverage || [];
+  const coverageRows = events.coverageRows;
   const staleOrUnverified =
     isLost ||
     Boolean(perm?.reconcile_stale) ||
@@ -608,7 +609,7 @@ export function RiskReconcilePage({
               {pendingOms.map((o) => (
                 <div key={o.cl_ord_id} className="between" style={{ marginTop: 4, fontSize: 12 }}>
                   <span className="mono">
-                    {o.cl_ord_id} · {o.inst_id} {displayCode(o.direction)} ({o.filled_sz}/{o.requested_sz})
+                    {orderEnvironment(o.simulated)} · {o.cl_ord_id} · {o.inst_id} {displayCode(o.direction)} ({o.filled_sz}/{o.requested_sz})
                   </span>
                   <button
                     type="button"

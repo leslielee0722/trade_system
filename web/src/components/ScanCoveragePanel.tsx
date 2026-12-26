@@ -1,5 +1,5 @@
 import { MarketBoard } from "./MarketBoard";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, Radar } from "lucide-react";
 import type { DashboardPayload, Market } from "../api";
 import type { CrossPageContext, PrimaryPage } from "../types/navigation";
 import type { ScanCoverageRow } from "../utils/events";
@@ -48,7 +48,7 @@ export function ScanCoveragePanel({
     <section className="panel scan-panel" aria-label="四市场扫描覆盖">
       <div className="between" style={{ marginBottom: 12 }}>
         <div className="row" style={{ gap: 8 }}>
-          <h2>四市场扫描覆盖</h2>
+          <h2 className="row"><Radar size={17} />四市场扫描</h2>
           {drainActive && (
             <span className="chip amber">发布维护中 · {scanCoverage?.drain?.reason || "维护中"}</span>
           )}

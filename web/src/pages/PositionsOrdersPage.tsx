@@ -1,3 +1,4 @@
+import { PaperActivity } from "../components/PaperActivity";
 import { displayCode } from "../utils/labels";
 import { CreditPaperPanel } from "../components/CreditPaperPanel";
 import { useEffect, useMemo, useState } from "react";
@@ -26,6 +27,7 @@ import type {
   CrossPageContext,
   DisplayTimezone,
   PositionsPageState,
+  PositionsView,
   PrimaryPage,
   SnapshotLoadState,
 } from "../types/navigation";
@@ -38,10 +40,13 @@ import {
   instIdToMarketSymbol,
   MARKET_LABELS,
   OMS_STATE_META,
+  orderEnvironment,
   resolveDefaultInstId,
+  snapshotOrders,
 } from "../utils/format";
 
 interface Props {
+  view: PositionsView;
   data: DashboardPayload;
   events: OperationalEventsSummary;
   snapshotState: SnapshotLoadState;
@@ -71,6 +76,7 @@ interface UnifiedRow {
 }
 
 export function PositionsOrdersPage({
+  view,
   data,
   events,
   snapshotState,
@@ -123,24 +129,32 @@ export function PositionsOrdersPage({
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (!isLost) {
-      api.getExecutionCycles().then(setExecSummary).catch(() => {});
-      api.getPositionsAttribution(true).then(setPosAttr).catch(() => {});
+    if (view !== "positions" || isLost) {
+      setLocalStopModal(null);
+      setExStopModal(null);
+      setAddModal(null);
+      setCloseModal(null);
+      setReviewId("");
+      return;
     }
-  }, [isLost, data.last_reconcile?.checked_at, data.position_monitors?.length]);
+    let active = true;
+    api.getExecutionCycles().then(result => { if (active) setExecSummary(result); }).catch(() => { if (active) setExecSummary(null); });
+    api.getPositionsAttribution(true).then(result => { if (active) setPosAttr(result); }).catch(() => { if (active) setPosAttr(null); });
+    return () => { active = false; };
+  }, [view, isLost, data.last_reconcile?.checked_at, data.position_monitors?.length]);
 
   useEffect(() => {
-    if (state.showClosed && !isLost) {
+    if (view === "positions" && state.showClosed && !isLost) {
       api.listPositions("CLOSED").then(setClosedPositions).catch(() => {});
     }
-  }, [state.showClosed, isLost]);
+  }, [view, state.showClosed, isLost]);
 
   const okxStatus =
     data.global.okx_status || (data.global.okx_demo_connected ? "CONNECTED_DEMO" : "DISCONNECTED");
   const okxConnected = !isLost && okxStatus.startsWith("CONNECTED");
   const fw = data.framework_config;
   const discrepancies = data.last_reconcile?.discrepancies || [];
-  const coverageList = data.last_reconcile?.coverage || [];
+  const coverageList = events.coverageRows;
   const lastVerifiedAt = data.last_reconcile?.checked_at;
   const reconcileStaleOrUnverified =
     isLost ||
@@ -221,7 +235,7 @@ export function PositionsOrdersPage({
 
   const okxRows = useMemo(() => allRows.filter((r) => r.isExchangeHosted), [allRows]);
   const ashareRows = useMemo(() => allRows.filter((r) => !r.isExchangeHosted), [allRows]);
-  const omsOrders = data.oms_orders || [];
+  const omsOrders = useMemo(() => snapshotOrders(data), [data]);
   const pendingOms =
     data.pending_oms ??
     omsOrders.filter((o) =>
@@ -229,6 +243,9 @@ export function PositionsOrdersPage({
         o.state
       )
     );
+
+  const pendingIds = new Set(pendingOms.map(o => o.cl_ord_id));
+  const priority = (o: OMSOrderItem) => o.cl_ord_id === state.focusClOrdId ? 0 : pendingIds.has(o.cl_ord_id) ? 1 : 2;
 
   // Determine focused contract row for detail comparison & chronological order timeline
   const activeContractRow = useMemo(() => {
@@ -239,7 +256,7 @@ export function PositionsOrdersPage({
           (!state.focusDirection || r.direction === state.focusDirection)
       );
       if (byInstAndDir) return byInstAndDir;
-      if (navContext?.expectedRecordKey?.startsWith("cov:")) return null;
+      if (navContext?.expectedRecordKey?.match(/^(cov|pos):/)) return null;
     }
     const withGap = okxRows.find(
       (r) =>
@@ -300,14 +317,15 @@ export function PositionsOrdersPage({
   // Filter OMS orders matching the focused contract (or show latest orders if no specific contract)
   const timelineOrders = useMemo(() => {
     const targetInst = activeContractRow?.instId || state.focusInstId;
-    if (!targetInst) return omsOrders.slice(0, 6);
-    const matched = omsOrders.filter(
+    const current = omsOrders.filter(o => o.simulated === Number(data.okx_config?.simulated));
+    if (!targetInst) return current.slice(0, 6);
+    const matched = current.filter(
       (o) =>
         String(o.inst_id).toUpperCase() === targetInst.toUpperCase() &&
         (!activeContractRow?.direction || !o.direction || o.direction === activeContractRow.direction)
     );
     return matched.length > 0 ? matched.slice(0, 8) : [];
-  }, [omsOrders, state.focusInstId, activeContractRow]);
+  }, [omsOrders, state.focusInstId, activeContractRow, data.okx_config?.simulated]);
 
   const findDiscrepancy = (row: UnifiedRow) =>
     discrepancies.filter((d) => d.symbol === row.symbol || d.symbol === row.instId);
@@ -320,10 +338,10 @@ export function PositionsOrdersPage({
     if (row.exPos) return { text: `${row.exPos.quantity} 张`, tone: "" };
     if (row.covRow && row.covRow.contracts > 0) return { text: `${row.covRow.contracts} 张（对账快照）`, tone: "amber" };
     // Empty position ONLY confirmed when OKX channel connected AND fresh reconcile exists!
-    if (!reconcileStaleOrUnverified && data.last_reconcile) {
+    if (!reconcileStaleOrUnverified && events.effectiveRecStatus === "MATCHED" && !row.localPos) {
       return { text: "0 张（已核对空仓）", tone: "" };
     }
-    return { text: "0 张（待对账确认）", tone: "amber" };
+    return { text: "张数待对账确认", tone: "amber" };
   };
 
   const renderProtectionSummary = (row: UnifiedRow) => {
@@ -372,15 +390,6 @@ export function PositionsOrdersPage({
         chipText: displayCode(diffs[0].type),
         tone: "red" as const,
         note: diffs[0].detail,
-      };
-    }
-    if (!reconcileStaleOrUnverified && data.last_reconcile?.status === "MATCHED") {
-      const cnt = row.exPos?.quantity ?? 0;
-      return {
-        qtyText: cnt > 0 ? `${cnt} / ${cnt} 张` : "已核对空仓",
-        chipText: "无缺口",
-        tone: "green" as const,
-        note: "最近一次对账通过",
       };
     }
     return {
@@ -498,7 +507,7 @@ export function PositionsOrdersPage({
       {(events.hasActiveAlert || isLost) && (
         <OperationalBanner
           banner={events.banner}
-          currentPage="positions"
+          currentPage={view}
           onNavigate={onNavigate}
           onRetrySnapshot={onRetrySnapshot}
         />
@@ -521,6 +530,21 @@ export function PositionsOrdersPage({
         </div>
       )}
 
+      <div className="segment view-tabs" role="group" aria-label="持仓与订单分区">
+        {([["positions", "持仓概况"], ["activity", "模拟执行"], ["orders", "OKX 委托"]] as const)
+          .map(([id, label]) => (
+            <button key={id} aria-pressed={view === id} onClick={() => { if (view !== id) onNavigate(id); }}>
+              {label}{id === "orders" && !isLost && pendingOms.length > 0 && " (" + pendingOms.length + ")"}
+            </button>
+          ))}
+      </div>
+
+      {view === "activity" && !isLost && (
+        <PaperActivity data={data} tz={tz} filter={state.activityFilter} onNavigate={onNavigate} onRefresh={onRefresh}
+          onFilter={activityFilter => setState(prev => ({ ...prev, activityFilter }))} />
+      )}
+
+      {view === "positions" && <>
       {/* 2. First-Screen Summary Strip & Partitioned Entry Controls (Local Ledger vs OKX Operations Strictly Partitioned) */}
       <section className="panel" aria-label="持仓与委托总览">
         <div className="between" style={{ marginBottom: 14 }}>
@@ -535,6 +559,14 @@ export function PositionsOrdersPage({
           </div>
 
           <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn btn-sm" onClick={isLost ? onRetrySnapshot : onRefresh}>
+              <RefreshCw size={12} /> 刷新只读快照
+            </button>
+          </div>
+        </div>
+        {!isLost && <details className="manual-entry">
+          <summary>手工下单与本地录单</summary>
+          <div className="row">
             <button
               type="button"
               className="btn btn-primary btn-sm"
@@ -568,11 +600,8 @@ export function PositionsOrdersPage({
             >
               <Plus size={13} /> 本地账本录单
             </button>
-            <button type="button" className="btn btn-sm" onClick={isLost ? onRetrySnapshot : onRefresh}>
-              <RefreshCw size={12} /> 刷新只读快照
-            </button>
           </div>
-        </div>
+        </details>}
 
         {/* Focused Contract Comparison + Chronological Order Timeline Side by Side */}
         <div className="workbench-grid">
@@ -620,15 +649,15 @@ export function PositionsOrdersPage({
                   <div className="queue-list" style={{ marginTop: 6 }}>
                     <div className="queue-item">
                       <div className="queue-item-main">
-                        <b>交易所与本地持仓对比</b>
+                        <b>持仓数量</b>
                         <small>
-                          OKX {data.okx_config?.simulated ? "模拟盘" : "实盘"}合约张数与本地记录分别列示
+                          OKX {data.okx_config?.simulated ? "模拟盘" : "实盘"}按合约张数显示
                         </small>
                       </div>
                       <div style={{ textAlign: "right" }}>
                         <strong className={`mono ${exQty.tone}`}>交易所：{exQty.text}</strong>
                         <div className="mono muted" style={{ fontSize: 12 }}>
-                          本地：{isLost ? "—" : lp ? `${lp.quantity}（均价 ${fmtPrice(lp.avg_entry_price)}）` : "0（无记录）"}
+                          本地：{isLost ? "—" : lp ? `${lp.quantity}（均价 ${fmtPrice(lp.avg_entry_price)}）` : "未记录"}
                         </div>
                       </div>
                     </div>
@@ -662,22 +691,21 @@ export function PositionsOrdersPage({
                 {isLost
                   ? "快照失联，无法核实当前 OKX 持仓与保护单。"
                   : okxStatus === "DISCONNECTED"
-                  ? "OKX 未连接，且本地无 BTC / 美股在途持仓。"
+                  ? "OKX 未连接，本地暂无合约持仓。"
                   : okxStatus === "SYNC_FAILED"
                   ? "OKX 同步失败（不可假定为空仓），请前往风控页重试核对。"
-                  : "本地账本与 OKX 交易所均无在途合约持仓。"}
+                  : protectionUnknown
+                  ? "当前未见持仓，等待对账确认。"
+                  : "当前暂无合约持仓。"}
               </div>
             )}
           </div>
 
           {/* Right: Chronological Contract Order & Lifecycle Timeline (Shows "未记录" for unrecorded events!) */}
-          <div className="record-card" style={{ padding: "14px 16px" }}>
+          <details className="record-card order-timeline" open={pendingOms.length > 0 || protectionGapCount > 0}>
+            <summary>委托时间线{activeContractRow ? " · " + activeContractRow.instId : ""}</summary>
             <div className="between">
               <div>
-                <strong style={{ fontSize: 15 }}>
-                  委托与生命周期时间线
-                  {activeContractRow ? ` · ${activeContractRow.instId}` : ""}
-                </strong>
                 <div className="muted" style={{ fontSize: 12.5 }}>
                   按时间展示保护核对、委托受理、成交、撤余、费用与退出；无证据环节显示未记录
                 </div>
@@ -715,7 +743,7 @@ export function PositionsOrdersPage({
                   <div className="queue-item">
                     <div className="queue-item-main">
                       <b>委托受理 / 成交 / 撤余 / 费用</b>
-                      <small>当前合约在委托表中未记录委托事件</small>
+                      <small>本环境近期委托中无对应记录</small>
                     </div>
                     <span className="chip">未记录</span>
                   </div>
@@ -797,7 +825,7 @@ export function PositionsOrdersPage({
                 </div>
               </div>
             )}
-          </div>
+          </details>
         </div>
       </section>
 
@@ -988,7 +1016,7 @@ export function PositionsOrdersPage({
                               <small>均价 {fmtPrice(lp.avg_entry_price)}</small>
                             </>
                           ) : (
-                            <span className="red">0（本地无记录）</span>
+                            <span className="red">本地无记录</span>
                           )}
                         </td>
 
@@ -1185,7 +1213,7 @@ export function PositionsOrdersPage({
                   </div>
                   <div className="metric-row">
                     <span>本地数量</span>
-                    <span className="mono">{lp ? lp.quantity : "0（无记录）"}</span>
+                    <span className="mono">{lp ? lp.quantity : "未记录"}</span>
                   </div>
                   <div className="metric-row">
                     <span>交易所数量</span>
@@ -1279,7 +1307,7 @@ export function PositionsOrdersPage({
         </section>
       )}
 
-      <CreditPaperPanel signals={isLost ? [] : data.entry_signals || []} />
+      {!isLost && <CreditPaperPanel signals={data.entry_signals || []} tz={tz} />}
       {/* 4. A-Share Local Ledger Partition (Strictly separated from OKX account!) */}
       <section className="panel" aria-label="A 股本地账本">
         <div className="between" style={{ marginBottom: ashareRows.length > 0 ? 12 : 4 }}>
@@ -1384,74 +1412,6 @@ export function PositionsOrdersPage({
         )}
       </section>
 
-      {/* 5. OMS Orders Table (Unconfirmed / Partial Fill / Canceled Breakdown) */}
-      {!isLost && (
-        <details className="panel" aria-label="OMS 委托列表"
-          open={pendingOms.length > 0 || Boolean(state.focusClOrdId)}>
-          <summary>委托记录 ({omsOrders.length}) · 未确认 {pendingOms.length} 笔</summary>
-          <div className="between" style={{ marginBottom: 12 }}>
-            <div>
-              <h2>委托、部分成交与撤余记录 ({omsOrders.length})</h2>
-              <small>未确认委托优先置顶；部分成交后撤余量完整保留已成交张数</small>
-            </div>
-          </div>
-
-          {omsOrders.length === 0 ? (
-            <div className="empty-state">暂无 OMS 委托记录。</div>
-          ) : (
-            <table className="resp-table">
-              <thead>
-                <tr>
-                  <th>客户端单号 / 合约</th>
-                  <th>成交 / 委托 / 撤余</th>
-                  <th>成交均价 / 费用</th>
-                  <th>更新时间</th>
-                  <th style={{ textAlign: "right" }}>状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {omsOrders.map((o) => {
-                  const st = OMS_STATE_META[o.state] || { label: o.state, badgeClass: "badge-neutral" };
-                  const rem = Math.max(0, Number(o.requested_sz || 0) - Number(o.filled_sz || 0));
-                  const isTargetOms = state.focusClOrdId === o.cl_ord_id;
-                  return (
-                    <tr key={o.cl_ord_id} className={isTargetOms ? "row-target-highlight" : ""}>
-                      <td>
-                        <strong>{o.inst_id}</strong>{" "}
-                        <span className={`chip ${o.direction === "LONG" ? "green" : "red"}`}>
-                          {displayCode(o.direction)}
-                        </span>
-                        <div className="mono muted" style={{ fontSize: 11.5 }}>
-                          {o.cl_ord_id}
-                        </div>
-                      </td>
-                      <td data-label="成交 / 委托 / 撤余" className="mono">
-                        成 {o.filled_sz} / 委 {o.requested_sz} / 余 {rem}
-                      </td>
-                      <td data-label="均价 / 费用" className="mono">
-                        {o.avg_fill_price > 0 ? fmtPrice(o.avg_fill_price) : "未记录"} ·{" "}
-                        {o.fee_paid && Number(o.fee_paid) > 0 ? `${fmtNum(o.fee_paid, 4)} USD` : "费用未记录"}
-                      </td>
-                      <td data-label="更新时间">
-                        <TimeText value={o.updated_at} tz={tz} />
-                      </td>
-                      <td>
-                        <span className={`badge ${st.badgeClass}`}>{st.label}</span>
-                        {o.error_msg && (
-                          <div className="red" style={{ fontSize: 11 }}>
-                            {o.error_msg}
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-        </details>
-      )}
-
       {/* 6. Historical Closed Trades Review */}
       {!isLost && (
         <section className="panel">
@@ -1517,7 +1477,73 @@ export function PositionsOrdersPage({
         </section>
       )}
 
-      {reviewing && (
+      </>}
+
+      {/* Show unresolved orders even when they predate the recent order list. */}
+      {view === "orders" && !isLost && (
+        <section className="panel order-list" aria-label="OMS 委托列表">
+          <div className="between" style={{ marginBottom: 12 }}>
+            <h2>委托与成交 ({omsOrders.length})</h2>
+            <small>未确认 {pendingOms.length} 笔</small>
+          </div>
+          {omsOrders.length === 0 ? (
+            <div className="empty-state">暂无 OKX 委托记录。</div>
+          ) : (
+            <table className="resp-table">
+              <thead>
+                <tr>
+                  <th>客户端单号 / 合约</th>
+                  <th>成交 / 委托 / 剩余</th>
+                  <th>成交均价 / 费用</th>
+                  <th>更新时间</th>
+                  <th style={{ textAlign: "right" }}>状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...omsOrders].sort((a, b) => priority(a) - priority(b)).map((o) => {
+                  const st = OMS_STATE_META[o.state] || { label: o.state, badgeClass: "badge-neutral" };
+                  const rem = Math.max(0, Number(o.requested_sz || 0) - Number(o.filled_sz || 0));
+                  const isTargetOms = state.focusClOrdId === o.cl_ord_id;
+                  return (
+                    <tr key={o.cl_ord_id} className={isTargetOms ? "row-target-highlight" : ""}>
+                      <td>
+                        <strong>{o.inst_id}</strong>{" "}
+                        <span className={`chip ${o.direction === "LONG" ? "green" : "red"}`}>
+                          {o.direction === "LONG" ? "多头" : o.direction === "SHORT" ? "空头" : o.direction}
+                        </span>
+                        <div className="mono muted" style={{ fontSize: 11.5 }}>
+                          <span className={o.simulated === 1 ? "" : "red"}>{orderEnvironment(o.simulated)}</span>
+                          {" · "}<span>{o.cl_ord_id}</span>
+                        </div>
+                      </td>
+                      <td data-label="成交 / 委托 / 剩余" className="mono">
+                        成 {o.filled_sz} / 委 {o.requested_sz} / 余 {rem}
+                      </td>
+                      <td data-label="均价 / 费用" className="mono">
+                        {o.avg_fill_price > 0 ? fmtPrice(o.avg_fill_price) : "未记录"} ·{" "}
+                        {o.fee_paid && Number(o.fee_paid) > 0 ? `${fmtNum(o.fee_paid, 4)} USD` : "费用未记录"}
+                      </td>
+                      <td data-label="更新时间">
+                        <TimeText value={o.updated_at} tz={tz} />
+                      </td>
+                      <td>
+                        <span className={`badge ${st.badgeClass}`}>{st.label}</span>
+                        {o.error_msg && (
+                          <div className="red" style={{ fontSize: 11 }}>
+                            {o.error_msg}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </section>
+      )}
+
+      {view === "positions" && !isLost && reviewing && (
         <TradeReview
           key={reviewId}
           trade={reviewing}
@@ -1532,7 +1558,7 @@ export function PositionsOrdersPage({
       )}
 
       {/* Strictly Partitioned Action Modals */}
-      {localStopModal && (
+      {view === "positions" && !isLost && localStopModal && (
         <div className="drawer-overlay" onClick={() => setLocalStopModal(null)}>
           <div
             className="card"
@@ -1584,7 +1610,7 @@ export function PositionsOrdersPage({
         </div>
       )}
 
-      {exStopModal && (
+      {view === "positions" && !isLost && exStopModal && (
         <div className="drawer-overlay" onClick={() => setExStopModal(null)}>
           <div
             className="card"
@@ -1631,7 +1657,7 @@ export function PositionsOrdersPage({
         </div>
       )}
 
-      {addModal && (
+      {view === "positions" && !isLost && addModal && (
         <div className="drawer-overlay" onClick={() => setAddModal(null)}>
           <div
             className="card"
@@ -1696,7 +1722,7 @@ export function PositionsOrdersPage({
         </div>
       )}
 
-      {closeModal && (
+      {view === "positions" && !isLost && closeModal && (
         <div className="drawer-overlay" onClick={() => setCloseModal(null)}>
           <div
             className="card"

@@ -1,6 +1,7 @@
 import type { EntrySignal, Direction, Market, Venue } from "../api";
 
-export type PrimaryPage = "workbench" | "signals" | "positions" | "risk" | "research" | "settings" | "more";
+export type PositionsView = "positions" | "activity" | "orders";
+export type PrimaryPage = PositionsView | "workbench" | "signals" | "risk" | "research" | "settings" | "more" | "budget" | "watch";
 
 export type DisplayTimezone = "Asia/Shanghai" | "UTC";
 
@@ -50,7 +51,15 @@ export interface SignalsPageState {
   listScrollTop: number;
 }
 
+export interface ActivityFilter {
+  venue: "ALL" | "AS01" | "OKX";
+  query: string;
+  signalMarket?: Market;
+  signalDate?: string;
+}
+
 export interface PositionsPageState {
+  activityFilter: ActivityFilter;
   marketFilter: "ALL" | "OKX" | "A_SHARE";
   expandedKey: string | null;
   focusInstId: string | null;
@@ -83,6 +92,10 @@ export const PAGE_LABELS: Record<PrimaryPage, { full: string; short: string }> =
   more: { full: "更多", short: "更多" },
   signals: { full: "信号与图表", short: "信号" },
   positions: { full: "持仓与订单", short: "持仓" },
+  activity: { full: "模拟执行记录", short: "模拟执行" },
+  orders: { full: "OKX 委托记录", short: "OKX 委托" },
+  budget: { full: "运行状态与风险预算", short: "风险预算" },
+  watch: { full: "观察池与策略详情", short: "观察池" },
   risk: { full: "风控与对账", short: "风控" },
   research: { full: "回测与研究", short: "研究" },
   settings: { full: "设置", short: "设置" },

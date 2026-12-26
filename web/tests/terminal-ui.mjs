@@ -223,6 +223,7 @@ try {
     const fixtures = {
       "/api/snapshot": snapshot,
       "/api/playbook/today": playbook,
+      "/api/credit-paper/automation": { enabled: true, records: [], has_more: false },
       "/api/research/latest": research,
       "/api/positions": [],
       "/api/oms/orders": [],
@@ -259,7 +260,7 @@ try {
     await page.goto(base + "/?page=" + name);
     await page.locator(selector).first().waitFor();
     if (name === "risk") await page.getByText("当前限制与处理方法", { exact: false }).first().waitFor();
-    if (name === "workbench") await page.getByText("新候选", { exact: true }).waitFor();
+    if (name === "workbench") await page.getByText("策略候选", { exact: true }).waitFor();
     for (const width of [1440, 1024, 768, 390, 320]) {
       await page.setViewportSize({ width, height: width > 760 ? 900 : 844 });
       await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
@@ -300,6 +301,7 @@ try {
   await page.getByRole("button", { name: "美股合约候选信号" }).click();
   await page.getByText("信号复核 · NVDA").waitFor();
   await page.getByRole("button", { name: "近 30 根" }).click();
+  await page.getByText("切换标的与图表设置", { exact: true }).click();
   const overlay = page.getByRole("checkbox", { name: "均线 30/60" });
   const canvas = await page.locator(".price-canvas canvas").first().elementHandle();
   await overlay.uncheck();
@@ -337,6 +339,7 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(base + "/?page=positions");
   const trigger = page.getByRole("button", { name: "本地账本录单" });
+  await page.getByText("手工下单与本地录单", { exact: true }).click();
   await trigger.click();
   const drawer = page.getByRole("dialog", { name: "统一下单与风控预检" });
   await drawer.locator("[tabindex='-1']:focus").waitFor();

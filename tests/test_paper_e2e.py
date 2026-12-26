@@ -172,7 +172,56 @@ def test_as01_signal_to_t1_exit_and_records(tmp_path, monkeypatch):
 
     from paper_ui_check import check_paper_ui
 
+    # Newer checks in another market must never hide the two trades on the AS01 pages.
+    for index in range(65):
+        worker.ledger.paper_record(
+            f"demo-{index}", "OKX", "BTC-USDT-SWAP", "SKIP_ENTRY", "skipped", "测试跳过", {}
+        )
+    assert {row["venue"] for row in worker.ledger.paper_records()} == {"OKX"}
     check_paper_ui(config_path, tmp_path, monkeypatch)
+
+
+def test_execution_history_filters_before_limit_and_matches_signal_contracts(tmp_path):
+    worker, config_path = _worker(tmp_path, Market.BTC)
+    ledger = worker.ledger
+    for symbol, detail in [
+        ("XNVDA-USDT-SWAP", {"market": "US_STOCK", "signal_symbol": "NVDA"}),
+        ("XNVDA-USDT-SWAP", {"market": "US_STOCK", "signal_symbol": "XNVDA"}),
+        ("NVDA-USDT-SWAP", {"market": "COMMODITY"}),
+        ("NVDA-USDT-SWAP", {}), ("NVDA", {}), ("NVDAX-USDT-SWAP", {}),
+    ]:
+        ledger.paper_record(
+            f"{symbol}-{detail}", "OKX", symbol, "SKIP_ENTRY", "skipped", "test", detail,
+        )
+    ledger.paper_record("stock", "AS01", A_STOCK, "buy", "filled", "", {})
+    for i in range(65):
+        ledger.paper_record(f"btc-{i}", "OKX", "BTC-USDT-SWAP", "SKIP_ENTRY", "skipped", "", {})
+    app = create_app(config_path, enable_scheduler=False, env_path=tmp_path / ".env")
+    with TestClient(app) as client:
+        url = "/api/credit-paper/automation"
+
+        def read(**params):
+            result = client.get(url, params=params)
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        recent = read()
+        assert recent["has_more"] and len(recent["records"]) == 60
+        assert recent["records"][0]["event_key"] == "btc-64"
+        assert [r["event_key"] for r in read(venue="AS01")["records"]] == ["stock"]
+        assert read(q="600036")["records"][0]["symbol"] == A_STOCK
+        assert len(read(q=" nvda ")["records"]) == 6
+        exact = read(q="nvda", market="US_STOCK", venue="OKX")
+        assert not exact["has_more"]
+        assert [r["symbol"] for r in exact["records"]] == ["NVDA", "NVDA-USDT-SWAP", "XNVDA-USDT-SWAP"]
+        assert exact["records"][-1]["detail"]["signal_symbol"] == "NVDA"
+        assert read(q="BTC/USDT", market="BTC")["has_more"]
+        for term in ("%", "_", "' OR 1=1 --"):
+            assert read(q=term)["records"] == []
+        for params in ({"venue": "LIVE"}, {"q": "A" * 65}, {"market": "BTC"},
+                       {"q": "BTC", "market": "BTC", "venue": "AS01"}):
+            assert client.get(url, params=params).status_code == 422
+        assert read() == recent
 
 
 def test_as01_bearish_benchmark_blocks_breakout(tmp_path, monkeypatch):
@@ -688,6 +737,28 @@ def test_btc_unlisted_in_demo_records_skipped_without_order(tmp_path, monkeypatc
     assert event["action"] == "DEMO_VENUE_UNLISTED"
     assert event["status"] == "skipped"
     assert event["symbol"] == "BTC-USDT-SWAP"
+    assert event["detail"]["signal_symbol"] == signal["symbol"]
+    assert event["detail"]["market"] == "BTC"
+    assert event["detail"]["signal_date"] == signal["signal_date"]
+    assert event["detail"]["direction"] == signal["direction"]
     assert not adapter.placed_orders
     assert not worker.ledger.list_oms_orders()
     assert not worker.ledger.list_positions("OPEN")
+
+
+@pytest.mark.parametrize("size, reason", [(0, "不足最小下单量"), (10**9, "超过单笔风险预算")])
+def test_btc_size_skip_leaves_auditable_reason_without_order(tmp_path, monkeypatch, size, reason):
+    worker, scan, signal, _ = _btc_breakout(tmp_path)
+    adapter = _DemoGateway(signal["entry_price"], True, False)
+    monkeypatch.setattr(adapter, "convert_base_qty_to_okx_sz", lambda *_: size)
+    worker.ledger.save_okx_auto_config({"enabled": True, "allowed_markets": ["BTC"]})
+    trader = OKXDemoAutoTrader(
+        worker.cfg, worker.warehouse, worker.ledger, worker.scanner, adapter
+    )
+    run = trader.run_cycle(scan_result=scan, push_webhooks=False)
+    assert run["orders_sent"] == 0
+    (event,) = worker.ledger.paper_records()
+    assert event["status"] == "skipped" and reason in event["reason"]
+    assert event["detail"]["signal_date"] == signal["signal_date"]
+    assert not adapter.placed_orders
+    assert not worker.ledger.list_oms_orders()

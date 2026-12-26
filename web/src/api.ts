@@ -337,6 +337,7 @@ export interface OMSOrderItem {
 }
 
 export interface ReconcileReport {
+  simulated?: boolean;
   checked_at: string | null;
   status: "MATCHED" | "MISMATCH" | "UNKNOWN" | "STALE" | "SKIPPED_NOT_CONFIGURED" | "NEVER_RUN";
   matched_count: number;
@@ -923,10 +924,76 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+// Bound reads, including a stalled response body, before the next 30 s poll.
+// Never retry or cancel a trading instruction on a timer.
+async function readStatus<T>(url: string, controller = new AbortController()): Promise<T> {
+  const timer = window.setTimeout(() => controller.abort(), 15_000);
+  try {
+    return await request<T>(url, { signal: controller.signal, cache: "no-store" });
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("读取状态超时，请重试核对");
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function getSnapshot(refresh_okx = false) {
+  const data = await readStatus<DashboardPayload>(`/api/snapshot?refresh_okx=${refresh_okx}`);
+  const rows = (value: unknown) => Array.isArray(value) &&
+    value.every(row => row && typeof row === "object" && !Array.isArray(row));
+  if (!rows(data?.global?.accounts) || !rows(data.entry_signals) ||
+      !rows(data.position_monitors) || !rows(data.alerts) ||
+      typeof data.okx_config?.simulated !== "boolean" || typeof data.okx_config.configured !== "boolean" ||
+      [data.oms_orders, data.pending_oms, data.global.okx_positions, data.last_reconcile?.coverage,
+        data.last_reconcile?.discrepancies].some(list => list !== undefined && !rows(list))) {
+    throw new Error("快照数据不完整，请重新核对账户和委托状态");
+  }
+  return data;
+}
+
 export interface PaperAutomation {
   enabled: boolean;
-  records: {event_key:string; venue:string; created_at:string; symbol:string; action:string;
-    status:string; reason:string; detail:{order?:{price:number; qty:number}; size?: number; avg_fill_price?: number; cl_ord_id?:string; exit_reason?:string}}[];
+  has_more: boolean;
+  records: {
+    event_key: string;
+    venue: string;
+    created_at: string;
+    symbol: string;
+    action: string;
+    status: string;
+    reason: string;
+    detail: {
+      order?: { price: number; qty: number; order_id?: string };
+      order_id?: string;
+      signal_date?: string;
+      direction?: string;
+      strategy?: string;
+      signal?: { signal_date?: string };
+      size?: number;
+      avg_fill_price?: number;
+      cl_ord_id?: string;
+      exit_reason?: string;
+    };
+  }[];
+}
+async function paperRecords(
+  venue: "ALL" | "OKX" | "AS01" = "ALL", term = "", market?: Market, controller?: AbortController,
+) {
+  const params = new URLSearchParams();
+  if (venue !== "ALL") params.set("venue", venue);
+  if (term) params.set("q", term);
+  if (market) params.set("market", market);
+  const url = "/api/credit-paper/automation" + (params.size ? "?" + params : "");
+  const value = await readStatus<PaperAutomation>(url, controller);
+  if (typeof value?.enabled !== "boolean" || typeof value.has_more !== "boolean" ||
+      !Array.isArray(value.records) || !value.records.every(r => r?.event_key && r.detail &&
+        typeof r.detail === "object" && (venue === "ALL" || venue === r.venue) &&
+        typeof r.venue === "string" && typeof r.reason === "string" && typeof r.symbol === "string" &&
+        typeof r.status === "string" && typeof r.action === "string")) {
+    throw new Error("模拟执行记录不完整，请刷新核对");
+  }
+  return value;
 }
 export type PaperSide = "buy" | "sell" | "margin_buy" | "short_sell" | "buy_to_cover" | "repay_margin";
 export type CreditPaper = { initialized: false; cash: number } | {
@@ -938,16 +1005,46 @@ export type CreditPaper = { initialized: false; cash: number } | {
   orders: {order_id: string; trade_date: string; code: string; side: PaperSide; price: number; qty: number; status: string; reason: string}[];
 };
 
+export type LiveChoice = {
+  market: Exclude<Market, "A_SHARE">; symbol: string; direction: Direction;
+  action: "OPEN" | "CLOSE"; attempt_id?: string; size?: number;
+};
+export type LiveTicket = LiveChoice & {
+  ticket: string; expires: number; size: number; inst_id: string; price: number;
+  stop?: number; limit?: number; notional?: number; loss?: number; signal_date?: string;
+};
+export type LiveDesk = {
+  configured: boolean; operator: boolean; blocked?: boolean; account?: string;
+  signals: (Omit<LiveChoice,"action"> & { signal_date:string; stop_price:number; reason:string })[];
+  positions: (Omit<LiveChoice,"action"> & {position_id:string; quantity:number; avg_entry_price:number; closing:boolean})[];
+  confirmations: (LiveChoice & {inst_id:string; state:string; confirmed_at?:number})[];
+  closures: {symbol:string; direction:Direction; exit_time:string; exit_price:number; exit_reason:string; realized_pnl:number}[];
+  orders: OMSOrderItem[]; reconcile?: ReconcileReport;
+};
+
 export const api = {
-  paperAutomation: (enabled?:boolean) => request<PaperAutomation>("/api/credit-paper/automation",
-    enabled === undefined ? undefined : {method:"PUT",body:JSON.stringify({enabled})}),
-  creditPaper: () => request<CreditPaper>("/api/credit-paper"),
+  enableAllPaper: () => request<{credit:boolean;okx:boolean;configured:boolean}>("/api/paper/enable-all", {method:"POST"}),
+  liveDesk: () => readStatus<LiveDesk>("/api/manual-live"),
+  livePreview: (choice: LiveChoice) => request<LiveTicket>("/api/manual-live/preview", {
+    method: "POST", body: JSON.stringify(choice),
+  }),
+  cancelLivePreview: (ticket: string) => request<{status:string}>("/api/manual-live/cancel", {
+    method: "POST", body: JSON.stringify({ticket}),
+  }),
+  liveConfirm: (ticket: string) => request<{status:string;protection?:{state:string}}>("/api/manual-live/confirm", {
+    method: "POST", body: JSON.stringify({ticket,confirmation:"确认实盘下单"}),
+  }),
+  reconcileLive: () => request<{status:string}>("/api/manual-live/reconcile", {method:"POST"}),
+  paperRecords,
+  setPaperAutomation: (enabled: boolean) => request<PaperAutomation>("/api/credit-paper/automation",
+    { method: "PUT", body: JSON.stringify({ enabled }) }),
+  creditPaper: () => readStatus<CreditPaper>("/api/credit-paper"),
   paperAction: (action: "init" | "order" | "settle", body: {revision?: string; code?: string; side?: PaperSide; qty?: number}) =>
     request<CreditPaper>(`/api/credit-paper/${action}`, {method: "POST", body: JSON.stringify(body)}),
   getAuthStatus: () => request<{ auth_enabled: boolean; authenticated: boolean; username: string | null }>("/api/auth/status"),
   logout: () => request<{ status: string }>("/api/auth/logout", { method: "POST" }),
   logoutAll: () => request<{ status: string }>("/api/auth/logout-all", { method: "POST" }),
-  getSnapshot: (refresh_okx = false) => request<DashboardPayload>(`/api/snapshot?refresh_okx=${refresh_okx}`),
+  getSnapshot,
   getDashboard: (refresh = false, scan = true) => request<DashboardPayload>(`/api/dashboard?refresh=${refresh}&scan=${scan}`),
   getSystemLogic: () => request<SystemLogicPayload>("/api/system-logic"),
   getUniverse: () => request<Record<Market, { benchmark: string; currency: string; allow_short: boolean; max_leverage: number; routed_strategies: string[]; symbols: string[]; dynamic_full_market?: boolean }>>("/api/universe"),

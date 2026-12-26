@@ -13,7 +13,6 @@ def check_paper_ui(config_path, tmp_path, monkeypatch):
     if os.environ.get("QUANT_E2E_CHROME") != "1":
         return
 
-    import uvicorn
     from quant_system.api.server import create_app
     from quant_system.core.config import load_config
 
@@ -26,6 +25,13 @@ def check_paper_ui(config_path, tmp_path, monkeypatch):
     monkeypatch.setenv("DASHBOARD_USER", "paper-test")
     monkeypatch.setenv("DASHBOARD_PASSWORD", password)
     app = create_app(config_path, enable_scheduler=False, env_path=tmp_path / ".ui.env")
+    run_browser_case(app, password, "paper-records.mjs")
+
+
+def run_browser_case(app, password, script):
+    import uvicorn
+
+    web = Path(__file__).resolve().parents[1] / "web"
     server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="none"))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -38,9 +44,9 @@ def check_paper_ui(config_path, tmp_path, monkeypatch):
                 assert thread.is_alive() and time.monotonic() < deadline, "API failed to start"
                 time.sleep(0.05)
             subprocess.run(
-                ["node", "tests/paper-records.mjs", str(port)],
+                ["node", "tests/" + script, str(port)],
                 cwd=web,
-                env={k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR") if k in os.environ},
+                env={k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "UI_CAPTURE") if k in os.environ},
                 input=password,
                 text=True,
                 timeout=60,

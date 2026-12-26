@@ -707,7 +707,7 @@ class OKXExecutionAdapter(ExecutionAdapter):
                 or p.get("instType") != "SWAP"
                 or any(
                     not math.isfinite(float(p.get(field) or 0))
-                    for field in ("markPx", "avgPx", "liqPx", "lever")
+                    for field in ("markPx", "avgPx", "liqPx", "lever", "liqPenalty")
                 )
                 or not p.get("instId")
                 or p.get("mgnMode") not in {"cross", "isolated"}
@@ -724,6 +724,7 @@ class OKXExecutionAdapter(ExecutionAdapter):
                     "avg_price": float(p.get("avgPx") or 0),
                     "mark_price": float(p.get("markPx") or 0),
                     "liquidation_price": float(p["liqPx"]) if p.get("liqPx") else None,
+                    "liquidation_penalty": float(p.get("liqPenalty") or 0),
                     "venue_position_id": str(p.get("posId") or ""),
                     "opened_at_ms": str(p.get("cTime") or ""),
                     "leverage": float(p.get("lever") or (1 if self.creds.simulated else 0)),

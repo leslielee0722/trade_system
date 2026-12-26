@@ -694,6 +694,9 @@ try {
     ["SIGNAL_UNAVAILABLE","实盘信号无法核实"],
     ["PROTECTION_PENDING","实盘持仓已变化"],
     ["ORPHANED_BOOK","实盘仍有持仓或未决委托"],
+    ["EXCHANGE_LIQUIDATION","实盘发生强平"],
+    ["EXCHANGE_LIQUIDATION_PENALTY","实盘出现强平罚金"],
+    ["EXCHANGE_ADL","实盘发生自动减仓"],
     ["PAUSED","实盘已禁止新开仓"]
   ]) {
     snapshot.manual_live_monitor={status,candidate_count:3};
@@ -714,7 +717,7 @@ try {
   await resume();
   await button("查看实盘信号").waitFor({state:"hidden"});
   assert.equal(ticketRequests,0);
-  mark("模拟盘首页提示实盘巡检失联、回执待核、密钥缺失与主动暂停，不自动触发预检");
+  mark("模拟盘首页提示巡检失联、回执待核、强平罚金、自动减仓和暂停，不自动触发预检");
   const liveMode = button("切换到 OKX 实盘");
   const openLive = button("核对开仓").first();
   const precheck = button("预检实盘委托");

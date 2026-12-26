@@ -27,6 +27,7 @@ from quant_system.execution.live_account import (
 from quant_system.execution.live_receipts import check_receipt
 from quant_system.execution.okx_adapter import OKXExecutionAdapter
 from quant_system.execution.oms import PositionReconciler
+from quant_system.execution.settlement import FORCED_EXIT_LOCKS
 
 
 def recover_interrupted(book):
@@ -130,6 +131,7 @@ def verify_closed_requests(book):
                 len(entry) != 1
                 or receipt != "filled"
                 or history["reason"] != "EXCHANGE_CLOSE"
+                or history.get("penalty") != 0
                 or history["entry_order_id"] != entry[0]["exchange_ord_id"]
                 or order["entry_exchange_ord_id"] != entry[0]["exchange_ord_id"]
                 or datetime.fromisoformat(history["closed_at"]).timestamp() < order["confirmed_at"] - 5
@@ -170,11 +172,8 @@ def reconcile_live(book, adapter, *, account_verified=False):
     findings = report["discrepancies"]
     findings.extend(verify_closed_requests(book))
     for settled in report.get("settled", []):
-        event(book, "CLOSED", "RECONCILE", reason=settled["reason"], position_id=settled["position_id"])
-        if settled["reason"] in {"EXCHANGE_LIQUIDATION", "EXCHANGE_ADL"}:
-            findings.append(
-                {"type": settled["reason"], "detail": "交易所强平或自动减仓，请复核账户和止损"}
-            )
+        if reason := FORCED_EXIT_LOCKS.get(settled["reason"]):
+            findings.append({"type": settled["reason"], "detail": reason})
     pending = venue_pending(book)
     seen = {o["cl_ord_id"] for o in book.list_pending_oms_orders()}
     for row in pending:

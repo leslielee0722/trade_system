@@ -45,6 +45,7 @@ const words: Record<string, string> = {
   AVG_PRICE_DRIFT: "持仓均价不一致",
   QUERY_UNAVAILABLE: "账户查询失败",
   EXCHANGE_LIQUIDATION: "强平",
+  EXCHANGE_LIQUIDATION_PENALTY: "已平仓，曾产生强平罚金",
   EXCHANGE_ADL: "自动减仓",
   EXCHANGE_CLOSE: "已平仓",
 };

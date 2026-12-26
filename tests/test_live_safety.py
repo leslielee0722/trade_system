@@ -1297,3 +1297,175 @@ def test_account_badge_does_not_reuse_empty_or_conflicting_proof(desk, tamper):
     assert watch(worker, fake)["status"] == "MATCHED"
     assert holdings_verified(book) and not info(c)["blocked"]
     assert not fake.closes
+
+
+@pytest.mark.parametrize(
+    "exit_type,penalty,expected",
+    [
+        ("2", "-0.003", "EXCHANGE_LIQUIDATION_PENALTY"),
+        ("3", "0", "EXCHANGE_LIQUIDATION"),
+        ("5", "0", "EXCHANGE_ADL"),
+    ],
+)
+def test_forced_exit_is_durably_frozen_at_settlement_before_any_followup(
+    desk, exit_type, penalty, expected
+):
+    from quant_system.api.live_overview import dashboard_live
+    from quant_system.execution.settlement import recover_closures
+
+    c, worker, fake, _ = desk
+    opened(c)
+    book = live_book(worker.cfg, fake.creds)
+    positions = book.list_positions(status="OPEN")
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC"))
+    row = fake.closure[1][0]
+    row.update(type=exit_type, liqPenalty=penalty, realizedPnl=row["realizedPnl"] + float(penalty))
+    # Simulate termination immediately after commit, before report creation or the next GET.
+    receipts = recover_closures(book, fake, positions, [], manual_live=True)
+    assert len(receipts) == 1 and receipts[0]["reason"] == expected
+    fresh = live_book(worker.cfg, fake.creds)
+    lock = fresh.get_kill_switch()
+    assert lock["active"] and lock["mode"] == "BLOCK_NEW_ORDERS" and lock["lock_id"]
+    assert not fresh.list_positions(status="OPEN")
+    assert not worker.ledger.get_kill_switch()["active"]
+    assert not recover_closures(fresh, fake, positions, [], manual_live=True)
+    watch(worker, fake)
+    state = info(c)
+    assert state["blocked"] and state["lock"]["lock_id"] == lock["lock_id"]
+    assert len(state["closures"]) == 1 and state["closures"][0]["penalty"] == float(penalty)
+    assert dashboard_live(worker.ledger, worker.env_store, operator=True) == {"status": expected}
+    assert dashboard_live(worker.ledger, worker.env_store, operator=False) == {"status": "PAUSED"}
+    assert c.post(LIVE + "/pause", auth=OP).status_code == 200
+    assert dashboard_live(worker.ledger, worker.env_store, operator=True) == {"status": expected}
+    assert info(c)["lock"]["lock_id"] != lock["lock_id"]
+    assert sum(ev["name"] == "FROZEN" for ev in state["events"]) == 1
+    assert sum(ev["name"] == "CLOSED" for ev in state["events"]) == 1
+    assert len(fake.placed_orders) == 1 and not fake.closes
+
+
+def test_penalty_survives_ordinary_last_close_and_invalidates_old_resume(desk):
+    c, worker, fake, _ = desk
+    opened(c)
+    assert c.post(LIVE + "/pause", auth=OP).status_code == 200
+    old = info(c)["lock"]["lock_id"]
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC"))
+    row = fake.closure[1][0]
+    row.update(type="2", liqPenalty="-0.00000001", realizedPnl=row["realizedPnl"] - 1e-8)
+    first = watch(worker, fake)
+    assert first["status"] == "MISMATCH" and "EXCHANGE_LIQUIDATION_PENALTY" in first["issues"]
+    state = info(c)
+    assert state["lock"]["active"] and state["lock"]["lock_id"] != old
+    assert "强平" in state["lock"]["reason"]
+    assert state["closures"][0]["exit_reason"] == "EXCHANGE_LIQUIDATION_PENALTY"
+    assert state["closures"][0]["realized_pnl"] == pytest.approx(row["realizedPnl"], abs=1e-12)
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert (
+        c.post(
+            LIVE + "/resume", auth=OP, json={"confirmation": "恢复实盘开仓", "lock_id": old}
+        ).status_code
+        == 409
+    )
+    assert info(c)["lock"]["active"]
+    assert (
+        c.post(
+            LIVE + "/resume",
+            auth=OP,
+            json={"confirmation": "恢复实盘开仓", "lock_id": state["lock"]["lock_id"]},
+        ).status_code
+        == 200
+    )
+    assert not info(c)["lock"]["active"] and not info(c)["lock"].get("incident")
+    assert len(fake.placed_orders) == 1 and not fake.closes
+
+
+def test_interrupted_forced_exit_rolls_back_closed_state_if_lock_cannot_be_saved(desk):
+    from quant_system.execution.settlement import recover_closures
+
+    c, worker, fake, _ = desk
+    opened(c)
+    book = live_book(worker.cfg, fake.creds)
+    original = book.list_positions(status="OPEN")
+    cash = book.get_market_accounts()
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC"))
+    fake.closure[1][0].update(type="3")
+    with book._connect() as db:
+        db.execute("""CREATE TRIGGER no_lock BEFORE INSERT ON app_kv WHEN NEW.key='kill_switch'
+                      BEGIN SELECT RAISE(ABORT,'freeze unavailable'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="freeze unavailable"):
+        recover_closures(book, fake, original, [], manual_live=True)
+    assert book.list_positions(status="OPEN") == original and book.get_market_accounts() == cash
+    assert not info(c)["closures"]
+    with book._connect() as db:
+        db.execute("DROP TRIGGER no_lock")
+    assert watch(worker, fake)["status"] == "MISMATCH"
+    assert info(c)["lock"]["active"] and len(info(c)["closures"]) == 1
+
+
+def test_still_open_liquidation_evidence_invalidates_apparently_identical_holding(desk, monkeypatch):
+    c, worker, fake, _ = desk
+    close = opened(c)
+    original = fake.get_open_positions()[0]
+    assert watch(worker, fake)["status"] == "MATCHED"
+    approval = preview(c, close)
+    monkeypatch.setattr(fake, "get_open_positions", lambda: [{**original, "liquidation_penalty": -0.01}])
+    assert submit(c, approval).status_code == 409
+    assert watch(worker, fake)["status"] == "MISMATCH"
+    state = info(c)
+    assert state["lock"]["active"] and not state["positions"][0]["protection"]["verified"]
+    assert not state["closures"] and not fake.closes and len(fake.placed_orders) == 1
+
+
+@pytest.mark.parametrize("fault", ["partial", "price", "gross", "settlement", "trigger", "nonfinite"])
+def test_unsupported_or_financially_inconsistent_exits_never_settle(desk, fault):
+    c, worker, fake, _ = desk
+    opened(c)
+    fake.simulate_stop_execution(pd.Timestamp.now(tz="UTC"))
+    history = fake.closure[1][0]
+    if fault == "partial":
+        history.update(type="4", liqPenalty=-0.01, realizedPnl=history["realizedPnl"] - 0.01)
+    elif fault == "price":
+        history["closeAvgPx"] += 700
+    elif fault == "gross":
+        history.update(pnl=history["pnl"] + 1, realizedPnl=history["realizedPnl"] + 1)
+    elif fault == "settlement":
+        history.update(settledPnl=1, realizedPnl=history["realizedPnl"] + 1)
+    elif fault == "trigger":
+        history["triggerPx"] = "1100"
+    else:
+        history["liqPenalty"] = "nan"
+    assert watch(worker, fake)["status"] == "MISMATCH"
+    state = info(c)
+    assert state["lock"]["active"] and not state["closures"] and len(state["positions"]) == 1
+    assert not fake.closes and len(fake.placed_orders) == 1
+
+
+@pytest.mark.parametrize("source", ["receipt", "report", "venue"])
+def test_legacy_unit_face_cannot_mark_btc_protected_or_close_it(desk, monkeypatch, source):
+    from quant_system.execution.live_account import holdings_verified
+
+    c, worker, fake, _ = desk
+    close = opened(c)
+    book = live_book(worker.cfg, fake.creds)
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert holdings_verified(book)
+    assert book.list_oms_orders()[0]["ct_val"] == 0.01
+    if source == "receipt":
+        with book._connect() as db:
+            db.execute("UPDATE oms_orders SET ct_val=1")
+    elif source == "report":
+        report = book.get_last_reconcile_report()
+        report["coverage"][0]["ct_val"] = 1
+        book.save_reconcile_report(report)
+    else:
+        spec = fake.get_instrument_spec("BTC-USDT-SWAP")
+        monkeypatch.setattr(fake, "get_instrument_spec", lambda *a: {**spec, "ct_val": 1})
+    if source != "venue":
+        assert not holdings_verified(book)
+        assert info(c)["blocked"] and not info(c)["positions"][0]["protection"]["verified"]
+    if source != "report":
+        assert watch(worker, fake)["status"] == "MISMATCH"
+        assert info(c)["lock"]["active"]
+        assert c.post(LIVE + "/preview", auth=OP, json=close).status_code == 409
+    else:
+        assert watch(worker, fake)["status"] == "MATCHED" and holdings_verified(book)
+    assert not fake.closes and len(fake.placed_orders) == 1

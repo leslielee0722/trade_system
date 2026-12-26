@@ -67,6 +67,9 @@ const OrderDrawer = lazy(() =>
 
 const LIVE_WARNINGS = new Map([
   ["PAUSED", "实盘已禁止新开仓"],
+  ["EXCHANGE_LIQUIDATION", "实盘发生强平，已暂停开仓。请到 OKX 核查持仓历史和止损"],
+  ["EXCHANGE_LIQUIDATION_PENALTY", "实盘出现强平罚金，已暂停开仓。请到 OKX 核查完整减仓记录"],
+  ["EXCHANGE_ADL", "实盘发生自动减仓，已暂停开仓。请到 OKX 核实成交和剩余仓位"],
   ["PENDING_RECONCILIATION", "实盘委托待核实，请勿重复下单"],
   ["ORPHANED_BOOK", "实盘仍有持仓或未决委托，但凭据已失效"],
   ["PROTECTION_PENDING", "实盘持仓已变化，当前仓位的保护仍待完整核对"],

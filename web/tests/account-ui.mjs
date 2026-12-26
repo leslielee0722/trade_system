@@ -37,6 +37,21 @@ Object.assign(manualDesk, {
       closing: false,
     },
   ],
+  closures: [
+    {
+      symbol: "BTC/USDT",
+      direction: "SHORT",
+      exit_time: stamp,
+      exit_price: 56300,
+      exit_reason: "EXCHANGE_LIQUIDATION_PENALTY",
+      realized_pnl: -0.173,
+      gross: -0.15,
+      fee: -0.011,
+      funding: -0.002,
+      penalty: -0.01,
+      settled: 0,
+    },
+  ],
   confirmations: [
     {
       inst_id: "NVDA-USDT-SWAP",
@@ -183,6 +198,10 @@ try {
       assert.deepEqual(await menu(), navigation[width], "navigation changed on " + id);
       assert(Math.abs(result.seam - locations[width].seam) < 1, "selector moved on " + id + " at " + width);
       if (id !== "activity") assert.equal(result.heading, locations[width].heading);
+      else {
+        await page.getByText(/已平仓，曾产生强平罚金/).first().waitFor();
+        assert.match(await page.locator("main").innerText(), /强平费用 -0\.01 USDT/);
+      }
       if ([320, 390, 1440].includes(width)) await screen("account-" + id + "-" + width);
     }
     await paperMode();
@@ -190,7 +209,7 @@ try {
     assert.equal(page.url(), url);
     assert.equal(await view(), id);
     assert(
-      !/REAL-REC-|LIVE-\*\*\*-78|逐笔人工确认/.test(await page.locator("main").innerText()),
+      !/REAL-REC-|LIVE-\*\*\*-78|逐笔人工确认|曾产生强平罚金/.test(await page.locator("main").innerText()),
       "live content on " + id,
     );
   }

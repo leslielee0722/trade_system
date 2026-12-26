@@ -16,6 +16,7 @@ from quant_system.execution.live_account import (
     LiveLimits,
     dashboard_watch,
     drawdown_lock,
+    face_matches,
     get_state,
     holdings_verified,
     live_book,
@@ -94,7 +95,7 @@ def offered_signals(source, book, signals, positions):
 
 def dashboard_live(source, store, *, operator):
     """Never query the exchange, issue tickets, disclose symbols or expose balances here."""
-    state = dashboard_watch(source, store)
+    state = dashboard_watch(source, store, operator=operator)
     if not operator or state["status"] != "MATCHED":
         return state
     try:
@@ -151,7 +152,10 @@ def account_overview(source, book, adapter, info, limits):
             position["contracts"] = entry["filled_sz"]
             proof = coverage.get(entry["inst_id"])
             if proof and proof.get("position_id") == position["position_id"]:
-                position["protection"] = proof
+                position["protection"] = {
+                    **proof,
+                    "verified": proof.get("verified") is True and face_matches(position, entry, proof),
+                }
     info["signals"] = offered_signals(source, book, signals, positions)
     with book._connect() as conn:
         rows = conn.execute("""SELECT c.payload,c.state, c.result AS client_id, x.event_key AS settled, o.state AS order_state

@@ -732,6 +732,9 @@ AFTER_LEVERAGE = {
         "close_bad_ack",
         "close_grew",
         "reopened_during_close",
+        "penalty_during_close",
+        "penalty_on_final_receipt",
+        "short_wrong_gross",
         "logout_after_leverage",
         "hedge",
     ],
@@ -744,7 +747,7 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
 
     from quant_system.execution import okx_adapter
 
-    short = fault in {"short_net", "short_hedge"}
+    short = fault in {"short_net", "short_hedge", "short_wrong_gross"}
     hedge = fault in {"hedge", "short_hedge"}
     pos_side = ("short" if short else "long") if hedge else "net"
     close_side = "buy" if short else "sell"
@@ -881,6 +884,7 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
                         "instId": inst,
                         "posId": "777",
                         "cTime": str(opened_at + 10 if replaced else opened_at),
+                        "liqPenalty": "-0.01" if fault == "penalty_during_close" and position_reads >= 4 else "0",
                         "posSide": pos_side,
                         "pos": ("-" if short and not hedge else "") + order["sz"],
                         "lever": "1",
@@ -975,6 +979,9 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
         elif path == "account/positions-history":
             gross = 10 * float(order["sz"]) * 0.01
             fee = float(entry_fee) - 0.001
+            if fault == "short_wrong_gross":
+                gross = -gross
+            penalty = -0.002 if fault == "penalty_on_final_receipt" else 0
             rows = [
                 {
                     "instType": "SWAP",
@@ -992,9 +999,9 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
                     "closeAvgPx": price + (-10 if short else 10),
                     "fee": fee,
                     "fundingFee": -0.0001,
-                    "liqPenalty": "0",
+                    "liqPenalty": str(penalty),
                     "pnl": gross,
-                    "realizedPnl": gross + fee - 0.0001,
+                    "realizedPnl": gross + fee - 0.0001 + penalty,
                 }
             ]
         elif path == "trade/order" and len(writes) == 3:
@@ -1176,7 +1183,7 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
         if fault == "close_grew":
             order["sz"] = "0.03"
         response = c.post(LIVE + "/confirm", json=close, auth=OP)
-        if fault in {"close_grew", "reopened_during_close"}:
+        if fault in {"close_grew", "reopened_during_close", "penalty_during_close"}:
             if fault == "reopened_during_close":
                 assert position_reads == 4
             assert response.status_code == 409 and len(writes) == 2
@@ -1225,6 +1232,18 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
             )
             assert c.get(LIVE, auth=OP).json()["positions"][0]["closing"]
         request_closed = True
+        if fault in {"penalty_on_final_receipt", "short_wrong_gross"}:
+            for _ in range(2):
+                assert watch_live_account(worker.ledger, worker.env_store)["status"] == "MISMATCH"
+                state = c.get(LIVE, auth=OP).json()
+                assert state["lock"]["active"] and state["blocked"] and len(writes) == 3
+                assert state["confirmations"][0]["state"] != "CLOSED"
+                if fault == "penalty_on_final_receipt":
+                    assert state["closures"][0]["exit_reason"] == "EXCHANGE_LIQUIDATION_PENALTY"
+                    assert state["confirmations"][0]["state"] == "CLOSE_UNVERIFIED"
+                else:
+                    assert not state["closures"] and len(state["positions"]) == 1
+            return
         for _ in range(2):
             assert watch_live_account(worker.ledger, worker.env_store)["status"] == "MATCHED"
             closed = c.get(LIVE, auth=OP).json()

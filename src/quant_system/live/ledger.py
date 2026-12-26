@@ -17,6 +17,7 @@ from typing import Any
 from quant_system.core.config import AppConfig
 from quant_system.core.models import ConvictionTier, Direction, Market, PolicyStance, PositionStage
 from quant_system.policy.models import MarketPolicyAssessment
+from quant_system.execution.settlement import FORCED_EXIT_LOCKS
 
 
 def _utc_now_iso() -> str:
@@ -982,6 +983,24 @@ class PortfolioLedger:
             rows=conn.execute("SELECT * FROM oms_orders WHERE mirror_position_id=? AND mirror_entry=1", (position_id,)).fetchall()
         return dict(rows[0]) if len(rows)==1 else None
 
+    def _record_live_exit(self, conn, receipt) -> None:
+        """Persist proof, position changes and any entry freeze in one SQLite transaction."""
+        stamp = datetime.now(timezone.utc).timestamp()
+        detail = {"position_id": receipt.position_id, "reason": receipt.reason}
+        conn.execute(
+            "INSERT INTO live_events(recorded_at,name,actor,detail) VALUES(?, 'CLOSED', 'RECONCILE', ?)",
+            (stamp, json.dumps(detail)),
+        )
+        reason = FORCED_EXIT_LOCKS.get(receipt.reason)
+        if reason:
+            # Rotate the generation even when the operator had already paused entries.
+            # An earlier confirmation to resume must not clear this new incident.
+            self._write_kill_switch(conn, True, reason, "BLOCK_NEW_ORDERS", incident=receipt.reason)
+            conn.execute(
+                "INSERT INTO live_events(recorded_at,name,actor,detail) VALUES(?, 'FROZEN', 'RECONCILE', ?)",
+                (stamp, json.dumps({"reasons": [receipt.reason], "position_id": receipt.position_id})),
+            )
+
     def apply_closure(self, receipt):
         return self.close_manual_position(receipt.position_id,receipt.price,receipt.reason,_receipt=receipt)
 
@@ -1015,6 +1034,8 @@ class PortfolioLedger:
                 if row["adds_count"] or row["realized_pnl"] or qty != _receipt.quantity:
                     raise ValueError("对账期间仓位已变化")
                 conn.execute("INSERT INTO exchange_closures VALUES(?,?,?)",(_receipt.key,position_id,json.dumps(_receipt.evidence())))
+                if self.config.system.environment == "live":
+                    self._record_live_exit(conn, _receipt)
                 pnl=_receipt.net
             market = row["market"]
             m_cfg = self.config.markets.get(Market(market))
@@ -1435,8 +1456,9 @@ class PortfolioLedger:
         raw.setdefault("mode", "BLOCK_NEW_ORDERS" if raw.get("active") else "NONE")
         return raw
 
-    def set_kill_switch(self, active: bool, reason: str = "", mode: str | None = None) -> dict[str, Any]:
-        """P0-3: Two-state Kill Switch supporting BLOCK_NEW_ORDERS vs EMERGENCY_FLATTEN."""
+    def _write_kill_switch(
+        self, conn, active: bool, reason: str, mode: str | None, *, incident: str | None = None
+    ) -> dict[str, Any]:
         now = _utc_now_iso()
         resolved_mode = mode if mode else ("BLOCK_NEW_ORDERS" if active else "NONE")
         if resolved_mode not in {"NONE", "BLOCK_NEW_ORDERS", "EMERGENCY_FLATTEN"}:
@@ -1444,13 +1466,34 @@ class PortfolioLedger:
         payload = {"active": bool(active), "mode": resolved_mode, "reason": reason.strip(), "updated_at": now}
         if self.config.system.environment == "live":
             payload["lock_id"] = uuid.uuid4().hex
-        with self._connect() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('kill_switch', ?, ?)",
-                (json.dumps(payload, ensure_ascii=False), now),
-            )
+            if active and not incident:
+                # A repeated manual pause must not hide an unresolved forced exit.
+                prior = conn.execute(
+                    """SELECT json_extract(value_json,'$.incident') FROM app_kv
+                       WHERE key='kill_switch' AND json_valid(value_json)
+                         AND json_extract(value_json,'$.active')=1"""
+                ).fetchone()
+                incident = prior[0] if prior else None
+            if incident in FORCED_EXIT_LOCKS:
+                payload.update(incident=incident, reason=FORCED_EXIT_LOCKS[incident])
+        conn.execute(
+            "INSERT OR REPLACE INTO app_kv (key, value_json, updated_at) VALUES ('kill_switch', ?, ?)",
+            (json.dumps(payload, ensure_ascii=False), now),
+        )
         if active:
-            self.save_okx_auto_config({"enabled": False})
+            # Missing means disabled. A damaged automation record must not prevent a freeze.
+            conn.execute(
+                """UPDATE app_kv SET value_json=json_set(value_json,'$.enabled',json('false')),
+                   updated_at=? WHERE key='okx_auto' AND json_valid(value_json)""",
+                (now,),
+            )
+        return payload
+
+    def set_kill_switch(self, active: bool, reason: str = "", mode: str | None = None) -> dict[str, Any]:
+        """P0-3: Two-state Kill Switch supporting BLOCK_NEW_ORDERS vs EMERGENCY_FLATTEN."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            payload = self._write_kill_switch(conn, active, reason, mode)
         return payload
 
     # --- Per-Market Sub-Account Circuit Breaker & Worker Job Ledger (F30 / F32) ---

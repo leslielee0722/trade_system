@@ -1057,6 +1057,8 @@ class PositionReconciler:
                 else round(float(p["quantity"]) * ct_val, 6),
                 "leverage": p.get("leverage"),
                 "liquidation_price": p.get("liquidation_price"),
+                "liquidation_penalty": p.get("liquidation_penalty"),
+                "ct_val": ct_val,
                 "inst_type": p.get("inst_type", "SWAP"),
                 "contracts": float(p["quantity"]),
                 "quantity": float(p["quantity"]),
@@ -1162,8 +1164,10 @@ class PositionReconciler:
                 if manual_live:
                     unsafe = unsafe_position(in_ex, in_loc["stop"])
                     entry = self.ledger.linked_entry(in_loc["position_id"])
-                    if not owned_live_position(self.ledger, self.adapter, entry, in_ex):
-                        unsafe = "实盘持仓与原始开仓成交的交易所编号或时间不符"
+                    if not entry or not in_ex["ct_val"] or in_ex["ct_val"] != entry["ct_val"]:
+                        unsafe = "实盘合约面值与开仓记录不符，请核实持仓数量"
+                    elif not owned_live_position(self.ledger, self.adapter, entry, in_ex):
+                        unsafe = unsafe or "实盘持仓与原始开仓成交的交易所编号或时间不符"
                     if unsafe or in_loc["inst_id"] != in_ex["inst_id"]:
                         has_issue = True
                         discrepancies.append(
@@ -1345,6 +1349,7 @@ class PositionReconciler:
                     "inst_id": x["inst_id"],
                     "direction": x["direction"],
                     "contracts": x["contracts"],
+                    "ct_val": x["ct_val"],
                     "position_id": (loc_map.get(k) or {}).get("position_id"),
                     "protected": x.get("protected_contracts"),
                     "mark_price": x.get("mark_price"),

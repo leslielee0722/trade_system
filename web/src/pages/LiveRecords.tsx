@@ -1,6 +1,7 @@
 import { ChevronDown } from "lucide-react";
 import type { LiveDesk } from "../api";
 import { amount, timeLabel, side, status } from "../utils/manualLiveState";
+import { orderForExecution } from "../utils/liveActivity";
 
 import type { DisplayTimezone } from "../types/navigation";
 
@@ -79,7 +80,7 @@ export function LiveRecords({
             <details>
               <summary>查看损益明细</summary>
               <p>
-                毛损益 {amount(p.gross)} · 结算损益 {amount(p.settled)} USDT
+                毛损益 {amount(p.gross, true)} · 结算损益 {amount(p.settled, true)} USDT
               </p>
               <p>费用按现金流列示，负数为支出，正数为收入。</p>
               {p.entry_order_id && (
@@ -108,7 +109,7 @@ export function LiveRecords({
         </article>
       ))}
       {confirmations.map((r, i) => {
-        const order = orders.find((o) => o.cl_ord_id === r.client_id);
+        const order = orderForExecution(desk, r);
         const receipt = order || r;
         return (
           <article className="activity-item" key={r.client_id || i}>

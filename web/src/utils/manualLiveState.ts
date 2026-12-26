@@ -107,8 +107,10 @@ export function validDesk(d: LiveDesk) {
         !d.orders.length &&
         !d.events.length)) &&
     (!d.reconcile || !("simulated" in d.reconcile) || d.reconcile.simulated === false) &&
-    d.confirmations.every((r) => validItem(r) && ["OPEN", "CLOSE"].includes(r.action)) &&
+    d.confirmations.every((r) => validItem(r) && ["OPEN", "CLOSE"].includes(r.action) &&
+      [r.client_id, r.exchange_ord_id, r.inst_id].every((id) => id == null || typeof id === "string")) &&
     d.closures.every((r) => r && Number.isFinite(r.realized_pnl) &&
+      (r.entry_order_id == null || typeof r.entry_order_id === "string") &&
       [r.entry_trade_ids, r.exit_order_ids, r.exit_trade_ids].every(
         (ids) => ids == null || (Array.isArray(ids) && ids.every((id) => typeof id === "string" && !!id)),
       ) && (r.bill_count == null || (Number.isSafeInteger(r.bill_count) && r.bill_count >= 0))) &&

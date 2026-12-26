@@ -586,7 +586,8 @@ export default function App() {
           ...prev,
           activityFilter: {
             venue: ctx.market ? (ctx.market === "A_SHARE" ? "AS01" : "OKX") : "ALL",
-            query: ctx.clOrdId ?? ctx.symbol ?? "",
+            query: ctx.receipt?.clOrdId ?? ctx.clOrdId ?? ctx.symbol ?? "",
+            receipt: ctx.receipt,
             signalMarket: ctx.market,
             signalDate: ctx.signalDate,
           },

@@ -12,6 +12,7 @@ import type {
   SettingsPageState,
 } from "../types/navigation";
 import { amount, liveStatus, openChoice, side, validCoverage, liveProtection } from "../utils/account";
+import { liveActivityRows } from "../utils/liveActivity";
 import {
   MARKET_LABELS,
   matchesSwapInstrument,
@@ -382,15 +383,8 @@ export function LiveActivity({
   onFilter?: (value: ActivityFilter) => void;
 }) {
   const { desk, readable } = live;
-  const query = filter?.query.trim().toUpperCase() ?? "";
-  const matches = (...values: (string | undefined)[]) =>
-    !query || values.some((v) => v?.toUpperCase().includes(query));
-  const records = readable
-    ? (desk?.confirmations.filter((r) =>
-        matches(r.symbol, r.inst_id, r.client_id, r.exchange_ord_id, liveStatus(r.state)),
-      ) ?? [])
-    : [];
-  const closures = readable ? (desk?.closures.filter((r) => matches(r.symbol)) ?? []) : [];
+  const query = filter?.query.trim();
+  const { records, closures, close, canCheck, message } = liveActivityRows(readable ? desk : undefined, filter);
   return (
     <section
       className={"panel activity account-rows live-records " + (compact ? "compact" : "")}
@@ -399,11 +393,17 @@ export function LiveActivity({
       <div className="between">
         <h2 className="row">
           <History size={17} />
-          {compact ? "最近实盘执行" : "实盘记录"}
+          {compact ? "最近实盘执行" : close ? "平仓进度" : "实盘记录"}
         </h2>
-        <button className="link-btn" onClick={() => onNavigate(compact ? "activity" : "orders")}>
-          {compact ? "全部记录" : "查看委托回报"} <ArrowRight size={14} />
-        </button>
+        {canCheck ? (
+          <button className="btn btn-sm" disabled={live.busy || live.reading} onClick={live.reconcile}>
+            核对实盘与保护单
+          </button>
+        ) : !filter?.receipt && (
+          <button className="link-btn" onClick={() => onNavigate(compact ? "activity" : "orders")}>
+            {compact ? "全部记录" : "查看委托回报"} <ArrowRight size={14} />
+          </button>
+        )}
       </div>
       <div className="automation-states">
         <span>执行方式</span>
@@ -414,9 +414,9 @@ export function LiveActivity({
         <div className="between activity-filter">
           <input
             type="search"
-            placeholder="搜索代码、合约或单号"
+            placeholder="代码、合约、单号或成交编号"
             aria-label="搜索实盘标的"
-            value={filter.query}
+            value={filter.receipt && filter.receipt.account !== desk?.account ? "" : filter.query}
             maxLength={64}
             onChange={(e) => onFilter({ venue: "OKX", query: e.target.value })}
           />
@@ -430,6 +430,8 @@ export function LiveActivity({
       )}
       {!readable ? (
         <p className="muted">账户核验后显示记录。</p>
+      ) : message ? (
+        <p className="warn-box" role="status">{message}</p>
       ) : (
         !records.length &&
         !closures.length && <p className="muted">{query ? "没有匹配的实盘记录" : "暂无实盘记录"}</p>

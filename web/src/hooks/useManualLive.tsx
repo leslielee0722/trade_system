@@ -4,7 +4,7 @@ import { DecisionDialog } from "../components/DecisionDialog";
 import { pendingOrders } from "../utils/format";
 import { liveOrders, liveCandidates } from "../utils/account";
 import { api, type DashboardPayload, type LiveChoice, type LiveDesk } from "../api";
-import type { CrossPageContext } from "../types/navigation";
+import type { CrossPageContext, LiveReceiptRef } from "../types/navigation";
 
 import { isPositive } from "../utils/inputs";
 
@@ -32,7 +32,7 @@ type Notice = {
   text: string;
   alarm?: boolean;
   verified?: boolean;
-  receipt?: { account: string; instId: string; clOrdId: string };
+  receipt?: LiveReceiptRef;
 };
 
 type Destination = {
@@ -55,7 +55,7 @@ function receiptDestination(
   if (execution && (execution.action === "CLOSE" || !order)) {
     return {
       page: "activity",
-      context: { market: execution.market, clOrdId },
+      context: { market: execution.market, receipt },
       label: execution.action === "CLOSE" ? "查看平仓进度" : "查看执行记录",
     };
   }

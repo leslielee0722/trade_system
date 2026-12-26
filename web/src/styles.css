@@ -2390,6 +2390,24 @@ html { scroll-padding-block-start: 78px; }
 .live-contract .live-stats:last-child { margin-bottom: 0; }
 .live-check p.live-disclosure { margin: 0; color: var(--amber); }
 .live-records details { margin-top: 12px; }
+.live-records .activity-item details { margin: 4px 0 0; }
+.live-records .activity-item summary {
+  position: relative;
+  color: var(--blue);
+  font-weight: 500;
+  min-height: 44px;
+}
+.live-records .activity-item details[open] summary::after { transform: rotate(225deg); }
+.live-records .activity-item details[open] { background: var(--bg-inset); border-radius: 8px; margin-inline: -10px; padding: 0 10px 10px; }
+.live-records .activity-item details p { margin: 0; padding: 3px 0; }
+.live-records .activity-item details p:has(code) {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  justify-content: space-between;
+}
+.live-records .activity-item details code { color: var(--text-0); }
 .live-records article small { margin-top: 4px; }
 .live-records p { font-size: 13px; }
 

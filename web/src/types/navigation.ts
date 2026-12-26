@@ -7,6 +7,9 @@ export type DisplayTimezone = "Asia/Shanghai" | "UTC";
 
 export type SnapshotLoadState = "LOADING" | "READY" | "INITIAL_ERROR" | "STALE_LOST";
 
+// This reference lives only in this window. It is never a submit token or part of a URL.
+export type LiveReceiptRef = { account: string; instId: string; clOrdId: string };
+
 export interface CrossPageContext {
   originPage?: PrimaryPage;
   originLabel?: string;
@@ -18,6 +21,7 @@ export interface CrossPageContext {
   jobId?: string;
   closeDate?: string;
   clOrdId?: string;
+  receipt?: LiveReceiptRef;
   pendingOnly?: boolean;
   section?:
     | "scan_job"
@@ -56,6 +60,7 @@ export interface SignalsPageState {
 export interface ActivityFilter {
   venue: "ALL" | "AS01" | "OKX";
   query: string;
+  receipt?: LiveReceiptRef;
   signalMarket?: Market;
   signalDate?: string;
 }

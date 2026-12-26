@@ -163,16 +163,33 @@ try {
   assert.equal(await closeRows.count(), 1);
   assert((await closeRows.first().innerText()).includes(closeKey));
   assert.equal(await button("关闭操作结果").count(), 0);
+  assert.equal(await page.getByText("查看损益明细", { exact: true }).count(), 0);
+  await button("核对实盘与保护单").waitFor();
+  await checkWidths("live-close-progress");
   await page.goBack();
   await page.locator('main[data-page="workbench"]').waitFor();
   assert.equal(await button("确认实盘下单").count(), 0);
-  await click("返回模拟盘");
-  await click("切换到 OKX 实盘");
-  await page
-    .getByText(/平仓已提交/)
-    .first()
-    .waitFor();
+  await page.goForward();
+  await button("核对实盘与保护单").waitFor();
+  assert.equal(await page.getByLabel("搜索实盘标的").inputValue(), closeKey);
   await click("核对实盘与保护单");
+  await page.getByText(/仓位已核实关闭/).waitFor();
+  const linked = page.getByText("查看损益明细", { exact: true });
+  await linked.waitFor();
+  assert.equal(await closeRows.count(), 2);
+  assert.equal(await page.getByLabel("搜索实盘标的").inputValue(), closeKey);
+  assert.equal(await button("核对实盘与保护单").count(), 0);
+  await linked.click();
+  await page.getByText("EXIT-1", { exact: true }).waitFor();
+  await page.getByText("已核对 3 条 OKX 账单", { exact: true }).waitFor();
+  await checkWidths("live-close-matched");
+  await click("返回模拟盘");
+  assert(!((await page.locator("main").innerText()).includes(closeKey)));
+  await click("切换到 OKX 实盘");
+  await page.getByLabel("搜索实盘标的").waitFor();
+  assert.equal(await page.getByLabel("搜索实盘标的").inputValue(), "");
+  await page.goBack();
+  await page.locator('main[data-page="workbench"]').waitFor();
   await page.getByText(/仓位已核实关闭/).waitFor();
   await page.getByText(/平仓均价.+净损益 -?\d+\.\d{2,8} USDT/).waitFor();
   await page.getByText(/上次对账.+北京时间/).waitFor();

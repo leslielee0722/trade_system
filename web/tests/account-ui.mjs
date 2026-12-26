@@ -214,6 +214,56 @@ try {
     );
   }
   mark("11 个页面 × 5 种宽度，切盘保持原页、导航、网址和切换位置");
+  // A closed position can be the venue's stop rather than the user's request.
+  // A receipt must never acquire the P&L of a different exit for the same symbol.
+  const activityBefore = structuredClone(manualDesk);
+  const verified = {
+    ...manualDesk.confirmations[0], action: "CLOSE", state: "CLOSED",
+    client_id: "CLIENT-412", exchange_ord_id: "VENUE-57",
+  };
+  const closed = {
+    ...manualDesk.closures[0], symbol: "NVDA", direction: "LONG", exit_reason: "EXCHANGE_CLOSE",
+    entry_order_id: "ENTRY-55", entry_trade_ids: ["BUY-554"], exit_order_ids: ["VENUE-57"],
+    exit_trade_ids: ["FILL-991"], bill_count: 3, realized_pnl: 12.34, penalty: 0,
+  };
+  manualDesk.confirmations = [
+    verified,
+    { ...verified, state: "CLOSE_UNVERIFIED", client_id: "MISMATCH-1" },
+    { ...verified, direction: "SHORT", client_id: "SHORT-1" },
+    { ...verified, client_id: "OTHER-EXIT", exchange_ord_id: "VENUE-5" },
+    { ...verified, client_id: "OTHER-STOP", exchange_ord_id: "VENUE-99" },
+    { ...verified, client_id: "DUPLICATE", exchange_ord_id: "VENUE-88" },
+    { ...verified, client_id: "AMBIGUOUS-A", exchange_ord_id: "VENUE-570" },
+    { ...verified, client_id: "AMBIGUOUS-B", exchange_ord_id: "VENUE-570" },
+  ];
+  manualDesk.closures = [
+    closed,
+    { ...closed, exit_order_ids: ["VENUE-570"], exit_trade_ids: ["FILL-992"], realized_pnl: 45 },
+    { ...closed, exit_order_ids: ["VENUE-88"], exit_trade_ids: ["FILL-993"] },
+    { ...closed, exit_order_ids: ["VENUE-88"], exit_trade_ids: ["FILL-994"] },
+    { ...closed, exit_order_ids: ["VENUE-99"], exit_trade_ids: ["FILL-995"], exit_reason: "EXCHANGE_LIQUIDATION" },
+  ];
+  await go("activity", ".activity");
+  await liveMode();
+  const recordQuery = page.getByLabel("搜索实盘标的");
+  const pnl = page.getByText("查看损益明细", { exact: true });
+  for (const id of ["client-412", "FILL-991"]) {
+    await recordQuery.fill(id);
+    assert.equal(await pnl.count(), 1, id);
+    assert.match(await page.locator(".live-records").innerText(), /净损益 12\.34/);
+    assert(!page.url().includes(id));
+  }
+  for (const id of ["MISMATCH-1", "OTHER-EXIT", "OTHER-STOP", "SHORT-1", "DUPLICATE", "AMBIGUOUS-A"]) {
+    await recordQuery.fill(id);
+    assert.equal(await page.locator(".live-records article").count(), 1);
+    assert.equal(await pnl.count(), 0, id);
+  }
+  await recordQuery.fill("FILL-992");
+  assert.match(await page.locator(".live-records").innerText(), /净损益 45\.00/);
+  await paperMode();
+  assert(!/FILL-99|CLIENT-412/.test(await page.locator("main").innerText()));
+  Object.assign(manualDesk, activityBefore);
+  mark("客户单号关联已核实的唯一平仓，按成交编号查损益，排除相似单号、其他方向和非手工退出");
   await go("workbench", ".market-board");
   await liveMode();
   assert(await button("核对开仓").first().isDisabled());

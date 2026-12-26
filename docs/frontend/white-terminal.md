@@ -8,6 +8,8 @@
 | 操作面板 | [放大图表](images/terminal-chart-390.png) | [逐笔确认](images/terminal-live-check-390.png) · [平仓核销](images/terminal-live-closed-390.png) |
 | 成交回执 | [模拟执行](images/terminal-paper-activity-390.png) | [核对本笔持仓与止损](images/terminal-live-receipt-390.png) |
 
+实盘主动平仓后，在[平仓进度](images/terminal-live-close-progress-390.png)中直接核对。匹配成功后可在原页[查看成交与账单](images/terminal-live-close-matched-390.png)。
+
 截图使用生产构建与虚构账户、行情和持仓。真实系统的操作步骤见[使用指南](README.md)。[早期原型](prototype.html)仅用于比较布局。
 
 ## 从概览到核对

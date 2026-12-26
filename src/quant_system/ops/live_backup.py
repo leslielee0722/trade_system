@@ -94,7 +94,11 @@ def _inventory(path: Path):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or not REQUIRED <= tables:
+        if (
+            db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+            or db.execute("PRAGMA foreign_key_check").fetchone()
+            or not REQUIRED <= tables
+        ):
             raise ValueError("实盘账本缺表或完整性错误")
         if db.execute(
             "SELECT 1 FROM oms_orders WHERE simulated!=0 OR simulated IS NULL LIMIT 1"

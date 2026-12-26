@@ -2,25 +2,32 @@
 
 from __future__ import annotations
 
-from contextlib import closing
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import tarfile
 import tempfile
-from uuid import uuid4
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import requests
 
-from quant_system.ops.live_backup import snapshot_live, verify_live
 from quant_system._vendor.ptrade import store as paper_store
 from quant_system._vendor.ptrade.config import load_config as load_paper_config
+from quant_system.ops.live_backup import snapshot_live, verify_live
+from quant_system.ops.restore_safety import (
+    ESSENTIAL,
+    PRIMARY,
+    SHADOW,
+    rehearse_controls,
+    table_digests,
+)
 
 
 def _bundle_dir(override=None) -> Path:
@@ -89,6 +96,10 @@ def _safe_sqlite_copy(src: Path, dst: Path) -> int:
                 copy.execute("PRAGMA secure_delete=ON")
                 copy.execute("DELETE FROM auth_sessions")
                 copy.commit()
+                if copy.execute("SELECT 1 FROM auth_sessions LIMIT 1").fetchone():
+                    raise RuntimeError("备份仍含登录记录")
+            if copy.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("账本存在无效关联")
             if "positions" in tbls:
                 return int(copy.execute("SELECT COUNT(*) FROM positions").fetchone()[0])
             if "shadow_windows" in tbls:
@@ -325,8 +336,12 @@ def verify_encrypted_backup_restore(
         extract_dir = tmp_dir / "restored"
         extract_dir.mkdir(parents=True, exist_ok=True)
         with tarfile.open(tar_target, "r:gz") as tf:
+            seen = set()
             for member in tf.getmembers():
                 member_dest = (extract_dir / member.name).resolve()
+                if member_dest in seen:
+                    raise ValueError("备份内含重复路径")
+                seen.add(member_dest)
                 if not member_dest.is_relative_to(extract_dir.resolve()) or not (member.isdir() or member.isfile()):
                     raise ValueError(f"Unsafe tar member path rejected: {member.name}")
             tf.extractall(extract_dir, filter="data")
@@ -349,39 +364,41 @@ def verify_encrypted_backup_restore(
         sqlite_checks: dict[str, Any] = {}
         row_parity: dict[str, dict[str, Any]] = {}
 
-        for db_name, tables in (
-            ("ledger.db", ("positions", "oms_orders", "strategy_intents", "worker_job_runs", "paper_decisions", "order_fills")),
-            ("shadow_ledger.db", ("shadow_windows", "shadow_batches")),
-        ):
+        for db_name, tables in (("ledger.db", PRIMARY), ("shadow_ledger.db", SHADOW)):
             r_db = extract_dir / db_name
-            if not r_db.exists():
+            source = Path(source_data_dir) / db_name if source_data_dir is not None else None
+            if source is not None and r_db.is_file() != source.is_file():
+                row_parity[db_name] = {"exact_match": False, "error": "DATABASE_MISSING"}
+            if not r_db.is_file():
                 continue
-            with closing(sqlite3.connect(f"file:{r_db.resolve()}?mode=ro", uri=True)) as conn:
+            with closing(sqlite3.connect(r_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
                 ic = conn.execute("PRAGMA integrity_check").fetchall()
-                existing_tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                counts = {
-                    t: int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
-                    for t in tables
-                    if t in existing_tbls
+                existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                included = tuple(t for t in tables if t in existing)
+                required = ESSENTIAL if db_name == "ledger.db" else set(SHADOW)
+                counts = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in included}
+                sqlite_checks[db_name] = {
+                    "integrity_ok": (
+                        ic == [("ok",)] and required <= existing
+                        and conn.execute("PRAGMA foreign_key_check").fetchone() is None
+                    ),
+                    "table_counts": counts,
                 }
-            sqlite_checks[db_name] = {
-                "integrity_ok": ic == [("ok",)],
-                "table_counts": counts,
+                if source is None or not source.is_file():
+                    continue
+                restored = table_digests(conn, included)
+            with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True)) as sconn:
+                sconn.execute("BEGIN")
+                current = {r[0] for r in sconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                relevant = tuple(t for t in tables if t in current)
+                s_counts = {t: sconn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in relevant}
+                reference = table_digests(sconn, relevant)
+            row_parity[db_name] = {
+                "source_counts": s_counts,
+                "restored_counts": counts,
+                "changed_tables": [t for t in tables if restored.get(t) != reference.get(t)],
+                "exact_match": s_counts == counts and restored == reference,
             }
-            if source_data_dir is not None and (Path(source_data_dir) / db_name).exists():
-                s_db = Path(source_data_dir) / db_name
-                with closing(sqlite3.connect(f"file:{s_db.resolve()}?mode=ro", uri=True)) as sconn:
-                    s_tbls = {r[0] for r in sconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                    s_counts = {
-                        t: int(sconn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
-                        for t in tables
-                        if t in s_tbls
-                    }
-                row_parity[db_name] = {
-                    "source_counts": s_counts,
-                    "restored_counts": counts,
-                    "exact_match": s_counts == counts,
-                }
 
         funding_dir_restored = extract_dir / "okx_funding"
         funding_files_restored = (
@@ -400,6 +417,7 @@ def verify_encrypted_backup_restore(
         if funding_files_restored:
             import numpy as np
             import pandas as pd
+
             from quant_system.data.funding_archiver import COLUMNS as archive_columns
 
             for fp in funding_files_restored:
@@ -447,8 +465,11 @@ def verify_encrypted_backup_restore(
         live_ok, live_count = verify_live(
             extract_dir, Path(source_data_dir) if source_data_dir is not None else None
         )
+        # Compare the original data before applying any controls to the disposable copy.
+        controls = rehearse_controls(extract_dir / "ledger.db")
         all_sqlite_ok = (
-            "ledger.db" in sqlite_checks
+            controls["controls_verified"]
+            and "ledger.db" in sqlite_checks
             and credit_ok
             and live_ok
             and all(v["integrity_ok"] for v in sqlite_checks.values())
@@ -460,6 +481,7 @@ def verify_encrypted_backup_restore(
             "bundle_file": b_path.name,
             "bundle_sha256": _sha256_file(b_path),
             "decrypted_fernet": decrypted,
+            **controls,
             "credit_paper_verified": bool(credit_restored) and credit_ok,
             "live_ledger_count": live_count,
             "live_ledgers_verified": bool(live_count) and live_ok,
@@ -477,6 +499,6 @@ def verify_encrypted_backup_restore(
             else "SAME_HOST_ISOLATED_TEMPDIR",
             "second_independent_host_verified": bool(second_independent_host),
             "dr_gate_passed": bool(
-                second_independent_host and all_sqlite_ok and all_parity_ok and funding_archive_verified
+                second_independent_host and decrypted and all_sqlite_ok and all_parity_ok and funding_archive_verified
             ),
         }

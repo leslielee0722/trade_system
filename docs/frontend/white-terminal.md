@@ -64,4 +64,6 @@ TERMINAL_SCREENSHOTS="$PWD/reports/integration/white-terminal" npm --prefix web 
 
 [日常流程](../../web/tests/daily-ui.mjs)、[终端检查](../../web/tests/terminal-ui.mjs)、[执行记录](../../web/tests/execution-ui.mjs)、[异常与恢复](../../web/tests/reliability-ui.mjs)和[账户切换](../../web/tests/account-ui.mjs)均使用隔离测试数据。覆盖 12 个视图，每个视图检查 320、390、768、1024、1440 像素五种宽度。账户切换单独对照 11 个页面在两个账户下的导航、布局和访问边界。保存截图时，`account-review.json` 记录双向切换结果，`browser_results.json` 记录布局检查，`reliability.json` 记录交互与异常场景。预期内的写入由测试代码接收，其他交易请求会导致检查失败。
 
+如需在 WebKit 下复验切盘和确认面板，先用 `web/node_modules/.bin/playwright-core install webkit` 安装对应浏览器，再运行 `TERMINAL_BROWSER=webkit node web/tests/account-ui.mjs`。测试会从张数输入框向前和向后移动，检查「取消」和「刷新信号」可到达，未勾选时跳过禁用的提交按钮，按 `Esc` 取消后回到原入口。
+
 使用 `./scripts/run_paper_e2e.sh` 在临时目录复验应用登录、模拟成交和逐笔确认。实盘流程使用模拟交易网关，不需要生产账户或交易所密钥。加 `--full` 可运行完整测试集。

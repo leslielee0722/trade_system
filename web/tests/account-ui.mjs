@@ -1,10 +1,12 @@
 // These tests use the built site, local fixtures and no network access to an exchange.
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
-import { chromium } from "playwright-core";
+import { chromium, webkit } from "playwright-core";
 import { base, snapshot, manualDesk, paperOrders, interceptTerminal } from "./terminal-fixtures.mjs";
 
-const browser = await chromium.launch({ channel: "chrome" });
+const browser = process.env.TERMINAL_BROWSER === "webkit"
+  ? await webkit.launch()
+  : await chromium.launch({ channel: "chrome" });
 const output = process.env.TERMINAL_SCREENSHOTS;
 if (output) await mkdir(output, { recursive: true });
 const errors = [];
@@ -310,10 +312,26 @@ try {
   assert.equal(await view(), "signals");
   assert.equal(await slider.inputValue(), "2");
   assert(Math.abs((await page.evaluate(() => scrollY)) - positionBefore) < 2);
-  await button("预检与下单").click();
-  assert.equal(await review.getByLabel("实盘合约张数").inputValue(), "");
+  const reviewTrigger = button("预检与下单");
+  await reviewTrigger.press("Enter");
+  const quantity = review.getByLabel("实盘合约张数");
+  assert.equal(await quantity.inputValue(), "");
+  const expectFocus = async (target) =>
+    assert(await target.evaluate((el) => el === document.activeElement), `Expected focus on ${target}`);
+  // WebKit can skip buttons between text inputs and leave the dialog even before its last control.
+  await quantity.press("Shift+Tab");
+  await expectFocus(button("取消", review));
+  await page.keyboard.press("Tab");
+  await expectFocus(quantity);
+  await page.keyboard.press("Tab");
+  await expectFocus(button("刷新信号", review));
+  await button("预检实盘委托", review).press("Tab");
+  await expectFocus(button("暂停开仓", review));
+  await page.keyboard.press("Shift+Tab");
+  await expectFocus(button("预检实盘委托", review));
   await page.keyboard.press("Escape");
   await review.waitFor({ state: "detached" });
+  await expectFocus(reviewTrigger);
   assert.equal(await page.locator(".mode-switch [aria-pressed=true]").textContent(), "实盘");
   await button("查看同标的实盘记录").click();
   const activitySearch = page.getByLabel("搜索实盘标的");
@@ -656,8 +674,21 @@ try {
   await contracts.fill("2");
   await button("预检实盘委托").click();
   const consent = page.getByRole("checkbox", { name: /使用真实资金/ });
-  await consent.check();
-  assert(await button("确认实盘下单").isEnabled());
+  await consent.waitFor();
+  await waitFrames();
+  const submitLive = button("确认实盘下单", review);
+  assert(await submitLive.isDisabled());
+  await consent.press("Tab");
+  await expectFocus(button("暂停开仓", review));
+  await page.keyboard.press("Shift+Tab");
+  await expectFocus(consent);
+  await page.keyboard.press("Space");
+  assert(await submitLive.isEnabled());
+  await page.keyboard.press("Tab");
+  await expectFocus(submitLive);
+  await page.keyboard.press("Shift+Tab");
+  await expectFocus(consent);
+  mark("键盘在确认面板内逐项往返，跳过禁用的提交，取消后回到原按钮");
   const visibility = async (hidden) =>
     page.evaluate((hidden) => {
       Object.defineProperty(document, "hidden", { value: hidden, configurable: true });

@@ -47,23 +47,37 @@ export function useModalFocus(
     for (const item of hidden.keys()) item.setAttribute("aria-hidden", "true");
 
     const handleKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || event.isComposing || node.closest("[inert]")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         if (!dismissal.current.busy) dismissal.current.onDismiss();
         return;
       }
-      if (event.key !== "Tab") return;
+      if (event.key !== "Tab" || event.ctrlKey || event.metaKey) return;
+      // WebKit may skip buttons by default, so checking only the first and last
+      // controls can let Tab leave the panel midway through an order.
+      event.preventDefault();
       const targets = Array.from(
         node.querySelectorAll<HTMLElement>(
           'button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], summary, [tabindex="0"]',
         ),
-      ).filter((el) => el.tabIndex >= 0 && el.getClientRects().length && !el.closest("[inert]"));
-      const index = targets.findIndex((el) => el === document.activeElement);
-      if (index < 0 || (event.shiftKey ? index === 0 : index === targets.length - 1)) {
-        event.preventDefault();
-        (targets[event.shiftKey ? targets.length - 1 : 0] ?? node).focus();
-      }
+      ).filter(
+        (el) =>
+          el.tabIndex >= 0 &&
+          !el.matches(":disabled") &&
+          !el.closest("[inert]") &&
+          el.getClientRects().length &&
+          getComputedStyle(el).visibility === "visible",
+      );
+      if (event.shiftKey) targets.reverse();
+      const current = document.activeElement;
+      const direction = event.shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+      // A newly rendered preview starts at a reading position with tabIndex -1.
+      const next =
+        current && node.contains(current)
+          ? targets.find((target) => current.compareDocumentPosition(target) & direction)
+          : undefined;
+      (next ?? targets[0] ?? node).focus();
     };
     document.addEventListener("keydown", handleKey);
     return () => {

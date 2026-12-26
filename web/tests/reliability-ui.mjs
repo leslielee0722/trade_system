@@ -670,6 +670,9 @@ try {
       stop: ticketMode === "stop" ? 148 : ticketMode==="stop_change"?138.21:138.11,
       account: ticketMode==="account" ? "其他账户" : manualDesk.account,
       server_time: Date.now()/1000, pos_side: "net", ct: choice.action==="CLOSE"?0.01:1,
+      available:ticketMode==="cash"?147.6:1000, risk_equity:ticketMode==="budget"?100:1000,
+      risk_fx_usd:ticketMode==="fx"?0.98:1,
+      signal_deadline:manualDesk.signals[0].signal_deadline + (ticketMode==="window"?60:0),
       friction:0.3, loss_cap:12, mark:147, min_size: 1, lot:0.01,tick:"0.01",
       max_contracts:ticketMode==="capacity"?0.1:10,fee_rate:0.0005,exposure:ticketMode==="exposure"?200:0,
       depth:ticketMode==="depth"?0.1:5,
@@ -688,17 +691,28 @@ try {
   for (const [status, warning] of [
     ["STALE","实盘巡检未通过"],
     ["PENDING_RECONCILIATION","实盘委托待核实"],
+    ["SIGNAL_UNAVAILABLE","实盘信号无法核实"],
+    ["PROTECTION_PENDING","实盘持仓已变化"],
     ["ORPHANED_BOOK","实盘仍有持仓或未决委托"],
     ["PAUSED","实盘已禁止新开仓"]
   ]) {
-    snapshot.manual_live_monitor={status};
+    snapshot.manual_live_monitor={status,candidate_count:3};
     await resume();
     await page.getByText(warning,{exact:false}).first().waitFor();
     assert(await button("查看实盘状态").isVisible());
+    assert.equal(await button("查看实盘信号").count(),0);
   }
-  snapshot.manual_live_monitor={status:"MATCHED"};
+  snapshot.manual_live_monitor={status:"MATCHED",candidate_count:2};
   await resume();
   await button("查看实盘状态").waitFor({state:"hidden"});
+  await page.getByText("OKX 实盘有 2 个候选信号待查看").waitFor();
+  await button("查看实盘信号").click();
+  await page.getByText(/最迟有效至/).first().waitFor();
+  assert.equal(ticketRequests,0);
+  await go("", ".market-board");
+  snapshot.manual_live_monitor={status:"MATCHED",candidate_count:0};
+  await resume();
+  await button("查看实盘信号").waitFor({state:"hidden"});
   assert.equal(ticketRequests,0);
   mark("模拟盘首页提示实盘巡检失联、回执待核、密钥缺失与主动暂停，不自动触发预检");
   const liveMode = button("切换到 OKX 实盘");
@@ -715,7 +729,7 @@ try {
   assert.equal(ticketRequests, 0);
   await size.fill("1");
   for (const scenario of ["wrong","instrument","date","limit","stop","account","risk","capacity",
-                          "depth","amount","understated","stop_change","exposure"]) {
+                          "depth","amount","understated","stop_change","exposure","cash","budget","fx","window"]) {
     ticketMode = scenario;
     const pending = page.waitForResponse(previewPath);
     await precheck.click();

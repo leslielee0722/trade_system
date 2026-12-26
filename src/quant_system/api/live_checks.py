@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import sqlite3
 import time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
@@ -11,14 +13,19 @@ import pandas as pd
 from fastapi import HTTPException
 
 from quant_system.core.models import Direction, Market, Timeframe
-from quant_system.data.contract_catalog import executable_signal, is_verified_okx_swap_source
+from quant_system.data.contract_catalog import (
+    executable_signal,
+    is_verified_okx_swap_source,
+)
 from quant_system.execution.live_account import (
     AccountBlocked,
     checked_account,
     daily_risk,
     drawdown_lock,
     event,
+    holdings_verified,
     monitor_fresh,
+    own_funds,
     venue_pending,
 )
 from quant_system.execution.live_supervision import reconcile_live
@@ -41,7 +48,19 @@ def require(condition, message):
         raise HTTPException(409, message)
 
 
+class SignalUnavailable(AccountBlocked):
+    """Block new risk without hiding existing positions or their exit path."""
+
+
 def candidates(ledger):
+    # Materialize the complete set before permitting any choice from it.
+    try:
+        return list(_current_signals(ledger))
+    except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, AttributeError) as exc:
+        raise SignalUnavailable("实盘信号数据无法核实，已暂停开仓。仍可核对持仓和平仓") from exc
+
+
+def _current_signals(ledger):
     """Read the latest durable scan, including scans published by a separate worker."""
     cfg = ledger.config
     minimum = ledger.get_okx_auto_config()["min_tier"]
@@ -62,10 +81,33 @@ def candidates(ledger):
         ):
             continue
         for row in ledger.list_scan_symbol_results(job["latest_attempt_id"]):
+            if row["status"] != "SIGNAL_APPROVED":
+                continue
             s = row.get("signal") or {}
             if (
-                row["status"] != "SIGNAL_APPROVED"
-                or s.get("approved") is not True
+                row["market"] != market.value
+                or row["job_id"] != job["job_id"]
+                or row["attempt_id"] != job["latest_attempt_id"]
+                or not isinstance(s, dict)
+                or not isinstance(s.get("symbol"), str)
+                or not s.get("symbol")
+                or not isinstance(s.get("signal_date"), str)
+                or not isinstance(s.get("confirmed_at"), str)
+                or any(
+                    s.get(k) is not None and not isinstance(s.get(k), str) for k in ("strategy", "reason")
+                )
+                or any(
+                    type(s.get(k)) not in (int, float) or not math.isfinite(s[k]) or s[k] <= 0
+                    for k in ("entry_price", "stop_price", "signal_atr")
+                )
+                or (
+                    s.get("timeframe") == "1D"
+                    and not job["target_close_date"] == row.get("last_bar_date") == s["signal_date"]
+                )
+            ):
+                raise ValueError("inconsistent scan evidence")
+            if (
+                s.get("approved") is not True
                 or s.get("conviction_tier") not in live_tiers
                 or s.get("expired")
                 or s.get("block_reason")
@@ -93,7 +135,14 @@ def candidates(ledger):
                 or now >= confirmed + period
             ):
                 continue
-            yield {**s, "attempt_id": job["latest_attempt_id"]}
+            yield {
+                **s,
+                "attempt_id": job["latest_attempt_id"],
+                "signal_revision": hashlib.sha256(
+                    json.dumps(s, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+                ).hexdigest(),
+                "signal_deadline": (confirmed + period).timestamp(),
+            }
 
 
 def positive(value):
@@ -129,6 +178,7 @@ def verify_open_locks(source, book, market):
         "系统风险锁生效，禁止新增实盘仓位",
     )
     require(monitor_fresh(book, source), "实盘后台核对未就绪或超过 120 秒，禁止新增仓位")
+    require(holdings_verified(book), "实盘仓位变化后尚未完成保护核对，禁止新增仓位")
 
 
 def fresh_timestamp(ts):
@@ -167,6 +217,24 @@ def verify_contract(spec, market, inst):
     )
 
 
+def market_restriction(source, book, signal, positions):
+    """Local eligibility only. Preview still requires a fresh, private exchange check."""
+    market = Market(signal["market"])
+    settings = book.config.markets[market]
+    if signal["symbol"] not in settings.universe.all_symbols:
+        return "该标的不在交易池"
+    if signal["direction"] != Direction.LONG.value and not settings.allow_short:
+        return "该市场禁止做空"
+    if source.get_market_halt(market)["active"] or book.get_market_halt(market)["active"]:
+        return "市场风险锁生效"
+    if sum(p["market"] == market.value for p in positions) >= settings.max_open_positions:
+        return "该市场已达持仓上限"
+    if market == Market.US_STOCK and book.config.framework.enforce_us_swap_liquidity_hours:
+        if not is_session_open(market, pd.Timestamp.now(tz="UTC")):
+            return "美股非主力交易时段"
+    return ""
+
+
 def check_open(source, book, adapter, req, limits, previous=None, *, before_dispatch=None):
     market = Market(req.market)
     fw = book.config.framework
@@ -182,7 +250,7 @@ def check_open(source, book, adapter, req, limits, previous=None, *, before_disp
         None,
     )
     require(
-        signal and req.symbol in book.config.markets[market].universe.all_symbols,
+        signal,
         "该信号已失效、扫描不完整或不在交易池，请刷新",
     )
     last_exit = book.last_exits().get((req.market, req.symbol, req.direction.value))
@@ -191,21 +259,13 @@ def check_open(source, book, adapter, req, limits, previous=None, *, before_disp
         or pd.to_datetime(last_exit, utc=True) < pd.to_datetime(signal["confirmed_at"], utc=True),
         "已平仓，请等待新的同向信号",
     )
+    existing = book.list_positions(status="OPEN", market=market)
+    restriction = market_restriction(source, book, signal, existing)
+    require(not restriction, restriction)
     require(
-        req.direction == Direction.LONG or book.config.markets[market].allow_short,
-        "该市场禁止做空",
-    )
-    require(
-        not any(p["symbol"] == req.symbol for p in book.list_positions(status="OPEN", market=market)),
+        not any(p["symbol"] == req.symbol for p in existing),
         "本标的已有实盘持仓，请核对后再操作",
     )
-    require(
-        len(book.list_positions(status="OPEN", market=market))
-        < book.config.markets[market].max_open_positions,
-        "该市场已达持仓上限",
-    )
-    if market == Market.US_STOCK and fw.enforce_us_swap_liquidity_hours:
-        require(is_session_open(market, pd.Timestamp.now(tz="UTC")), "美股非主力交易时段")
     if before_dispatch:
         inst = previous["inst_id"]
         adapter.invalidate_spec(inst)
@@ -225,16 +285,11 @@ def check_open(source, book, adapter, req, limits, previous=None, *, before_disp
         "已有同合约持仓，禁止重复开仓",
     )
     balance = adapter.get_account_balance()
-    require(balance.get("simulated") is False, "账户环境不匹配")
+    wallet, available = own_funds(balance, checked)
     equity = positive(balance["total_eq_usd"])
-    wallets = [r for r in balance["details"] if r["ccy"] == "USDT"]
-    require(len(wallets) == 1, "缺少唯一可核实的 USDT 账户余额")
-    wallet = wallets[0]
-    available = positive(wallet["avail_bal"])
-    # totalEq is USD. Never enlarge the USDT budget when USDT trades below par.
-    risk_fx_usd = max(
-        1.0, positive(positive(wallet.get("eq_usd") or 0) / positive(wallet.get("eq") or 0))
-    )
+    # Other currencies and a depegged USDT cannot enlarge the risk budget.
+    risk_fx_usd = max(1.0, positive(wallet["eq_usd"] / wallet["eq"]))
+    risk_equity = min(equity, wallet["eq_usd"])
     daily = daily_risk(book, equity)
     # The last check runs after the OMS has reserved exactly one entry for this ticket.
     reserved = 0
@@ -329,7 +384,7 @@ def check_open(source, book, adapter, req, limits, previous=None, *, before_disp
     budget = min(fw.initial_risk_pct_for(market), fw.idea_max_risk_pct)
     if signal.get("risk_budget_pct") is not None:
         budget = min(budget, positive(signal["risk_budget_pct"]) / 100)
-    unit_cap = equity * budget / risk_fx_usd
+    unit_cap = risk_equity * budget / risk_fx_usd
     require(loss <= unit_cap, "超过实盘单笔风险上限")
     positions = book.list_positions(status="OPEN")
     marks = {x["inst_id"]: positive(x["mark_price"]) for x in report["coverage"]}
@@ -351,7 +406,7 @@ def check_open(source, book, adapter, req, limits, previous=None, *, before_disp
         risk += (abs(current - existing_stop) + max(current, existing_stop) * exit_rate) * positive(
             p["quantity"]
         )
-    portfolio_room = equity * fw.max_portfolio_risk_pct / risk_fx_usd - risk
+    portfolio_room = risk_equity * fw.max_portfolio_risk_pct / risk_fx_usd - risk
     daily_room = (equity - daily["peak"] * (1 - limits.max_daily_drawdown_pct / 100)) / risk_fx_usd - risk
     high = positive(book.get_global_hwm()["high_water_mark"])
     lifetime_room = (equity - high * (1 - fw.drawdown_halt_pct)) / risk_fx_usd - risk
@@ -409,9 +464,12 @@ def check_open(source, book, adapter, req, limits, previous=None, *, before_disp
         "available": available,
         "loss_cap": loss_cap,
         "risk_fx_usd": risk_fx_usd,
+        "risk_equity": risk_equity,
         "conviction_tier": signal["conviction_tier"],
         "conviction_score": float(signal.get("conviction_score") or 0),
         "signal_date": signal["signal_date"],
+        "signal_deadline": signal["signal_deadline"],
+        "signal_revision": signal["signal_revision"],
         "strategy": signal.get("strategy", ""),
         "reason": signal.get("reason", ""),
     }

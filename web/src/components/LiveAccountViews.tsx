@@ -71,7 +71,7 @@ export function LiveMetrics({ live, onNavigate }: Context) {
   );
 }
 
-export function LiveCandidates({ live, onNavigate }: Context) {
+export function LiveCandidates({ live, onNavigate, tz }: Context) {
   const { signals, desk, busy, noOpen } = live;
   return (
     <section
@@ -116,6 +116,8 @@ export function LiveCandidates({ live, onNavigate }: Context) {
               <small>
                 {MARKET_LABELS[s.market]} · {s.signal_date}
               </small>
+              {s.restriction ? <small className="amber">{s.restriction}</small> :
+                <small>最迟有效至 <TimeText value={new Date(s.signal_deadline * 1000).toISOString()} tz={tz} compact={false} /></small>}
               <div className="candidate-prices">
                 <span>参考 {amount(s.entry_price)}</span>
                 <span>止损 {amount(s.stop_price)}</span>
@@ -125,7 +127,7 @@ export function LiveCandidates({ live, onNavigate }: Context) {
               type="button"
               className="btn btn-sm"
               aria-haspopup="dialog"
-              disabled={noOpen || busy}
+              disabled={noOpen || busy || !!s.restriction}
               onClick={() => live.choose(openChoice(s))}
             >
               核对开仓

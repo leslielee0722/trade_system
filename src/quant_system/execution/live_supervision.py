@@ -20,6 +20,7 @@ from quant_system.execution.live_account import (
     get_state,
     live_book,
     live_credentials,
+    own_funds,
     save_state,
     venue_pending,
 )
@@ -246,10 +247,17 @@ def watch_live_account(source, store, *, adapter_factory=None):
                 if problem and not book.get_kill_switch()["active"]:
                     book.set_kill_switch(True, problem, mode="BLOCK_NEW_ORDERS")
                     event(book, "FROZEN", "MONITOR", reasons=["DRAWDOWN"])
+                # Entry restrictions never suppress supervision or confirmation to exit.
+                restriction = access_warning(identity)
+                if not restriction:
+                    try:
+                        own_funds(balance, identity)
+                    except AccountBlocked as exc:
+                        restriction = str(exc)
                 state = {
                     "status": report["status"],
                     "at": start,
-                    "access": access_warning(identity),
+                    "access": restriction,
                     "issues": [d["type"] for d in report["discrepancies"]],
                 }
             except Exception:
@@ -266,7 +274,7 @@ def watch_live_account(source, store, *, adapter_factory=None):
             )
             old = get_state(book, "live_monitor")
             save_state(book, "live_monitor", state)
-            if old.get("status") != state["status"] or old.get("issues") != state["issues"]:
+            if any(old.get(k) != state.get(k) for k in ("status", "issues", "access")):
                 event(book, "MONITOR", "WORKER", **state)
             return state
     except AccountBlocked:

@@ -6,10 +6,20 @@ import json
 
 import pandas as pd
 
+from quant_system.api.live_checks import (
+    SignalUnavailable,
+    candidates,
+    market_restriction,
+)
 from quant_system.execution.live_account import (
     AccountBlocked,
+    LiveLimits,
+    dashboard_watch,
     drawdown_lock,
     get_state,
+    holdings_verified,
+    live_book,
+    live_credentials,
     monitor_fresh,
     risk_snapshot,
     venue_pending,
@@ -28,19 +38,7 @@ def pending_closes(book):
         return {r[0] for r in rows}
 
 
-def account_overview(source, book, adapter, info, limits):
-    signals = info["signals"]
-    info["account"] = adapter.creds.masked_summary()["api_key_masked"]
-    if not book.db_path.exists():
-        info["blockers"].append("等待首次后台巡检，实盘暂不可开仓")
-        info.update(
-            blocked=True, lock={"active": False}, monitor_fresh=False, reconcile={"discrepancies": []}
-        )
-        return info
-    positions = book.list_positions(status="OPEN")
-    closing = pending_closes(book)
-    report = book.get_last_reconcile_report() or {}
-    coverage = {row["inst_id"]: row for row in report.get("coverage", [])}
+def entry_controls(source, book, info, limits):
     monitor = get_state(book, "live_monitor")
     info["monitor"] = projected(monitor, "at", "issues", "status")
     info["monitor_fresh"] = monitor_fresh(book, source)
@@ -69,6 +67,75 @@ def account_overview(source, book, adapter, info, limits):
         info["blockers"].append("后台巡检异常或已过期，请核对账户保护")
     if book.list_pending_oms_orders() or venue_pending(book):
         info["blockers"].append("有未决实盘委托，等待核对结果")
+    if not holdings_verified(book):
+        info["blockers"].append("当前仓位仍待完整对账，请核对实盘与保护单")
+    if book.pending_exits():
+        info["blockers"].append("已有待退出仓位，请先核对")
+
+
+def offered_signals(source, book, signals, positions):
+    reserved = {(p["market"], p["symbol"]) for p in positions + book.list_pending_oms_orders()}
+    exits = book.last_exits()
+
+    def offered(signal):
+        key = (signal["market"], signal["symbol"])
+        closed = exits.get((*key, signal["direction"]))
+        return key not in reserved and (
+            not closed
+            or pd.to_datetime(closed, utc=True) < pd.to_datetime(signal["confirmed_at"], utc=True)
+        )
+
+    return [
+        {**s, "restriction": market_restriction(source, book, s, positions)}
+        for s in signals
+        if offered(s)
+    ]
+
+
+def dashboard_live(source, store, *, operator):
+    """Never query the exchange, issue tickets, disclose symbols or expose balances here."""
+    state = dashboard_watch(source, store)
+    if not operator or state["status"] != "MATCHED":
+        return state
+    try:
+        if source.config.system.environment != "paper" or not store.load_okx().simulated:
+            return {"status": "ENVIRONMENT_BLOCKED"}
+        creds = live_credentials(store)
+        if not creds:
+            return {"status": "WAITING"}
+        book = live_book(source.config, creds, read_only=True)
+        info = {"blockers": []}
+        entry_controls(source, book, info, LiveLimits.read(store))
+        if info["blockers"]:
+            return state
+        signals = offered_signals(source, book, candidates(source), book.list_positions(status="OPEN"))
+        count = sum(not signal["restriction"] for signal in signals)
+        if count:
+            state["candidate_count"] = count
+    except SignalUnavailable:
+        return {"status": "SIGNAL_UNAVAILABLE"}
+    except AccountBlocked:
+        return {"status": "ACCESS_BLOCKED"}
+    except Exception:
+        # Failure to verify real access or parse a scan must not take down the paper dashboard.
+        return {"status": "UNKNOWN"}
+    return state
+
+
+def account_overview(source, book, adapter, info, limits):
+    signals = info["signals"]
+    info["account"] = adapter.creds.masked_summary()["api_key_masked"]
+    if not book.db_path.exists():
+        info["blockers"].append("等待首次后台巡检，实盘暂不可开仓")
+        info.update(
+            blocked=True, lock={"active": False}, monitor_fresh=False, reconcile={"discrepancies": []}
+        )
+        return info
+    positions = book.list_positions(status="OPEN")
+    closing = pending_closes(book)
+    report = book.get_last_reconcile_report() or {}
+    coverage = {row["inst_id"]: row for row in report.get("coverage", [])}
+    entry_controls(source, book, info, limits)
     with book._connect() as conn:
         info["events"] = [
             dict(r)
@@ -85,18 +152,7 @@ def account_overview(source, book, adapter, info, limits):
             proof = coverage.get(entry["inst_id"])
             if proof and proof.get("position_id") == position["position_id"]:
                 position["protection"] = proof
-    reserved = {(p["market"], p["symbol"]) for p in positions + book.list_pending_oms_orders()}
-    exits = book.last_exits()
-
-    def offered(signal):
-        key = (signal["market"], signal["symbol"])
-        closed = exits.get((*key, signal["direction"]))
-        return key not in reserved and (
-            not closed
-            or pd.to_datetime(closed, utc=True) < pd.to_datetime(signal["confirmed_at"], utc=True)
-        )
-
-    info["signals"] = [s for s in signals if offered(s)]
+    info["signals"] = offered_signals(source, book, signals, positions)
     with book._connect() as conn:
         rows = conn.execute("""SELECT c.payload,c.state, c.result AS client_id, x.event_key AS settled, o.state AS order_state
             FROM live_confirmations c LEFT JOIN exchange_closures x

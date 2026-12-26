@@ -270,7 +270,7 @@ export const manualDesk = {
   limits: {max_notional_usdt:200,max_loss_usdt:12,max_total_usdt:250,max_daily_entries:3,max_daily_drawdown_pct:3},
   signals: signals
     .slice(0, 2)
-    .map((s, i) => ({ ...s, attempt_id: "demo-" + i, reason: "仅供界面测试的模拟数据" })),
+    .map((s, i) => ({ ...s, signal_deadline: Date.now()/1000+3600, attempt_id: "demo-" + i, reason: "仅供界面测试的模拟数据" })),
   positions: [],
   orders: [],
   closures: [],

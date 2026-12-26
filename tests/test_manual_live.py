@@ -119,6 +119,8 @@ class Exchange(_DemoGateway):
             "account": "fixture-account",
             "mode": "net_mode",
             "level": "2",
+            "role": "0",
+            "auto_loan": False,
             "permission": "read_only,trade",
         }
 
@@ -155,7 +157,18 @@ class Exchange(_DemoGateway):
     def get_account_balance(self):
         return {
             **super().get_account_balance(),
-            "details": [{"ccy": "USDT", "avail_bal": 15000, "eq_usd": 20000.0, "eq": 20000.0}],
+            "details": [
+                {
+                    "ccy": "USDT",
+                    "avail_bal": 15000,
+                    "eq_usd": 20000.0,
+                    "eq": 20000.0,
+                    "cash_bal": 20000,
+                    "liability": 0,
+                    "borrow_frozen": 0,
+                    "strategy_equity": 0,
+                }
+            ],
         }
 
     def get_pending_orders(self, inst_id=None):
@@ -504,7 +517,20 @@ def test_equity_and_commodity_paper_then_separate_live_ticket(
         def now(cls, tz=None):
             return now.tz_convert(tz) if tz else now.tz_localize(None)
 
+    # The ticket is also bounded by the candle epoch. Keep wall and market time in one session.
+    actual_time = time.time
+    started = actual_time()
     monkeypatch.setattr(pd, "Timestamp", SessionTime)
+    monkeypatch.setattr(time, "time", lambda: now.timestamp() + (actual_time() - started))
+    from datetime import datetime
+
+    class SessionDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(time.time(), tz=tz)
+
+    for module in ("live.ledger", "execution.live_account", "execution.oms"):
+        monkeypatch.setattr(f"quant_system.{module}.datetime", SessionDateTime)
     inst = symbol + "-USDT-SWAP"
     paper = Exchange(price)
     paper.creds = OKXCredentials("paper", "fake", "fake", simulated=True)
@@ -671,6 +697,13 @@ AFTER_LEVERAGE = {
     "invalid_fee",
     "wrong_group",
     "wrong_account_contract",
+    "late_auto_loan",
+    "late_leader",
+    "late_external_debt",
+    "late_borrow_frozen",
+    "late_cash",
+    "late_robot",
+    "late_signal_edit",
 }
 
 
@@ -807,6 +840,8 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
                     "uid": "fake-uid",
                     "perm": "read_only,trade",
                     "acctLv": "2",
+                    "autoLoan": False,
+                    "roleType": "0",
                 }
             ]
         elif path == "public/mark-price":
@@ -815,7 +850,15 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
             rows = [
                 {
                     "totalEq": "20000",
-                    "details": [{"ccy": "USDT", "eq": "20000", "eqUsd": "20000", "availBal": "15000"}],
+                    "details": [
+                        {
+                            "ccy": "USDT",
+                            "eq": "20000",
+                            "eqUsd": "20000",
+                            "availBal": "15000",
+                            "cashBal": "20000",
+                        }
+                    ],
                 }
             ]
         elif path == "market/books":
@@ -992,6 +1035,18 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
         if after_leverage:
             if path == "account/balance" and fault == "cash":
                 rows[0]["details"][0]["availBal"] = "0.0001"
+            elif path == "account/config" and fault == "late_auto_loan":
+                rows[0]["autoLoan"] = True
+            elif path == "account/config" and fault == "late_leader":
+                rows[0]["roleType"] = "1"
+            elif path == "account/balance" and fault == "late_external_debt":
+                rows[0]["details"].append({"ccy": "ETH", "eq": "0", "liab": "-0.1"})
+            elif path == "account/balance" and fault == "late_borrow_frozen":
+                rows[0]["details"][0]["borrowFroz"] = "0.07"
+            elif path == "account/balance" and fault == "late_robot":
+                rows[0]["details"][0]["stgyEq"] = "1"
+            elif path == "account/balance" and fault == "late_cash":
+                rows[0]["details"][0]["cashBal"] = "0.001"
             elif path == "account/positions" and fault == "position":
                 rows = [
                     {
@@ -1025,6 +1080,14 @@ def test_real_okx_adapter_to_local_http_boundary(tmp_path, monkeypatch, fault):
                         db.execute("DELETE FROM auth_sessions")
                 if fault == "pause_late":
                     worker.ledger.set_kill_switch(True, "between_check_and_dispatch")
+                if fault == "late_signal_edit":
+                    with worker.ledger._connect() as db:
+                        db.execute(
+                            """UPDATE scan_symbol_results SET
+                            signal_json=json_set(signal_json,'$.entry_price',?)
+                            WHERE status='SIGNAL_APPROVED'""",
+                            (price + 0.01,),
+                        )
         return SimpleNamespace(status_code=200, json=lambda: {"code": "0", "data": rows})
 
     from contextlib import nullcontext

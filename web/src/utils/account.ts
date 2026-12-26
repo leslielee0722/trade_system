@@ -32,6 +32,8 @@ export function liveCandidates(desk?: LiveDesk, labels?: DashboardPayload | null
     direction: s.direction,
     attempt_id: s.attempt_id,
     signal_date: s.signal_date,
+    signal_deadline: s.signal_deadline,
+    restriction: s.restriction,
     confirmed_at: s.confirmed_at,
     entry_price: s.entry_price,
     stop_price: s.stop_price,

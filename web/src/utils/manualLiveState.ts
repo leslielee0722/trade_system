@@ -85,7 +85,9 @@ export function validDesk(d: LiveDesk) {
     [d.signals, d.positions, d.confirmations, d.orders, d.closures, d.events, d.blockers].every(Array.isArray) &&
     d.events.every((e) => e && typeof e.name === "string" && positive(e.recorded_at)) &&
     d.blockers.every((s) => typeof s === "string") &&
-    d.signals.every((s) => validItem(s) && !!s.attempt_id && !!s.signal_date && positive(s.stop_price)) &&
+    d.signals.every((s) => validItem(s) && !!s.attempt_id && !!s.signal_date && positive(s.stop_price)
+      && positive(s.signal_deadline) && Number.isFinite(new Date(s.signal_deadline * 1000).valueOf())
+      && (s.restriction == null || typeof s.restriction === "string")) &&
     d.positions.every(
       (p) =>
         validItem(p) &&
@@ -129,6 +131,7 @@ export function sourceKey(d: LiveDesk, choice: LiveChoice) {
     const selected = d.signals.filter((s) => matches(choice, s) && choice.attempt_id === s.attempt_id);
     if (selected.length !== 1) return;
     const [signal] = selected;
+    if (signal.restriction || signal.signal_deadline <= d.server_time) return;
     return JSON.stringify([
       d.account,
       signal.attempt_id,
@@ -136,6 +139,7 @@ export function sourceKey(d: LiveDesk, choice: LiveChoice) {
       signal.stop_price,
       signal.entry_price,
       signal.confirmed_at,
+      signal.signal_deadline,
       d.limits,
     ]);
   }
@@ -204,6 +208,12 @@ export function validTicket(d: LiveDesk, choice: LiveChoice, t: LiveTicket) {
     !positive(t.friction) ||
     !positive(t.loss) ||
     !positive(t.loss_cap) ||
+    !positive(t.available) ||
+    !positive(t.risk_equity) ||
+    !positive(t.risk_fx_usd) ||
+    t.risk_fx_usd < 1 ||
+    !positive(t.signal_deadline) ||
+    t.expires > t.signal_deadline ||
     !d.limits ||
     t.size < t.min_size ||
     t.size > t.depth ||
@@ -219,6 +229,8 @@ export function validTicket(d: LiveDesk, choice: LiveChoice, t: LiveTicket) {
   if (
     !roundedUp(t.notional, notional) ||
     !roundedUp(t.loss, loss) ||
+    notional + t.friction > t.available + 1e-9 ||
+    t.loss_cap > (t.risk_equity * 0.015) / t.risk_fx_usd + 1e-9 ||
     t.loss_cap > d.limits.max_loss_usdt + 1e-9 ||
     t.notional + t.exposure > d.limits.max_total_usdt + 1e-6 ||
     t.friction + 1e-9 < 2 * notional * t.fee_rate
@@ -230,6 +242,7 @@ export function validTicket(d: LiveDesk, choice: LiveChoice, t: LiveTicket) {
   if (correction < -1e-9 || correction >= tick + 1e-9) return false;
   return (
     t.signal_date === signal.signal_date &&
+    t.signal_deadline === signal.signal_deadline &&
     t.attempt_id === choice.attempt_id &&
     positive(t.stop) &&
     positive(t.limit) &&

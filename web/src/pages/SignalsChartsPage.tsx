@@ -1028,7 +1028,7 @@ export function SignalsChartsPage({
                 <div className="between">
                   <h2>信号复核 · {state.selectedSymbol}</h2>
                   {realSignal && <button type="button" aria-haspopup="dialog" className="btn btn-primary btn-sm"
-                    disabled={live.noOpen || live.busy} onClick={()=>openOrderFor(realSignal)}>预检与下单</button>}
+                    disabled={live.noOpen || live.busy || !!realSignal.restriction} onClick={()=>openOrderFor(realSignal)}>预检与下单</button>}
                 </div>
                 {realSignal ? <>
                   <button type="button" className="link-btn" onClick={()=>onNavigate("activity",{
@@ -1040,6 +1040,8 @@ export function SignalsChartsPage({
                     <strong className="mono">{amount(realSignal.entry_price)} / {amount(realSignal.stop_price)}</strong></div>
                   <div className="metric-row">实盘报价<b>预检时获取</b></div>
                   <div className="metric-row">交易方式<b>逐笔人工确认</b></div>
+                  {realSignal.restriction ? <p className="amber">{realSignal.restriction}</p> :
+                    <p>最迟有效至 <TimeText value={new Date(realSignal.signal_deadline * 1000).toISOString()} tz={tz} compact={false}/></p>}
                   {realSignal.reason && <p>{realSignal.reason}</p>}
                   {realSignal.confirmed_at && <small>信号确认 <TimeText value={realSignal.confirmed_at} tz={tz} compact={false}/></small>}
                 </> : <div className="empty-state">
@@ -1279,6 +1281,7 @@ export function SignalsChartsPage({
                     state.selectedSymbol === sig.symbol &&
                     (!state.selectedDirection || state.selectedDirection === sig.direction) &&
                     (!state.selectedSignalDate || state.selectedSignalDate === sig.signal_date);
+                  const restricted = isLiveSignal(sig) ? sig.restriction : undefined;
                   const accountBlocked = live ? live.noOpen : sig.market !== "A_SHARE" && !events.effectiveOkxAllowed;
                   return (
                     <div
@@ -1304,6 +1307,7 @@ export function SignalsChartsPage({
                           {sig.market === "A_SHARE" && sig.strength_score != null && (
                             <span className="chip blue mono">强度 {sig.strength_score.toFixed(2)}</span>
                           )}
+                          {restricted && <span className="chip amber">{restricted}</span>}
                           {sig.approved && accountBlocked && <span className="chip red">账户限制增仓</span>}
                         </div>
 
@@ -1314,7 +1318,7 @@ export function SignalsChartsPage({
                           <button aria-haspopup="dialog"
                             type="button"
                             className="btn btn-sm"
-                            disabled={!sig.approved || live?.busy || live?.noOpen}
+                            disabled={!sig.approved || live?.busy || live?.noOpen || !!restricted}
                             onClick={(e) => {
                               e.stopPropagation();
                               openOrderFor(sig);

@@ -148,7 +148,33 @@ def access_warning(identity):
         return "交易密钥含提币权限，禁止新增仓位"
     if identity.get("level") not in {"2", "3"}:
         return "请核对账户模式，当前仅支持可逐仓交易的合约或跨币种保证金账户"
+    if identity.get("auto_loan") is not False:
+        return "需确认 OKX 自动借币已关闭，系统不会更改账户设置"
+    if identity.get("role") != "0":
+        return "需使用可核实的普通交易账户，不支持带单或跟单账户"
     return ""
+
+
+def own_funds(balance, identity):
+    """Return the user's deployable USDT, excluding borrowing and third-party risk."""
+    if balance.get("simulated") is not False:
+        raise AccountBlocked("实盘余额环境不符")
+    rows = balance.get("details") or []
+    wallets = [row for row in rows if row.get("ccy") == "USDT"]
+    if len(wallets) != 1:
+        raise AccountBlocked("缺少唯一可核实的 USDT 账户余额")
+    wallet = wallets[0]
+    if identity.get("level") == "3" and wallet.get("liability") is None:
+        raise AccountBlocked("跨币种账户的 USDT 负债无法核实")
+    for row in rows:
+        if row.get("liability") not in (0, None) or row.get("borrow_frozen") != 0:
+            raise AccountBlocked("账户有负债或借币冻结额度，暂停新增实盘仓位")
+        if row.get("strategy_equity") != 0:
+            raise AccountBlocked("账户存在其他交易机器人占用的资金，请核对专用账户")
+    amounts = [wallet.get(k) for k in ("avail_bal", "cash_bal", "eq", "eq_usd")]
+    if not all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in amounts):
+        raise AccountBlocked("实盘自有 USDT 可用额、现金余额或权益无法核实")
+    return wallet, min(amounts[:3])
 
 
 def checked_account(book, adapter, *, trading=False, opening=False):
@@ -359,6 +385,39 @@ def monitor_fresh(book, source):
     )
 
 
+def holdings_verified(book):
+    """A check of the previously flat account is not evidence for a new position."""
+    positions = book.list_positions(status="OPEN")
+    if not positions:
+        return True
+    report = book.get_last_reconcile_report() or {}
+    coverage = report.get("coverage") or []
+    if (
+        report.get("status") != "MATCHED"
+        or report.get("simulated") is not False
+        or report.get("discrepancies") != []
+        or len(coverage) != len(positions)
+    ):
+        return False
+    by_id = {p.get("position_id"): p for p in coverage}
+    for position in positions:
+        proof = by_id.get(position["position_id"])
+        entry = book.linked_entry(position["position_id"])
+        if (
+            not proof
+            or not entry
+            or proof.get("verified") is not True
+            or proof.get("inst_id") != entry["inst_id"]
+            or proof.get("direction") != position["direction"]
+            or proof.get("leverage") != 1
+            or proof.get("contracts") != entry["filled_sz"]
+            or proof.get("protected") != entry["filled_sz"]
+            or entry["filled_sz"] <= 0
+        ):
+            return False
+    return True
+
+
 def dashboard_watch(source, store):
     """One read-only, account-free badge for embedded and dedicated schedulers alike."""
     try:
@@ -385,6 +444,8 @@ def dashboard_watch(source, store):
                 status = "PAUSED"
             elif venue_pending(book) or book.list_pending_oms_orders():
                 status = "PENDING_RECONCILIATION"
+            elif not holdings_verified(book):
+                status = "PROTECTION_PENDING"
             elif state.get("access"):
                 status = "ACCESS_BLOCKED"
         return {"status": status}

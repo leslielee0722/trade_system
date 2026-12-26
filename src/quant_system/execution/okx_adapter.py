@@ -508,7 +508,7 @@ class OKXExecutionAdapter(ExecutionAdapter):
         rounding = ROUND_DOWN if direction == Direction.LONG else ROUND_HALF_UP
         return float(cls.format_to_step(max(raw, 1e-8), tick_sz_str or "0.01", rounding=rounding))
 
-    def get_live_account(self) -> dict[str, str]:
+    def get_live_account(self) -> dict[str, Any]:
         """Read the exact trading identity. Do not send the raw UID or permissions to the UI."""
         rows = self._request("GET", "/api/v5/account/config", auth=True).get("data")
         if not isinstance(rows, list) or len(rows) != 1:
@@ -524,6 +524,8 @@ class OKXExecutionAdapter(ExecutionAdapter):
             "mode": mode,
             "permission": str(row.get("perm") or ""),
             "level": str(row.get("acctLv") or ""),
+            "auto_loan": row.get("autoLoan"),
+            "role": str(row.get("roleType") or ""),
         }
 
     def live_entry_terms(self, inst_id: str, direction: Direction, limit: float) -> dict[str, float]:
@@ -658,13 +660,24 @@ class OKXExecutionAdapter(ExecutionAdapter):
             eq = float(d.get("eq") or 0)
             if not self.creds.simulated and not math.isfinite(eq):
                 raise ValueError("实盘币种权益无效")
-            if eq > 1e-6 or (not self.creds.simulated and d.get("ccy") == "USDT"):
+            # A zero-equity currency can still have a liability. Keep all live rows.
+            if eq > 1e-6 or not self.creds.simulated:
                 details.append(
                     {
                         "ccy": d.get("ccy", ""),
                         "eq": round(eq, 6) if self.creds.simulated else eq,
                         "avail_bal": value(d, "availBal", 6),
                         "eq_usd": value(d, "eqUsd", 2),
+                        **(
+                            {}
+                            if self.creds.simulated
+                            else {
+                                "cash_bal": value(d, "cashBal", 6),
+                                "liability": None if d.get("liab") in ("", None) else value(d, "liab", 6),
+                                "borrow_frozen": value(d, "borrowFroz", 6),
+                                "strategy_equity": value(d, "stgyEq", 6),
+                            }
+                        ),
                         "upl": round(float(d.get("upl", 0.0) or 0.0), 2),
                     }
                 )

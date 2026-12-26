@@ -1054,3 +1054,246 @@ def test_live_scrubber_handles_quotes_escaped_quotes_cookies_and_headers():
     ]
     text = redact_secrets("\n".join(lines))
     assert "sentinel" not in text and "status" in text and text.count("[REDACTED]") >= len(lines)
+
+
+@pytest.mark.parametrize(
+    "attribute,value,hint",
+    [
+        ("auto_loan", True, "自动借币"),
+        ("auto_loan", None, "自动借币"),
+        ("auto_loan", "false", "自动借币"),
+        ("role", "1", "带单"),
+        ("role", "2", "跟单"),
+        ("role", "", "普通交易账户"),
+    ],
+)
+def test_account_restriction_no_open_keeps_manual_exit_and_stop_checks(
+    desk, monkeypatch, attribute, value, hint
+):
+    from quant_system.execution.live_account import dashboard_watch
+
+    c, worker, fake, _ = desk
+    body = selection(c)
+    identity = fake.get_live_account()
+    open_preview = preview(c, body)
+    monkeypatch.setattr(fake, "get_live_account", lambda: {**identity, attribute: value})
+    assert submit(c, open_preview).status_code == 409
+    assert hint in c.post(LIVE + "/preview", auth=OP, json=body).text
+    assert not fake.placed_orders
+    monkeypatch.setattr(fake, "get_live_account", lambda: identity)
+    close = opened(c)
+    monkeypatch.setattr(fake, "get_live_account", lambda: {**identity, attribute: value})
+    state = watch(worker, fake)
+    assert state["status"] == "MATCHED" and hint in state["access"]
+    assert dashboard_watch(worker.ledger, worker.env_store)["status"] == "ACCESS_BLOCKED"
+    desk_state = info(c)
+    assert desk_state["blocked"] and any(hint in s for s in desk_state["blockers"])
+    assert desk_state["positions"][0]["protection"]["verified"]
+    assert not fake.closes
+    assert submit(c, preview(c, close)).json()["status"] == "REDUCE_SUBMITTED"
+    assert len(fake.placed_orders) == len(fake.closes) == 1
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("cash_bal", 0.0001),
+        ("cash_bal", None),
+        ("cash_bal", float("inf")),
+        ("cash_bal", True),
+        ("liability", -1),
+        ("liability", 1),
+        ("liability", None),
+        ("borrow_frozen", 1),
+        ("strategy_equity", 1),
+        ("eq", 0.0001),
+    ],
+)
+def test_cash_and_borrowing_limits_apply_after_preview(desk, monkeypatch, field, value):
+    c, worker, fake, _ = desk
+    identity = {**fake.get_live_account(), "level": "3"}
+    monkeypatch.setattr(fake, "get_live_account", lambda: identity)
+    body = selection(c)
+    approval = preview(c, body)
+    balance = fake.get_account_balance()
+    balance["details"][0][field] = value
+    monkeypatch.setattr(fake, "get_account_balance", lambda: balance)
+    assert submit(c, approval).status_code == 409
+    assert c.post(LIVE + "/preview", json=body, auth=OP).status_code == 409
+    assert not fake.placed_orders
+    if field == "liability":
+        assert watch(worker, fake)["access"]
+        assert info(c)["blocked"]
+
+
+def test_budget_uses_lower_of_cash_balance_and_available_without_other_currencies(desk, monkeypatch):
+    c, worker, fake, _ = desk
+    body = selection(c)
+    balance = fake.get_account_balance()
+    wallet = balance["details"][0]
+    wallet.update(cash_bal=120, eq_usd=125, eq=125)
+    balance["details"].append(
+        {"ccy": "BTC", "eq_usd": 19875, "liability": 0, "borrow_frozen": 0, "strategy_equity": 0}
+    )
+    monkeypatch.setattr(fake, "get_account_balance", lambda: balance)
+    response = c.post(LIVE + "/preview", auth=OP, json=body)
+    assert response.status_code == 200, response.text
+    ticket = response.json()
+    assert ticket["available"] == 120
+    assert ticket["risk_equity"] == 125
+    assert ticket["loss_cap"] <= 125 * 0.015
+    assert not fake.placed_orders
+
+
+def test_operator_candidate_hint_uses_fresh_local_evidence_without_tickets(desk, monkeypatch):
+    c, worker, fake, _ = desk
+    book = live_book(worker.cfg, fake.creds, read_only=True)
+    signal = info(c)["signals"][0]
+    assert signal["signal_deadline"] > time.time()
+    assert not signal["restriction"]
+    body = selection(c)
+    with monkeypatch.context() as isolated:
+
+        def no_venue(*args, **kwargs):
+            pytest.fail("dashboard reads must not query private OKX endpoints")
+
+        isolated.setattr(fake, "get_account_balance", no_venue)
+        isolated.setattr(OKXExecutionAdapter, "_request", no_venue)
+        with book._connect() as db:
+            version = db.execute("PRAGMA data_version").fetchone()[0]
+            for url in ("/api/dashboard", "/api/snapshot"):
+                for user in (READER, OP):
+                    data = c.get(url, auth=user).json()["manual_live_monitor"]
+                    expected = {"status": "MATCHED"}
+                    if user == OP:
+                        expected["candidate_count"] = 1
+                    assert data == expected
+            assert db.execute("PRAGMA data_version").fetchone()[0] == version
+            assert not db.execute("SELECT 1 FROM live_confirmations").fetchone()
+    worker.ledger.set_market_halt("BTC", True)
+    assert "candidate_count" not in c.get("/api/snapshot", auth=OP).json()["manual_live_monitor"]
+    assert "风险锁" in info(c)["signals"][0]["restriction"]
+    assert c.post(LIVE + "/preview", json=body, auth=OP).status_code == 409
+    worker.ledger.set_market_halt("BTC", False)
+    assert c.get("/api/snapshot", auth=OP).json()["manual_live_monitor"]["candidate_count"] == 1
+    assert not fake.placed_orders
+    opened(c)
+    assert "candidate_count" not in c.get("/api/snapshot", auth=OP).json()["manual_live_monitor"]
+
+
+def test_signal_deadline_shortens_ticket_and_cannot_be_extended(desk, monkeypatch):
+    from quant_system.api import live_checks
+
+    c, worker, fake, _ = desk
+    body = selection(c)
+    real_candidates = live_checks.candidates
+    boundary = time.time() + 12
+    monkeypatch.setattr(
+        live_checks,
+        "candidates",
+        lambda ledger: ({**s, "signal_deadline": boundary} for s in real_candidates(ledger)),
+    )
+    t = c.post(LIVE + "/preview", json=body, auth=OP).json()
+    assert t["expires"] == t["signal_deadline"] == boundary
+    monkeypatch.setattr(time, "time", lambda: boundary)
+    assert submit(c, {"ticket": t["ticket"], "confirmation": "确认实盘下单"}).status_code == 409
+    assert c.post(LIVE + "/preview", json=body, auth=OP).status_code == 409
+    assert not fake.placed_orders
+
+
+def test_blocked_access_never_prompts_and_does_not_change_account(desk, monkeypatch):
+    c, worker, fake, _ = desk
+    identity = {**fake.get_live_account(), "auto_loan": True}
+    monkeypatch.setattr(fake, "get_live_account", lambda: identity)
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert c.get("/api/snapshot", auth=OP).json()["manual_live_monitor"] == {"status": "ACCESS_BLOCKED"}
+    assert info(c)["blocked"]
+    assert c.post(LIVE + "/pause", auth=OP).status_code == 200
+    lock_id = info(c)["lock"]["lock_id"]
+    assert (
+        c.post(
+            LIVE + "/resume", auth=OP, json={"lock_id": lock_id, "confirmation": "恢复实盘开仓"}
+        ).status_code
+        == 409
+    )
+    assert info(c)["lock"]["active"] and not fake.placed_orders
+
+
+@pytest.mark.parametrize("fault", ["bad_json", "bad_date", "nan", "malformed", "type", "wrong_source"])
+def test_bad_signal_feed_blocks_open_but_does_not_hide_or_lock_owned_position(desk, fault):
+    c, worker, fake, _ = desk
+    exit_body = opened(c)
+    with worker.ledger._connect() as db:
+        sql, param = {
+            "bad_json": ("signal_json=?", "{"),
+            "bad_date": ("last_bar_date=?", "1970-01-01"),
+            "nan": ("signal_json=json_set(signal_json,'$.entry_price',?)", float("inf")),
+            "malformed": ("signal_json=json_set(signal_json,'$.reason',json(?))", "[]"),
+            "type": ("signal_json=?", "true"),
+            "wrong_source": ("job_id=?", "unrelated"),
+        }[fault]
+        assert (
+            db.execute(
+                f"UPDATE scan_symbol_results SET {sql} WHERE status='SIGNAL_APPROVED'", (param,)
+            ).rowcount
+            == 1
+        )
+    # Pending protection takes priority over an unrelated broken signal feed.
+    summary = c.get("/api/snapshot", auth=OP).json()["manual_live_monitor"]
+    assert summary == {"status": "PROTECTION_PENDING"}
+    # The immediate fill check is distinct from the next full account reconciliation.
+    prior = info(c)
+    assert prior["blocked"] and len(prior["positions"]) == 1
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert c.get("/api/snapshot", auth=OP).json()["manual_live_monitor"] == {
+        "status": "SIGNAL_UNAVAILABLE"
+    }
+    latest = info(c)
+    assert latest["blocked"] and not latest["signals"] and latest["monitor_fresh"]
+    assert any("信号数据" in msg for msg in latest["blockers"])
+    assert len(latest["positions"]) == 1 and latest["positions"][0]["protection"]["verified"]
+    assert not fake.closes
+    assert submit(c, preview(c, exit_body)).json()["status"] == "REDUCE_SUBMITTED"
+    assert len(fake.closes) == len(fake.placed_orders) == 1
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        {"protected": 0.001},
+        {"leverage": 2},
+        {"contracts": 22},
+        {"position_id": "replacement"},
+        {"verified": False},
+        {"direction": "SHORT"},
+        {"inst_id": "XAU-USDT-SWAP"},
+    ],
+)
+def test_account_badge_does_not_reuse_empty_or_conflicting_proof(desk, tamper):
+    from fastapi import HTTPException
+
+    from quant_system.api.live_checks import verify_open_locks
+    from quant_system.core.models import Market
+    from quant_system.execution.live_account import dashboard_watch, holdings_verified
+
+    c, worker, fake, _ = desk
+    book = live_book(worker.cfg, fake.creds)
+    opened(c)
+    assert not holdings_verified(book)
+    assert info(c)["blocked"]
+    assert dashboard_watch(worker.ledger, worker.env_store)["status"] == "PROTECTION_PENDING"
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert holdings_verified(book)
+    assert not info(c)["blocked"]
+    report = book.get_last_reconcile_report()
+    report["coverage"][0].update(tamper)
+    book.save_reconcile_report(report)
+    assert not holdings_verified(book)
+    assert info(c)["blocked"]
+    assert dashboard_watch(worker.ledger, worker.env_store)["status"] == "PROTECTION_PENDING"
+    with pytest.raises(HTTPException) as error:
+        verify_open_locks(worker.ledger, book, Market.BTC)
+    assert error.value.status_code == 409
+    assert watch(worker, fake)["status"] == "MATCHED"
+    assert holdings_verified(book) and not info(c)["blocked"]
+    assert not fake.closes

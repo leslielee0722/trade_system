@@ -8,6 +8,7 @@ from quant_system.api.manual_live import candidates
 from quant_system.core.models import Market, Timeframe
 from quant_system.data.contract_catalog import (
     evaluate_close_boundaries,
+    executable_signal,
     us_session_review,
 )
 from quant_system.live.market_clock import current_signal
@@ -135,7 +136,9 @@ def test_exact_close_and_aligned_dates_required_even_for_previously_approved_sig
     monkeypatch.setattr(pd, "Timestamp", Clock)
     assert bool(us_session_review(target, when)) is review
     assert evaluate_close_boundaries(US, target, when)["clock_consistent"] is aligned
-    assert current_signal({"signal_date": target}, US, Timeframe.D1) is aligned
+    if review:
+        assert current_signal({"signal_date": target}, US, Timeframe.D1)
+    assert executable_signal({"signal_date": target}, US, Timeframe.D1) is aligned
 
 
 @pytest.mark.parametrize(

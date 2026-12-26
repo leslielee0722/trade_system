@@ -199,13 +199,7 @@ def current_signal(signal, market, tf):
         stamp = pd.Timestamp(signal["signal_date"])
         if stamp.tzinfo:
             stamp = stamp.tz_convert("UTC").tz_localize(None)
-        now = pd.Timestamp.now(tz="UTC")
-        if market == Market.US_STOCK and tf == Timeframe.D1:
-            from quant_system.data.contract_catalog import evaluate_close_boundaries
-
-            if not evaluate_close_boundaries(market, str(stamp.date()), now)["clock_consistent"]:
-                return False
-        return stamp == latest_bar(market, tf, now)
+        return stamp == latest_bar(market, tf, pd.Timestamp.now(tz="UTC"))
     except (KeyError, ValueError, TypeError):
         return False
 

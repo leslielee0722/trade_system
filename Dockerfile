@@ -29,6 +29,7 @@ RUN uv sync --frozen --no-dev --extra web --no-cache
 
 COPY config/ ./config/
 COPY docs/ ./docs/
+COPY ["交易思路/回测报告/2026-12-29-双池云端发布/", "./交易思路/回测报告/2026-12-29-双池云端发布/"]
 COPY --from=web-builder /app/web/dist ./web/dist
 
 # A new revision must change runtime identity without invalidating the layers above.

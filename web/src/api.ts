@@ -1082,7 +1082,57 @@ export type LiveDesk = {
   reconcile?:{checked_at?:string;status?:string;matched_count?:number;discrepancies:{type:string;symbol?:string}[]};
 };
 
+export interface Pool74Book {
+  id: "cn" | "wait" | "once" | "reference";
+  notice?: string;
+  label: string;
+  currency: "CNY" | "USDT";
+  initial: number;
+  equity: number | null;
+  drawdown_pct: number | null;
+  gross_pct: number | null;
+  positions: number | null;
+  halted: boolean;
+  as_of: string | null;
+  signals: { market: Market; symbol: string; action: string; side: Direction; reason: string }[];
+}
+
+export interface Pools74Status {
+  version: "7.4";
+  mode: "shadow";
+  execution_version: string;
+  as_of: string | null;
+  status: "ready" | "waiting" | "partial" | "error" | "stale";
+  message: string;
+  books: Pool74Book[];
+}
+
+async function getPools74(controller: AbortController): Promise<Pools74Status> {
+  const data = await readStatus<Pools74Status>("/api/strategy/pools74", controller);
+  const text = (x: unknown) => typeof x === "string";
+  const nullable = (x: unknown) => x == null || Number.isFinite(x);
+  // Do not present a different environment or mixed currency books as forward simulation.
+  if (data?.mode !== "shadow" || data.version !== "7.4" ||
+      !["ready", "waiting", "partial", "error", "stale"].includes(data.status) ||
+      !text(data.message) || !text(data.execution_version) || !(data.as_of == null || text(data.as_of)) ||
+      !Array.isArray(data.books) || data.books.some(b =>
+        !b || !["cn", "wait", "once", "reference"].includes(b.id) ||
+        b.currency !== (b.id === "cn" ? "CNY" : "USDT") ||
+        !Number.isFinite(b.initial) || b.initial <= 0 || !text(b.label) || (b.notice != null && !text(b.notice)) ||
+        typeof b.halted !== "boolean" || !(b.as_of == null || text(b.as_of)) ||
+        ![b.equity, b.drawdown_pct, b.gross_pct].every(nullable) ||
+        !(b.positions == null || (Number.isInteger(b.positions) && b.positions >= 0)) ||
+        !Array.isArray(b.signals) || b.signals.some(s =>
+          !s || !(b.id === "cn" ? s.market === "A_SHARE" : ["US_STOCK", "COMMODITY", "BTC"].includes(s.market)) ||
+          !["LONG", "SHORT"].includes(s.side) || ![s.symbol, s.action, s.reason].every(text))) ||
+      new Set(data.books.map(b => b.id)).size !== data.books.length) {
+    throw new Error("双池模拟数据与 7.4 版本不符");
+  }
+  return data;
+}
+
 export const api = {
+  getPools74,
   enableAllPaper: () => request<{credit:boolean;okx:boolean;configured:boolean}>("/api/paper/enable-all", {method:"POST"}),
   liveDesk: (controller?:AbortController) => readStatus<LiveDesk>("/api/manual-live",controller),
   livePreview: (choice: LiveChoice) => request<LiveTicket>("/api/manual-live/preview", {

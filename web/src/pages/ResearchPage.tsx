@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Download, FlaskConical, Play } from "lucide-react";
 import { api, RequestError, type DashboardPayload, type Market, type ResearchPayload, type Venue } from "../api";
 import { EquityChart, ExposureHistory } from "../components/EquityChart";
+import { Pools74Panel } from "../components/Pools74Panel";
 import { ResearchAudit } from "../components/ResearchAudit";
 import { StrategyLedgerPanel } from "../components/StrategyLedgerPanel";
 import { TimeText } from "../components/TimeText";
@@ -184,6 +185,7 @@ export function ResearchPage({ data, ready, tz, state, setState, onToast }: Prop
 
   return (
     <div className="stack">
+      <Pools74Panel tz={tz} />
       {/* 0. Formal 4-Market Strategy Ledger (AS01 / US01 / BTC01 / CM01) & Correlation Matrix */}
       {research && !isBusy && !formDiffersFromBatch && (
         <section className="panel" aria-label="回测摘要">

@@ -1,0 +1,46 @@
+"""Read-only endpoints for the independent dual-pool forward run and archived comparison."""
+
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
+
+from quant_system.core.config import AppConfig
+from quant_system.live.pools74 import snapshot
+
+ROOT = Path(__file__).resolve().parents[4] / "交易思路/回测报告/2026-12-29-双池云端发布"
+FILES = frozenset(
+    (
+        "README.md",
+        "双池同日起算.csv",
+        "境外分段.csv",
+        "年度.csv",
+        "分级滚仓归因.csv",
+        "执行一致性.csv",
+    )
+)
+
+
+def build_pools74_router(cfg: AppConfig) -> APIRouter:
+    router = APIRouter(prefix="/api/strategy/pools74")
+
+    @router.get("")
+    def pools74_status():
+        return snapshot(cfg)
+
+    @router.get("/report")
+    def pools74_report():
+        page = ROOT / "双池研究看板.html"
+        if not page.is_file():
+            raise HTTPException(404, "未找到 7.4 研究看板")
+        return FileResponse(page, media_type="text/html")
+
+    @router.get("/{filename}")
+    def pools74_download(filename: str):
+        if filename not in FILES or not (ROOT / filename).is_file():
+            raise HTTPException(404, "未收录此文件")
+        if filename == "README.md":
+            return FileResponse(ROOT / filename, media_type="text/plain")
+        return FileResponse(ROOT / filename, media_type="text/csv", filename=filename)
+
+    return router

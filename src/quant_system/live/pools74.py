@@ -1,0 +1,218 @@
+"""Read-only market inputs, independent file state and summaries for forward simulation."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from quant_system.core.config import load_config
+
+VERSION = "7.4"
+STATE = "shadow.json"
+logger = logging.getLogger(__name__)
+
+
+def _json(obj):
+    return json.dumps(
+        obj, allow_nan=False, ensure_ascii=False, separators=(",", ":")
+    ).encode()
+
+
+def _commit(root, state):
+    raw = _json(state)
+    content = _json({"state": state, "sha256": hashlib.sha256(raw).hexdigest()})
+    with tempfile.NamedTemporaryFile(dir=root, delete=False) as file:
+        tmp = Path(file.name)
+        try:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, root / STATE)
+        (root / "initialized").touch(exist_ok=True)
+        desc = os.open(root, os.O_RDONLY)
+        try:
+            os.fsync(desc)
+        finally:
+            os.close(desc)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _read(root):
+    try:
+        item = json.loads((root / STATE).read_bytes())
+    except FileNotFoundError:
+        if (root / "initialized").exists():
+            raise ValueError("Missing prior simulation")
+        return None
+    s = item["state"]
+    if (
+        hashlib.sha256(_json(s)).hexdigest() != item["sha256"]
+        or s["version"] != VERSION
+        or s["mode"] != "shadow"
+        or set(s["pools"]) != {"cn", "swaps"}
+    ):
+        raise ValueError("Damaged or incompatible simulation")
+    return s
+
+
+def _book(book):
+    fields = (
+        "id",
+        "label",
+        "currency",
+        "initial",
+        "equity",
+        "drawdown_pct",
+        "gross_pct",
+        "halted",
+        "as_of",
+        "positions",
+    )
+    out = {k: book[k] for k in fields}
+    if book.get("notice"):
+        out["notice"] = book["notice"]
+    out["signals"] = [
+        {k: s[k] for k in ("market", "symbol", "action", "side", "reason")}
+        for s in book["signals"]
+    ]
+    return out
+
+
+def _public(state, version, now):
+    result = {
+        "version": VERSION,
+        "mode": "shadow",
+        "execution_version": version,
+        "books": [],
+        "as_of": None,
+    }
+    if state is None:
+        return dict(
+            result, status="waiting", message="等待首次行情校验与独立模拟开户。"
+        )
+    result["as_of"] = state["as_of"]
+    age = now - datetime.fromisoformat(state["as_of"])
+    cn, swaps = state["pools"]["cn"], state["pools"]["swaps"]
+    msgs = []
+    if cn:
+        quality = cn["days"][-1]
+        result["books"].append(_book(cn["book"]))
+        msgs.append(
+            f"沪深 {cn['date']}，{quality['history']} / {quality['universe']} 只具备所需历史，缺券拦截 {quality['denied_missing_borrow']} 只。"
+        )
+    if swaps:
+        result["books"].extend(_book(book) for book in swaps["books"])
+        msgs.append(
+            f"境外 {swaps['signal_day']} 收盘，{len(swaps['signals'])} 份合约已完成预热。"
+        )
+    status = "ready"
+    if state["failed"]:
+        status = "partial" if len(state["failed"]) == 1 else "error"
+        labels = "、".join({"cn": "沪深", "swaps": "境外"}[k] for k in state["failed"])
+        msgs.insert(0, labels + "更新未通过，保留上次状态，等待行情及账务复核。")
+    if age > timedelta(minutes=45) or age < timedelta(minutes=-1):
+        status = "stale"
+        msgs.insert(0, "后台模拟更新延迟，以下为历史记录。")
+    return dict(result, status=status, message="".join(msgs))
+
+
+def snapshot(cfg, now=None):
+    """Only allow-listed simulation fields reach the interface."""
+    now = now or datetime.now(UTC)
+    try:
+        return _public(
+            _read(Path(cfg.system.data_dir) / "pools74"),
+            cfg.framework.rule_version,
+            now,
+        )
+    except (OSError, KeyError, TypeError, IndexError, ValueError, OverflowError):
+        return {
+            "version": VERSION,
+            "mode": "shadow",
+            "execution_version": cfg.framework.rule_version,
+            "books": [],
+            "as_of": None,
+            "status": "error",
+            "message": "模拟文件校验失败，暂停刷新，未重置账本。",
+        }
+
+
+def refresh(cfg, now=None):
+    from quant_system.strategies.pools74 import forward, onshore
+
+    now = now or datetime.now(UTC)
+    if now.tzinfo is None:
+        raise ValueError("Timezone required")
+    now = now.astimezone(UTC)
+    data = Path(cfg.system.data_dir)
+    root = data / "pools74"
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "lock").open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        previous = _read(root)
+        if previous and now < datetime.fromisoformat(previous["as_of"]):
+            raise ValueError("Out-of-order snapshot")
+        pools = previous["pools"].copy() if previous else {"cn": None, "swaps": None}
+        state = {
+            "mode": "shadow",
+            "version": VERSION,
+            "as_of": now.isoformat(),
+            "pools": pools,
+            "failed": [],
+        }
+        for name, compute in (
+            ("swaps", lambda: forward.advance(data, cfg, now, pools["swaps"])),
+            ("cn", lambda: onshore.advance(data, now, pools["cn"])),
+        ):
+            try:
+                next_pool = compute()
+                _json(next_pool)
+                pools[name] = next_pool
+            except Exception as exc:  # noqa: BLE001 - preserve the other independent pool on a bad feed
+                state["failed"].append(name)
+                logger.warning("pools74 %s deferred (%s)", name, type(exc).__name__)
+        result = _public(state, cfg.framework.rule_version, now)
+        _commit(root, state)
+        return result
+
+
+def run_isolated(config_path=None):
+    """Keep heavy scans out of the worker process. Never pass credentials to this job."""
+    command = [sys.executable, "-m", "quant_system.live.pools74"]
+    if config_path:
+        command.append(str(config_path))
+    env = {k: os.environ[k] for k in ("PATH", "TZ", "LANG") if k in os.environ}
+    env.update(
+        OPENBLAS_NUM_THREADS="1",
+        OMP_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
+        NUMEXPR_NUM_THREADS="1",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    try:
+        p = subprocess.run(
+            command, timeout=240, env=env, stdin=subprocess.DEVNULL, check=False
+        )
+        if p.returncode:
+            logger.warning("pools74 isolated refresh deferred (%s)", p.returncode)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("pools74 isolated refresh unavailable (%s)", type(exc).__name__)
+
+
+if __name__ == "__main__":
+    view = refresh(load_config(sys.argv[1] if len(sys.argv) > 1 else None))
+    print(view["status"], view["message"])
+    sys.exit(0 if view["status"] == "ready" else 1)

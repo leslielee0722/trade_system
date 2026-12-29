@@ -44,6 +44,7 @@ services:
     restart: unless-stopped
     command: ["/app/.venv/bin/qsys", "worker"]
     environment:
+      - QUANT_POOLS74_SHADOW=1
       - TZ=Asia/Shanghai
       - QUANT_ENV_FILE=/app/.env
       - QUANT_BACKUP_DIR=/app/data_store/backups/quant_bundles

@@ -732,6 +732,7 @@ class QuantBackgroundWorker:
 
     def __init__(self, config_path: str | Path | None = None, env_path: str | Path | None = None) -> None:
         self.cfg: AppConfig = load_config(config_path)
+        self._config_path = config_path
         self.warehouse = DataWarehouse(data_dir=self.cfg.system.data_dir)
         self.ledger = PortfolioLedger(db_path=Path(self.cfg.system.data_dir) / "ledger.db", config=self.cfg)
         resolved_env = Path(env_path) if env_path else Path(os.environ.get("QUANT_ENV_FILE") or ".env")
@@ -1467,6 +1468,14 @@ class QuantBackgroundWorker:
             minute="1-56/5", timezone="Asia/Shanghai", id="credit_auto",
             max_instances=1, coalesce=True, replace_existing=True,
         )
+        if os.environ.get("QUANT_POOLS74_SHADOW") == "1":
+            from quant_system.live.pools74 import run_isolated
+
+            self._scheduler.add_job(
+                run_isolated, "interval", minutes=15, args=[self._config_path],
+                id="pools74_shadow", max_instances=1, coalesce=True, replace_existing=True,
+                next_run_time=datetime.now(timezone.utc) + timedelta(seconds=75),
+            )
         self._scheduler.add_job(self.write_heartbeat, "interval", seconds=25, id="worker_heartbeat", replace_existing=True)
         return self._scheduler
 

@@ -1660,6 +1660,10 @@ def create_app(
     def get_ops_capacity(warn_mb: float = Query(default=500.0, ge=10.0)) -> dict[str, Any]:
         return check_reports_capacity(Path(cfg.system.reports_dir), warn_mb=warn_mb)
 
+    from quant_system.api.routers.pools74 import build_pools74_router
+
+    app.include_router(build_pools74_router(cfg))
+
     @app.get("/api/shadow/report")
     def get_shadow_report(as_of_utc: str | None = Query(default=None)) -> dict[str, Any]:
         from quant_system.ops.evidence_loader import validate_controlled_g1_evidence

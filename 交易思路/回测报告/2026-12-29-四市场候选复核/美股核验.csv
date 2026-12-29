@@ -1,0 +1,3 @@
+source,contracts,calendar_days,rows,paired,warm,early,zero_hour,missing_stock,median_basis,max_basis,signals_S,signals_V,both
+okx,69,210,10086,10085,61,138,1,0,13.250136170586124,263.65950570416572,98,98,94
+binance,62,229,9252,9252,60,124,0,0,11.389150959676408,243.17798413493907,89,88,87

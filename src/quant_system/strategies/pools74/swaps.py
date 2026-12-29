@@ -249,8 +249,7 @@ class Pool(Book):
             if p.market == B and self.probe and s.direct == p.side and not p.pending:
                 self.confirmed = True
             if not q.volume:
-                if p.market == B:
-                    self.trim = 0.0
+                # A protective cut is still due at the next tradable hour.
                 continue
             if (
                 self.trim
@@ -319,6 +318,16 @@ class Pool(Book):
                 if hour >= 1 and (self.halt or p.pending):
                     exits.append((0, key, q.opening, "halt" if self.halt else "signal"))
                     continue
+                if (
+                    hour > 1
+                    and self.trim
+                    and p.market == B
+                    and (q.opening - p.stop) * p.side > 0
+                ):
+                    # Funding above was for the old quantity. Full exits and
+                    # opening gaps take precedence, then check the remaining
+                    # quantity against this hour's adverse extreme.
+                    self._trim(date, p, q)
                 if (extreme - p.stop) * p.side <= 0:
                     gap = (q.opening - p.stop) * p.side <= 0
                     exits.append(

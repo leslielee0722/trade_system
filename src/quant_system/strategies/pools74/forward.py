@@ -151,10 +151,15 @@ def _advance(now, previous, tape, get_day, *, matched):
         quotes = {}
         day = cursor.date().isoformat()
         if cursor >= start:
-            keys = set().union(*(p.positions for p in pools))
+            held = set().union(*(p.positions for p in pools))
+            keys = held.copy()
             if cursor.hour == 1:
                 keys.update(k for k, s in signals.items() if s.direct or s.early)
-            quotes = {k: tape.read(k[1], cursor, through) for k in sorted(keys)}
+            for k in sorted(keys):
+                if k not in held and isinstance(tape, PublicTape):
+                    quotes[k] = tape.entry_quote(k[1], cursor, through)
+                else:
+                    quotes[k] = tape.read(k[1], cursor, through)
             if any(
                 not 0.35 <= q.opening / signals[k].close <= 2.8
                 or not 0.35 <= q.close / signals[k].close <= 2.8

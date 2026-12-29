@@ -1,0 +1,826 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1034 584" width="1034" height="584" role="img" aria-labelledby="title desc">
+<title id="title">含美股减暂停美股，46 个独立现金起点</title>
+<desc id="desc">累计收益差 368 组全部为负。最大回撤只在 2026 年 10 月起点减轻。每列代表起算月，全部截至 2026 年 12 月 25 日。</desc>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<g fill="#173041" font-family="system-ui, sans-serif" font-size="13">
+<text x="20" y="30" font-weight="650" font-size="18">含美股减暂停美股 · 每列从该月 1 日以现金重新起算</text>
+<text x="20" y="53" >每格一组模拟，重叠样本不可累加。橙色表示结果变差，青色表示改善，灰色接近持平。</text>
+<text x="20" y="82" font-weight="650" font-size="15">累计收益差</text>
+<text x="148" y="82" >2023 年</text>
+<text x="156" y="101" text-anchor="middle" fill="#526875">1</text>
+<text x="210" y="101" text-anchor="middle" fill="#526875">4</text>
+<text x="264" y="101" text-anchor="middle" fill="#526875">7</text>
+<text x="318" y="101" text-anchor="middle" fill="#526875">10</text>
+<text x="370" y="82" >2024 年</text>
+<text x="378" y="101" text-anchor="middle" fill="#526875">1</text>
+<text x="432" y="101" text-anchor="middle" fill="#526875">4</text>
+<text x="486" y="101" text-anchor="middle" fill="#526875">7</text>
+<text x="540" y="101" text-anchor="middle" fill="#526875">10</text>
+<text x="592" y="82" >2025 年</text>
+<text x="600" y="101" text-anchor="middle" fill="#526875">1</text>
+<text x="654" y="101" text-anchor="middle" fill="#526875">4</text>
+<text x="708" y="101" text-anchor="middle" fill="#526875">7</text>
+<text x="762" y="101" text-anchor="middle" fill="#526875">10</text>
+<text x="814" y="82" >2026 年</text>
+<text x="822" y="101" text-anchor="middle" fill="#526875">1</text>
+<text x="876" y="101" text-anchor="middle" fill="#526875">4</text>
+<text x="930" y="101" text-anchor="middle" fill="#526875">7</text>
+<text x="984" y="101" text-anchor="middle" fill="#526875">10</text>
+<text x="20" y="124" >OKX · W · 1×</text>
+<rect x="148" y="110" width="16" height="18" rx="1" fill="#cd8879"><title>OKX · W · 1× 2023-01-01 累计收益差 -7.72 个百分点</title></rect>
+<rect x="166" y="110" width="16" height="18" rx="1" fill="#d09184"><title>OKX · W · 1× 2023-02-01 累计收益差 -6.73 个百分点</title></rect>
+<rect x="184" y="110" width="16" height="18" rx="1" fill="#cf8b7e"><title>OKX · W · 1× 2023-03-01 累计收益差 -7.29 个百分点</title></rect>
+<rect x="202" y="110" width="16" height="18" rx="1" fill="#d09083"><title>OKX · W · 1× 2023-04-01 累计收益差 -6.80 个百分点</title></rect>
+<rect x="220" y="110" width="16" height="18" rx="1" fill="#d08f82"><title>OKX · W · 1× 2023-05-01 累计收益差 -6.96 个百分点</title></rect>
+<rect x="238" y="110" width="16" height="18" rx="1" fill="#d08e81"><title>OKX · W · 1× 2023-06-01 累计收益差 -6.98 个百分点</title></rect>
+<rect x="256" y="110" width="16" height="18" rx="1" fill="#cf8d7f"><title>OKX · W · 1× 2023-07-01 累计收益差 -7.18 个百分点</title></rect>
+<rect x="274" y="110" width="16" height="18" rx="1" fill="#cf8d7f"><title>OKX · W · 1× 2023-08-01 累计收益差 -7.18 个百分点</title></rect>
+<rect x="292" y="110" width="16" height="18" rx="1" fill="#cf8d80"><title>OKX · W · 1× 2023-09-01 累计收益差 -7.13 个百分点</title></rect>
+<rect x="310" y="110" width="16" height="18" rx="1" fill="#cf8d7f"><title>OKX · W · 1× 2023-10-01 累计收益差 -7.18 个百分点</title></rect>
+<rect x="328" y="110" width="16" height="18" rx="1" fill="#d09083"><title>OKX · W · 1× 2023-11-01 累计收益差 -6.80 个百分点</title></rect>
+<rect x="346" y="110" width="16" height="18" rx="1" fill="#d29488"><title>OKX · W · 1× 2023-12-01 累计收益差 -6.36 个百分点</title></rect>
+<rect x="370" y="110" width="16" height="18" rx="1" fill="#d2978c"><title>OKX · W · 1× 2024-01-01 累计收益差 -6.05 个百分点</title></rect>
+<rect x="388" y="110" width="16" height="18" rx="1" fill="#d19488"><title>OKX · W · 1× 2024-02-01 累计收益差 -6.38 个百分点</title></rect>
+<rect x="406" y="110" width="16" height="18" rx="1" fill="#d6a399"><title>OKX · W · 1× 2024-03-01 累计收益差 -4.94 个百分点</title></rect>
+<rect x="424" y="110" width="16" height="18" rx="1" fill="#d59f95"><title>OKX · W · 1× 2024-04-01 累计收益差 -5.29 个百分点</title></rect>
+<rect x="442" y="110" width="16" height="18" rx="1" fill="#d59f94"><title>OKX · W · 1× 2024-05-01 累计收益差 -5.34 个百分点</title></rect>
+<rect x="460" y="110" width="16" height="18" rx="1" fill="#d59f95"><title>OKX · W · 1× 2024-06-01 累计收益差 -5.28 个百分点</title></rect>
+<rect x="478" y="110" width="16" height="18" rx="1" fill="#d59f94"><title>OKX · W · 1× 2024-07-01 累计收益差 -5.35 个百分点</title></rect>
+<rect x="496" y="110" width="16" height="18" rx="1" fill="#d49c91"><title>OKX · W · 1× 2024-08-01 累计收益差 -5.62 个百分点</title></rect>
+<rect x="514" y="110" width="16" height="18" rx="1" fill="#d49b90"><title>OKX · W · 1× 2024-09-01 累计收益差 -5.66 个百分点</title></rect>
+<rect x="532" y="110" width="16" height="18" rx="1" fill="#d39a8f"><title>OKX · W · 1× 2024-10-01 累计收益差 -5.75 个百分点</title></rect>
+<rect x="550" y="110" width="16" height="18" rx="1" fill="#d49e93"><title>OKX · W · 1× 2024-11-01 累计收益差 -5.44 个百分点</title></rect>
+<rect x="568" y="110" width="16" height="18" rx="1" fill="#d6a398"><title>OKX · W · 1× 2024-12-01 累计收益差 -4.97 个百分点</title></rect>
+<rect x="592" y="110" width="16" height="18" rx="1" fill="#d7a49b"><title>OKX · W · 1× 2025-01-01 累计收益差 -4.80 个百分点</title></rect>
+<rect x="610" y="110" width="16" height="18" rx="1" fill="#d6a399"><title>OKX · W · 1× 2025-02-01 累计收益差 -4.93 个百分点</title></rect>
+<rect x="628" y="110" width="16" height="18" rx="1" fill="#d6a49a"><title>OKX · W · 1× 2025-03-01 累计收益差 -4.86 个百分点</title></rect>
+<rect x="646" y="110" width="16" height="18" rx="1" fill="#d6a49a"><title>OKX · W · 1× 2025-04-01 累计收益差 -4.86 个百分点</title></rect>
+<rect x="664" y="110" width="16" height="18" rx="1" fill="#d6a399"><title>OKX · W · 1× 2025-05-01 累计收益差 -4.96 个百分点</title></rect>
+<rect x="682" y="110" width="16" height="18" rx="1" fill="#d6a49a"><title>OKX · W · 1× 2025-06-01 累计收益差 -4.84 个百分点</title></rect>
+<rect x="700" y="110" width="16" height="18" rx="1" fill="#d6a399"><title>OKX · W · 1× 2025-07-01 累计收益差 -4.94 个百分点</title></rect>
+<rect x="718" y="110" width="16" height="18" rx="1" fill="#d6a298"><title>OKX · W · 1× 2025-08-01 累计收益差 -5.01 个百分点</title></rect>
+<rect x="736" y="110" width="16" height="18" rx="1" fill="#d5a196"><title>OKX · W · 1× 2025-09-01 累计收益差 -5.15 个百分点</title></rect>
+<rect x="754" y="110" width="16" height="18" rx="1" fill="#d6a399"><title>OKX · W · 1× 2025-10-01 累计收益差 -4.91 个百分点</title></rect>
+<rect x="772" y="110" width="16" height="18" rx="1" fill="#d6a398"><title>OKX · W · 1× 2025-11-01 累计收益差 -4.97 个百分点</title></rect>
+<rect x="790" y="110" width="16" height="18" rx="1" fill="#d7a59b"><title>OKX · W · 1× 2025-12-01 累计收益差 -4.76 个百分点</title></rect>
+<rect x="814" y="110" width="16" height="18" rx="1" fill="#d7a59c"><title>OKX · W · 1× 2026-01-01 累计收益差 -4.72 个百分点</title></rect>
+<rect x="832" y="110" width="16" height="18" rx="1" fill="#dcb6af"><title>OKX · W · 1× 2026-02-01 累计收益差 -3.26 个百分点</title></rect>
+<rect x="850" y="110" width="16" height="18" rx="1" fill="#dcb6af"><title>OKX · W · 1× 2026-03-01 累计收益差 -3.27 个百分点</title></rect>
+<rect x="868" y="110" width="16" height="18" rx="1" fill="#dcb5ad"><title>OKX · W · 1× 2026-04-01 累计收益差 -3.39 个百分点</title></rect>
+<rect x="886" y="110" width="16" height="18" rx="1" fill="#dcb6af"><title>OKX · W · 1× 2026-05-01 累计收益差 -3.26 个百分点</title></rect>
+<rect x="904" y="110" width="16" height="18" rx="1" fill="#d6a298"><title>OKX · W · 1× 2026-06-01 累计收益差 -4.98 个百分点</title></rect>
+<rect x="922" y="110" width="16" height="18" rx="1" fill="#d8a9a0"><title>OKX · W · 1× 2026-07-01 累计收益差 -4.40 个百分点</title></rect>
+<rect x="940" y="110" width="16" height="18" rx="1" fill="#ce897b"><title>OKX · W · 1× 2026-08-01 累计收益差 -7.53 个百分点</title></rect>
+<rect x="958" y="110" width="16" height="18" rx="1" fill="#e5d1ce"><title>OKX · W · 1× 2026-09-01 累计收益差 -1.35 个百分点</title></rect>
+<rect x="976" y="110" width="16" height="18" rx="1" fill="#e4cecb"><title>OKX · W · 1× 2026-10-01 累计收益差 -1.53 个百分点</title></rect>
+<text x="20" y="145" >OKX · W · 2×</text>
+<rect x="148" y="131" width="16" height="18" rx="1" fill="#ca7d6e"><title>OKX · W · 2× 2023-01-01 累计收益差 -8.87 个百分点</title></rect>
+<rect x="166" y="131" width="16" height="18" rx="1" fill="#ce887a"><title>OKX · W · 2× 2023-02-01 累计收益差 -7.66 个百分点</title></rect>
+<rect x="184" y="131" width="16" height="18" rx="1" fill="#d08f82"><title>OKX · W · 2× 2023-03-01 累计收益差 -6.90 个百分点</title></rect>
+<rect x="202" y="131" width="16" height="18" rx="1" fill="#d09083"><title>OKX · W · 2× 2023-04-01 累计收益差 -6.85 个百分点</title></rect>
+<rect x="220" y="131" width="16" height="18" rx="1" fill="#cf8e80"><title>OKX · W · 2× 2023-05-01 累计收益差 -7.08 个百分点</title></rect>
+<rect x="238" y="131" width="16" height="18" rx="1" fill="#cf8d80"><title>OKX · W · 2× 2023-06-01 累计收益差 -7.10 个百分点</title></rect>
+<rect x="256" y="131" width="16" height="18" rx="1" fill="#cc8273"><title>OKX · W · 2× 2023-07-01 累计收益差 -8.33 个百分点</title></rect>
+<rect x="274" y="131" width="16" height="18" rx="1" fill="#cc8273"><title>OKX · W · 2× 2023-08-01 累计收益差 -8.33 个百分点</title></rect>
+<rect x="292" y="131" width="16" height="18" rx="1" fill="#cc8374"><title>OKX · W · 2× 2023-09-01 累计收益差 -8.27 个百分点</title></rect>
+<rect x="310" y="131" width="16" height="18" rx="1" fill="#cc8273"><title>OKX · W · 2× 2023-10-01 累计收益差 -8.34 个百分点</title></rect>
+<rect x="328" y="131" width="16" height="18" rx="1" fill="#d09083"><title>OKX · W · 2× 2023-11-01 累计收益差 -6.84 个百分点</title></rect>
+<rect x="346" y="131" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · W · 2× 2023-12-01 累计收益差 -7.26 个百分点</title></rect>
+<rect x="370" y="131" width="16" height="18" rx="1" fill="#d08e81"><title>OKX · W · 2× 2024-01-01 累计收益差 -6.98 个百分点</title></rect>
+<rect x="388" y="131" width="16" height="18" rx="1" fill="#cf8e81"><title>OKX · W · 2× 2024-02-01 累计收益差 -7.03 个百分点</title></rect>
+<rect x="406" y="131" width="16" height="18" rx="1" fill="#d5a096"><title>OKX · W · 2× 2024-03-01 累计收益差 -5.17 个百分点</title></rect>
+<rect x="424" y="131" width="16" height="18" rx="1" fill="#d49d92"><title>OKX · W · 2× 2024-04-01 累计收益差 -5.51 个百分点</title></rect>
+<rect x="442" y="131" width="16" height="18" rx="1" fill="#d49c91"><title>OKX · W · 2× 2024-05-01 累计收益差 -5.56 个百分点</title></rect>
+<rect x="460" y="131" width="16" height="18" rx="1" fill="#d29589"><title>OKX · W · 2× 2024-06-01 累计收益差 -6.30 个百分点</title></rect>
+<rect x="478" y="131" width="16" height="18" rx="1" fill="#d19488"><title>OKX · W · 2× 2024-07-01 累计收益差 -6.38 个百分点</title></rect>
+<rect x="496" y="131" width="16" height="18" rx="1" fill="#d09184"><title>OKX · W · 2× 2024-08-01 累计收益差 -6.69 个百分点</title></rect>
+<rect x="514" y="131" width="16" height="18" rx="1" fill="#d19488"><title>OKX · W · 2× 2024-09-01 累计收益差 -6.37 个百分点</title></rect>
+<rect x="532" y="131" width="16" height="18" rx="1" fill="#d3988c"><title>OKX · W · 2× 2024-10-01 累计收益差 -6.00 个百分点</title></rect>
+<rect x="550" y="131" width="16" height="18" rx="1" fill="#d49b90"><title>OKX · W · 2× 2024-11-01 累计收益差 -5.66 个百分点</title></rect>
+<rect x="568" y="131" width="16" height="18" rx="1" fill="#d6a298"><title>OKX · W · 2× 2024-12-01 累计收益差 -5.04 个百分点</title></rect>
+<rect x="592" y="131" width="16" height="18" rx="1" fill="#d5a096"><title>OKX · W · 2× 2025-01-01 累计收益差 -5.17 个百分点</title></rect>
+<rect x="610" y="131" width="16" height="18" rx="1" fill="#d59f94"><title>OKX · W · 2× 2025-02-01 累计收益差 -5.30 个百分点</title></rect>
+<rect x="628" y="131" width="16" height="18" rx="1" fill="#d3988c"><title>OKX · W · 2× 2025-03-01 累计收益差 -6.00 个百分点</title></rect>
+<rect x="646" y="131" width="16" height="18" rx="1" fill="#d3988c"><title>OKX · W · 2× 2025-04-01 累计收益差 -6.00 个百分点</title></rect>
+<rect x="664" y="131" width="16" height="18" rx="1" fill="#d5a095"><title>OKX · W · 2× 2025-05-01 累计收益差 -5.22 个百分点</title></rect>
+<rect x="682" y="131" width="16" height="18" rx="1" fill="#d5a095"><title>OKX · W · 2× 2025-06-01 累计收益差 -5.26 个百分点</title></rect>
+<rect x="700" y="131" width="16" height="18" rx="1" fill="#d39a8f"><title>OKX · W · 2× 2025-07-01 累计收益差 -5.77 个百分点</title></rect>
+<rect x="718" y="131" width="16" height="18" rx="1" fill="#d49e93"><title>OKX · W · 2× 2025-08-01 累计收益差 -5.44 个百分点</title></rect>
+<rect x="736" y="131" width="16" height="18" rx="1" fill="#d49c91"><title>OKX · W · 2× 2025-09-01 累计收益差 -5.57 个百分点</title></rect>
+<rect x="754" y="131" width="16" height="18" rx="1" fill="#d39a8e"><title>OKX · W · 2× 2025-10-01 累计收益差 -5.82 个百分点</title></rect>
+<rect x="772" y="131" width="16" height="18" rx="1" fill="#d49d92"><title>OKX · W · 2× 2025-11-01 累计收益差 -5.47 个百分点</title></rect>
+<rect x="790" y="131" width="16" height="18" rx="1" fill="#d2978b"><title>OKX · W · 2× 2025-12-01 累计收益差 -6.07 个百分点</title></rect>
+<rect x="814" y="131" width="16" height="18" rx="1" fill="#d3988c"><title>OKX · W · 2× 2026-01-01 累计收益差 -6.03 个百分点</title></rect>
+<rect x="832" y="131" width="16" height="18" rx="1" fill="#d9ada4"><title>OKX · W · 2× 2026-02-01 累计收益差 -4.05 个百分点</title></rect>
+<rect x="850" y="131" width="16" height="18" rx="1" fill="#d9ada4"><title>OKX · W · 2× 2026-03-01 累计收益差 -4.05 个百分点</title></rect>
+<rect x="868" y="131" width="16" height="18" rx="1" fill="#d9aca3"><title>OKX · W · 2× 2026-04-01 累计收益差 -4.14 个百分点</title></rect>
+<rect x="886" y="131" width="16" height="18" rx="1" fill="#d9ada4"><title>OKX · W · 2× 2026-05-01 累计收益差 -4.05 个百分点</title></rect>
+<rect x="904" y="131" width="16" height="18" rx="1" fill="#d5a095"><title>OKX · W · 2× 2026-06-01 累计收益差 -5.26 个百分点</title></rect>
+<rect x="922" y="131" width="16" height="18" rx="1" fill="#d6a398"><title>OKX · W · 2× 2026-07-01 累计收益差 -4.97 个百分点</title></rect>
+<rect x="940" y="131" width="16" height="18" rx="1" fill="#d49c91"><title>OKX · W · 2× 2026-08-01 累计收益差 -5.60 个百分点</title></rect>
+<rect x="958" y="131" width="16" height="18" rx="1" fill="#e3cac6"><title>OKX · W · 2× 2026-09-01 累计收益差 -1.78 个百分点</title></rect>
+<rect x="976" y="131" width="16" height="18" rx="1" fill="#e3cac6"><title>OKX · W · 2× 2026-10-01 累计收益差 -1.80 个百分点</title></rect>
+<text x="20" y="166" >OKX · F · 1×</text>
+<rect x="148" y="152" width="16" height="18" rx="1" fill="#c77463"><title>OKX · F · 1× 2023-01-01 累计收益差 -9.99 个百分点</title></rect>
+<rect x="166" y="152" width="16" height="18" rx="1" fill="#ca7c6d"><title>OKX · F · 1× 2023-02-01 累计收益差 -8.97 个百分点</title></rect>
+<rect x="184" y="152" width="16" height="18" rx="1" fill="#ca7b6b"><title>OKX · F · 1× 2023-03-01 累计收益差 -9.09 个百分点</title></rect>
+<rect x="202" y="152" width="16" height="18" rx="1" fill="#ca7d6d"><title>OKX · F · 1× 2023-04-01 累计收益差 -8.92 个百分点</title></rect>
+<rect x="220" y="152" width="16" height="18" rx="1" fill="#c97b6b"><title>OKX · F · 1× 2023-05-01 累计收益差 -9.11 个百分点</title></rect>
+<rect x="238" y="152" width="16" height="18" rx="1" fill="#c97b6b"><title>OKX · F · 1× 2023-06-01 累计收益差 -9.11 个百分点</title></rect>
+<rect x="256" y="152" width="16" height="18" rx="1" fill="#c97a69"><title>OKX · F · 1× 2023-07-01 累计收益差 -9.29 个百分点</title></rect>
+<rect x="274" y="152" width="16" height="18" rx="1" fill="#c97a69"><title>OKX · F · 1× 2023-08-01 累计收益差 -9.29 个百分点</title></rect>
+<rect x="292" y="152" width="16" height="18" rx="1" fill="#c97a6a"><title>OKX · F · 1× 2023-09-01 累计收益差 -9.29 个百分点</title></rect>
+<rect x="310" y="152" width="16" height="18" rx="1" fill="#c97a6a"><title>OKX · F · 1× 2023-10-01 累计收益差 -9.29 个百分点</title></rect>
+<rect x="328" y="152" width="16" height="18" rx="1" fill="#c97b6b"><title>OKX · F · 1× 2023-11-01 累计收益差 -9.19 个百分点</title></rect>
+<rect x="346" y="152" width="16" height="18" rx="1" fill="#ca7d6e"><title>OKX · F · 1× 2023-12-01 累计收益差 -8.88 个百分点</title></rect>
+<rect x="370" y="152" width="16" height="18" rx="1" fill="#cc8273"><title>OKX · F · 1× 2024-01-01 累计收益差 -8.34 个百分点</title></rect>
+<rect x="388" y="152" width="16" height="18" rx="1" fill="#cb7f6f"><title>OKX · F · 1× 2024-02-01 累计收益差 -8.69 个百分点</title></rect>
+<rect x="406" y="152" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · F · 1× 2024-03-01 累计收益差 -7.25 个百分点</title></rect>
+<rect x="424" y="152" width="16" height="18" rx="1" fill="#ce887a"><title>OKX · F · 1× 2024-04-01 累计收益差 -7.64 个百分点</title></rect>
+<rect x="442" y="152" width="16" height="18" rx="1" fill="#ce887a"><title>OKX · F · 1× 2024-05-01 累计收益差 -7.64 个百分点</title></rect>
+<rect x="460" y="152" width="16" height="18" rx="1" fill="#cd8779"><title>OKX · F · 1× 2024-06-01 累计收益差 -7.80 个百分点</title></rect>
+<rect x="478" y="152" width="16" height="18" rx="1" fill="#cd8879"><title>OKX · F · 1× 2024-07-01 累计收益差 -7.73 个百分点</title></rect>
+<rect x="496" y="152" width="16" height="18" rx="1" fill="#cc8273"><title>OKX · F · 1× 2024-08-01 累计收益差 -8.36 个百分点</title></rect>
+<rect x="514" y="152" width="16" height="18" rx="1" fill="#cc8273"><title>OKX · F · 1× 2024-09-01 累计收益差 -8.36 个百分点</title></rect>
+<rect x="532" y="152" width="16" height="18" rx="1" fill="#cc8475"><title>OKX · F · 1× 2024-10-01 累计收益差 -8.16 个百分点</title></rect>
+<rect x="550" y="152" width="16" height="18" rx="1" fill="#ce887a"><title>OKX · F · 1× 2024-11-01 累计收益差 -7.63 个百分点</title></rect>
+<rect x="568" y="152" width="16" height="18" rx="1" fill="#d09083"><title>OKX · F · 1× 2024-12-01 累计收益差 -6.85 个百分点</title></rect>
+<rect x="592" y="152" width="16" height="18" rx="1" fill="#cf8e81"><title>OKX · F · 1× 2025-01-01 累计收益差 -7.03 个百分点</title></rect>
+<rect x="610" y="152" width="16" height="18" rx="1" fill="#cf8e81"><title>OKX · F · 1× 2025-02-01 累计收益差 -7.03 个百分点</title></rect>
+<rect x="628" y="152" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · F · 1× 2025-03-01 累计收益差 -7.27 个百分点</title></rect>
+<rect x="646" y="152" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · F · 1× 2025-04-01 累计收益差 -7.27 个百分点</title></rect>
+<rect x="664" y="152" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · F · 1× 2025-05-01 累计收益差 -7.29 个百分点</title></rect>
+<rect x="682" y="152" width="16" height="18" rx="1" fill="#cf8d7f"><title>OKX · F · 1× 2025-06-01 累计收益差 -7.17 个百分点</title></rect>
+<rect x="700" y="152" width="16" height="18" rx="1" fill="#cf8d7f"><title>OKX · F · 1× 2025-07-01 累计收益差 -7.17 个百分点</title></rect>
+<rect x="718" y="152" width="16" height="18" rx="1" fill="#cf8c7f"><title>OKX · F · 1× 2025-08-01 累计收益差 -7.21 个百分点</title></rect>
+<rect x="736" y="152" width="16" height="18" rx="1" fill="#ce8a7c"><title>OKX · F · 1× 2025-09-01 累计收益差 -7.49 个百分点</title></rect>
+<rect x="754" y="152" width="16" height="18" rx="1" fill="#ce8a7c"><title>OKX · F · 1× 2025-10-01 累计收益差 -7.48 个百分点</title></rect>
+<rect x="772" y="152" width="16" height="18" rx="1" fill="#cf8d7f"><title>OKX · F · 1× 2025-11-01 累计收益差 -7.15 个百分点</title></rect>
+<rect x="790" y="152" width="16" height="18" rx="1" fill="#d08e81"><title>OKX · F · 1× 2025-12-01 累计收益差 -6.99 个百分点</title></rect>
+<rect x="814" y="152" width="16" height="18" rx="1" fill="#d08f82"><title>OKX · F · 1× 2026-01-01 累计收益差 -6.90 个百分点</title></rect>
+<rect x="832" y="152" width="16" height="18" rx="1" fill="#d49d92"><title>OKX · F · 1× 2026-02-01 累计收益差 -5.54 个百分点</title></rect>
+<rect x="850" y="152" width="16" height="18" rx="1" fill="#d49d92"><title>OKX · F · 1× 2026-03-01 累计收益差 -5.54 个百分点</title></rect>
+<rect x="868" y="152" width="16" height="18" rx="1" fill="#d49c91"><title>OKX · F · 1× 2026-04-01 累计收益差 -5.57 个百分点</title></rect>
+<rect x="886" y="152" width="16" height="18" rx="1" fill="#d49e93"><title>OKX · F · 1× 2026-05-01 累计收益差 -5.45 个百分点</title></rect>
+<rect x="904" y="152" width="16" height="18" rx="1" fill="#d49d92"><title>OKX · F · 1× 2026-06-01 累计收益差 -5.49 个百分点</title></rect>
+<rect x="922" y="152" width="16" height="18" rx="1" fill="#d6a49a"><title>OKX · F · 1× 2026-07-01 累计收益差 -4.87 个百分点</title></rect>
+<rect x="940" y="152" width="16" height="18" rx="1" fill="#d8a9a0"><title>OKX · F · 1× 2026-08-01 累计收益差 -4.37 个百分点</title></rect>
+<rect x="958" y="152" width="16" height="18" rx="1" fill="#e5d3d0"><title>OKX · F · 1× 2026-09-01 累计收益差 -1.25 个百分点</title></rect>
+<rect x="976" y="152" width="16" height="18" rx="1" fill="#e4d0cc"><title>OKX · F · 1× 2026-10-01 累计收益差 -1.44 个百分点</title></rect>
+<text x="20" y="187" >OKX · F · 2×</text>
+<rect x="148" y="173" width="16" height="18" rx="1" fill="#c46956"><title>OKX · F · 2× 2023-01-01 累计收益差 -11.36 个百分点</title></rect>
+<rect x="166" y="173" width="16" height="18" rx="1" fill="#c87868"><title>OKX · F · 2× 2023-02-01 累计收益差 -9.49 个百分点</title></rect>
+<rect x="184" y="173" width="16" height="18" rx="1" fill="#c87766"><title>OKX · F · 2× 2023-03-01 累计收益差 -9.66 个百分点</title></rect>
+<rect x="202" y="173" width="16" height="18" rx="1" fill="#c87868"><title>OKX · F · 2× 2023-04-01 累计收益差 -9.47 个百分点</title></rect>
+<rect x="220" y="173" width="16" height="18" rx="1" fill="#c77564"><title>OKX · F · 2× 2023-05-01 累计收益差 -9.87 个百分点</title></rect>
+<rect x="238" y="173" width="16" height="18" rx="1" fill="#c77564"><title>OKX · F · 2× 2023-06-01 累计收益差 -9.87 个百分点</title></rect>
+<rect x="256" y="173" width="16" height="18" rx="1" fill="#c77463"><title>OKX · F · 2× 2023-07-01 累计收益差 -9.93 个百分点</title></rect>
+<rect x="274" y="173" width="16" height="18" rx="1" fill="#c77463"><title>OKX · F · 2× 2023-08-01 累计收益差 -9.93 个百分点</title></rect>
+<rect x="292" y="173" width="16" height="18" rx="1" fill="#c77463"><title>OKX · F · 2× 2023-09-01 累计收益差 -9.94 个百分点</title></rect>
+<rect x="310" y="173" width="16" height="18" rx="1" fill="#c77463"><title>OKX · F · 2× 2023-10-01 累计收益差 -9.94 个百分点</title></rect>
+<rect x="328" y="173" width="16" height="18" rx="1" fill="#c87665"><title>OKX · F · 2× 2023-11-01 累计收益差 -9.78 个百分点</title></rect>
+<rect x="346" y="173" width="16" height="18" rx="1" fill="#c87766"><title>OKX · F · 2× 2023-12-01 累计收益差 -9.60 个百分点</title></rect>
+<rect x="370" y="173" width="16" height="18" rx="1" fill="#ca7b6b"><title>OKX · F · 2× 2024-01-01 累计收益差 -9.09 个百分点</title></rect>
+<rect x="388" y="173" width="16" height="18" rx="1" fill="#c97969"><title>OKX · F · 2× 2024-02-01 累计收益差 -9.34 个百分点</title></rect>
+<rect x="406" y="173" width="16" height="18" rx="1" fill="#cd8677"><title>OKX · F · 2× 2024-03-01 累计收益差 -7.93 个百分点</title></rect>
+<rect x="424" y="173" width="16" height="18" rx="1" fill="#cc8273"><title>OKX · F · 2× 2024-04-01 累计收益差 -8.36 个百分点</title></rect>
+<rect x="442" y="173" width="16" height="18" rx="1" fill="#cc8273"><title>OKX · F · 2× 2024-05-01 累计收益差 -8.36 个百分点</title></rect>
+<rect x="460" y="173" width="16" height="18" rx="1" fill="#cb7f6f"><title>OKX · F · 2× 2024-06-01 累计收益差 -8.72 个百分点</title></rect>
+<rect x="478" y="173" width="16" height="18" rx="1" fill="#cb8172"><title>OKX · F · 2× 2024-07-01 累计收益差 -8.46 个百分点</title></rect>
+<rect x="496" y="173" width="16" height="18" rx="1" fill="#cb7f6f"><title>OKX · F · 2× 2024-08-01 累计收益差 -8.71 个百分点</title></rect>
+<rect x="514" y="173" width="16" height="18" rx="1" fill="#cb7f6f"><title>OKX · F · 2× 2024-09-01 累计收益差 -8.71 个百分点</title></rect>
+<rect x="532" y="173" width="16" height="18" rx="1" fill="#c97b6b"><title>OKX · F · 2× 2024-10-01 累计收益差 -9.11 个百分点</title></rect>
+<rect x="550" y="173" width="16" height="18" rx="1" fill="#cb8071"><title>OKX · F · 2× 2024-11-01 累计收益差 -8.57 个百分点</title></rect>
+<rect x="568" y="173" width="16" height="18" rx="1" fill="#ce887a"><title>OKX · F · 2× 2024-12-01 累计收益差 -7.66 个百分点</title></rect>
+<rect x="592" y="173" width="16" height="18" rx="1" fill="#cd8678"><title>OKX · F · 2× 2025-01-01 累计收益差 -7.86 个百分点</title></rect>
+<rect x="610" y="173" width="16" height="18" rx="1" fill="#cd8678"><title>OKX · F · 2× 2025-02-01 累计收益差 -7.86 个百分点</title></rect>
+<rect x="628" y="173" width="16" height="18" rx="1" fill="#cc8475"><title>OKX · F · 2× 2025-03-01 累计收益差 -8.13 个百分点</title></rect>
+<rect x="646" y="173" width="16" height="18" rx="1" fill="#cc8475"><title>OKX · F · 2× 2025-04-01 累计收益差 -8.13 个百分点</title></rect>
+<rect x="664" y="173" width="16" height="18" rx="1" fill="#cd8576"><title>OKX · F · 2× 2025-05-01 累计收益差 -8.01 个百分点</title></rect>
+<rect x="682" y="173" width="16" height="18" rx="1" fill="#cc8576"><title>OKX · F · 2× 2025-06-01 累计收益差 -8.06 个百分点</title></rect>
+<rect x="700" y="173" width="16" height="18" rx="1" fill="#cc8576"><title>OKX · F · 2× 2025-07-01 累计收益差 -8.06 个百分点</title></rect>
+<rect x="718" y="173" width="16" height="18" rx="1" fill="#cc8375"><title>OKX · F · 2× 2025-08-01 累计收益差 -8.19 个百分点</title></rect>
+<rect x="736" y="173" width="16" height="18" rx="1" fill="#cb8172"><title>OKX · F · 2× 2025-09-01 累计收益差 -8.46 个百分点</title></rect>
+<rect x="754" y="173" width="16" height="18" rx="1" fill="#cc8475"><title>OKX · F · 2× 2025-10-01 累计收益差 -8.11 个百分点</title></rect>
+<rect x="772" y="173" width="16" height="18" rx="1" fill="#cc8273"><title>OKX · F · 2× 2025-11-01 累计收益差 -8.36 个百分点</title></rect>
+<rect x="790" y="173" width="16" height="18" rx="1" fill="#cc8375"><title>OKX · F · 2× 2025-12-01 累计收益差 -8.19 个百分点</title></rect>
+<rect x="814" y="173" width="16" height="18" rx="1" fill="#cd8677"><title>OKX · F · 2× 2026-01-01 累计收益差 -7.94 个百分点</title></rect>
+<rect x="832" y="173" width="16" height="18" rx="1" fill="#d19386"><title>OKX · F · 2× 2026-02-01 累计收益差 -6.54 个百分点</title></rect>
+<rect x="850" y="173" width="16" height="18" rx="1" fill="#d19386"><title>OKX · F · 2× 2026-03-01 累计收益差 -6.55 个百分点</title></rect>
+<rect x="868" y="173" width="16" height="18" rx="1" fill="#d19286"><title>OKX · F · 2× 2026-04-01 累计收益差 -6.58 个百分点</title></rect>
+<rect x="886" y="173" width="16" height="18" rx="1" fill="#d19387"><title>OKX · F · 2× 2026-05-01 累计收益差 -6.46 个百分点</title></rect>
+<rect x="904" y="173" width="16" height="18" rx="1" fill="#d49e93"><title>OKX · F · 2× 2026-06-01 累计收益差 -5.42 个百分点</title></rect>
+<rect x="922" y="173" width="16" height="18" rx="1" fill="#d6a298"><title>OKX · F · 2× 2026-07-01 累计收益差 -5.04 个百分点</title></rect>
+<rect x="940" y="173" width="16" height="18" rx="1" fill="#d39a8f"><title>OKX · F · 2× 2026-08-01 累计收益差 -5.79 个百分点</title></rect>
+<rect x="958" y="173" width="16" height="18" rx="1" fill="#e3ccc8"><title>OKX · F · 2× 2026-09-01 累计收益差 -1.68 个百分点</title></rect>
+<rect x="976" y="173" width="16" height="18" rx="1" fill="#e3cbc7"><title>OKX · F · 2× 2026-10-01 累计收益差 -1.72 个百分点</title></rect>
+<text x="20" y="214" >Binance · W · 1×</text>
+<rect x="148" y="200" width="16" height="18" rx="1" fill="#ce887a"><title>Binance · W · 1× 2023-01-01 累计收益差 -7.62 个百分点</title></rect>
+<rect x="166" y="200" width="16" height="18" rx="1" fill="#d19286"><title>Binance · W · 1× 2023-02-01 累计收益差 -6.60 个百分点</title></rect>
+<rect x="184" y="200" width="16" height="18" rx="1" fill="#d19285"><title>Binance · W · 1× 2023-03-01 累计收益差 -6.66 个百分点</title></rect>
+<rect x="202" y="200" width="16" height="18" rx="1" fill="#d19386"><title>Binance · W · 1× 2023-04-01 累计收益差 -6.53 个百分点</title></rect>
+<rect x="220" y="200" width="16" height="18" rx="1" fill="#d09185"><title>Binance · W · 1× 2023-05-01 累计收益差 -6.69 个百分点</title></rect>
+<rect x="238" y="200" width="16" height="18" rx="1" fill="#d09184"><title>Binance · W · 1× 2023-06-01 累计收益差 -6.76 个百分点</title></rect>
+<rect x="256" y="200" width="16" height="18" rx="1" fill="#d08f82"><title>Binance · W · 1× 2023-07-01 累计收益差 -6.95 个百分点</title></rect>
+<rect x="274" y="200" width="16" height="18" rx="1" fill="#d08f82"><title>Binance · W · 1× 2023-08-01 累计收益差 -6.95 个百分点</title></rect>
+<rect x="292" y="200" width="16" height="18" rx="1" fill="#d08f82"><title>Binance · W · 1× 2023-09-01 累计收益差 -6.90 个百分点</title></rect>
+<rect x="310" y="200" width="16" height="18" rx="1" fill="#d08f82"><title>Binance · W · 1× 2023-10-01 累计收益差 -6.94 个百分点</title></rect>
+<rect x="328" y="200" width="16" height="18" rx="1" fill="#d29588"><title>Binance · W · 1× 2023-11-01 累计收益差 -6.33 个百分点</title></rect>
+<rect x="346" y="200" width="16" height="18" rx="1" fill="#d09083"><title>Binance · W · 1× 2023-12-01 累计收益差 -6.79 个百分点</title></rect>
+<rect x="370" y="200" width="16" height="18" rx="1" fill="#d39a8f"><title>Binance · W · 1× 2024-01-01 累计收益差 -5.79 个百分点</title></rect>
+<rect x="388" y="200" width="16" height="18" rx="1" fill="#d2978b"><title>Binance · W · 1× 2024-02-01 累计收益差 -6.09 个百分点</title></rect>
+<rect x="406" y="200" width="16" height="18" rx="1" fill="#d6a197"><title>Binance · W · 1× 2024-03-01 累计收益差 -5.11 个百分点</title></rect>
+<rect x="424" y="200" width="16" height="18" rx="1" fill="#d59f95"><title>Binance · W · 1× 2024-04-01 累计收益差 -5.28 个百分点</title></rect>
+<rect x="442" y="200" width="16" height="18" rx="1" fill="#d59e93"><title>Binance · W · 1× 2024-05-01 累计收益差 -5.40 个百分点</title></rect>
+<rect x="460" y="200" width="16" height="18" rx="1" fill="#d59e93"><title>Binance · W · 1× 2024-06-01 累计收益差 -5.40 个百分点</title></rect>
+<rect x="478" y="200" width="16" height="18" rx="1" fill="#d59e93"><title>Binance · W · 1× 2024-07-01 累计收益差 -5.40 个百分点</title></rect>
+<rect x="496" y="200" width="16" height="18" rx="1" fill="#d49c91"><title>Binance · W · 1× 2024-08-01 累计收益差 -5.56 个百分点</title></rect>
+<rect x="514" y="200" width="16" height="18" rx="1" fill="#d49d92"><title>Binance · W · 1× 2024-09-01 累计收益差 -5.53 个百分点</title></rect>
+<rect x="532" y="200" width="16" height="18" rx="1" fill="#d49b90"><title>Binance · W · 1× 2024-10-01 累计收益差 -5.70 个百分点</title></rect>
+<rect x="550" y="200" width="16" height="18" rx="1" fill="#d49d92"><title>Binance · W · 1× 2024-11-01 累计收益差 -5.47 个百分点</title></rect>
+<rect x="568" y="200" width="16" height="18" rx="1" fill="#d3988c"><title>Binance · W · 1× 2024-12-01 累计收益差 -6.04 个百分点</title></rect>
+<rect x="592" y="200" width="16" height="18" rx="1" fill="#d49c91"><title>Binance · W · 1× 2025-01-01 累计收益差 -5.59 个百分点</title></rect>
+<rect x="610" y="200" width="16" height="18" rx="1" fill="#d6a197"><title>Binance · W · 1× 2025-02-01 累计收益差 -5.08 个百分点</title></rect>
+<rect x="628" y="200" width="16" height="18" rx="1" fill="#d5a197"><title>Binance · W · 1× 2025-03-01 累计收益差 -5.12 个百分点</title></rect>
+<rect x="646" y="200" width="16" height="18" rx="1" fill="#d5a197"><title>Binance · W · 1× 2025-04-01 累计收益差 -5.12 个百分点</title></rect>
+<rect x="664" y="200" width="16" height="18" rx="1" fill="#d5a196"><title>Binance · W · 1× 2025-05-01 累计收益差 -5.15 个百分点</title></rect>
+<rect x="682" y="200" width="16" height="18" rx="1" fill="#d6a197"><title>Binance · W · 1× 2025-06-01 累计收益差 -5.10 个百分点</title></rect>
+<rect x="700" y="200" width="16" height="18" rx="1" fill="#d5a196"><title>Binance · W · 1× 2025-07-01 累计收益差 -5.15 个百分点</title></rect>
+<rect x="718" y="200" width="16" height="18" rx="1" fill="#d5a197"><title>Binance · W · 1× 2025-08-01 累计收益差 -5.12 个百分点</title></rect>
+<rect x="736" y="200" width="16" height="18" rx="1" fill="#d59f94"><title>Binance · W · 1× 2025-09-01 累计收益差 -5.31 个百分点</title></rect>
+<rect x="754" y="200" width="16" height="18" rx="1" fill="#d59e93"><title>Binance · W · 1× 2025-10-01 累计收益差 -5.38 个百分点</title></rect>
+<rect x="772" y="200" width="16" height="18" rx="1" fill="#d49d93"><title>Binance · W · 1× 2025-11-01 累计收益差 -5.45 个百分点</title></rect>
+<rect x="790" y="200" width="16" height="18" rx="1" fill="#d59e94"><title>Binance · W · 1× 2025-12-01 累计收益差 -5.37 个百分点</title></rect>
+<rect x="814" y="200" width="16" height="18" rx="1" fill="#d2978c"><title>Binance · W · 1× 2026-01-01 累计收益差 -6.06 个百分点</title></rect>
+<rect x="832" y="200" width="16" height="18" rx="1" fill="#d2968a"><title>Binance · W · 1× 2026-02-01 累计收益差 -6.23 个百分点</title></rect>
+<rect x="850" y="200" width="16" height="18" rx="1" fill="#d09184"><title>Binance · W · 1× 2026-03-01 累计收益差 -6.71 个百分点</title></rect>
+<rect x="868" y="200" width="16" height="18" rx="1" fill="#d2968a"><title>Binance · W · 1× 2026-04-01 累计收益差 -6.21 个百分点</title></rect>
+<rect x="886" y="200" width="16" height="18" rx="1" fill="#d6a49a"><title>Binance · W · 1× 2026-05-01 累计收益差 -4.86 个百分点</title></rect>
+<rect x="904" y="200" width="16" height="18" rx="1" fill="#d49d92"><title>Binance · W · 1× 2026-06-01 累计收益差 -5.51 个百分点</title></rect>
+<rect x="922" y="200" width="16" height="18" rx="1" fill="#d08f82"><title>Binance · W · 1× 2026-07-01 累计收益差 -6.93 个百分点</title></rect>
+<rect x="940" y="200" width="16" height="18" rx="1" fill="#d8aaa1"><title>Binance · W · 1× 2026-08-01 累计收益差 -4.31 个百分点</title></rect>
+<rect x="958" y="200" width="16" height="18" rx="1" fill="#dcb6af"><title>Binance · W · 1× 2026-09-01 累计收益差 -3.23 个百分点</title></rect>
+<rect x="976" y="200" width="16" height="18" rx="1" fill="#dcb6af"><title>Binance · W · 1× 2026-10-01 累计收益差 -3.26 个百分点</title></rect>
+<text x="20" y="235" >Binance · W · 2×</text>
+<rect x="148" y="221" width="16" height="18" rx="1" fill="#b8442c"><title>Binance · W · 2× 2023-01-01 累计收益差 -16.24 个百分点</title></rect>
+<rect x="166" y="221" width="16" height="18" rx="1" fill="#bd543e"><title>Binance · W · 2× 2023-02-01 累计收益差 -14.07 个百分点</title></rect>
+<rect x="184" y="221" width="16" height="18" rx="1" fill="#bc523c"><title>Binance · W · 2× 2023-03-01 累计收益差 -14.35 个百分点</title></rect>
+<rect x="202" y="221" width="16" height="18" rx="1" fill="#bd5540"><title>Binance · W · 2× 2023-04-01 累计收益差 -13.88 个百分点</title></rect>
+<rect x="220" y="221" width="16" height="18" rx="1" fill="#bc523c"><title>Binance · W · 2× 2023-05-01 累计收益差 -14.32 个百分点</title></rect>
+<rect x="238" y="221" width="16" height="18" rx="1" fill="#bc523b"><title>Binance · W · 2× 2023-06-01 累计收益差 -14.36 个百分点</title></rect>
+<rect x="256" y="221" width="16" height="18" rx="1" fill="#bb4e37"><title>Binance · W · 2× 2023-07-01 累计收益差 -14.85 个百分点</title></rect>
+<rect x="274" y="221" width="16" height="18" rx="1" fill="#bb4e37"><title>Binance · W · 2× 2023-08-01 累计收益差 -14.85 个百分点</title></rect>
+<rect x="292" y="221" width="16" height="18" rx="1" fill="#bb4f38"><title>Binance · W · 2× 2023-09-01 累计收益差 -14.72 个百分点</title></rect>
+<rect x="310" y="221" width="16" height="18" rx="1" fill="#bb4e37"><title>Binance · W · 2× 2023-10-01 累计收益差 -14.88 个百分点</title></rect>
+<rect x="328" y="221" width="16" height="18" rx="1" fill="#be5742"><title>Binance · W · 2× 2023-11-01 累计收益差 -13.59 个百分点</title></rect>
+<rect x="346" y="221" width="16" height="18" rx="1" fill="#bf5c47"><title>Binance · W · 2× 2023-12-01 累计收益差 -12.99 个百分点</title></rect>
+<rect x="370" y="221" width="16" height="18" rx="1" fill="#c05f4a"><title>Binance · W · 2× 2024-01-01 累计收益差 -12.64 个百分点</title></rect>
+<rect x="388" y="221" width="16" height="18" rx="1" fill="#bf5a45"><title>Binance · W · 2× 2024-02-01 累计收益差 -13.20 个百分点</title></rect>
+<rect x="406" y="221" width="16" height="18" rx="1" fill="#c46b59"><title>Binance · W · 2× 2024-03-01 累计收益差 -11.02 个百分点</title></rect>
+<rect x="424" y="221" width="16" height="18" rx="1" fill="#c36753"><title>Binance · W · 2× 2024-04-01 累计收益差 -11.62 个百分点</title></rect>
+<rect x="442" y="221" width="16" height="18" rx="1" fill="#c36653"><title>Binance · W · 2× 2024-05-01 累计收益差 -11.65 个百分点</title></rect>
+<rect x="460" y="221" width="16" height="18" rx="1" fill="#c36653"><title>Binance · W · 2× 2024-06-01 累计收益差 -11.70 个百分点</title></rect>
+<rect x="478" y="221" width="16" height="18" rx="1" fill="#c36653"><title>Binance · W · 2× 2024-07-01 累计收益差 -11.68 个百分点</title></rect>
+<rect x="496" y="221" width="16" height="18" rx="1" fill="#c2624f"><title>Binance · W · 2× 2024-08-01 累计收益差 -12.14 个百分点</title></rect>
+<rect x="514" y="221" width="16" height="18" rx="1" fill="#c1624e"><title>Binance · W · 2× 2024-09-01 累计收益差 -12.23 个百分点</title></rect>
+<rect x="532" y="221" width="16" height="18" rx="1" fill="#c1614d"><title>Binance · W · 2× 2024-10-01 累计收益差 -12.33 个百分点</title></rect>
+<rect x="550" y="221" width="16" height="18" rx="1" fill="#c26451"><title>Binance · W · 2× 2024-11-01 累计收益差 -11.93 个百分点</title></rect>
+<rect x="568" y="221" width="16" height="18" rx="1" fill="#c56d5b"><title>Binance · W · 2× 2024-12-01 累计收益差 -10.84 个百分点</title></rect>
+<rect x="592" y="221" width="16" height="18" rx="1" fill="#c46b58"><title>Binance · W · 2× 2025-01-01 累计收益差 -11.09 个百分点</title></rect>
+<rect x="610" y="221" width="16" height="18" rx="1" fill="#c46a57"><title>Binance · W · 2× 2025-02-01 累计收益差 -11.22 个百分点</title></rect>
+<rect x="628" y="221" width="16" height="18" rx="1" fill="#c46a57"><title>Binance · W · 2× 2025-03-01 累计收益差 -11.18 个百分点</title></rect>
+<rect x="646" y="221" width="16" height="18" rx="1" fill="#c46a57"><title>Binance · W · 2× 2025-04-01 累计收益差 -11.18 个百分点</title></rect>
+<rect x="664" y="221" width="16" height="18" rx="1" fill="#c46a57"><title>Binance · W · 2× 2025-05-01 累计收益差 -11.18 个百分点</title></rect>
+<rect x="682" y="221" width="16" height="18" rx="1" fill="#c46a58"><title>Binance · W · 2× 2025-06-01 累计收益差 -11.16 个百分点</title></rect>
+<rect x="700" y="221" width="16" height="18" rx="1" fill="#c46956"><title>Binance · W · 2× 2025-07-01 累计收益差 -11.32 个百分点</title></rect>
+<rect x="718" y="221" width="16" height="18" rx="1" fill="#c36855"><title>Binance · W · 2× 2025-08-01 累计收益差 -11.43 个百分点</title></rect>
+<rect x="736" y="221" width="16" height="18" rx="1" fill="#c26552"><title>Binance · W · 2× 2025-09-01 累计收益差 -11.83 个百分点</title></rect>
+<rect x="754" y="221" width="16" height="18" rx="1" fill="#c26350"><title>Binance · W · 2× 2025-10-01 累计收益差 -12.04 个百分点</title></rect>
+<rect x="772" y="221" width="16" height="18" rx="1" fill="#c1604c"><title>Binance · W · 2× 2025-11-01 累计收益差 -12.46 个百分点</title></rect>
+<rect x="790" y="221" width="16" height="18" rx="1" fill="#c2634f"><title>Binance · W · 2× 2025-12-01 累计收益差 -12.06 个百分点</title></rect>
+<rect x="814" y="221" width="16" height="18" rx="1" fill="#c1624e"><title>Binance · W · 2× 2026-01-01 累计收益差 -12.20 个百分点</title></rect>
+<rect x="832" y="221" width="16" height="18" rx="1" fill="#c36855"><title>Binance · W · 2× 2026-02-01 累计收益差 -11.43 个百分点</title></rect>
+<rect x="850" y="221" width="16" height="18" rx="1" fill="#c36855"><title>Binance · W · 2× 2026-03-01 累计收益差 -11.40 个百分点</title></rect>
+<rect x="868" y="221" width="16" height="18" rx="1" fill="#c36855"><title>Binance · W · 2× 2026-04-01 累计收益差 -11.46 个百分点</title></rect>
+<rect x="886" y="221" width="16" height="18" rx="1" fill="#c46b59"><title>Binance · W · 2× 2026-05-01 累计收益差 -11.05 个百分点</title></rect>
+<rect x="904" y="221" width="16" height="18" rx="1" fill="#c97a6a"><title>Binance · W · 2× 2026-06-01 累计收益差 -9.21 个百分点</title></rect>
+<rect x="922" y="221" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · W · 2× 2026-07-01 累计收益差 -10.67 个百分点</title></rect>
+<rect x="940" y="221" width="16" height="18" rx="1" fill="#c67160"><title>Binance · W · 2× 2026-08-01 累计收益差 -10.29 个百分点</title></rect>
+<rect x="958" y="221" width="16" height="18" rx="1" fill="#d8aaa1"><title>Binance · W · 2× 2026-09-01 累计收益差 -4.26 个百分点</title></rect>
+<rect x="976" y="221" width="16" height="18" rx="1" fill="#d9ada5"><title>Binance · W · 2× 2026-10-01 累计收益差 -4.01 个百分点</title></rect>
+<text x="20" y="256" >Binance · F · 1×</text>
+<rect x="148" y="242" width="16" height="18" rx="1" fill="#b53b21"><title>Binance · F · 1× 2023-01-01 累计收益差 -17.62 个百分点</title></rect>
+<rect x="166" y="242" width="16" height="18" rx="1" fill="#ba4a33"><title>Binance · F · 1× 2023-02-01 累计收益差 -15.36 个百分点</title></rect>
+<rect x="184" y="242" width="16" height="18" rx="1" fill="#b94931"><title>Binance · F · 1× 2023-03-01 累计收益差 -15.61 个百分点</title></rect>
+<rect x="202" y="242" width="16" height="18" rx="1" fill="#ba4b34"><title>Binance · F · 1× 2023-04-01 累计收益差 -15.21 个百分点</title></rect>
+<rect x="220" y="242" width="16" height="18" rx="1" fill="#b94831"><title>Binance · F · 1× 2023-05-01 累计收益差 -15.67 个百分点</title></rect>
+<rect x="238" y="242" width="16" height="18" rx="1" fill="#b94831"><title>Binance · F · 1× 2023-06-01 累计收益差 -15.67 个百分点</title></rect>
+<rect x="256" y="242" width="16" height="18" rx="1" fill="#b8462e"><title>Binance · F · 1× 2023-07-01 累计收益差 -16.02 个百分点</title></rect>
+<rect x="274" y="242" width="16" height="18" rx="1" fill="#b8462e"><title>Binance · F · 1× 2023-08-01 累计收益差 -16.02 个百分点</title></rect>
+<rect x="292" y="242" width="16" height="18" rx="1" fill="#b8432b"><title>Binance · F · 1× 2023-09-01 累计收益差 -16.36 个百分点</title></rect>
+<rect x="310" y="242" width="16" height="18" rx="1" fill="#b8432b"><title>Binance · F · 1× 2023-10-01 累计收益差 -16.36 个百分点</title></rect>
+<rect x="328" y="242" width="16" height="18" rx="1" fill="#b94932"><title>Binance · F · 1× 2023-11-01 累计收益差 -15.56 个百分点</title></rect>
+<rect x="346" y="242" width="16" height="18" rx="1" fill="#ba4c34"><title>Binance · F · 1× 2023-12-01 累计收益差 -15.21 个百分点</title></rect>
+<rect x="370" y="242" width="16" height="18" rx="1" fill="#bd543e"><title>Binance · F · 1× 2024-01-01 累计收益差 -14.03 个百分点</title></rect>
+<rect x="388" y="242" width="16" height="18" rx="1" fill="#bb4f39"><title>Binance · F · 1× 2024-02-01 累计收益差 -14.68 个百分点</title></rect>
+<rect x="406" y="242" width="16" height="18" rx="1" fill="#c1614d"><title>Binance · F · 1× 2024-03-01 累计收益差 -12.39 个百分点</title></rect>
+<rect x="424" y="242" width="16" height="18" rx="1" fill="#c05c48"><title>Binance · F · 1× 2024-04-01 累计收益差 -12.94 个百分点</title></rect>
+<rect x="442" y="242" width="16" height="18" rx="1" fill="#c05c48"><title>Binance · F · 1× 2024-05-01 累计收益差 -12.94 个百分点</title></rect>
+<rect x="460" y="242" width="16" height="18" rx="1" fill="#bf5b46"><title>Binance · F · 1× 2024-06-01 累计收益差 -13.17 个百分点</title></rect>
+<rect x="478" y="242" width="16" height="18" rx="1" fill="#bf5b46"><title>Binance · F · 1× 2024-07-01 累计收益差 -13.11 个百分点</title></rect>
+<rect x="496" y="242" width="16" height="18" rx="1" fill="#be5944"><title>Binance · F · 1× 2024-08-01 累计收益差 -13.41 个百分点</title></rect>
+<rect x="514" y="242" width="16" height="18" rx="1" fill="#be5944"><title>Binance · F · 1× 2024-09-01 累计收益差 -13.41 个百分点</title></rect>
+<rect x="532" y="242" width="16" height="18" rx="1" fill="#be5944"><title>Binance · F · 1× 2024-10-01 累计收益差 -13.41 个百分点</title></rect>
+<rect x="550" y="242" width="16" height="18" rx="1" fill="#c05e4a"><title>Binance · F · 1× 2024-11-01 累计收益差 -12.69 个百分点</title></rect>
+<rect x="568" y="242" width="16" height="18" rx="1" fill="#c36653"><title>Binance · F · 1× 2024-12-01 累计收益差 -11.72 个百分点</title></rect>
+<rect x="592" y="242" width="16" height="18" rx="1" fill="#c36552"><title>Binance · F · 1× 2025-01-01 累计收益差 -11.76 个百分点</title></rect>
+<rect x="610" y="242" width="16" height="18" rx="1" fill="#c36552"><title>Binance · F · 1× 2025-02-01 累计收益差 -11.76 个百分点</title></rect>
+<rect x="628" y="242" width="16" height="18" rx="1" fill="#c26350"><title>Binance · F · 1× 2025-03-01 累计收益差 -12.04 个百分点</title></rect>
+<rect x="646" y="242" width="16" height="18" rx="1" fill="#c26350"><title>Binance · F · 1× 2025-04-01 累计收益差 -12.04 个百分点</title></rect>
+<rect x="664" y="242" width="16" height="18" rx="1" fill="#c2634f"><title>Binance · F · 1× 2025-05-01 累计收益差 -12.09 个百分点</title></rect>
+<rect x="682" y="242" width="16" height="18" rx="1" fill="#c26451"><title>Binance · F · 1× 2025-06-01 累计收益差 -11.90 个百分点</title></rect>
+<rect x="700" y="242" width="16" height="18" rx="1" fill="#c26451"><title>Binance · F · 1× 2025-07-01 累计收益差 -11.90 个百分点</title></rect>
+<rect x="718" y="242" width="16" height="18" rx="1" fill="#c26350"><title>Binance · F · 1× 2025-08-01 累计收益差 -12.05 个百分点</title></rect>
+<rect x="736" y="242" width="16" height="18" rx="1" fill="#c15f4b"><title>Binance · F · 1× 2025-09-01 累计收益差 -12.56 个百分点</title></rect>
+<rect x="754" y="242" width="16" height="18" rx="1" fill="#c15f4b"><title>Binance · F · 1× 2025-10-01 累计收益差 -12.56 个百分点</title></rect>
+<rect x="772" y="242" width="16" height="18" rx="1" fill="#bf5c47"><title>Binance · F · 1× 2025-11-01 累计收益差 -13.03 个百分点</title></rect>
+<rect x="790" y="242" width="16" height="18" rx="1" fill="#c05e4a"><title>Binance · F · 1× 2025-12-01 累计收益差 -12.71 个百分点</title></rect>
+<rect x="814" y="242" width="16" height="18" rx="1" fill="#c05e4a"><title>Binance · F · 1× 2026-01-01 累计收益差 -12.71 个百分点</title></rect>
+<rect x="832" y="242" width="16" height="18" rx="1" fill="#c26552"><title>Binance · F · 1× 2026-02-01 累计收益差 -11.80 个百分点</title></rect>
+<rect x="850" y="242" width="16" height="18" rx="1" fill="#c26450"><title>Binance · F · 1× 2026-03-01 累计收益差 -11.96 个百分点</title></rect>
+<rect x="868" y="242" width="16" height="18" rx="1" fill="#c36652"><title>Binance · F · 1× 2026-04-01 累计收益差 -11.74 个百分点</title></rect>
+<rect x="886" y="242" width="16" height="18" rx="1" fill="#c36856"><title>Binance · F · 1× 2026-05-01 累计收益差 -11.38 个百分点</title></rect>
+<rect x="904" y="242" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 1× 2026-06-01 累计收益差 -10.73 个百分点</title></rect>
+<rect x="922" y="242" width="16" height="18" rx="1" fill="#c56d5b"><title>Binance · F · 1× 2026-07-01 累计收益差 -10.80 个百分点</title></rect>
+<rect x="940" y="242" width="16" height="18" rx="1" fill="#c36755"><title>Binance · F · 1× 2026-08-01 累计收益差 -11.51 个百分点</title></rect>
+<rect x="958" y="242" width="16" height="18" rx="1" fill="#d9aba3"><title>Binance · F · 1× 2026-09-01 累计收益差 -4.16 个百分点</title></rect>
+<rect x="976" y="242" width="16" height="18" rx="1" fill="#d9aca3"><title>Binance · F · 1× 2026-10-01 累计收益差 -4.11 个百分点</title></rect>
+<text x="20" y="277" >Binance · F · 2×</text>
+<rect x="148" y="263" width="16" height="18" rx="1" fill="#b63e24"><title>Binance · F · 2× 2023-01-01 累计收益差 -17.19 个百分点</title></rect>
+<rect x="166" y="263" width="16" height="18" rx="1" fill="#ba4c35"><title>Binance · F · 2× 2023-02-01 累计收益差 -15.18 个百分点</title></rect>
+<rect x="184" y="263" width="16" height="18" rx="1" fill="#ba4a33"><title>Binance · F · 2× 2023-03-01 累计收益差 -15.40 个百分点</title></rect>
+<rect x="202" y="263" width="16" height="18" rx="1" fill="#ba4c35"><title>Binance · F · 2× 2023-04-01 累计收益差 -15.10 个百分点</title></rect>
+<rect x="220" y="263" width="16" height="18" rx="1" fill="#ba4932"><title>Binance · F · 2× 2023-05-01 累计收益差 -15.49 个百分点</title></rect>
+<rect x="238" y="263" width="16" height="18" rx="1" fill="#ba4932"><title>Binance · F · 2× 2023-06-01 累计收益差 -15.49 个百分点</title></rect>
+<rect x="256" y="263" width="16" height="18" rx="1" fill="#b8462e"><title>Binance · F · 2× 2023-07-01 累计收益差 -15.98 个百分点</title></rect>
+<rect x="274" y="263" width="16" height="18" rx="1" fill="#b8462e"><title>Binance · F · 2× 2023-08-01 累计收益差 -15.98 个百分点</title></rect>
+<rect x="292" y="263" width="16" height="18" rx="1" fill="#b8462e"><title>Binance · F · 2× 2023-09-01 累计收益差 -15.98 个百分点</title></rect>
+<rect x="310" y="263" width="16" height="18" rx="1" fill="#b8462e"><title>Binance · F · 2× 2023-10-01 累计收益差 -15.98 个百分点</title></rect>
+<rect x="328" y="263" width="16" height="18" rx="1" fill="#ba4a33"><title>Binance · F · 2× 2023-11-01 累计收益差 -15.42 个百分点</title></rect>
+<rect x="346" y="263" width="16" height="18" rx="1" fill="#bb4d36"><title>Binance · F · 2× 2023-12-01 累计收益差 -15.02 个百分点</title></rect>
+<rect x="370" y="263" width="16" height="18" rx="1" fill="#bd533d"><title>Binance · F · 2× 2024-01-01 累计收益差 -14.14 个百分点</title></rect>
+<rect x="388" y="263" width="16" height="18" rx="1" fill="#bb4e38"><title>Binance · F · 2× 2024-02-01 累计收益差 -14.83 个百分点</title></rect>
+<rect x="406" y="263" width="16" height="18" rx="1" fill="#c05f4a"><title>Binance · F · 2× 2024-03-01 累计收益差 -12.65 个百分点</title></rect>
+<rect x="424" y="263" width="16" height="18" rx="1" fill="#bf5944"><title>Binance · F · 2× 2024-04-01 累计收益差 -13.32 个百分点</title></rect>
+<rect x="442" y="263" width="16" height="18" rx="1" fill="#bf5944"><title>Binance · F · 2× 2024-05-01 累计收益差 -13.32 个百分点</title></rect>
+<rect x="460" y="263" width="16" height="18" rx="1" fill="#be5842"><title>Binance · F · 2× 2024-06-01 累计收益差 -13.57 个百分点</title></rect>
+<rect x="478" y="263" width="16" height="18" rx="1" fill="#be5843"><title>Binance · F · 2× 2024-07-01 累计收益差 -13.47 个百分点</title></rect>
+<rect x="496" y="263" width="16" height="18" rx="1" fill="#bd5540"><title>Binance · F · 2× 2024-08-01 累计收益差 -13.85 个百分点</title></rect>
+<rect x="514" y="263" width="16" height="18" rx="1" fill="#bd5540"><title>Binance · F · 2× 2024-09-01 累计收益差 -13.85 个百分点</title></rect>
+<rect x="532" y="263" width="16" height="18" rx="1" fill="#bd5540"><title>Binance · F · 2× 2024-10-01 累计收益差 -13.85 个百分点</title></rect>
+<rect x="550" y="263" width="16" height="18" rx="1" fill="#bf5c47"><title>Binance · F · 2× 2024-11-01 累计收益差 -13.01 个百分点</title></rect>
+<rect x="568" y="263" width="16" height="18" rx="1" fill="#c26451"><title>Binance · F · 2× 2024-12-01 累计收益差 -11.91 个百分点</title></rect>
+<rect x="592" y="263" width="16" height="18" rx="1" fill="#c1614d"><title>Binance · F · 2× 2025-01-01 累计收益差 -12.29 个百分点</title></rect>
+<rect x="610" y="263" width="16" height="18" rx="1" fill="#c1614d"><title>Binance · F · 2× 2025-02-01 累计收益差 -12.29 个百分点</title></rect>
+<rect x="628" y="263" width="16" height="18" rx="1" fill="#c05f4b"><title>Binance · F · 2× 2025-03-01 累计收益差 -12.57 个百分点</title></rect>
+<rect x="646" y="263" width="16" height="18" rx="1" fill="#c05f4b"><title>Binance · F · 2× 2025-04-01 累计收益差 -12.57 个百分点</title></rect>
+<rect x="664" y="263" width="16" height="18" rx="1" fill="#c1604c"><title>Binance · F · 2× 2025-05-01 累计收益差 -12.40 个百分点</title></rect>
+<rect x="682" y="263" width="16" height="18" rx="1" fill="#c1604c"><title>Binance · F · 2× 2025-06-01 累计收益差 -12.47 个百分点</title></rect>
+<rect x="700" y="263" width="16" height="18" rx="1" fill="#c1604c"><title>Binance · F · 2× 2025-07-01 累计收益差 -12.47 个百分点</title></rect>
+<rect x="718" y="263" width="16" height="18" rx="1" fill="#c05f4b"><title>Binance · F · 2× 2025-08-01 累计收益差 -12.62 个百分点</title></rect>
+<rect x="736" y="263" width="16" height="18" rx="1" fill="#bf5a45"><title>Binance · F · 2× 2025-09-01 累计收益差 -13.23 个百分点</title></rect>
+<rect x="754" y="263" width="16" height="18" rx="1" fill="#bf5a45"><title>Binance · F · 2× 2025-10-01 累计收益差 -13.23 个百分点</title></rect>
+<rect x="772" y="263" width="16" height="18" rx="1" fill="#be5742"><title>Binance · F · 2× 2025-11-01 累计收益差 -13.63 个百分点</title></rect>
+<rect x="790" y="263" width="16" height="18" rx="1" fill="#be5944"><title>Binance · F · 2× 2025-12-01 累计收益差 -13.39 个百分点</title></rect>
+<rect x="814" y="263" width="16" height="18" rx="1" fill="#be5944"><title>Binance · F · 2× 2026-01-01 累计收益差 -13.39 个百分点</title></rect>
+<rect x="832" y="263" width="16" height="18" rx="1" fill="#c1604c"><title>Binance · F · 2× 2026-02-01 累计收益差 -12.44 个百分点</title></rect>
+<rect x="850" y="263" width="16" height="18" rx="1" fill="#c1604b"><title>Binance · F · 2× 2026-03-01 累计收益差 -12.51 个百分点</title></rect>
+<rect x="868" y="263" width="16" height="18" rx="1" fill="#c1604c"><title>Binance · F · 2× 2026-04-01 累计收益差 -12.42 个百分点</title></rect>
+<rect x="886" y="263" width="16" height="18" rx="1" fill="#c26350"><title>Binance · F · 2× 2026-05-01 累计收益差 -12.02 个百分点</title></rect>
+<rect x="904" y="263" width="16" height="18" rx="1" fill="#c87666"><title>Binance · F · 2× 2026-06-01 累计收益差 -9.67 个百分点</title></rect>
+<rect x="922" y="263" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 2× 2026-07-01 累计收益差 -10.67 个百分点</title></rect>
+<rect x="940" y="263" width="16" height="18" rx="1" fill="#c56c5a"><title>Binance · F · 2× 2026-08-01 累计收益差 -10.91 个百分点</title></rect>
+<rect x="958" y="263" width="16" height="18" rx="1" fill="#d6a398"><title>Binance · F · 2× 2026-09-01 累计收益差 -4.97 个百分点</title></rect>
+<rect x="976" y="263" width="16" height="18" rx="1" fill="#d7a59b"><title>Binance · F · 2× 2026-10-01 累计收益差 -4.75 个百分点</title></rect>
+<rect x="148" y="292" width="16" height="18" rx="1" fill="#b4381e"><title>-18.0</title></rect>
+<rect x="166" y="292" width="16" height="18" rx="1" fill="#bc513b"><title>-14.4</title></rect>
+<rect x="184" y="292" width="16" height="18" rx="1" fill="#c56d5b"><title>-10.8</title></rect>
+<rect x="202" y="292" width="16" height="18" rx="1" fill="#cf8c7f"><title>-7.2</title></rect>
+<rect x="220" y="292" width="16" height="18" rx="1" fill="#dbb2aa"><title>-3.6</title></rect>
+<rect x="238" y="292" width="16" height="18" rx="1" fill="#f0f4f6"><title>+0.0</title></rect>
+<rect x="256" y="292" width="16" height="18" rx="1" fill="#9cc8c9"><title>+3.6</title></rect>
+<rect x="274" y="292" width="16" height="18" rx="1" fill="#6cafaf"><title>+7.2</title></rect>
+<rect x="292" y="292" width="16" height="18" rx="1" fill="#449a9a"><title>+10.8</title></rect>
+<rect x="310" y="292" width="16" height="18" rx="1" fill="#208887"><title>+14.4</title></rect>
+<rect x="328" y="292" width="16" height="18" rx="1" fill="#007776"><title>+18.0</title></rect>
+<text x="360" y="306" >由左至右　-18　/　0　/　+18 个百分点</text>
+<text x="20" y="333" font-weight="650" font-size="15">最大回撤幅度差</text>
+<text x="148" y="333" >2023 年</text>
+<text x="156" y="352" text-anchor="middle" fill="#526875">1</text>
+<text x="210" y="352" text-anchor="middle" fill="#526875">4</text>
+<text x="264" y="352" text-anchor="middle" fill="#526875">7</text>
+<text x="318" y="352" text-anchor="middle" fill="#526875">10</text>
+<text x="370" y="333" >2024 年</text>
+<text x="378" y="352" text-anchor="middle" fill="#526875">1</text>
+<text x="432" y="352" text-anchor="middle" fill="#526875">4</text>
+<text x="486" y="352" text-anchor="middle" fill="#526875">7</text>
+<text x="540" y="352" text-anchor="middle" fill="#526875">10</text>
+<text x="592" y="333" >2025 年</text>
+<text x="600" y="352" text-anchor="middle" fill="#526875">1</text>
+<text x="654" y="352" text-anchor="middle" fill="#526875">4</text>
+<text x="708" y="352" text-anchor="middle" fill="#526875">7</text>
+<text x="762" y="352" text-anchor="middle" fill="#526875">10</text>
+<text x="814" y="333" >2026 年</text>
+<text x="822" y="352" text-anchor="middle" fill="#526875">1</text>
+<text x="876" y="352" text-anchor="middle" fill="#526875">4</text>
+<text x="930" y="352" text-anchor="middle" fill="#526875">7</text>
+<text x="984" y="352" text-anchor="middle" fill="#526875">10</text>
+<text x="20" y="375" >OKX · W · 1×</text>
+<rect x="148" y="361" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 1× 2023-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="166" y="361" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 1× 2023-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="184" y="361" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 1× 2023-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="202" y="361" width="16" height="18" rx="1" fill="#eae2e1"><title>OKX · W · 1× 2023-04-01 最大回撤幅度差 +0.08 个百分点</title></rect>
+<rect x="220" y="361" width="16" height="18" rx="1" fill="#e9dfde"><title>OKX · W · 1× 2023-05-01 最大回撤幅度差 +0.10 个百分点</title></rect>
+<rect x="238" y="361" width="16" height="18" rx="1" fill="#e9dfde"><title>OKX · W · 1× 2023-06-01 最大回撤幅度差 +0.11 个百分点</title></rect>
+<rect x="256" y="361" width="16" height="18" rx="1" fill="#e8dcdb"><title>OKX · W · 1× 2023-07-01 最大回撤幅度差 +0.13 个百分点</title></rect>
+<rect x="274" y="361" width="16" height="18" rx="1" fill="#e8dcdb"><title>OKX · W · 1× 2023-08-01 最大回撤幅度差 +0.13 个百分点</title></rect>
+<rect x="292" y="361" width="16" height="18" rx="1" fill="#e9dddb"><title>OKX · W · 1× 2023-09-01 最大回撤幅度差 +0.12 个百分点</title></rect>
+<rect x="310" y="361" width="16" height="18" rx="1" fill="#e8dcdb"><title>OKX · W · 1× 2023-10-01 最大回撤幅度差 +0.13 个百分点</title></rect>
+<rect x="328" y="361" width="16" height="18" rx="1" fill="#eae1e1"><title>OKX · W · 1× 2023-11-01 最大回撤幅度差 +0.09 个百分点</title></rect>
+<rect x="346" y="361" width="16" height="18" rx="1" fill="#ece9e9"><title>OKX · W · 1× 2023-12-01 最大回撤幅度差 +0.04 个百分点</title></rect>
+<rect x="370" y="361" width="16" height="18" rx="1" fill="#eff0f1"><title>OKX · W · 1× 2024-01-01 最大回撤幅度差 +0.01 个百分点</title></rect>
+<rect x="388" y="361" width="16" height="18" rx="1" fill="#ece9e9"><title>OKX · W · 1× 2024-02-01 最大回撤幅度差 +0.04 个百分点</title></rect>
+<rect x="406" y="361" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 1× 2024-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="424" y="361" width="16" height="18" rx="1" fill="#d19386"><title>OKX · W · 1× 2024-04-01 最大回撤幅度差 +1.09 个百分点</title></rect>
+<rect x="442" y="361" width="16" height="18" rx="1" fill="#d19386"><title>OKX · W · 1× 2024-05-01 最大回撤幅度差 +1.09 个百分点</title></rect>
+<rect x="460" y="361" width="16" height="18" rx="1" fill="#d19387"><title>OKX · W · 1× 2024-06-01 最大回撤幅度差 +1.08 个百分点</title></rect>
+<rect x="478" y="361" width="16" height="18" rx="1" fill="#d19387"><title>OKX · W · 1× 2024-07-01 最大回撤幅度差 +1.08 个百分点</title></rect>
+<rect x="496" y="361" width="16" height="18" rx="1" fill="#d19387"><title>OKX · W · 1× 2024-08-01 最大回撤幅度差 +1.08 个百分点</title></rect>
+<rect x="514" y="361" width="16" height="18" rx="1" fill="#d19387"><title>OKX · W · 1× 2024-09-01 最大回撤幅度差 +1.08 个百分点</title></rect>
+<rect x="532" y="361" width="16" height="18" rx="1" fill="#d19387"><title>OKX · W · 1× 2024-10-01 最大回撤幅度差 +1.08 个百分点</title></rect>
+<rect x="550" y="361" width="16" height="18" rx="1" fill="#d19387"><title>OKX · W · 1× 2024-11-01 最大回撤幅度差 +1.08 个百分点</title></rect>
+<rect x="568" y="361" width="16" height="18" rx="1" fill="#d19286"><title>OKX · W · 1× 2024-12-01 最大回撤幅度差 +1.10 个百分点</title></rect>
+<rect x="592" y="361" width="16" height="18" rx="1" fill="#d19386"><title>OKX · W · 1× 2025-01-01 最大回撤幅度差 +1.09 个百分点</title></rect>
+<rect x="610" y="361" width="16" height="18" rx="1" fill="#d19386"><title>OKX · W · 1× 2025-02-01 最大回撤幅度差 +1.09 个百分点</title></rect>
+<rect x="628" y="361" width="16" height="18" rx="1" fill="#d19386"><title>OKX · W · 1× 2025-03-01 最大回撤幅度差 +1.09 个百分点</title></rect>
+<rect x="646" y="361" width="16" height="18" rx="1" fill="#d19386"><title>OKX · W · 1× 2025-04-01 最大回撤幅度差 +1.09 个百分点</title></rect>
+<rect x="664" y="361" width="16" height="18" rx="1" fill="#d8a9a0"><title>OKX · W · 1× 2025-05-01 最大回撤幅度差 +0.73 个百分点</title></rect>
+<rect x="682" y="361" width="16" height="18" rx="1" fill="#cf8c7f"><title>OKX · W · 1× 2025-06-01 最大回撤幅度差 +1.21 个百分点</title></rect>
+<rect x="700" y="361" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · W · 1× 2025-07-01 最大回撤幅度差 +1.21 个百分点</title></rect>
+<rect x="718" y="361" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · W · 1× 2025-08-01 最大回撤幅度差 +1.21 个百分点</title></rect>
+<rect x="736" y="361" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · W · 1× 2025-09-01 最大回撤幅度差 +1.21 个百分点</title></rect>
+<rect x="754" y="361" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · W · 1× 2025-10-01 最大回撤幅度差 +1.21 个百分点</title></rect>
+<rect x="772" y="361" width="16" height="18" rx="1" fill="#cf8c7e"><title>OKX · W · 1× 2025-11-01 最大回撤幅度差 +1.21 个百分点</title></rect>
+<rect x="790" y="361" width="16" height="18" rx="1" fill="#cf8c7f"><title>OKX · W · 1× 2025-12-01 最大回撤幅度差 +1.20 个百分点</title></rect>
+<rect x="814" y="361" width="16" height="18" rx="1" fill="#cf8c7f"><title>OKX · W · 1× 2026-01-01 最大回撤幅度差 +1.20 个百分点</title></rect>
+<rect x="832" y="361" width="16" height="18" rx="1" fill="#d19488"><title>OKX · W · 1× 2026-02-01 最大回撤幅度差 +1.07 个百分点</title></rect>
+<rect x="850" y="361" width="16" height="18" rx="1" fill="#d19488"><title>OKX · W · 1× 2026-03-01 最大回撤幅度差 +1.07 个百分点</title></rect>
+<rect x="868" y="361" width="16" height="18" rx="1" fill="#d19488"><title>OKX · W · 1× 2026-04-01 最大回撤幅度差 +1.07 个百分点</title></rect>
+<rect x="886" y="361" width="16" height="18" rx="1" fill="#d19488"><title>OKX · W · 1× 2026-05-01 最大回撤幅度差 +1.07 个百分点</title></rect>
+<rect x="904" y="361" width="16" height="18" rx="1" fill="#cc8576"><title>OKX · W · 1× 2026-06-01 最大回撤幅度差 +1.34 个百分点</title></rect>
+<rect x="922" y="361" width="16" height="18" rx="1" fill="#c26451"><title>OKX · W · 1× 2026-07-01 最大回撤幅度差 +1.99 个百分点</title></rect>
+<rect x="940" y="361" width="16" height="18" rx="1" fill="#c05d49"><title>OKX · W · 1× 2026-08-01 最大回撤幅度差 +2.14 个百分点</title></rect>
+<rect x="958" y="361" width="16" height="18" rx="1" fill="#e9dfde"><title>OKX · W · 1× 2026-09-01 最大回撤幅度差 +0.10 个百分点</title></rect>
+<rect x="976" y="361" width="16" height="18" rx="1" fill="#b1d3d4"><title>OKX · W · 1× 2026-10-01 最大回撤幅度差 -0.39 个百分点</title></rect>
+<text x="20" y="396" >OKX · W · 2×</text>
+<rect x="148" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="166" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="184" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="202" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="220" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="238" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="256" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="274" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="292" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="310" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="328" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="346" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2023-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="370" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="388" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="406" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="424" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="442" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="460" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="478" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="496" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="514" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="532" y="382" width="16" height="18" rx="1" fill="#f0f3f5"><title>OKX · W · 2× 2024-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="550" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="568" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2024-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="592" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2025-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="610" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2025-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="628" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2025-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="646" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2025-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="664" y="382" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · W · 2× 2025-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="682" y="382" width="16" height="18" rx="1" fill="#cf8d80"><title>OKX · W · 2× 2025-06-01 最大回撤幅度差 +1.18 个百分点</title></rect>
+<rect x="700" y="382" width="16" height="18" rx="1" fill="#cf8d80"><title>OKX · W · 2× 2025-07-01 最大回撤幅度差 +1.19 个百分点</title></rect>
+<rect x="718" y="382" width="16" height="18" rx="1" fill="#cf8d7f"><title>OKX · W · 2× 2025-08-01 最大回撤幅度差 +1.19 个百分点</title></rect>
+<rect x="736" y="382" width="16" height="18" rx="1" fill="#cf8c7f"><title>OKX · W · 2× 2025-09-01 最大回撤幅度差 +1.20 个百分点</title></rect>
+<rect x="754" y="382" width="16" height="18" rx="1" fill="#cf8d7f"><title>OKX · W · 2× 2025-10-01 最大回撤幅度差 +1.19 个百分点</title></rect>
+<rect x="772" y="382" width="16" height="18" rx="1" fill="#cf8d7f"><title>OKX · W · 2× 2025-11-01 最大回撤幅度差 +1.20 个百分点</title></rect>
+<rect x="790" y="382" width="16" height="18" rx="1" fill="#cf8d80"><title>OKX · W · 2× 2025-12-01 最大回撤幅度差 +1.18 个百分点</title></rect>
+<rect x="814" y="382" width="16" height="18" rx="1" fill="#cf8d80"><title>OKX · W · 2× 2026-01-01 最大回撤幅度差 +1.18 个百分点</title></rect>
+<rect x="832" y="382" width="16" height="18" rx="1" fill="#d2978b"><title>OKX · W · 2× 2026-02-01 最大回撤幅度差 +1.01 个百分点</title></rect>
+<rect x="850" y="382" width="16" height="18" rx="1" fill="#d2978b"><title>OKX · W · 2× 2026-03-01 最大回撤幅度差 +1.01 个百分点</title></rect>
+<rect x="868" y="382" width="16" height="18" rx="1" fill="#d2978b"><title>OKX · W · 2× 2026-04-01 最大回撤幅度差 +1.02 个百分点</title></rect>
+<rect x="886" y="382" width="16" height="18" rx="1" fill="#d2978b"><title>OKX · W · 2× 2026-05-01 最大回撤幅度差 +1.02 个百分点</title></rect>
+<rect x="904" y="382" width="16" height="18" rx="1" fill="#c87665"><title>OKX · W · 2× 2026-06-01 最大回撤幅度差 +1.63 个百分点</title></rect>
+<rect x="922" y="382" width="16" height="18" rx="1" fill="#c26551"><title>OKX · W · 2× 2026-07-01 最大回撤幅度差 +1.98 个百分点</title></rect>
+<rect x="940" y="382" width="16" height="18" rx="1" fill="#d49c91"><title>OKX · W · 2× 2026-08-01 最大回撤幅度差 +0.94 个百分点</title></rect>
+<rect x="958" y="382" width="16" height="18" rx="1" fill="#e0c1bc"><title>OKX · W · 2× 2026-09-01 最大回撤幅度差 +0.40 个百分点</title></rect>
+<rect x="976" y="382" width="16" height="18" rx="1" fill="#b2d4d5"><title>OKX · W · 2× 2026-10-01 最大回撤幅度差 -0.38 个百分点</title></rect>
+<text x="20" y="417" >OKX · F · 1×</text>
+<rect x="148" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="166" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="184" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="202" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="220" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="238" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="256" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="274" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="292" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="310" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="328" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="346" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2023-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="370" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2024-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="388" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2024-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="406" y="403" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 1× 2024-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="424" y="403" width="16" height="18" rx="1" fill="#ddbab3"><title>OKX · F · 1× 2024-04-01 最大回撤幅度差 +0.50 个百分点</title></rect>
+<rect x="442" y="403" width="16" height="18" rx="1" fill="#ddbab3"><title>OKX · F · 1× 2024-05-01 最大回撤幅度差 +0.50 个百分点</title></rect>
+<rect x="460" y="403" width="16" height="18" rx="1" fill="#ddb9b2"><title>OKX · F · 1× 2024-06-01 最大回撤幅度差 +0.50 个百分点</title></rect>
+<rect x="478" y="403" width="16" height="18" rx="1" fill="#ddb9b3"><title>OKX · F · 1× 2024-07-01 最大回撤幅度差 +0.50 个百分点</title></rect>
+<rect x="496" y="403" width="16" height="18" rx="1" fill="#ddb9b2"><title>OKX · F · 1× 2024-08-01 最大回撤幅度差 +0.51 个百分点</title></rect>
+<rect x="514" y="403" width="16" height="18" rx="1" fill="#ddb9b2"><title>OKX · F · 1× 2024-09-01 最大回撤幅度差 +0.51 个百分点</title></rect>
+<rect x="532" y="403" width="16" height="18" rx="1" fill="#ddb8b2"><title>OKX · F · 1× 2024-10-01 最大回撤幅度差 +0.51 个百分点</title></rect>
+<rect x="550" y="403" width="16" height="18" rx="1" fill="#ddbab3"><title>OKX · F · 1× 2024-11-01 最大回撤幅度差 +0.50 个百分点</title></rect>
+<rect x="568" y="403" width="16" height="18" rx="1" fill="#debbb4"><title>OKX · F · 1× 2024-12-01 最大回撤幅度差 +0.48 个百分点</title></rect>
+<rect x="592" y="403" width="16" height="18" rx="1" fill="#debab4"><title>OKX · F · 1× 2025-01-01 最大回撤幅度差 +0.49 个百分点</title></rect>
+<rect x="610" y="403" width="16" height="18" rx="1" fill="#debab4"><title>OKX · F · 1× 2025-02-01 最大回撤幅度差 +0.49 个百分点</title></rect>
+<rect x="628" y="403" width="16" height="18" rx="1" fill="#ddbab3"><title>OKX · F · 1× 2025-03-01 最大回撤幅度差 +0.49 个百分点</title></rect>
+<rect x="646" y="403" width="16" height="18" rx="1" fill="#ddbab3"><title>OKX · F · 1× 2025-04-01 最大回撤幅度差 +0.49 个百分点</title></rect>
+<rect x="664" y="403" width="16" height="18" rx="1" fill="#e8dbd9"><title>OKX · F · 1× 2025-05-01 最大回撤幅度差 +0.14 个百分点</title></rect>
+<rect x="682" y="403" width="16" height="18" rx="1" fill="#cf8d80"><title>OKX · F · 1× 2025-06-01 最大回撤幅度差 +1.18 个百分点</title></rect>
+<rect x="700" y="403" width="16" height="18" rx="1" fill="#cf8d80"><title>OKX · F · 1× 2025-07-01 最大回撤幅度差 +1.18 个百分点</title></rect>
+<rect x="718" y="403" width="16" height="18" rx="1" fill="#b43a20"><title>OKX · F · 1× 2025-08-01 最大回撤幅度差 +2.96 个百分点</title></rect>
+<rect x="736" y="403" width="16" height="18" rx="1" fill="#b4391f"><title>OKX · F · 1× 2025-09-01 最大回撤幅度差 +2.99 个百分点</title></rect>
+<rect x="754" y="403" width="16" height="18" rx="1" fill="#b53a20"><title>OKX · F · 1× 2025-10-01 最大回撤幅度差 +2.95 个百分点</title></rect>
+<rect x="772" y="403" width="16" height="18" rx="1" fill="#b53a20"><title>OKX · F · 1× 2025-11-01 最大回撤幅度差 +2.96 个百分点</title></rect>
+<rect x="790" y="403" width="16" height="18" rx="1" fill="#b53a21"><title>OKX · F · 1× 2025-12-01 最大回撤幅度差 +2.94 个百分点</title></rect>
+<rect x="814" y="403" width="16" height="18" rx="1" fill="#b53b21"><title>OKX · F · 1× 2026-01-01 最大回撤幅度差 +2.93 个百分点</title></rect>
+<rect x="832" y="403" width="16" height="18" rx="1" fill="#bd543e"><title>OKX · F · 1× 2026-02-01 最大回撤幅度差 +2.35 个百分点</title></rect>
+<rect x="850" y="403" width="16" height="18" rx="1" fill="#b74128"><title>OKX · F · 1× 2026-03-01 最大回撤幅度差 +2.79 个百分点</title></rect>
+<rect x="868" y="403" width="16" height="18" rx="1" fill="#b74028"><title>OKX · F · 1× 2026-04-01 最大回撤幅度差 +2.80 个百分点</title></rect>
+<rect x="886" y="403" width="16" height="18" rx="1" fill="#b7422a"><title>OKX · F · 1× 2026-05-01 最大回撤幅度差 +2.76 个百分点</title></rect>
+<rect x="904" y="403" width="16" height="18" rx="1" fill="#c97969"><title>OKX · F · 1× 2026-06-01 最大回撤幅度差 +1.56 个百分点</title></rect>
+<rect x="922" y="403" width="16" height="18" rx="1" fill="#bd543f"><title>OKX · F · 1× 2026-07-01 最大回撤幅度差 +2.33 个百分点</title></rect>
+<rect x="940" y="403" width="16" height="18" rx="1" fill="#dcb6af"><title>OKX · F · 1× 2026-08-01 最大回撤幅度差 +0.54 个百分点</title></rect>
+<rect x="958" y="403" width="16" height="18" rx="1" fill="#e4ceca"><title>OKX · F · 1× 2026-09-01 最大回撤幅度差 +0.26 个百分点</title></rect>
+<rect x="976" y="403" width="16" height="18" rx="1" fill="#b0d2d4"><title>OKX · F · 1× 2026-10-01 最大回撤幅度差 -0.40 个百分点</title></rect>
+<text x="20" y="438" >OKX · F · 2×</text>
+<rect x="148" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="166" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="184" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="202" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="220" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="238" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="256" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="274" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="292" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="310" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="328" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="346" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2023-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="370" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="388" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="406" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="424" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="442" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="460" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="478" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="496" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="514" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="532" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="550" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="568" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2024-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="592" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2025-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="610" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2025-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="628" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2025-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="646" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2025-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="664" y="424" width="16" height="18" rx="1" fill="#f0f4f6"><title>OKX · F · 2× 2025-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="682" y="424" width="16" height="18" rx="1" fill="#daaea6"><title>OKX · F · 2× 2025-06-01 最大回撤幅度差 +0.65 个百分点</title></rect>
+<rect x="700" y="424" width="16" height="18" rx="1" fill="#daaea6"><title>OKX · F · 2× 2025-07-01 最大回撤幅度差 +0.65 个百分点</title></rect>
+<rect x="718" y="424" width="16" height="18" rx="1" fill="#b53b22"><title>OKX · F · 2× 2025-08-01 最大回撤幅度差 +2.92 个百分点</title></rect>
+<rect x="736" y="424" width="16" height="18" rx="1" fill="#b53a20"><title>OKX · F · 2× 2025-09-01 最大回撤幅度差 +2.95 个百分点</title></rect>
+<rect x="754" y="424" width="16" height="18" rx="1" fill="#b53b22"><title>OKX · F · 2× 2025-10-01 最大回撤幅度差 +2.92 个百分点</title></rect>
+<rect x="772" y="424" width="16" height="18" rx="1" fill="#b53b22"><title>OKX · F · 2× 2025-11-01 最大回撤幅度差 +2.92 个百分点</title></rect>
+<rect x="790" y="424" width="16" height="18" rx="1" fill="#b53c22"><title>OKX · F · 2× 2025-12-01 最大回撤幅度差 +2.91 个百分点</title></rect>
+<rect x="814" y="424" width="16" height="18" rx="1" fill="#b53c23"><title>OKX · F · 2× 2026-01-01 最大回撤幅度差 +2.90 个百分点</title></rect>
+<rect x="832" y="424" width="16" height="18" rx="1" fill="#ba4c35"><title>OKX · F · 2× 2026-02-01 最大回撤幅度差 +2.52 个百分点</title></rect>
+<rect x="850" y="424" width="16" height="18" rx="1" fill="#b74027"><title>OKX · F · 2× 2026-03-01 最大回撤幅度差 +2.81 个百分点</title></rect>
+<rect x="868" y="424" width="16" height="18" rx="1" fill="#b64027"><title>OKX · F · 2× 2026-04-01 最大回撤幅度差 +2.82 个百分点</title></rect>
+<rect x="886" y="424" width="16" height="18" rx="1" fill="#b74129"><title>OKX · F · 2× 2026-05-01 最大回撤幅度差 +2.78 个百分点</title></rect>
+<rect x="904" y="424" width="16" height="18" rx="1" fill="#c77564"><title>OKX · F · 2× 2026-06-01 最大回撤幅度差 +1.65 个百分点</title></rect>
+<rect x="922" y="424" width="16" height="18" rx="1" fill="#bd533d"><title>OKX · F · 2× 2026-07-01 最大回撤幅度差 +2.36 个百分点</title></rect>
+<rect x="940" y="424" width="16" height="18" rx="1" fill="#c87767"><title>OKX · F · 2× 2026-08-01 最大回撤幅度差 +1.60 个百分点</title></rect>
+<rect x="958" y="424" width="16" height="18" rx="1" fill="#dab0a8"><title>OKX · F · 2× 2026-09-01 最大回撤幅度差 +0.62 个百分点</title></rect>
+<rect x="976" y="424" width="16" height="18" rx="1" fill="#b1d3d4"><title>OKX · F · 2× 2026-10-01 最大回撤幅度差 -0.38 个百分点</title></rect>
+<text x="20" y="465" >Binance · W · 1×</text>
+<rect x="148" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="166" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="184" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="202" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="220" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="238" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="256" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="274" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="292" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="310" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="328" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="346" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2023-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="370" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="388" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="406" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="424" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="442" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="460" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="478" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="496" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="514" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="532" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="550" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="568" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2024-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="592" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2025-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="610" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2025-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="628" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2025-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="646" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2025-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="664" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2025-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="682" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2025-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="700" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2025-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="718" y="451" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 1× 2025-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="736" y="451" width="16" height="18" rx="1" fill="#e0c3be"><title>Binance · W · 1× 2025-09-01 最大回撤幅度差 +0.38 个百分点</title></rect>
+<rect x="754" y="451" width="16" height="18" rx="1" fill="#e1c4be"><title>Binance · W · 1× 2025-10-01 最大回撤幅度差 +0.37 个百分点</title></rect>
+<rect x="772" y="451" width="16" height="18" rx="1" fill="#e1c4be"><title>Binance · W · 1× 2025-11-01 最大回撤幅度差 +0.37 个百分点</title></rect>
+<rect x="790" y="451" width="16" height="18" rx="1" fill="#e1c4be"><title>Binance · W · 1× 2025-12-01 最大回撤幅度差 +0.37 个百分点</title></rect>
+<rect x="814" y="451" width="16" height="18" rx="1" fill="#e0c3be"><title>Binance · W · 1× 2026-01-01 最大回撤幅度差 +0.38 个百分点</title></rect>
+<rect x="832" y="451" width="16" height="18" rx="1" fill="#cf8d7f"><title>Binance · W · 1× 2026-02-01 最大回撤幅度差 +1.20 个百分点</title></rect>
+<rect x="850" y="451" width="16" height="18" rx="1" fill="#cf8d80"><title>Binance · W · 1× 2026-03-01 最大回撤幅度差 +1.18 个百分点</title></rect>
+<rect x="868" y="451" width="16" height="18" rx="1" fill="#cf8d80"><title>Binance · W · 1× 2026-04-01 最大回撤幅度差 +1.19 个百分点</title></rect>
+<rect x="886" y="451" width="16" height="18" rx="1" fill="#e1c4be"><title>Binance · W · 1× 2026-05-01 最大回撤幅度差 +0.37 个百分点</title></rect>
+<rect x="904" y="451" width="16" height="18" rx="1" fill="#d29589"><title>Binance · W · 1× 2026-06-01 最大回撤幅度差 +1.05 个百分点</title></rect>
+<rect x="922" y="451" width="16" height="18" rx="1" fill="#d49d92"><title>Binance · W · 1× 2026-07-01 最大回撤幅度差 +0.92 个百分点</title></rect>
+<rect x="940" y="451" width="16" height="18" rx="1" fill="#e5d2cf"><title>Binance · W · 1× 2026-08-01 最大回撤幅度差 +0.22 个百分点</title></rect>
+<rect x="958" y="451" width="16" height="18" rx="1" fill="#e0c3be"><title>Binance · W · 1× 2026-09-01 最大回撤幅度差 +0.38 个百分点</title></rect>
+<rect x="976" y="451" width="16" height="18" rx="1" fill="#9fcacb"><title>Binance · W · 1× 2026-10-01 最大回撤幅度差 -0.56 个百分点</title></rect>
+<text x="20" y="486" >Binance · W · 2×</text>
+<rect x="148" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="166" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="184" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="202" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="220" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="238" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="256" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="274" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="292" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="310" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="328" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="346" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2023-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="370" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="388" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="406" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="424" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="442" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="460" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="478" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="496" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="514" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="532" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="550" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="568" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2024-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="592" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2025-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="610" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2025-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="628" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2025-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="646" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2025-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="664" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2025-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="682" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2025-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="700" y="472" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · W · 2× 2025-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="718" y="472" width="16" height="18" rx="1" fill="#ddb9b2"><title>Binance · W · 2× 2025-08-01 最大回撤幅度差 +0.51 个百分点</title></rect>
+<rect x="736" y="472" width="16" height="18" rx="1" fill="#c87767"><title>Binance · W · 2× 2025-09-01 最大回撤幅度差 +1.59 个百分点</title></rect>
+<rect x="754" y="472" width="16" height="18" rx="1" fill="#c87767"><title>Binance · W · 2× 2025-10-01 最大回撤幅度差 +1.59 个百分点</title></rect>
+<rect x="772" y="472" width="16" height="18" rx="1" fill="#c87767"><title>Binance · W · 2× 2025-11-01 最大回撤幅度差 +1.60 个百分点</title></rect>
+<rect x="790" y="472" width="16" height="18" rx="1" fill="#c87767"><title>Binance · W · 2× 2025-12-01 最大回撤幅度差 +1.60 个百分点</title></rect>
+<rect x="814" y="472" width="16" height="18" rx="1" fill="#c87767"><title>Binance · W · 2× 2026-01-01 最大回撤幅度差 +1.60 个百分点</title></rect>
+<rect x="832" y="472" width="16" height="18" rx="1" fill="#c87767"><title>Binance · W · 2× 2026-02-01 最大回撤幅度差 +1.60 个百分点</title></rect>
+<rect x="850" y="472" width="16" height="18" rx="1" fill="#c87767"><title>Binance · W · 2× 2026-03-01 最大回撤幅度差 +1.59 个百分点</title></rect>
+<rect x="868" y="472" width="16" height="18" rx="1" fill="#c87767"><title>Binance · W · 2× 2026-04-01 最大回撤幅度差 +1.60 个百分点</title></rect>
+<rect x="886" y="472" width="16" height="18" rx="1" fill="#c87767"><title>Binance · W · 2× 2026-05-01 最大回撤幅度差 +1.60 个百分点</title></rect>
+<rect x="904" y="472" width="16" height="18" rx="1" fill="#d08f82"><title>Binance · W · 2× 2026-06-01 最大回撤幅度差 +1.16 个百分点</title></rect>
+<rect x="922" y="472" width="16" height="18" rx="1" fill="#d29689"><title>Binance · W · 2× 2026-07-01 最大回撤幅度差 +1.04 个百分点</title></rect>
+<rect x="940" y="472" width="16" height="18" rx="1" fill="#d8aaa1"><title>Binance · W · 2× 2026-08-01 最大回撤幅度差 +0.72 个百分点</title></rect>
+<rect x="958" y="472" width="16" height="18" rx="1" fill="#daaea5"><title>Binance · W · 2× 2026-09-01 最大回撤幅度差 +0.66 个百分点</title></rect>
+<rect x="976" y="472" width="16" height="18" rx="1" fill="#aacfd0"><title>Binance · W · 2× 2026-10-01 最大回撤幅度差 -0.45 个百分点</title></rect>
+<text x="20" y="507" >Binance · F · 1×</text>
+<rect x="148" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="166" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="184" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="202" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="220" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="238" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="256" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="274" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="292" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="310" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="328" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="346" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2023-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="370" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="388" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="406" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="424" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="442" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="460" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="478" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="496" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="514" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="532" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="550" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="568" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2024-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="592" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2025-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="610" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2025-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="628" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2025-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="646" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2025-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="664" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2025-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="682" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2025-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="700" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2025-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="718" y="493" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 1× 2025-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="736" y="493" width="16" height="18" rx="1" fill="#d49c91"><title>Binance · F · 1× 2025-09-01 最大回撤幅度差 +0.93 个百分点</title></rect>
+<rect x="754" y="493" width="16" height="18" rx="1" fill="#d49c91"><title>Binance · F · 1× 2025-10-01 最大回撤幅度差 +0.93 个百分点</title></rect>
+<rect x="772" y="493" width="16" height="18" rx="1" fill="#c77261"><title>Binance · F · 1× 2025-11-01 最大回撤幅度差 +1.70 个百分点</title></rect>
+<rect x="790" y="493" width="16" height="18" rx="1" fill="#c77261"><title>Binance · F · 1× 2025-12-01 最大回撤幅度差 +1.69 个百分点</title></rect>
+<rect x="814" y="493" width="16" height="18" rx="1" fill="#c77261"><title>Binance · F · 1× 2026-01-01 最大回撤幅度差 +1.69 个百分点</title></rect>
+<rect x="832" y="493" width="16" height="18" rx="1" fill="#c77361"><title>Binance · F · 1× 2026-02-01 最大回撤幅度差 +1.69 个百分点</title></rect>
+<rect x="850" y="493" width="16" height="18" rx="1" fill="#c77261"><title>Binance · F · 1× 2026-03-01 最大回撤幅度差 +1.70 个百分点</title></rect>
+<rect x="868" y="493" width="16" height="18" rx="1" fill="#c77261"><title>Binance · F · 1× 2026-04-01 最大回撤幅度差 +1.70 个百分点</title></rect>
+<rect x="886" y="493" width="16" height="18" rx="1" fill="#c77261"><title>Binance · F · 1× 2026-05-01 最大回撤幅度差 +1.70 个百分点</title></rect>
+<rect x="904" y="493" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 1× 2026-06-01 最大回撤幅度差 +1.79 个百分点</title></rect>
+<rect x="922" y="493" width="16" height="18" rx="1" fill="#d08f82"><title>Binance · F · 1× 2026-07-01 最大回撤幅度差 +1.16 个百分点</title></rect>
+<rect x="940" y="493" width="16" height="18" rx="1" fill="#d9aca4"><title>Binance · F · 1× 2026-08-01 最大回撤幅度差 +0.68 个百分点</title></rect>
+<rect x="958" y="493" width="16" height="18" rx="1" fill="#dfbeb8"><title>Binance · F · 1× 2026-09-01 最大回撤幅度差 +0.44 个百分点</title></rect>
+<rect x="976" y="493" width="16" height="18" rx="1" fill="#bad8d9"><title>Binance · F · 1× 2026-10-01 最大回撤幅度差 -0.30 个百分点</title></rect>
+<text x="20" y="528" >Binance · F · 2×</text>
+<rect x="148" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="166" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="184" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="202" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="220" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="238" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="256" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="274" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="292" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="310" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="328" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="346" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2023-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="370" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="388" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="406" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="424" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="442" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="460" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="478" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="496" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="514" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-09-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="532" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-10-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="550" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-11-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="568" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2024-12-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="592" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2025-01-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="610" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2025-02-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="628" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2025-03-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="646" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2025-04-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="664" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2025-05-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="682" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2025-06-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="700" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2025-07-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="718" y="514" width="16" height="18" rx="1" fill="#f0f4f6"><title>Binance · F · 2× 2025-08-01 最大回撤幅度差 +0.00 个百分点</title></rect>
+<rect x="736" y="514" width="16" height="18" rx="1" fill="#cc8475"><title>Binance · F · 2× 2025-09-01 最大回撤幅度差 +1.35 个百分点</title></rect>
+<rect x="754" y="514" width="16" height="18" rx="1" fill="#cc8475"><title>Binance · F · 2× 2025-10-01 最大回撤幅度差 +1.35 个百分点</title></rect>
+<rect x="772" y="514" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 2× 2025-11-01 最大回撤幅度差 +1.79 个百分点</title></rect>
+<rect x="790" y="514" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 2× 2025-12-01 最大回撤幅度差 +1.79 个百分点</title></rect>
+<rect x="814" y="514" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 2× 2026-01-01 最大回撤幅度差 +1.79 个百分点</title></rect>
+<rect x="832" y="514" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 2× 2026-02-01 最大回撤幅度差 +1.79 个百分点</title></rect>
+<rect x="850" y="514" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 2× 2026-03-01 最大回撤幅度差 +1.78 个百分点</title></rect>
+<rect x="868" y="514" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 2× 2026-04-01 最大回撤幅度差 +1.79 个百分点</title></rect>
+<rect x="886" y="514" width="16" height="18" rx="1" fill="#c56e5c"><title>Binance · F · 2× 2026-05-01 最大回撤幅度差 +1.79 个百分点</title></rect>
+<rect x="904" y="514" width="16" height="18" rx="1" fill="#cc8576"><title>Binance · F · 2× 2026-06-01 最大回撤幅度差 +1.34 个百分点</title></rect>
+<rect x="922" y="514" width="16" height="18" rx="1" fill="#cd8677"><title>Binance · F · 2× 2026-07-01 最大回撤幅度差 +1.32 个百分点</title></rect>
+<rect x="940" y="514" width="16" height="18" rx="1" fill="#c46a58"><title>Binance · F · 2× 2026-08-01 最大回撤幅度差 +1.86 个百分点</title></rect>
+<rect x="958" y="514" width="16" height="18" rx="1" fill="#d7a79d"><title>Binance · F · 2× 2026-09-01 最大回撤幅度差 +0.76 个百分点</title></rect>
+<rect x="976" y="514" width="16" height="18" rx="1" fill="#c3ddde"><title>Binance · F · 2× 2026-10-01 最大回撤幅度差 -0.23 个百分点</title></rect>
+<rect x="148" y="543" width="16" height="18" rx="1" fill="#b4381e"><title>+3.0</title></rect>
+<rect x="166" y="543" width="16" height="18" rx="1" fill="#bc513b"><title>+2.4</title></rect>
+<rect x="184" y="543" width="16" height="18" rx="1" fill="#c56d5b"><title>+1.8</title></rect>
+<rect x="202" y="543" width="16" height="18" rx="1" fill="#cf8c7f"><title>+1.2</title></rect>
+<rect x="220" y="543" width="16" height="18" rx="1" fill="#dbb2aa"><title>+0.6</title></rect>
+<rect x="238" y="543" width="16" height="18" rx="1" fill="#f0f4f6"><title>-0.0</title></rect>
+<rect x="256" y="543" width="16" height="18" rx="1" fill="#9cc8c9"><title>-0.6</title></rect>
+<rect x="274" y="543" width="16" height="18" rx="1" fill="#6cafaf"><title>-1.2</title></rect>
+<rect x="292" y="543" width="16" height="18" rx="1" fill="#449a9a"><title>-1.8</title></rect>
+<rect x="310" y="543" width="16" height="18" rx="1" fill="#208887"><title>-2.4</title></rect>
+<rect x="328" y="543" width="16" height="18" rx="1" fill="#007776"><title>-3.0</title></rect>
+<text x="360" y="557" >由左至右　+3　/　0　/　-3 个百分点</text>
+</g></svg>

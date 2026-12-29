@@ -192,6 +192,7 @@ class PublicTape:
         self.last = 0.0
         self.deadline = time.monotonic() + 135
         self.cache = {}
+        self.entry_quotes = {}
         self.windows = {}
 
     def remember(self, snapshots):
@@ -317,6 +318,32 @@ class PublicTape:
         self.remember([{k: live[0][k] for k in kept}])
         return interval
 
+    def entry_quote(self, symbol, at, through):
+        """Read only one closed trade bar. No position owes a payment at this open.
+
+        Do not populate the settled cache. A separate account group may already
+        hold this instrument and must reconcile its own realized payments.
+        """
+        first = int(at.timestamp() * 1000)
+        end = first + HOUR_MS
+        if first % HOUR_MS or end > int(through.timestamp() * 1000):
+            raise ValueError("Invalid entry hour")
+        key = symbol, first
+        if key in self.cache:
+            return self.cache[key]
+        if key not in self.entry_quotes:
+            step, minimum = self.units(symbol)
+            rows = self.get(
+                "market/history-candles",
+                instId=symbol + "-USDT-SWAP",
+                bar="1H",
+                after=end,
+                limit=1,
+            )
+            prices = bars(rows, first, end)[first]
+            self.entry_quotes[key] = Quote(*prices, step, minimum)
+        return self.entry_quotes[key]
+
     def read(self, symbol, at, through):
         first = int(at.timestamp()) * 1000
         if (symbol, first) in self.cache:
@@ -372,6 +399,9 @@ class PublicTape:
                     # A later gap still requires evidence or stops the replay.
                     pass
         for time_ms, prices in trades.items():
+            entry = self.entry_quotes.get((symbol, time_ms))
+            if entry is not None and entry != Quote(*prices, step, minimum):
+                raise ValueError("Inconsistent trade bar in comparison")
             self.cache[symbol, time_ms] = Quote(
                 *prices, step, minimum, rates.get(time_ms, 0) * marks[time_ms][0]
             )

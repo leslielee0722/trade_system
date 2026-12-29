@@ -390,3 +390,51 @@ def test_missing_yesterday_still_protects_held_position(tape):
     assert updated["days"][-1]["stale_history"] == 1
     assert updated["holdings"][sym]["exit"] == "日内触及止损"
     assert sym not in {q["symbol"] for q in updated["queue"]}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+def test_pending_candidate_survives_day_file_lag_and_rebases(tape, legacy, scale):
+    s = tape.prepare()
+    sym = s["queue"][0]["symbol"]
+    if legacy:
+        for o in s["queue"]:
+            del o["tail"]
+    old = deepcopy(s)
+    tape.snapshot(
+        NEXT,
+        close=10 * scale,
+        open=10 * scale,
+        high=10.10 * scale,
+        low=9.90 * scale,
+        prev_close=10 * scale,
+    )
+    expected = cn.advance(tape.root, at(NEXT), s)
+    path = tape.root / "a_share" / "1d" / (sym.replace(".", "_") + ".parquet")
+    h = pd.read_parquet(path)
+    path.unlink()
+    h.drop(pd.Timestamp(START)).to_parquet(path)
+    actual = cn.advance(tape.root, at(NEXT), s)
+    assert actual["holdings"][sym] == expected["holdings"][sym]
+    assert actual["fills"] == expected["fills"]
+    assert actual["days"][-1]["stale_history"] == 1
+    assert actual["holdings"][sym]["closes"][-2:] == [10 * scale, 10 * scale]
+    assert not any(o["symbol"] == sym for o in actual["queue"])
+    assert s == old
+
+
+@pytest.mark.parametrize("field", ["closes", "ranges"])
+def test_pending_tail_must_match_signal_day(tape, field):
+    st = tape.prepare()
+    st["queue"][0]["tail"][field][-1] += 1
+    with pytest.raises(ValueError, match="候选历史"):
+        cn.advance(tape.root, at(START), st)
+
+
+def test_old_queue_cannot_reconstruct_from_revised_snapshot(tape):
+    st = tape.prepare()
+    del st["queue"][0]["tail"]
+    tape.snapshot(NEXT)
+    tape.snapshot(START, high=11)
+    with pytest.raises(ValueError, match="候选原始截面"):
+        cn.advance(tape.root, at(NEXT), st)

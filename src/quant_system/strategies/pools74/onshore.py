@@ -120,6 +120,7 @@ def _scan(root, day, sessions, index, eligible, bars, holdings, weekly):
     count = above = covered = stale = 0
     entries = []
     atrs = {}
+    tails = {}
     for sym in sorted(eligible | set(holdings)):
         bar = bars.get(sym)
         if not bar or (sym not in holdings and bar.float_mktcap_yi < 50):
@@ -165,6 +166,7 @@ def _scan(root, day, sessions, index, eligible, bars, holdings, weekly):
             score = float(changes[-63:].std())
             if score > 0:
                 entries.append((1, score, sym))
+                tails[sym] = _tail(close, tr)
         if relative < 0 and bar.close < close[-120:].mean() and bar.close < bar.open:
             ma = close[-21:-1].mean()
             if bar.prev_close < ma <= bar.high and bar.close < ma:
@@ -191,7 +193,26 @@ def _scan(root, day, sessions, index, eligible, bars, holdings, weekly):
         "weekly": weekly,
         "index_close": idx_close,
     }
-    return quality, atrs, [sym for _, sym in ranked]
+    return quality, atrs, [sym for _, sym in ranked], tails
+
+
+def _tail(close, tr):
+    # Save only the signal day's verified lookbacks, never a later daily file.
+    return {"closes": close[-60:].tolist(), "ranges": tr[-14:].tolist()}
+
+
+def _check_tail(order):
+    tail = order["tail"]
+    if (
+        order["add"]
+        or len(tail["closes"]) != 60
+        or len(tail["ranges"]) != 14
+        or not all(isfinite(x) and x > 0 for x in tail["closes"])
+        or not all(isfinite(x) and x >= 0 for x in tail["ranges"])
+        or not isclose(tail["closes"][-1], order["close"], abs_tol=1e-8)
+        or not isclose(fsum(tail["ranges"]) / 14, order["atr"], abs_tol=1e-8)
+    ):
+        raise ValueError("沪深候选历史与信号不符")
 
 
 def _fill(bar, buy):
@@ -293,6 +314,8 @@ def _check(s):
             )
         ):
             raise ValueError("沪深待核信号不符")
+        if "tail" in order:
+            _check_tail(order)
         seen.add(sym)
     if (
         s["book"]["id"] != "cn"
@@ -415,6 +438,11 @@ def _buy(s, order, bar, day):
         or risk + p["qty"] * max(0, bar.open - p["stop"]) > 0.04 * after
     ):
         return
+    if not add and "tail" in order:
+        _check_tail(order)
+        scale = bar.prev_close / order["close"]
+        for key in ("closes", "ranges"):
+            p[key] = [scale * x for x in order["tail"][key]]
     s["cash"] -= paid + fee
     s["holdings"][sym] = p
     _record(
@@ -517,8 +545,22 @@ def _session(s, root, t, sessions, index, weekly):
     day = str(t.date())
     eligible, bars, digest = _universe(root, day)
     start = len(s["fills"])
+    # Upgrade a pre-7.5.1 queue only from the then-verified raw snapshot.
+    # A legacy entry without a recoverable tail still uses the existing
+    # strict prior-session reconstruction in _scan, never a stale series.
+    legacy = [o for o in s["queue"] if not o["add"] and "tail" not in o]
+    if legacy:
+        _, prior_bars, earlier_digest = _universe(root, s["date"])
+        if earlier_digest != s["days"][-1]["raw_sha256"]:
+            raise ValueError("沪深候选原始截面已变更")
+        for order in legacy:
+            old = prior_bars[order["symbol"]]
+            history = _history(root, old, sessions[-2])
+            if history is not None and history[0][-1] == sessions[-3]:
+                order["tail"] = _tail(history[1], history[3])
+                _check_tail(order)
     _open(s, bars, day)
-    quality, atrs, ranked = _scan(
+    quality, atrs, ranked, tails = _scan(
         root,
         t.to_datetime64().astype("datetime64[D]"),
         sessions,
@@ -564,6 +606,7 @@ def _session(s, root, t, sessions, index, weekly):
                     "atr": atr,
                     "cap": cap,
                     "close": bars[sym].close,
+                    **({} if sym in add else {"tail": tails[sym]}),
                 }
             )
         signals.extend(

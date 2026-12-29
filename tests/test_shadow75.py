@@ -342,3 +342,125 @@ def test_previous_hourly_series_reverts_to_two_hours_without_skipping_real_flows
             assert len(prior) == int(tick == 1)
         finally:
             tape.close()
+
+
+def test_no_legacy_funding_when_opening_after_cadence_change():
+    base = int(D.timestamp() * 1000)
+    inst = "AA-USDT-SWAP"
+
+    def daily(*_):
+        s = Signal(U, "AA", 100, 2, 10_000, 3, 90, 1)
+        return {s.key: s}
+
+    calls = []
+
+    class LiveTape(quotes.PublicTape):
+        def units(self, symbol):
+            return 0.01, 0.01
+
+        def get(self, route, **params):
+            calls.append((tick, route))
+            if route == "public/funding-rate-history":
+                return [
+                    {
+                        "instId": inst,
+                        "fundingTime": base + h * H,
+                        "realizedRate": "0.001",
+                    }
+                    for h in (8, 6, 4, 2, 0, -1, -2)
+                    if h < tick
+                ]
+            if route == "public/funding-rate":
+                raise AssertionError(
+                    "This quote is not needed to reconstruct a settled payment"
+                )
+            return [
+                [base + i * H, 100, 101, 99, 100, 1, 1, 1, "1"] for i in range(tick)
+            ]
+
+    state = None
+    for tick in range(10):
+        state = forward.advance(
+            None,
+            None,
+            D + tick * T,
+            json.loads(json.dumps(state)),
+            feed=LiveTape,
+            history=daily,
+        )
+        assert not state["study_error"]
+        if tick == 2:
+            assert calls == [(2, "market/history-candles")]
+            assert all(a["carry"] == 0 for a in state["accounts"])
+    for book in state["accounts"] + state["us_study"]["accounts"]:
+        if book.get("role", "").endswith("O"):
+            assert not book["positions"] and book["carry"] == 0
+        else:
+            assert book["positions"]
+            assert book["carry"] == pytest.approx(book["positions"][0]["qty"] * 0.1 * 4)
+
+
+def test_entry_only_cache_cannot_authorize_a_missing_payment(monkeypatch):
+    api = quotes.PublicTape()
+    base = int(D.timestamp() * 1000)
+    monkeypatch.setattr(api, "units", lambda _: (0.01, 0.01))
+
+    def history(route, **params):
+        if route == "public/funding-rate-history":
+            return []
+        return [[base, 100, 101, 99, 100, 1, 1, 1, "1"]]
+
+    monkeypatch.setattr(api, "get", history)
+    try:
+        assert api.entry_quote("BTC", D, D + T).opening == 100
+        assert api.cache == {}
+        with pytest.raises(ValueError, match="Funding history"):
+            api.read("BTC", D, D + T)
+        with pytest.raises(ValueError, match="entry hour"):
+            api.entry_quote("BTC", D + T, D + T)
+    finally:
+        api.close()
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize("exit_type", ["none", "gap", "signal", "halt", "intrabar"])
+def test_failed_trim_survives_restart_and_respects_exits(side, exit_type):
+    p = Pool("wait")
+    s = Signal(B, "BTC", 100, 1, 1e7, 3 * side, 100 - 10 * side, side)
+    k = s.key
+    p.process("2026-12-28", 1, {k: s}, {k: bar()})
+    px = 100 + 12 * side
+    end = replace(s, close=px, atr=3)
+    p.close({k: end})
+    assert p.trim > 0
+    qty = p.positions[k].qty
+    p.process("2026-12-29", 0, {k: end}, {k: bar(px)})
+    p.process("2026-12-29", 1, {k: end}, {k: replace(bar(px), volume=0)})
+    assert p.trim > 0 and p.positions[k].qty == qty
+    p = Pool.restore(json.loads(json.dumps(p.dump())))
+    p.process("2026-12-29", 2, {k: end}, {k: replace(bar(px), volume=0)})
+    assert p.trim > 0
+    stop = p.positions[k].stop
+    q = bar(px, funding=0.02 * side)
+    if exit_type == "gap":
+        q = bar(stop - side, funding=0.02 * side)
+    if exit_type == "signal":
+        p.positions[k].pending = True
+    if exit_type == "halt":
+        p.halt = True
+    if exit_type == "intrabar":
+        q = replace(q, low=stop) if side == 1 else replace(q, high=stop)
+    p.process("2026-12-29", 3, {k: end}, {k: q})
+    assert p.carry == pytest.approx(qty * 0.02)
+    expected = {"none": ["trim"], "intrabar": ["trim", "stop"]}.get(
+        exit_type, [exit_type]
+    )
+    assert [f["action"] for f in p.events] == expected
+    assert p.trim == 0 and k in p.blocked
+    if exit_type == "none":
+        assert p.positions[k].qty < qty
+        assert p.positions[k].risk / p.equity < 0.081
+        p.process("2026-12-29", 4, {k: end}, {k: bar(px)})
+        assert len(p.events) == 1
+    else:
+        assert k not in p.positions

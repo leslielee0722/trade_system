@@ -351,3 +351,7 @@
 @media(max-width: 700px) {
   .permit723-signal span:first-child, .permit723-signal span:last-child { flex-basis: 100%; }
 }
+.permit723-links { flex-wrap: wrap; gap: 8px; }
+@media(max-width: 470px) {
+  .permit723-links, .permit723-links .btn { width: 100%; }
+}

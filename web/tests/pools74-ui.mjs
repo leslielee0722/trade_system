@@ -73,6 +73,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.10 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.10 report</h1>"});
   });
+  await page.context().route(api + "/report727", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.27 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.27 report</h1>"});
+  });
   await page.context().route(api + "/report723", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.23 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.23 report</h1>"});
@@ -116,7 +120,7 @@ try {
   const checkReports = async () => {
     const links = panel.getByRole("link");
     const paths = await links.evaluateAll(nodes => nodes.map(link => link.href).sort());
-    assert.deepEqual(paths, ["","710","711","713","715","718","723","75","76","77","78","79"].map(id => api + "/report" + id));
+    assert.deepEqual(paths, ["","710","711","713","715","718","723","727","75","76","77","78","79"].map(id => api + "/report" + id));
   };
   await page.goto(base + "/?page=research");
   await panel.getByText("已更新", {exact:true}).waitFor();
@@ -782,6 +786,13 @@ try {
   assert.equal(tab723.url(),api+"/report723");
   assert(await tab723.evaluate(()=>window.opener===null));
   await tab723.close();
+  const open727 = permit.getByRole("link",{name:"7.24–7.27 成交与滚仓"});
+  assert.equal(await open727.getAttribute("rel"),"noopener noreferrer");
+  const [tab727]=await Promise.all([page.waitForEvent("popup"),open727.press("Enter")]);
+  await tab727.getByRole("heading",{name:"Mock 7.27 report"}).waitFor();
+  assert.equal(tab727.url(),api+"/report727");
+  assert(await tab727.evaluate(()=>window.opener===null));
+  await tab727.close();
   const seats723 = ["I","J"].flatMap((group,g) => ["W","A","B","F"].map((k,j)=>({
     ...seat(group+k,[10,45,12,55][j]*(g+1),[30,28,12,11][j],-7,80+j,6+j),
     first:1,second:1,adds:2
@@ -801,7 +812,7 @@ try {
   for (const width of [1440,1200,1024,960,768,760,650,470,390,375,350,320]) {
     await page.setViewportSize({width,height:1780});
     assert(await permit.evaluate(el=>document.documentElement.scrollWidth<=innerWidth+1 && [el,...el.querySelectorAll("dt,dd,dl,.cap713-row,.permit723-signal")].every(n=>n.scrollWidth<=n.clientWidth+2)),"Permit overflow "+width);
-    for(const el of [group723,open723]){
+    for(const el of [group723,open723,open727]){
       const box=await el.boundingBox();
       assert(box.x>=0 && box.x+box.width<=width && box.height>=(width<=760?44:32));
     }

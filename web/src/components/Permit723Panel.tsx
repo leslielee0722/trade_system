@@ -80,9 +80,14 @@ export function Permit723Panel({snapshot,failed,tz}:{
       <div className="row">
         <h2>趋势启动和确认</h2><span className="chip blue">只读模拟</span>
       </div>
-      <a className="btn btn-sm" href="/api/strategy/pools74/report723" target="_blank" rel="noopener noreferrer">
-        7.19–7.23 历史对照 <ArrowUpRight size={16} aria-hidden />
-      </a>
+      <div className="row permit723-links">
+        <a className="btn btn-sm" href="/api/strategy/pools74/report723" target="_blank" rel="noopener noreferrer">
+          7.19–7.23 历史对照 <ArrowUpRight size={16} aria-hidden />
+        </a>
+        <a className="btn btn-sm" href="/api/strategy/pools74/report727" target="_blank" rel="noopener noreferrer">
+          7.24–7.27 成交与滚仓 <ArrowUpRight size={16} aria-hidden />
+        </a>
+      </div>
     </div>
     {failed || snapshot?.status === "error" ? <p className="red">暂时无法读取趋势对照。</p>
       : snapshot?.permit_error === true ? <p className="amber">趋势对照本次延后，其他模拟独立更新。</p>

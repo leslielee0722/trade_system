@@ -25,6 +25,7 @@ from quant_system.data.a_share_universe import (
     load_authoritative_a_share_universe_for_date,
 )
 from quant_system.data.pit_a_share import a_share_price_limit_pct, round_cn_order_shares
+from quant_system.data.sse_close import benchmark
 from quant_system.live.market_clock import (
     _extended_schedule,
     latest_bar,
@@ -714,8 +715,12 @@ def advance(data_dir: Path, now: datetime, previous: dict | None) -> dict:
         days = calendar[(calendar > last) & (calendar <= end)]
         s = deepcopy(previous)
     # No exchange or broker calls. The only remote read is the public index.
-    series = fetch_tencent_fqkline(
-        "000001.SH", bars=max(200, len(days) + 150), timeout=4
+    count = max(200, len(days) + 150)
+    series = benchmark(
+        end,
+        fetch_tencent_fqkline("000001.SH", bars=count, timeout=4),
+        count=count,
+        now=pd.Timestamp(now),
     )
     if (
         series.empty

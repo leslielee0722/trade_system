@@ -101,6 +101,13 @@ class DataWarehouse:
 
         provider = self.providers[market]
         fetched = provider.fetch_ohlcv(symbol=symbol, start=start_dt, end=end_dt, timeframe=timeframe)
+        if (
+            refresh and market == Market.A_SHARE and timeframe == Timeframe.D1
+            and type(provider) is AShareAkShareProvider
+        ):
+            from quant_system.data.sse_close import extend_close
+
+            fetched = extend_close(self.data_dir, symbol, end_dt, cached, fetched)
         if not fetched.empty:
             if not cached.empty:
                 if market == Market.A_SHARE and timeframe == Timeframe.D1:

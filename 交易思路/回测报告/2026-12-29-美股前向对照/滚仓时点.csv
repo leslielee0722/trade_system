@@ -1,0 +1,3 @@
+arm,count,wins,ties,losses,closed_wins,worst_points,median_points,best_points,median_net,median_closed,worst_dd_delta,halts,bad_adds,meets_all,rolled,rolled_closed,rolled_losses,eroded,loss_pct,base_rolled,base_rolled_closed,base_rolled_losses,base_eroded,base_loss_pct
+E,16,15,0,1,15,-0.198306167840002,2.46525209835,27.13712504328,1602.413863927,1375.676721233,3.750335534357,0,0,False,228,228,126,134,55.2631578947368,168,168,68,80,40.4761904761905
+L,16,8,0,8,8,-32.01967674911,-8.9018373014115,2.763890174797,-5786.194245916,-4948.460225076,0.00206165604580022,0,0,False,128,128,36,50,28.125,168,168,68,80,40.4761904761905

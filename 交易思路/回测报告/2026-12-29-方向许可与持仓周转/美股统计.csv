@@ -1,0 +1,5 @@
+stage,mode,groups,passed,less_use,lower_fee,checks,sign_changes,risk_ok,delete_ok,profit_O,realized_O,profit_W,realized_W,profit_F,profit_S,us,us_realized,after_best,drop_profit,drop_realized
+训练,proxy,8,0,0,3,21297.0,0.0,8,0,0,0,0,0,2,0,6,5,3,0,0
+代理,proxy,8,0,5,0,25583.0,0.0,5,0,1,1,6,6,7,5,2,2,2,0,0
+原生,normal,16,0,0,0,10130.0,128.0,16,0,0,0,0,0,1,11,0,0,0,0,0
+原生,tight,16,0,0,0,10042.0,129.0,16,0,2,2,0,0,0,16,3,2,0,0,0

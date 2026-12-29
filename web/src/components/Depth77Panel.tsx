@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronDown } from "lucide-react";
+import { ArrowUpRight, ChevronDown } from "lucide-react";
 import type { DepthBook77, DepthStudy77, Pools74Status } from "../api";
 import type { DisplayTimezone } from "../types/navigation";
 import { fmtNum, fmtPct, fmtSignedNum } from "../utils/format";
@@ -182,6 +182,13 @@ export function Depth77Panel({ snapshot, failed, tz }: {
         <a className="btn btn-sm" href="/api/strategy/pools74/report77" target="_blank" rel="noopener noreferrer">
           7.7 历史看板
         </a>
+        <div className="row">
+          <a className="btn btn-sm" href="/api/strategy/pools74/report79" target="_blank" rel="noopener noreferrer"
+            aria-describedby="pools79-history">
+            7.9 滚仓归因 <ArrowUpRight size={16} aria-hidden />
+          </a>
+          <span className="muted" id="pools79-history">历史模拟</span>
+        </div>
       </div>
       {failed || snapshot?.status === "error" ? <p className="red">当前无法读取限量对照。</p>
         : snapshot?.depth_error === true ? <p className="amber">限量对照本期延后，其他监测独立更新。</p>

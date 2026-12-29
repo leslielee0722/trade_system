@@ -77,6 +77,13 @@ def build_pools74_router(cfg: AppConfig) -> APIRouter:
             raise HTTPException(404, "未找到 7.10 首级预算看板")
         return FileResponse(page, media_type="text/html")
 
+    @router.get("/report711")
+    def pools711_report():
+        page = ROOT.parent / "2026-12-29-成交时点与资金占用" / "双池成交时点.html"
+        if not page.is_file():
+            raise HTTPException(404, "未找到 7.11 成交时点看板")
+        return FileResponse(page, media_type="text/html")
+
     @router.get("/{filename}")
     def pools74_download(filename: str):
         if filename not in FILES or not (ROOT / filename).is_file():

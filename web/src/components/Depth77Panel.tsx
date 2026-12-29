@@ -182,21 +182,23 @@ export function Depth77Panel({ snapshot, failed, tz }: {
         <a className="btn btn-sm" href="/api/strategy/pools74/report77" target="_blank" rel="noopener noreferrer">
           7.7 历史看板
         </a>
-        <div className="row">
-          <a className="btn btn-sm" href="/api/strategy/pools74/report79" target="_blank" rel="noopener noreferrer"
-            aria-describedby="pools79-history">
-            7.9 滚仓归因 <ArrowUpRight size={16} aria-hidden />
-          </a>
-          <span className="muted" id="pools79-history">历史模拟</span>
-        </div>
-        <div className="row">
-          <a className="btn btn-sm" href="/api/strategy/pools74/report710" target="_blank" rel="noopener noreferrer"
-            aria-describedby="pools710-history">
-            7.10 首级预算 <ArrowUpRight size={16} aria-hidden />
-          </a>
-          <span className="muted" id="pools710-history">历史模拟</span>
-        </div>
       </div>
+      <nav aria-label="资金与成交研究" className="depth77-archive">
+        {[
+          ["79", "/api/strategy/pools74/report79", "7.9 滚仓归因", "每级追加多赚多少"],
+          ["710", "/api/strategy/pools74/report710", "7.10 首级预算", "放大仓位与回撤"],
+          ["711", "/api/strategy/pools74/report711", "7.11 成交时点", "共池占用与逐分成交"],
+        ].map(([id, href, title, topic]) => (
+          <div key={id} className="row">
+            <a className="btn btn-sm" href={href} target="_blank"
+              rel="noopener noreferrer" aria-describedby={`pools${id}-history`}>
+              {title} <ArrowUpRight size={16} aria-hidden />
+            </a>
+            <span className="muted" id={`pools${id}-history`}>历史模拟</span>
+            <span className="depth77-topic">{topic}</span>
+          </div>
+        ))}
+      </nav>
       {failed || snapshot?.status === "error" ? <p className="red">当前无法读取限量对照。</p>
         : snapshot?.depth_error === true ? <p className="amber">限量对照本期延后，其他监测独立更新。</p>
         : snapshot?.depthInvalid && !study ? <p className="amber">限量对照数据未通过核验，已隐藏本次差额。</p>

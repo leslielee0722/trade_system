@@ -1,0 +1,3 @@
+cost,n,pass,profit,closed,joint,dd_no_worse,cost_lower,min,max,worst,median,median_closed,higher_efficiency,no_best,delayed,notice,halts,better_N,better_D
+1,84,0,19,23,14,37,38,-6379.0491,3409.380048,2020-11-02,-696.56200000002,-386.2925,22,12,15,14,2,21,19
+2,84,0,22,27,19,39,39,-7308.934,4668.2996,2020-11-02,-551.76330000001,-396.2226,25,12,23,19,9,42,13

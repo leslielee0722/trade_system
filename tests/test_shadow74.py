@@ -284,6 +284,7 @@ def test_publications_require_dashboard_auth_and_only_serve_archived_files(
             "/report77",
             "/report78",
             "/report79",
+            "/report710",
         ):
             assert c.get(path + suffix).status_code == 401
         view = c.get(path, auth=auth)
@@ -310,6 +311,10 @@ def test_publications_require_dashboard_auth_and_only_serve_archived_files(
         assert ladder.status_code == 200 and "双池滚仓归因 · 7.9" in ladder.text
         assert "__ARCHIVE79__" not in ladder.text and "日末" in ladder.text
         assert c.post(path + "/report79", auth=auth).status_code == 405
+        budget = c.get(path + "/report710", auth=auth)
+        assert budget.status_code == 200 and "首级预算与成交步长 · 7.10" in budget.text
+        assert "__ARCHIVE710__" not in budget.text and "日末" in budget.text
+        assert c.post(path + "/report710", auth=auth).status_code == 405
         links = re.findall('href="([^"]+)"', chart.text)
         assert len(links) == 6
         for link in links:

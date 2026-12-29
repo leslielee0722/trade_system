@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'">
+<title>首级预算与成交步长 · 7.10</title>
+<style>
+:root{color-scheme:light;--ink:#12263c;--muted:#51657a;--line:#dbe3e8;--blue:#1256a8;--accent:#047066;--paper:#fff;--soft:#eff5f9;--amber:#895011}
+*{box-sizing:border-box}body{margin:0;background:#f4f7f9;color:var(--ink);font:14px/1.58 "PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1224px;margin:auto;padding:32px 26px 42px}
+header,.between,.line,.legend,.note{display:flex;justify-content:space-between;align-items:center;gap:8px 18px;flex-wrap:wrap}
+h1,h2,h3,p,dl,dd{margin:0}h1{font-size:clamp(22px,3vw,30px);letter-spacing:.02em}h2{font-size:17px}h3{font-size:14px}strong{font-weight:650}
+small,.muted,dt{font-size:13px;color:var(--muted)}p{margin-top:4px}.flag{color:var(--accent);font-weight:700;letter-spacing:.09em;font-size:12px}
+button,select{font:inherit;color:var(--ink);cursor:pointer;border:1px solid #ccd7e0;background:white;border-radius:6px;padding:6px 10px;min-height:37px}
+button:hover,select:hover{border-color:var(--blue);color:var(--blue)}button.primary{background:var(--blue);border-color:var(--blue);color:white}
+button:focus-visible,select:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid #73a7ee;outline-offset:3px}
+.box{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:20px 22px;min-width:0}
+section{margin-top:16px} .controls{display:grid;grid-template-columns:1fr 1.15fr 1.55fr .81fr 1.05fr 1.27fr 1fr;gap:12px;margin-top:23px}
+label{display:grid;gap:5px;font-size:12px;font-weight:600;color:var(--muted);min-width:0}select{font-size:13px;font-weight:500;width:100%;padding-inline:6px}
+.params{grid-column:1/-1;border-top:1px solid var(--line);padding-top:10px;margin-top:3px;color:var(--muted);font-size:13px}
+#disclaimer{display:block;color:var(--amber);font-weight:500;margin-top:2px}
+.results{display:grid;grid-template-columns:1.2fr 1fr 1fr 1.05fr;gap:16px;margin-top:18px}
+.results>div{border-left:1px solid var(--line);padding-left:22px;min-width:0}
+.results>div:first-child{border:0;padding:0}.results dd{font-size:clamp(22px,2.45vw,31px);line-height:1.5;font-weight:680;letter-spacing:-.025em;overflow-wrap:anywhere}
+.key{color:var(--blue)}.minus{color:#9c3c24}
+.meter{border-top:1px solid var(--line);margin-top:16px;padding-top:14px;display:grid;grid-template-columns:1.65fr 1fr;gap:25px}
+.meter>div{min-width:0}#compare{background:var(--soft);padding:14px 16px;border-radius:9px;display:flex;flex-direction:column;justify-content:center}
+#compare strong{font-size:22px;color:var(--accent)}#compare p{font-size:13px}.chart{position:relative}svg{display:block;width:100%;height:auto;overflow:visible;touch-action:pan-y}
+input[type=range]{width:100%;accent-color:var(--blue);margin:8px 0 0;cursor:ew-resize}
+.legend{justify-content:flex-start;font-size:12px;gap:5px 14px}.legend label{display:inline}
+.dot:before{content:"";display:inline-block;vertical-align:middle;border-top:3px solid var(--blue);margin-right:7px;width:17px}
+.gray:before{border-color:#78879a;border-top-style:dashed}#cursor{margin:8px 0;font-size:13px}
+.markets tr[data-arm]{cursor:pointer}.markets{width:100%;border-collapse:collapse;text-align:right;margin-top:14px}th,td{padding:10px 12px;border-top:1px solid var(--line);white-space:nowrap}
+thead th{color:var(--muted);font-size:12px;font-weight:500}th:first-child{text-align:left}tr.selected{background:#eef6ff}
+.pick{border:0;background:transparent;font-weight:600;color:var(--blue);padding:0;min-height:32px;text-align:left}.pick:before{content:"○";margin-right:9px;font-size:14px}.pick[aria-pressed=true]:before{content:"●"}
+#analysis{font-size:14px;padding-top:12px;border-top:1px solid var(--line)}.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}.checks{margin:10px 0;display:grid;grid-template-columns:1fr 1fr;gap:7px 16px}
+.checks>div{padding:8px 0;border-bottom:1px solid var(--line)}.checks dd{font-size:17px;font-weight:600;overflow-wrap:anywhere}details>summary{cursor:pointer;color:var(--blue);font-weight:600}details p{margin-top:10px;color:var(--muted)}.foot{margin-top:18px;font-size:12px;color:var(--muted)}
+@media(max-width:1135px){.controls{grid-template-columns:repeat(4,minmax(0,1fr))}.meter{grid-template-columns:1fr}.chart{max-width:760px}th,td{padding:10px 7px}}
+@media(max-width:800px){main{padding:24px 16px}.results{grid-template-columns:1fr 1fr}.results>div:nth-child(odd){border:0;padding:0}.results>div:nth-child(even){padding-left:14px}.two{grid-template-columns:1fr}.markets,.markets tbody{display:block}thead{position:absolute;clip-path:inset(50%);height:1px;width:1px;overflow:hidden}.markets tbody{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.markets tr{display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--line);border-radius:8px;padding:10px;gap:7px}.markets th{grid-column:1/-1;padding:0}.markets th,.markets td{text-align:left;border:0;padding:0;overflow-wrap:anywhere;white-space:normal}.markets td:before{content:attr(data-title);display:block;color:var(--muted);font-size:11px;font-weight:400}.markets td{font-size:14px;font-weight:600}.markets tr.selected{border-color:#8bb4e4}}
+@media(max-width:620px){main{padding:18px 11px 28px}.controls{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.box{padding:15px 13px}section{margin-top:12px}.controls{margin-top:16px}.meter{gap:10px}small,dt,.muted{font-size:12px}.results{gap:12px 5px}.results dd{font-size:21px}.markets tbody{grid-template-columns:1fr}.markets tr{grid-template-columns:repeat(3,minmax(0,1fr))}.markets .pick{font-size:14px}.markets td{font-size:13px}.checks dd{font-size:15px}button,select{min-height:40px}.foot{line-height:1.7}}
+@media(max-width:385px){.markets tr{grid-template-columns:1fr 1fr}.results dd{font-size:19px}select{font-size:12px;padding:5px}.checks{column-gap:9px}}
+@media(min-width:801px) and (max-width:975px){th,td{font-size:12px;padding:8px 4px}}
+.note77{border-left:3px solid #b87724;background:#fff8eb;color:#764511;padding:10px 14px;font-size:13px;margin:16px 0 4px}.dot.emerald:before{border-color:#047066}.dot.gold:before{border-color:#af6504;border-top-style:dotted}
+#chart{max-width:100%;margin-top:10px}#cursor{min-height:22px}.box h2+small{margin-top:2px}.key{color:#1256a8}.muted b{font-weight:650;color:var(--ink)}
+#compare strong.minus{color:#9c3c24} #explain{display:flex;flex-direction:column;gap:12px}
+@media(max-width:620px){.markets tr{grid-template-columns:repeat(2,minmax(0,1fr))}.markets td{white-space:normal;overflow-wrap:anywhere}#cursor{min-height:40px}}
+.dot.gold:before{border-color:#a25a00}.dot.emerald:before{border-color:#047066;border-top-style:dashed}
+.hint{font-size:13px;color:var(--muted);line-height:1.65;margin:10px 0 0}.risk{border-top:1px solid var(--line);padding-top:9px}.risk dd{font-size:17px}.warn{color:#905012}.checks dd{overflow-wrap:anywhere}.legend{flex-wrap:wrap}
+@media(max-width:620px){.risk dd{font-size:14px}.checks dt{line-height:1.4}.checks dd{font-size:15px}#cursor{min-height:48px}.dot{white-space:nowrap}}
+[hidden]{display:none!important}.note77{line-height:1.7}.lower{border-top:1px solid var(--line);padding-top:14px;margin-top:14px}.checks .soft{color:var(--muted)}.checks dt{line-height:1.5}#decomp div:last-child,#incr div:last-child{color:var(--accent)}.legend{justify-content:flex-start}
+.pick{white-space:normal}.note77{margin:15px 0 0}.flag{letter-spacing:.07em}
+#baseline{font-weight:600}.expt{font-weight:600;color:var(--blue)}.box .status{margin:0;line-height:1.7}
+#limit{font-weight:600;color:var(--amber)}.summary{font-weight:600;letter-spacing:.012em}
+@media(max-width:1135px){.controls label:nth-of-type(3){grid-column:span 2}}
+@media(max-width:620px){.controls label:nth-of-type(3){grid-column:span 1}.controls label:last-of-type{grid-column:1/-1}button,.pick,select{min-height:44px}.box .status{font-size:13px}#comparison th .pick{min-width:95%}}
+@media(min-width:801px) and (max-width:955px){.pick{font-size:12px}.markets th,.markets td{padding-inline:4px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><div class="flag">交易研究　/　7.10　 ·　历史模拟</div><h1>首次滚仓多投入，收益和回撤怎么变</h1><p class="muted">沪深独立 20 万元　·　境外共用 65,000 USDT　·　截至 2026-12-25</p></div>
+<div class="line"><button id="reset" type="button">恢复默认</button><button id="export" type="button" class="primary">导出当前对照</button></div>
+</header>
+<p class="note77 status"><b>保留两级滚仓和现有风险预算。</b> 首级放大在五年代理训练中 0/4 组达标，后续已看过的合约历史中 32/32 组增收。新预算只作研究。云端前向模拟仅修正 BTC 追加数量的取整。</p>
+<section class="controls box" aria-label="比较条件">
+<label>境外行情<select id="source"><option value="okx">OKX</option><option value="binance">Binance</option></select></label>
+<label>空仓起点<select id="start"><option>2017-01-01</option><option>2022-03-01</option><option selected>2023-12-25</option><option>2026-01-01</option></select></label>
+<label>检验内容<select id="view"><option value="budget">首级预算与保护</option><option value="cash">数量与留存现金</option><option value="step">修正成交步长</option><option value="new">修正后放大首级</option><option value="trend">试仓与商品</option><option value="stock">美股占款</option></select></label>
+<label>交易成本<select id="cost"><option value="1">正常</option><option value="2">双倍</option></select></label>
+<label>比较基准<select id="baseline"></select></label>
+<label>沪深方案<select id="cn"><option value="strict">原低波</option><option value="mix" selected>分红股 + 宽基</option><option value="dividend">红利基 + 宽基</option><option value="R">双席 ETF</option></select></label>
+<label>人民币计价<select id="fx"><option value="fixed">固定 7.2</option><option value="daily">逐日估值</option></select></label>
+<div class="params"><span id="line"></span><span id="disclaimer"></span></div>
+</section>
+<section class="box" aria-labelledby="title">
+<div class="between"><h2 id="title">双池日末收益与回撤</h2><small>点选方案查看明细。回撤列为正幅度，收益差以百分点计。</small></div>
+<table class="markets" aria-label="双池日末收益与回撤" id="comparison"><thead><tr><th scope="col">选择方案</th><th scope="col">累计收益</th><th scope="col">年化</th><th scope="col">最大回撤</th><th scope="col">收益差</th><th scope="col">境外已平 USDT</th><th scope="col">境外未完 USDT</th><th scope="col">追加次数</th></tr></thead><tbody id="table"></tbody></table>
+<div class="meter">
+<div class="chart">
+<div class="legend" id="legend"></div>
+<svg id="chart" viewBox="0 0 660 198" role="img" aria-label="各方案的月末累计收益率"></svg>
+<input type="range" min="0" value="0" id="month" aria-label="查看估值月">
+<div id="cursor" aria-live="polite"></div>
+</div>
+<div id="compare" aria-live="polite"></div>
+</div>
+<p id="analysis"></p>
+<p id="note" class="hint"></p></section>
+<section class="two" aria-label="训练与压力">
+<div class="box"><h2>五年训练为何没过</h2><p class="hint">2012—2016 代理 · 含美股共池 · 对 W 的差额 · USDT</p><dl id="train" class="checks"></dl>
+<p class="hint">主方案 A 与保护方案 H 各自 4 组都未同时改善累计和完整周期净利。这里只随费用切换。历史样本反复用于研究，后续时段不属于盲测。</p></div>
+<div class="box"><h2>首级放大后，风险持续多久</h2><p class="hint">固定比较 W → A · 境外共池 · 随起点、行情与费用切换</p><dl id="risk" class="checks"></dl>
+<p class="hint">8% 是下单时的总风险预算。持仓价格变化后，回到保护价可能交还更多权益。区间压力把小时内各品种不利极值并置，不代表同时可成交价格。</p></div></section>
+<section class="two" aria-label="滚仓复核">
+<div class="box"><h2>只撤销一轮放大，还能多赚吗</h2><p class="hint">对 W 的最小剩余增益 · USDT</p><dl id="remove" class="checks"></dl>
+<p class="hint">A 和 H 各自逐轮改回 W 的处理，后续信号与其他市场重新撮合。累计和已平的最小值可以来自不同轮。零或负数表示一笔变化就能抹去优势。</p></div>
+<div class="box"><h2>成交步长对账户的影响</h2><p class="hint">原 W → 十进制 D · 固定两级 · 境外共池</p><dl id="step" class="checks"></dl><p id="lot" class="hint"></p></div>
+</section>
+<section class="two" aria-label="执行压力">
+<div class="box"><h2>追加改到一小时后执行</h2><p class="hint">相对各自原时点的差额 · USDT</p><dl id="lag" class="checks"></dl><p class="hint">UTC 01 时满足追加条件的信号到 02 时开盘再检查盈利、保护与资金，不补新信号。仅为历史压力，未使用实际订单延迟。</p></div>
+<div class="box"><h2>止损报价相差一档</h2><p class="hint">相对已修正数量的 D · USDT</p><dl id="quote" class="checks"></dl><p class="hint">BTC 止损向不利方向对齐 0.1 价格单位，直接影响含对应费用。余下差额来自重新撮合。静态报价单位未经逐日核对，未改云端止损。</p></div>
+</section>
+<section class="two" aria-label="收益构成">
+<div class="box"><h2 id="cash-title"></h2><dl id="balance" class="checks"></dl>
+<p class="muted">两池按日历日合并估值，不互转本金。境外按当日汇率折算，现金汇差只计初始 65,000 USDT 的折算变化。</p></div>
+<div class="box"><h2>境外共池 · USDT</h2><dl id="foreign" class="checks"></dl>
+<p class="muted">各市场已扣费用，手续费与净付资金费供核对，无需再扣。市场间会互相占用额度。负资金费表示净收取。</p></div>
+</section>
+<section class="box"><div class="between"><h2>分年变化</h2><small>按自然年连续结转，首尾年份可能不满一年</small></div>
+<table class="markets" aria-label="各方案自然年盈亏"><thead><tr id="yearcols"></tr></thead><tbody id="annual"></tbody></table></section>
+<section class="box">
+<details><summary>规则、费用与资料边界</summary>
+<p><b>原方案 W</b>　BTC 顺 120 日趋势，10 日突破试仓，40 日确认。盈利且达到 1 倍和 2 倍初始保护距离才依次追加。手续费会侵蚀盈利，止损仍可能使整轮亏损。商品看 90 日趋势与 30 日突破，美股使用各自信号，三者竞争同一笔额度。没有可核实券源时，境内空单不记入收益。</p>
+<p><b>首级放大 A</b>　首级的单次风险预算从 3% 至 4.5%，数量上限乘 1.5，第二级仍按原规则。总保护预算 8%、共池名义 98%、BTC 名义 90% 在下单时检查。H 按相同数量收紧保护价，使首次追加后的计划损失与同状态 W 对应。价格跳空、流动性与资金费会改变实际结果。</p>
+<p><b>分解 R 与 VA</b>　R 只加首级风险预算，用于解释数量约束。VA 按训练波动留存 1,142.58 USDT 零息现金，再用 A 交易。保留现金后实际波动仍可能更高。R 和 VA 都不进入策略选型。</p>
+<p><b>数量步长 D</b>　W、A、R 保留原始取整结果供核对。D、DA、DR 只对对应方案的 BTC 追加按报价十进制向下取整。首仓、减仓、保护线、其他市场及真实委托均不改。H、R 等方案没有启用为云端自动交易。</p>
+<p><b>市场对照</b>　P 要求试仓时方向不与退出线冲突。E 每段商品趋势只参与首次机会。BC 暂停美股，BCX 改用量价位置筛选，其他市场照常占用额度。每一行独立从空仓开始，不拼接利润。</p>
+<p><b>双席 ETF</b>　境内两份 10 万元，按季选半年涨幅领先和扣除同涨成分后仍有强度的两只基金。两档训练都曾触发停机。后续各窗口从空仓重开，不能据此恢复入选资格。</p>
+<p><b>成交上限</b>　美股、商品同时受上一小时和本小时实际成交额各 1% 的限制，按本小时成交均价和成本模拟，开仓未成交部分失效，未退完继续计价并排队。BTC 沿用原成交模型。低流动性、跳空和保证金规则可能带来更大损失。</p>
+<p><b>成本和时间</b>　双倍口径放大约定的交易摩擦与资金费支出，资金费收入不翻倍。2017 为账户起点，各资产从有合格资料后才参与，早期费用存在估算。长窗不代表所有标的都有十年永续行情。交易所结果共用若干行情输入。美股与商品合约历史较短。</p>
+<p><b>沪深与折算</b>　原低波与分红加宽基均用原历史账。分红股加宽基初始分配 5 万元给分红个股、15 万元给宽基。红利基金方案以 510880 代替个股部分，沿用其独立买入与现金分红规则。无可核实券源时不开空。固定汇率为 7.2，逐日用已有美元兑人民币参考值，均近似 1 USDT 等于 1 美元。未模拟换汇点差与实际出入金。</p>
+<p><b>读图</b>　组合月末线包含起始本金，最后一点为 2026-12-25。总回撤按逐日权益并包含初始本金计算，年内回撤以当年期初重新设峰，均以幅度列示。境外已平只计已完整结束的周期，未完包含期末持仓的本轮损益，未强制平仓。</p>
+</details></section>
+<p class="foot">7.10　·　128 组条件　·　1,536 条独立重算路径　·　87,168 个月末估值。各组共用部分历史，不能累加收益或当作独立样本。历史模拟不保证未来表现。</p>
+<noscript>可查阅总权益、方案差额和年度拆分表。</noscript></main>
+<script type="application/json" id="archive">__ARCHIVE710__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const archive=JSON.parse($("archive").textContent);
+const keys=["source","start","cost","cn","fx"];
+const views={budget:["W","A","H"],cash:["W","R","VA"],step:["W","D"],new:["D","DA","DR"],trend:["W","P","E"],stock:["W","BC","BCX"]};
+const names={W:"原两级",A:"首级放大",H:"同步保护",R:"只提预算",VA:"留存现金",D:"修正步长",DA:"修正放大",DR:"修正预算",P:"试仓方向",E:"商品首次",BC:"暂停美股",BCX:"美股量价"};
+const labels=Object.fromEntries(Object.entries(names).map(([c,n])=>[c,c+" · "+n]));
+const notes={
+ budget:"A 把首级风险从 3% 提到 4.5%，数量上限乘 1.5。H 使用相同的首级预算，再收紧保护价。两者均未通过训练。",
+ cash:"R 只提高单次风险预算。VA 按训练波动缩小 A 的交易资金，保留 1,142.58 USDT 现金。两者仅用于解释风险来源。",
+ step:"D 只修正 BTC 追加数量向下取整。两线重合时可查看累计成交步长变化和每日最大差额。",
+ new:"D、DA、DR 分别是十进制取整后的 W、A、R。该修正不改变训练结论。",
+ trend:"P 检查方向与退出线是否冲突。E 每段商品趋势只允许首次机会。两项变动分别相对原方案测试。",
+ stock:"BC 关闭美股，BCX 用独立的量价信号参与美股。空出的资金留给 BTC 和商品，实际差额包含其他市场的机会成本。"
+};
+let codes,colors;
+const money=x=>x.toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:2});
+const signs=x=>Math.abs(x)<.005?"0.00":(x>0?"+":"−")+money(Math.abs(x));
+const pct=x=>signs(x)+"%";
+const cell=(label,x)=>'<td data-title="'+label+'">'+x+'</td>';
+const stats=list=>list.map(([t,x])=>'<div><dt>'+t+'</dt><dd>'+x+'</dd></div>').join("");
+function groupKey(){return keys.map(k=>$(k).value).join("/")}
+let selected="A",group,scaleX;
+function monthAt(i){
+  if(i===0)return "起始";
+  const [y,m]=$("start").value.split("-").map(Number);
+  const count=m-1+i-1;
+  const end=i===group[codes[0]].months.length;
+  return end?"2026-12-25":(y+Math.floor(count/12))+"-"+String(count%12+1).padStart(2,"0");
+}
+function pointer(){
+  const i=+$("month").value;
+  const x=scaleX(i);
+  const line=$("trace");
+  line.setAttribute("x1",x);line.setAttribute("x2",x);
+  $("cursor").textContent=monthAt(i)+"　"+codes.map(c=>names[c]+" "+pct(i?(group[c].months[i-1]/100/group[c].cash-1)*100:0)).join("　");
+  $("month").setAttribute("aria-valuetext",$("cursor").textContent);
+}
+function chart(){
+  const series=codes.map(c=>[0,...group[c].months.map(v=>(v/100/group[c].cash-1)*100)]);
+  const all=series.flat(),lo=Math.floor(Math.min(0,...all)/10)*10,hi=Math.ceil(Math.max(1,...all)/10)*10;
+  const n=series[0].length-1,compact=window.innerWidth<621, w=compact?355:660,h=compact?190:213;
+  const left=compact?54:59, top=14, bottom=h-28;
+  const f=i=>left+(w-10-left)*i/n,y=v=>top+(hi-v)/(hi-lo)*(bottom-top);
+  const svg=$("chart");
+  scaleX=f;svg.setAttribute("viewBox","0 0 "+w+" "+h);
+  let s="";
+  for(let i=0;i<=4;i++){
+    const v=lo+(hi-lo)*i/4;
+    s+='<path stroke="#dde5ee" d="M'+left+' '+y(v)+' H'+(w-10)+'"/><text x="'+(left-6)+'" y="'+(y(v)+4)+'" text-anchor="end" fill="#526377" font-size="11">'+Number(v.toFixed(1))+'%</text>';
+  }
+  s+='<text x="'+left+'" y="'+(h-5)+'" fill="#526377" font-size="11">'+$("start").value+'</text><text x="'+(w-10)+'" y="'+(h-5)+'" text-anchor="end" fill="#526377" font-size="11">2026-12-25</text>';
+  for(const i of series.keys()){
+    const points=series[i].map((v,j)=>f(j).toFixed(2)+","+y(v).toFixed(2)).join(" ");
+    s+='<polyline points="'+points+'" stroke="'+colors[codes[i]][0]+'" stroke-dasharray="'+colors[codes[i]][1]+'" stroke-width="'+(codes[i]===selected?2.7:1.7)+'" stroke-linejoin="round" fill="none"/>';
+  }
+  svg.innerHTML=s+'<line id="trace" y1="'+top+'" y2="'+bottom+'" stroke="#697e94" stroke-dasharray="3 3"/>';
+  $("month").max=n;
+  pointer();
+}
+function choose(){
+  codes=views[$("view").value];
+  selected=codes[1];
+  const palette=[["#657993","6 4","gray"],["#1256a8","none",""],["#047066","9 3","emerald"]];
+  colors=Object.fromEntries(codes.map((v,i)=>[v,palette[i]]));
+  $("baseline").innerHTML=codes.map(c=>'<option value="'+c+'">'+labels[c]+'</option>').join("");
+  draw();
+}
+function explain(){
+  const k=keys.slice(0,3).map(c=>$(c).value).join("/");
+  const t=archive.training["BCU/"+$("cost").value],q=archive.hourly[k],v=archive.checks[k],z=v.D;
+  const pair=(field)=>money(q.W[field])+"% → "+money(q.A[field])+"%";
+  $("train").innerHTML=stats([["A 累计差",signs(t.A.profit)],["A 已平差",signs(t.A.realized)],["H 累计差",signs(t.H.profit)],["H 已平差",signs(t.H.realized)]]);
+  $("risk").innerHTML=stats([["整点回撤",pair("hour_dd")],["区间压力",pair("price_stress_dd")],["回吐风险达到 8% 的小时数",q.W.risk8_any_hours+" → "+q.A.risk8_any_hours],["累计时长差","+"+(q.A.risk8_any_hours-q.W.risk8_any_hours)+" 小时"]]);
+  $("remove").innerHTML=stats([["A 累计差",signs(v.A.minimum)],["A 已平差",signs(v.A.minimum_closed)],["H 累计差",signs(v.H.minimum)],["H 已平差",signs(v.H.minimum_closed)]]);
+  $("step").innerHTML=stats([["追加份数变化",z.tick_changes+" 笔"],["首次份数变化",z.first_tick||"无"],["净利差 · USDT",signs(z.profit)],["最大日差 · USDT",money(z.max_daily_gap)]]);
+  $("lot").textContent=z.tick_changes?"一份差异可改变后续资金占用和其他品种的成交。":"本组 W 未改变实际追加份数。另一起点或费用下可能不同。";
+}
+function draw(reset=true){
+  group=archive.data[groupKey()];
+  $("legend").innerHTML=codes.map(c=>'<span class="dot '+colors[c][2]+'">'+names[c]+'</span>').join("")+'<span class="muted">月末累计收益率</span>';
+  $("yearcols").innerHTML=["年份",...codes.map(c=>names[c]),"所选盈亏 · 元","所选年内回撤","期末 · 元"].map(t=>'<th scope="col">'+t+'</th>').join("");
+  const ref=$("baseline").value,x=group[selected],o=group[ref];
+  $("line").textContent="期初 "+money(x.cash)+" 元　·　汇率 "+x.spot_start+" → "+x.spot_end+"　·　收益差按 "+labels[ref]+" 计算　·　方案间收益不可相加";
+  $("disclaimer").textContent=($("start").value==="2017-01-01"?"部分合约上市较晚，上市前保留现金。":"")+
+    (x.estimated_events?"所选行含 "+x.estimated_events+" 次估算资金费。":"")+
+    ($("start").value==="2026-01-01"?"不足一年，年化仅作换算。":"")+
+    ($("cn").value==="R"?"双席 ETF 训练曾停机，本窗独立重开。":"")+
+    ($("cn").value==="dividend"?"红利基金为单笔持有对照。":"");
+  $("note").textContent=notes[$("view").value];
+  $("table").innerHTML=codes.map(c=>{
+    const r=group[c];
+    return '<tr data-code="'+c+'" class="'+(c===selected?"selected":"")+'"><th scope="row"><button type="button" data-id="'+c+'" aria-pressed="'+(c===selected)+'" class="pick">'+labels[c]+'</button></th>'+
+      cell("累计收益",pct(r.net_pct))+cell("年化",pct(r.annual_pct))+cell("最大回撤",money(r.dd_pct)+"%")+
+      cell("收益差",c===ref?"基准":signs(r.net_pct-o.net_pct)+" 点")+cell("境外已平 USDT",signs(r.off_closed))+
+      cell("境外未完 USDT",signs(r.off_open))+cell("追加次数",r.btc_adds+" 次")+"</tr>";
+  }).join("");
+  const delta=x.ending-o.ending,d=x.dd_pct-o.dd_pct;
+  $("compare").innerHTML=selected===ref?
+    "<h3>"+labels[ref]+" · 基准收益率</h3><strong>"+pct(o.net_pct)+"</strong><p>选择其他方案，查看期末权益和已平差额。</p>":
+    "<h3>"+labels[selected]+"相对"+labels[ref]+" · 双池期末差</h3><strong"+(delta<0?' class="minus"':"")+">"+signs(delta)+" 元</strong>"+
+    "<p>最大回撤幅度 "+signs(d)+" 个百分点</p><p>境外完整周期差 "+signs(x.off_closed-o.off_closed)+" USDT</p><p>境外未完周期差 "+signs(x.off_open-o.off_open)+" USDT</p><p>境外年化波动 "+money(o.off_vol)+"% → "+money(x.off_vol)+"%</p>";
+  $("analysis").textContent=selected===ref?"所选行是比较基准，可改选其他行查看差额。":("与 "+labels[ref]+" 相比，"+(delta>1e-6&&x.off_closed-o.off_closed>1e-6?"组合净利与境外已平净利都提高。":Math.abs(delta)<.005&&Math.abs(x.off_closed-o.off_closed)<.005?"期末差额不足 0.01 元，境外已平差额不足 0.01 USDT。":"组合净利与境外已平净利没有同时提高。")+
+    (d>.005?"组合日末回撤加深。":d<-.005?"组合日末回撤收窄。":"组合日末回撤近似持平。"));
+  explain();
+  const f=archive.frictions[groupKey().split("/").slice(0,3).join("/")],j=f["W2-W1"],l=f["A2-A1"];
+  $("lag").innerHTML=stats([["W 累计差",signs(j.profit)],["W 已平差",signs(j.realized)],["A 累计差",signs(l.profit)],["A 已平差",signs(l.realized)]]);
+  $("quote").innerHTML=stats([["直接影响",signs(f.F.direct)],["后续影响",signs(f.F.rest)],["累计差",signs(f.F.profit)],["已平差",signs(f.F.realized)]]);
+  $("cash-title").textContent=labels[selected]+" · 人民币";
+  $("balance").innerHTML=stats([["期末总权益",money(x.ending)],["组合净利",signs(x.ending-x.cash)],
+    ["沪深净利",signs(x.cn_ending-200000)],["境外交易净利折算",signs((x.off_ending-65000)*x.spot_end)],
+    ["境外本金汇差",signs(x.cash_fx)],["组合回撤低点",x.trough]]);
+  $("foreign").innerHTML=stats([["BTC 净利",signs(x.BTC01)],["商品净利",signs(x.CM01)],["美股净利",signs(x.US01)],
+    ["境外最大回撤",money(x.off_dd)+"%"],["手续费",money(x.fees)],["净付资金费",signs(x.funding)],
+    ["留存现金",money(x.reserve)],["BTC 追加",x.btc_adds+" 次"]]);
+  $("annual").innerHTML=x.years.map(([y,change,ret,dd,end],i)=>'<tr><th scope="row">'+y+(y===2026||(i===0&&!$("start").value.endsWith("01-01"))?" · 部分":"")+'</th>'+
+    codes.map(c=>cell(names[c],pct(group[c].years[i][2]))).join("")+cell("所选盈亏 · 元",signs(change))+cell("所选年内回撤",money(dd)+"%")+cell("期末 · 元",money(end))+"</tr>").join("");
+  if(reset){$("month").max=x.months.length;$("month").value=x.months.length}
+  chart();
+}
+$("table").addEventListener("click",e=>{
+  const row=e.target.closest("tr[data-code]");if(!row)return;
+  selected=row.dataset.code;draw(false);
+  $("table").querySelector('[data-id="'+selected+'"]').focus({preventScroll:true});
+});
+$("month").addEventListener("input",pointer);
+$("chart").addEventListener("pointermove",e=>{
+  if(e.pointerType!=="mouse")return;
+  const svg=$("chart"),r=svg.getBoundingClientRect(),x=(e.clientX-r.left)/r.width*svg.viewBox.baseVal.width;
+  $("month").value=Math.round((x-scaleX(0))/(scaleX(1)-scaleX(0)));pointer();
+});
+$("reset").addEventListener("click",()=>{
+  for(const k of keys)$(k).selectedIndex=[...$(k).options].findIndex(o=>o.defaultSelected);
+  for(const k of keys)if($(k).selectedIndex<0)$(k).selectedIndex=0;
+  $("view").value="budget";choose();
+});
+$("export").addEventListener("click",()=>{
+  const header=Object.keys(group.W).filter(k=>!["years","months"].includes(k));
+  const all=codes;
+  const body=[[...keys,"plan","baseline","selected","net_diff_pp","cny_diff",...header],...all.map(c=>[...groupKey().split("/"),c,$("baseline").value,+(c===selected),group[c].net_pct-group[$("baseline").value].net_pct,group[c].ending-group[$("baseline").value].ending,...header.map(k=>group[c][k])])];
+  const blob=new Blob(["\uFEFF"+body.map(r=>r.join(",")).join("\r\n")+"\r\n"],{type:"text/csv;charset=utf-8"});
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(blob);link.download="budget710-"+$("view").value+"-"+groupKey().replaceAll("/","-")+".csv";link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),5000);
+});
+keys.forEach(k=>$(k).addEventListener("change",()=>draw()));
+$("baseline").addEventListener("change",()=>draw(false));
+$("view").addEventListener("change",choose);
+window.addEventListener("resize",chart);
+choose();
+</script>
+</body></html>

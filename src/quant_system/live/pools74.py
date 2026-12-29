@@ -180,6 +180,28 @@ def _public(state, version, now):
         ):
             result["combo_error"] = True
             msgs.append("首仓与商品联合模拟本次延后，其他观察账独立更新。")
+    if result.get("depth_study"):
+        from quant_system.strategies.pools74 import observation
+
+        try:
+            timing = observation.report(state)
+            if timing:
+                result["add_observation"] = timing
+                mins, sec = divmod(timing["after_close_seconds"], 60)
+                msgs.append(
+                    f"WU 已记录 {timing['count']} 笔 BTC 模拟追加。"
+                    f"最近一次刷新截点距成交小时收盘 {mins} 分 {sec} 秒，"
+                    "不代表真实订单延迟。"
+                )
+        except (
+            TypeError,
+            KeyError,
+            ValueError,
+            OverflowError,
+            IndexError,
+            AttributeError,
+        ):
+            msgs.append("模拟追加时点暂不可核对。")
     if state["failed"]:
         status = "partial" if len(state["failed"]) == 1 else "error"
         labels = "、".join({"cn": "沪深", "swaps": "境外"}[k] for k in state["failed"])
@@ -245,6 +267,24 @@ def refresh(cfg, now=None):
             except Exception as exc:  # noqa: BLE001 - preserve the other independent pool on a bad feed
                 state["failed"].append(name)
                 logger.warning("pools74 %s deferred (%s)", name, type(exc).__name__)
+        # Refresh metadata must never change or invalidate deterministic accounts.
+        from quant_system.strategies.pools74 import observation
+
+        try:
+            history = observation.observe(previous, pools.get("swaps"), now)
+            if history:
+                state["add_observations"] = history
+        except (
+            TypeError,
+            KeyError,
+            ValueError,
+            OverflowError,
+            IndexError,
+            AttributeError,
+        ):
+            logger.warning("BTC shadow observation deferred")
+            if previous and previous.get("add_observations"):
+                state["add_observations"] = previous["add_observations"]
         result = _public(state, cfg.framework.rule_version, now)
         _commit(root, state)
         return result

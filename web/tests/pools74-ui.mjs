@@ -69,6 +69,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.9 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.9 report</h1>"});
   });
+  await page.context().route(api + "/report710", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.10 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.10 report</h1>"});
+  });
   await page.context().route(api + "/report78", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.8 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.8 report</h1>"});
@@ -92,7 +96,7 @@ try {
   const checkReports = async () => {
     const links = panel.getByRole("link");
     const paths = await links.evaluateAll(nodes => nodes.map(link => link.href).sort());
-    assert.deepEqual(paths, ["","75","76","77","78","79"].map(id => api + "/report" + id));
+    assert.deepEqual(paths, ["","710","75","76","77","78","79"].map(id => api + "/report" + id));
   };
   await page.goto(base + "/?page=research");
   await panel.getByText("已更新", {exact:true}).waitFor();
@@ -264,6 +268,19 @@ try {
   assert.equal(history79.url(), api + "/report79");
   assert(await history79.evaluate(() => window.opener === null));
   await history79.close();
+  const report710 = limited.getByRole("link",{name:"7.10 首级预算",exact:true});
+  assert.equal(await page.locator('a[href="/api/strategy/pools74/report710"]').count(),1);
+  assert.equal(await report710.getAttribute("aria-describedby"),"pools710-history");
+  assert.equal(await limited.locator("#pools710-history").innerText(),"历史模拟");
+  assert.equal(await report710.getAttribute("rel"),"noopener noreferrer");
+  await report79.focus();
+  await page.keyboard.press("Tab");
+  assert(await report710.evaluate(link => document.activeElement === link));
+  const [history710] = await Promise.all([page.waitForEvent("popup"), page.keyboard.press("Enter")]);
+  await history710.getByRole("heading", {name:"Mock 7.10 report"}).waitFor();
+  assert.equal(history710.url(), api + "/report710");
+  assert(await history710.evaluate(() => window.opener === null));
+  await history710.close();
   const unfilled = {equity:65000,closed:0,dd_pct:0,fees:0,funding:0,adds:0,fills:0,
     waiting:0,queued_usdt:0,longest_hours:0,partial_fills:0,halted:false};
   const book77 = (id, equity, closed, extra={}) => ({...unfilled,id,equity,closed,fills:6,fees:3.5,
@@ -292,7 +309,7 @@ try {
   assert.match(await limited.innerText(), /2026-12-12 17:30:26 北京时间/);
   assert.match(await limited.textContent(), /最大日末回撤.*FO · 14.25%.*1 组排队.*WU · 2 笔 · 1,700.25 USDT.*WO · 32 小时/);
   assert.match(await limited.innerText(), /已停机 · FO/);
-  assert.equal(await limited.getByRole("link").count(), 2);
+  assert.equal(await limited.getByRole("link").count(), 3);
   await checkReports();
   assert.equal(await report77.getAttribute("href"), "/api/strategy/pools74/report77");
   assert.equal(await include.getAttribute("aria-pressed"),"true");
@@ -367,6 +384,10 @@ try {
     assert(await limited.locator("#pools79-history").isVisible());
     const rect79 = await report79.boundingBox();
     assert(rect79.x >= 0 && rect79.x + rect79.width <= w && rect79.height >= (w <= 450 ? 44 : 32));
+    assert(await report710.isVisible());
+    assert(await limited.locator("#pools710-history").isVisible());
+    const rect710 = await report710.boundingBox();
+    assert(rect710.x >= 0 && rect710.x + rect710.width <= w && rect710.height >= (w <= 450 ? 44 : 32));
     const errors77 = await limited.evaluate(el =>
       [...el.querySelectorAll("p, summary, article, dl, dt, dd, div, button, strong, a")]
         .filter(n => n.scrollWidth > n.clientWidth + 1)
@@ -612,7 +633,7 @@ try {
   assert(await other.evaluate(() => window.opener === null));
   await other.close();
   assert.deepEqual(errors, []);
-  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), 7.8 probe and commodity comparisons (8 books), 7.9 historical attribution, keyboard navigation, six reports and twelve widths.");
+  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), 7.8 probe and commodity comparisons (8 books), 7.9 historical attribution, 7.10 budget, keyboard navigation, seven reports and twelve widths.");
 } finally {
   await browser.close();
 }

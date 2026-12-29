@@ -7,6 +7,7 @@ This module has no connection to any venue, trading ledger or live account.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from decimal import Decimal, localcontext
 from math import floor, isfinite
 
 import numpy as np
@@ -148,6 +149,24 @@ def signal(market, symbol, history):
     )
 
 
+def addition_quantity(size: float, step: float) -> float:
+    """Round a positive BTC add down in quoted decimal units.
+
+    Do not add an epsilon: a budget immediately below one lot must stay below
+    one lot. A prior fill can itself be the cap, e.g. 0.6786 at step 0.0001.
+    """
+    if not isfinite(size) or not isfinite(step) or step <= 0:
+        raise ValueError("Invalid BTC addition size or step")
+    if size < step:
+        return 0.0
+    raw, lot = Decimal(str(size)), Decimal(str(step))
+    with localcontext() as ctx:
+        # The quotient must fit even for small decimal increments. The product
+        # is exact before serialization to the float used by the shadow book.
+        ctx.prec = max(34, raw.adjusted() - lot.adjusted() + 20)
+        return float((raw // lot) * lot)
+
+
 class Pool(Book):
     """One self-financing 65,000 USDT simulation with BTC-only pyramiding."""
 
@@ -210,6 +229,8 @@ class Pool(Book):
             >= (p.stage + 1) * p.distance
         )
 
+    _addition_quantity = staticmethod(addition_quantity)
+
     def _add(self, date, p, s, q):
         price = q.opening
         if (
@@ -243,7 +264,7 @@ class Pool(Book):
             s.cap / price,
             room / (price * (1 + fee)),
         )
-        qty = floor(size / q.step) * q.step
+        qty = self._addition_quantity(size, q.step)
         # Gross price appreciation can be consumed by settled funding and fees.
         # Never modify the protective stop or stage on a refused addition.
         if (

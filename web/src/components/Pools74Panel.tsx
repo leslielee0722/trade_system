@@ -4,6 +4,7 @@ import { api, type LiquidityBook76, type Pool74Book, type Pools74Status, type Us
 import type { DisplayTimezone } from "../types/navigation";
 import { fmtNum, fmtPct, fmtSignedNum, MARKET_LABELS } from "../utils/format";
 import { displayCode } from "../utils/labels";
+import { Capital713Panel } from "./Capital713Panel";
 import { Combine78Panel } from "./Combine78Panel";
 import { Depth77Panel } from "./Depth77Panel";
 import { TimeText } from "./TimeText";
@@ -323,6 +324,7 @@ export function Pools74Panel({ tz }: { tz: DisplayTimezone }) {
           {rest.map(b => b && <Book key={b.id} book={b} tz={tz} />)}
         </>}
       </>}
+      <Capital713Panel snapshot={snapshot} tz={tz} failed={failed} />
       <section className="pool75-study" aria-label="7.5 · 美股增量">
         <div className="between">
           <div className="row">

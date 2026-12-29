@@ -1302,6 +1302,81 @@ function comboData(data: Pools74Status) {
   };
 }
 
+const capitalIds = ["U", "S", "O", "B65", "P"] as const;
+
+export interface CapitalBook713 {
+  id: typeof capitalIds[number];
+  equity: number;
+  closed: number;
+  open_net: number;
+  dd_pct: number;
+  fees: number;
+  funding: number;
+  adds: number;
+  fills: number;
+  cycles: number;
+  waiting: number;
+  queued_usdt: number;
+  halted: boolean;
+  btc: number;
+  commodity: number;
+  us: number;
+  idle: number;
+}
+
+export interface CapitalStudy713 {
+  version: "7.13";
+  start: string;
+  as_of: string;
+  initial: 65000;
+  limit_pct: 1;
+  currency: "USDT";
+  days: number;
+  difference: number;
+  closed_difference: number;
+  btc_scale: number;
+  commodity_step: number;
+  us_step: number;
+  books: CapitalBook713[];
+}
+
+function capitalData(data: Pools74Status) {
+  const s = data.capital_study;
+  const empty = { capital_study: undefined, capitalInvalid: false };
+  const invalid = { capital_study: undefined, capitalInvalid: true };
+  if (data.capital_error === true) return empty;
+  if (data.capital_error !== undefined && data.capital_error !== false) return invalid;
+  if (s == null) return empty;
+  const from = stamp(s.start), at = stamp(s.as_of), now = stamp(data.as_of);
+  const day = (ms: number) => Math.floor(ms / 86_400_000);
+  const same = (x: number, y: number) => Math.abs(x - y) < 1e-6;
+  if (s.version !== "7.13" || s.currency !== "USDT" || s.initial !== 65000 || s.limit_pct !== 1 ||
+      at % 3_600_000 !== 0 || !(from <= now && at <= now && from - at < 3_600_000) ||
+      s.days !== day(at) - day(from) || !Array.isArray(s.books) || s.books.length !== capitalIds.length ||
+      ![s.difference, s.closed_difference, s.btc_scale, s.commodity_step, s.us_step].every(Number.isFinite)) return invalid;
+  const books = capitalIds.map(id => s.books.find(b => b?.id === id)!);
+  for (const b of books) {
+    if (!b || typeof b.halted !== "boolean" || b.idle !== (b.id === "P" ? 50000 : 0) ||
+        ![b.equity,b.closed,b.open_net,b.fees,b.funding,b.dd_pct,b.queued_usdt,b.btc,b.commodity,b.us].every(Number.isFinite) ||
+        b.equity <= b.idle || b.fees < 0 || b.dd_pct < 0 || b.dd_pct >= 100 || (!s.days && b.dd_pct) ||
+        ![b.cycles,b.fills,b.adds,b.waiting].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        b.fills < b.cycles * 2 + b.adds + b.waiting || b.queued_usdt < 0 ||
+        (b.waiting === 0) !== (b.queued_usdt === 0) || (!b.cycles && b.closed !== 0) ||
+        (b.id === "B65" && (b.waiting || b.us || b.commodity)) || (b.id === "O" && b.us) ||
+        !same(b.equity - 65000, b.closed + b.open_net) || !same(b.equity - 65000, b.btc + b.commodity + b.us) ||
+        (at <= from && b.fills) || (!b.fills && (b.halted || b.equity !== 65000 ||
+          [b.btc,b.commodity,b.us,b.dd_pct,b.fees,b.funding].some(x => x !== 0)))) return invalid;
+  }
+  const [u, split, o, btc] = books;
+  if (!same(s.difference, u.equity - split.equity) ||
+      !same(s.closed_difference, u.closed - split.closed) ||
+      !same(s.btc_scale, btc.btc - split.btc) ||
+      !same(s.commodity_step, o.equity - btc.equity - split.commodity) ||
+      !same(s.us_step, u.equity - o.equity - split.us) ||
+      !same(s.difference, s.btc_scale + s.commodity_step + s.us_step)) return invalid;
+  return { capital_study: { ...s, books }, capitalInvalid: false };
+}
+
 export interface Pools74Status {
   version: "7.4";
   mode: "shadow";
@@ -1320,6 +1395,9 @@ export interface Pools74Status {
   combo_study?: ComboStudy78;
   combo_error?: boolean;
   comboInvalid?: boolean;
+  capital_study?: CapitalStudy713;
+  capital_error?: boolean;
+  capitalInvalid?: boolean;
 }
 
 async function getPools74(controller: AbortController): Promise<Pools74Status> {
@@ -1346,7 +1424,7 @@ async function getPools74(controller: AbortController): Promise<Pools74Status> {
   // A bad optional comparison must not hide the independently validated 7.4 books.
   const invalid = data.us_study != null && !validUsStudy(data.us_study, data.as_of);
   const us_study = invalid ? undefined : data.us_study;
-  const result = { ...data, ...depthData(data), ...comboData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
+  const result = { ...data, ...depthData(data), ...comboData(data), ...capitalData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
   const audit = data.liquidity;
   if (audit == null) return result;
   const cutoff = stamp(audit.as_of);

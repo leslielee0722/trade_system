@@ -73,6 +73,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.10 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.10 report</h1>"});
   });
+  await page.context().route(api + "/report713", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.13 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.13 report</h1>"});
+  });
   await page.context().route(api + "/report711", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.11 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.11 report</h1>"});
@@ -100,7 +104,7 @@ try {
   const checkReports = async () => {
     const links = panel.getByRole("link");
     const paths = await links.evaluateAll(nodes => nodes.map(link => link.href).sort());
-    assert.deepEqual(paths, ["","710","711","75","76","77","78","79"].map(id => api + "/report" + id));
+    assert.deepEqual(paths, ["","710","711","713","75","76","77","78","79"].map(id => api + "/report" + id));
   };
   await page.goto(base + "/?page=research");
   await panel.getByText("已更新", {exact:true}).waitFor();
@@ -581,6 +585,71 @@ try {
     assert.equal(await ledgers.count(),18);
     await update(withCombo(combos),label78);
   }
+  const capital = panel.getByRole("region",{name:"7.13 · 共池与分账"});
+  const report713 = capital.getByRole("link",{name:"7.12–7.13 历史对照", exact:true});
+  assert.equal(await report713.getAttribute("rel"),"noopener noreferrer");
+  const [history713] = await Promise.all([page.waitForEvent("popup"), report713.press("Enter")]);
+  await history713.getByRole("heading",{name:"Mock 7.13 report"}).waitFor();
+  assert.equal(history713.url(),api+"/report713");
+  assert(await history713.evaluate(() => window.opener === null));
+  await history713.close();
+  const seat = (id, btc, commodity, us, closed, dd_pct) => ({
+    ...unfilled, id, btc, commodity, us, closed, open_net:btc+commodity+us-closed,
+    equity:65000+btc+commodity+us, fees:2, funding:0.5, idle:id==="P"?50000:0,
+    cycles:1, fills:7, adds:1, dd_pct,
+  });
+  const controls = [seat("O",800,200,0,350,6),seat("S",140,100,-15,300,3.5),
+    seat("P",180,115,-15,140,4),seat("U",790,170,-25,240,5.75),seat("B65",780,0,0,640,7)];
+  const cap = {version:"7.13",currency:"USDT",limit_pct:1,initial:65000,start:study.start,as_of:at,
+    days:16,difference:710, closed_difference:-60, btc_scale:640, commodity_step:120,us_step:-50,
+    books:controls};
+  const funded = (extra={}) => ({...limitedData,capital_study:{...cap,...extra}});
+  const capOK = "共池减分账 · 净额";
+  const main713=capital.locator(".cap713-main");
+  const caprows=capital.locator(".cap713-row");
+  await update(funded(),capOK);
+  assert.match(await main713.innerText(),/\+710\.00/);
+  assert.match(await main713.innerText(),/−60\.00/);
+  assert.match(await main713.innerText(),/\+2\.25 点/);
+  assert.match(await main713.innerText(),/\+55\.00/);
+  await capital.locator("summary").press("Space");
+  assert.equal(await caprows.count(),5);
+  assert.match(await caprows.first().innerText(),/三市场共池/);
+  assert.match(await caprows.last().innerText(),/共池投入 1.5 万/);
+  assert.match(await capital.locator(".cap713-breakdown").innerText(),/\+640\.00/);
+  for (const width of [1440,1200,1024,960,768,650,470,390,350,320]) {
+    await page.setViewportSize({width,height:1380});
+    assert(await capital.evaluate(el => document.documentElement.scrollWidth <= innerWidth &&
+      [...el.querySelectorAll("summary,a,p,dt,dd,dl,article,div")].every(n => n.scrollWidth <= n.clientWidth + 1)),
+      "Capital panel overflow at "+width);
+    const rect=await report713.boundingBox();
+    assert(rect.x>=0 && rect.x+rect.width<=width && rect.height>=(width<450?44:32));
+    if (screens && [1440,390,320].includes(width)) {
+      await page.setViewportSize({width,height:Math.ceil((await capital.boundingBox()).height)+450});
+      await capital.evaluate(el=>el.scrollIntoView({block:"center"}));
+      await capital.screenshot({path:screens+"/pools713-"+width+".png",animations:"disabled"});
+    }
+  }
+  await capital.locator("summary").press("Enter");
+  assert(!await caprows.first().isVisible());
+  for(const bad of [{version:"7.7"},{currency:"CNY"},{days:17},{limit_pct:2},{initial:15000},
+    {start:at},{as_of:"2026-12-28T23:00:00Z"},{books:[]},{books:null},{difference:709},
+    {btc_scale:500,commodity_step:260},{closed_difference:-61},{books:controls.slice(1)},
+    {books:[...controls.slice(1),controls[1]]}, ...[{fees:-1},{cycles:5},{closed:1},{equity:null},
+      {dd_pct:121},{idle:0},{btc:40},{fills:false}].map(fields=>({books:controls.map(b=>b.id==="P"?{...b,...fields}:b)}))]){
+    await update(funded(bad),"资金对照核验未通过，本次差额已隐藏。");
+    assert.equal(await main713.count(),0);
+    assert.equal(await ledgers.count(),limitedStudy.books.length);
+    await update(funded(),capOK);
+  }
+  await update({...funded(),capital_error:true},"资金对照本期延后，其他监测独立更新。");
+  assert.equal(await main713.count(),0);
+  await update({...funded(),status:"stale"},"资金对照已过期，以下仅为上次记录。");
+  await update({...funded(),status:"waiting"},"等待共池与分账同步启动。");
+  const absent=controls.map(b=>({...seat(b.id,0,0,0,0,0),...unfilled,cycles:0}));
+  await update(funded({books:absent, difference:0,closed_difference:0,btc_scale:0,commodity_step:0,us_step:0}),
+    "共池与分账尚无模拟成交，暂不能判断增收。");
+  assert.equal(await main713.count(),0);
   const idle78 = combos.map(({id}) => ({id,...unfilled,cm_opens:0,probe_cuts:0}));
   await update(withCombo(idle78),"此范围尚无模拟成交，暂不能判断增收。");
   assert.equal(await hm.count(),0);
@@ -654,7 +723,7 @@ try {
   assert(await other.evaluate(() => window.opener === null));
   await other.close();
   assert.deepEqual(errors, []);
-  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), 7.8 probe and commodity comparisons (8 books), 7.9 historical attribution, 7.10 budget, 7.11 timing, keyboard navigation, eight reports and twelve widths.");
+  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), 7.8 probe and commodity comparisons (8 books), 7.9 historical attribution, 7.10 budget, 7.11 timing, 7.13 capital attribution, keyboard navigation, nine reports and twelve widths.");
 } finally {
   await browser.close();
 }

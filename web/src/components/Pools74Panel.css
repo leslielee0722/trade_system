@@ -298,3 +298,34 @@
   font-size: 13px;
   color: var(--text-1);
 }
+
+.cap713 { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; font-variant-numeric: tabular-nums; }
+.cap713 .between, .cap713 .row { flex-wrap: wrap; gap: 8px; }
+.cap713 h2 { margin: 0; }
+.cap713 .btn { min-height: 34px; max-width: 100%; }
+.cap713 dl { display: grid; margin: 0; gap: 10px; grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.cap713 dt { font-size: 12px; color: var(--muted); }
+.cap713 dd { margin: 2px 0 0; font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+.cap713 .cap713-main { grid-template-columns: repeat(4, minmax(0, 1fr)); background: var(--bg-inset); border-radius: 6px; padding: 12px; margin-top: 10px; }
+.cap713 .cap713-main dd { font-size: 16px; }
+.cap713 summary { width: fit-content; max-width: 100%; list-style: none; cursor: pointer; display: flex; align-items: center; gap: 4px; color: var(--blue); min-height: 38px; }
+.cap713 summary::-webkit-details-marker { display: none; }
+.cap713 details[open] summary svg { transform: rotate(180deg); }
+.cap713 summary:focus-visible, .cap713 .btn:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.cap713 .cap713-breakdown { grid-template-columns: repeat(3, minmax(0,1fr)); margin: 10px 0; }
+.cap713-row { display: grid; grid-template-columns: minmax(130px, 1fr) 6fr; gap: 12px; padding: 10px 0; align-items: center; border-top: 1px solid var(--line); }
+.cap713-row strong { color: var(--text-0); font-size: 14px; }
+@media(max-width: 1150px) {
+  .cap713-row { grid-template-columns: 1fr; gap: 6px; }
+  .cap713-row dl { grid-template-columns: repeat(3,minmax(0,1fr)); }
+}
+@media(max-width: 760px) {
+  .cap713 .cap713-main, .cap713-row dl { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .cap713 .cap713-breakdown { grid-template-columns: 1fr; }
+  .cap713 .cap713-breakdown div { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+  .cap713 .btn, .cap713 summary { min-height: 44px; }
+}
+@media(max-width: 440px) {
+  .cap713 .cap713-main { padding: 8px; gap: 8px; }
+  .cap713 .cap713-main dd { font-size: 14px; }
+}

@@ -244,7 +244,7 @@ def restore(pool):
     return other
 
 
-def replay(engine, frames, start, role, cost, mark):
+def replay(engine, frames, start, role, cost, mark, *, end=END):
     features, history = frames
     pool = engine(role, cost)
     days, events, held = [], [], []
@@ -253,7 +253,7 @@ def replay(engine, frames, start, role, cost, mark):
     # of Pool.mark() and records cycle P&L immediately after each fill.
     cash = {}
     unpriced = {}
-    for day in pd.date_range(start, END):
+    for day in pd.date_range(start, end):
         date = day.date().isoformat()
         prior = features.get(day - DAY, {})
         bars = history.get(day, {})
@@ -320,7 +320,7 @@ def replay(engine, frames, start, role, cost, mark):
                 pool = restore(pool)
                 restores += 1
         pool.close(features.get(day, {}))
-        if day.is_month_end or date == END:
+        if day.is_month_end or date == end:
             pool = restore(pool)
             restores += 1
         snapshot = {

@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from math import isclose
 
-from . import combo, depth, paired
+from . import capital, combo, depth, paired
 from .quotes import PublicTape, daily
 from .swaps import LABELS, NAMES, B, C, Pool, Signal, U
 
@@ -125,7 +125,7 @@ def advance(data_dir, cfg, now, previous=None, *, history=None, feed=PublicTape)
                 comparison = previous
             else:
                 comparison = dict(main, us_study=comparison, study_error=False)
-        for branch in ("depth", "combo"):
+        for branch in ("depth", "combo", "capital"):
             comparison = _study(branch, now, comparison, previous, tape, get_day)
         return comparison
     finally:
@@ -142,6 +142,7 @@ def _study(branch, now, state, previous, tape, get_day):
         if name in old:
             return {**state, name: saved, error: True, evidence: old.get(evidence, [])}
         return state
+    experiment = {"depth": depth, "combo": combo, "capital": capital}[branch]
     paired_entries = branch == "combo"
     try:
         if name in old and saved is None and not old.get(error):
@@ -157,8 +158,9 @@ def _study(branch, now, state, previous, tape, get_day):
             matched=True,
             limited=True,
             combined=paired_entries,
+            attribution=branch == "capital",
         )
-        (combo if paired_entries else depth).summary(latest)
+        experiment.summary(latest)
     except Exception as exc:  # noqa: BLE001 - restore each group independently
         logger.warning("%s study deferred (%s)", branch, type(exc).__name__)
         failed = {**state, name: saved, error: True}
@@ -177,13 +179,29 @@ def _study(branch, now, state, previous, tape, get_day):
     return result
 
 
-def _advance(now, previous, tape, get_day, *, matched, limited=False, combined=False):
+def _advance(
+    now,
+    previous,
+    tape,
+    get_day,
+    *,
+    matched,
+    limited=False,
+    combined=False,
+    attribution=False,
+):
     roles = paired.ROLES if matched else {k: k for k in LABELS}
     factory = Pool
     version = "7.8" if combined else "7.7"
     if limited:
         roles = combo.PLANS if combined else depth.PLANS
         factory = combo.ComboPool if combined else depth.DepthPool
+        if attribution:
+            version, roles, factory = (
+                capital.VERSION,
+                capital.PLANS,
+                capital.CapitalPool,
+            )
     through = now.replace(minute=0, second=0, microsecond=0)
     if previous is None:
         start, cursor = now, through

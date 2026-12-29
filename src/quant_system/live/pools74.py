@@ -180,6 +180,27 @@ def _public(state, version, now):
         ):
             result["combo_error"] = True
             msgs.append("首仓与商品联合模拟本次延后，其他观察账独立更新。")
+    if swaps and (swaps.get("capital_error") or "capital_study" in swaps):
+        from quant_system.strategies.pools74 import capital
+
+        try:
+            if (
+                swaps.get("capital_error")
+                or "swaps" in state["failed"]
+                or swaps["capital_study"]["cursor"] != swaps["cursor"]
+            ):
+                raise ValueError("Unavailable capital comparison")
+            result["capital_study"] = capital.summary(swaps["capital_study"])
+        except (
+            TypeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            AttributeError,
+        ):
+            result["capital_error"] = True
+            msgs.append("共池与分账本次未能同时对齐，暂不展示差额。")
     if result.get("depth_study"):
         from quant_system.strategies.pools74 import observation
 

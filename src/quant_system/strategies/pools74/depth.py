@@ -523,7 +523,7 @@ def summary(record):
     return checked_summary(record, "7.7", ROLES, DepthPool)
 
 
-def checked_summary(record, version, roles, factory, extra=None):
+def checked_summary(record, version, roles, factory, extra=None, *, definitions=None):
     """Only publish account aggregates after checking the underlying state."""
     from collections import defaultdict
     from datetime import datetime, timedelta
@@ -552,7 +552,9 @@ def checked_summary(record, version, roles, factory, extra=None):
     groups = defaultdict(list)
     for event in record["fills"]:
         r = event["plan"]
-        if r not in roles or event["market"] not in ALLOWED[r[-1]]:
+        if r not in roles or event["market"] not in (
+            ALLOWED[r[-1]] if definitions is None else definitions[r][1]
+        ):
             raise ValueError("Unknown trade")
         groups[r].append(event)
     result = []
@@ -560,7 +562,7 @@ def checked_summary(record, version, roles, factory, extra=None):
         a = factory.restore(account)
         if (
             a.cost != 1
-            or a.start != 65000.0
+            or a.start != (65000.0 if definitions is None else definitions[a.role][0])
             or a.stamp >= hour_number(cursor.date(), cursor.hour)
             or any(
                 stamp > hour_number(cursor.date(), cursor.hour)

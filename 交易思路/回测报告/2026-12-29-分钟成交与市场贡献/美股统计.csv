@@ -1,0 +1,5 @@
+stage,mode,groups,passed,risk_ok,enough,deleted,profit_O,realized_O,profit_W,realized_W,us,us_realized,paired_net,long_net,short_net,after_best,drop_profit,drop_realized
+训练,proxy,8,0,8,8,0,0,0,8,8,1,0,0,8,0,0,0,0
+代理,proxy,8,1,6,8,2,2,2,8,8,2,2,2,3,1,1,2,2
+原生,normal,16,0,16,16,0,1,1,16,16,4,3,3,5,11,0,0,0
+原生,tight,16,0,16,16,0,0,0,7,9,0,0,0,0,16,0,0,0

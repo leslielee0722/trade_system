@@ -1,0 +1,7 @@
+compare,paths,positive_net,positive_closed,positive_ex_best,positive_ex_pair,no_deeper_dd,leave_cases,leave_net,leave_closed,stable
+F-W,8,6,2,2,2,0,16,8,2,False
+L-Z,8,8,8,4,8,0,16,8,8,False
+T-W,8,2,2,2,2,8,16,8,10,False
+TF-W,8,6,2,2,2,8,16,14,10,False
+W-L,8,8,8,0,2,8,16,8,8,False
+W-Z,8,8,8,4,8,0,16,8,8,False

@@ -53,7 +53,7 @@ def normalized(history, symbol, day, window):
     return d
 
 
-def daily(data_dir, cfg, day, tape=None, *, monthly=False):
+def daily(data_dir, cfg, day, tape=None, *, monthly=False, derive=signal):
     records = {}
     for market, kind in ((U, Market.US_STOCK), (C, Market.COMMODITY), (B, Market.BTC)):
         for code in cfg.markets[kind].universe.all_symbols:
@@ -76,7 +76,7 @@ def daily(data_dir, cfg, day, tape=None, *, monthly=False):
             d = normalized(
                 cached, sym, day, MA[market][0] + int(monthly and market == C)
             )
-            one = signal(market, sym, d)
+            one = derive(market, sym, d)
             if one:
                 if one.key in records:
                     raise ValueError("Duplicate daily symbol")

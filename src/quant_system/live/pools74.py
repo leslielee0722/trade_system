@@ -201,6 +201,27 @@ def _public(state, version, now):
         ):
             result["capital_error"] = True
             msgs.append("共池与分账本次未能同时对齐，暂不展示差额。")
+    if swaps and (swaps.get("channel_error") or "channel_study" in swaps):
+        from quant_system.strategies.pools74 import channels
+
+        try:
+            if (
+                swaps.get("channel_error")
+                or "swaps" in state["failed"]
+                or swaps["channel_study"]["cursor"] != swaps["cursor"]
+            ):
+                raise ValueError("Unavailable channel comparison")
+            result["channel_study"] = channels.summary(swaps["channel_study"])
+        except (
+            TypeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            AttributeError,
+        ):
+            result["channel_error"] = True
+            msgs.append("滚仓层级对照本次未能对齐，保留旧记录，暂停展示差额。")
     if result.get("depth_study"):
         from quant_system.strategies.pools74 import observation
 

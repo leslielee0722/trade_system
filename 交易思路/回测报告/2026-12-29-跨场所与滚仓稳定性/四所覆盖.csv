@@ -1,0 +1,5 @@
+candle_days,raw_hour_count,first_rate,rates,overlap,daily_error,source,start,end,hours,days,inactive,zero_volume,settlements,estimated_rates,max_offset_s,reported_marks,equal_marks,max_diff,mark_method,step,minimum,min_usdt,tick
+724.0,17376.0,2025-02-02 00:00:00,2076.0,514.0,7.275957614183426e-12,bingx,2025-05-01,2026-12-25,14496,604,0,0,1812,0,0.0,1812,345,39.39999999999418,reported,0.0001,0.0001,2.0,0.1
+,,,,,,okx,2022-03-01,2026-12-25,42264,1761,9,9,5283,0,3240.0,0,0,,hour_open,0.0001,0.0001,0.0,0.1
+,,,,,,binance,2022-03-01,2026-12-25,42264,1761,0,0,5283,0,0.031,3455,2726,17.023695650001173,hour_open,0.001,0.001,50.0,0.1
+,,,,,,bybit,2022-03-01,2026-12-25,42264,1761,0,0,5283,0,0.0,0,0,,hour_open,0.001,0.001,5.0,0.1

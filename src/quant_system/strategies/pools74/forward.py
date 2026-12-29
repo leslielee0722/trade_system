@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from math import isclose
 
-from . import capital, combo, depth, paired
+from . import capital, channels, combo, depth, paired
 from .quotes import PublicTape, daily
 from .swaps import LABELS, NAMES, B, C, Pool, Signal, U
 
@@ -72,7 +72,16 @@ def status(pool, signals, cursor, start):
     }
 
 
-def advance(data_dir, cfg, now, previous=None, *, history=None, feed=PublicTape):
+def advance(
+    data_dir,
+    cfg,
+    now,
+    previous=None,
+    *,
+    history=None,
+    feed=PublicTape,
+    channel_history=None,
+):
     """Start flat and skip every pre-activation opportunity. Replay only missing closed hours."""
     if now.tzinfo is None:
         raise ValueError("Timezone required")
@@ -99,6 +108,21 @@ def advance(data_dir, cfg, now, previous=None, *, history=None, feed=PublicTape)
             else:
                 days[key] = daily(data_dir, cfg, day, tape)
         return days[key]
+
+    def channel_day(day):
+        if channel_history:
+            return channel_history(data_dir, cfg, day)
+        observed = daily(data_dir, cfg, day, tape, derive=channels.derive)
+        original = days.get((day, False))
+        if original is not None and (
+            set(original) != set(observed)
+            or any(
+                any(getattr(observed[k], f) != v for f, v in vars(prev).items())
+                for k, prev in original.items()
+            )
+        ):
+            raise ValueError("Inconsistent history across channel and primary")
+        return observed
 
     try:
         main = _advance(now, previous, tape, get_day, matched=False)
@@ -127,6 +151,8 @@ def advance(data_dir, cfg, now, previous=None, *, history=None, feed=PublicTape)
                 comparison = dict(main, us_study=comparison, study_error=False)
         for branch in ("depth", "combo", "capital"):
             comparison = _study(branch, now, comparison, previous, tape, get_day)
+        if not history or channel_history or (previous and "channel_study" in previous):
+            comparison = _study("channel", now, comparison, previous, tape, channel_day)
         return comparison
     finally:
         tape.close()
@@ -142,7 +168,12 @@ def _study(branch, now, state, previous, tape, get_day):
         if name in old:
             return {**state, name: saved, error: True, evidence: old.get(evidence, [])}
         return state
-    experiment = {"depth": depth, "combo": combo, "capital": capital}[branch]
+    experiment = {
+        "depth": depth,
+        "combo": combo,
+        "capital": capital,
+        "channel": channels,
+    }[branch]
     paired_entries = branch == "combo"
     try:
         if name in old and saved is None and not old.get(error):
@@ -159,6 +190,7 @@ def _study(branch, now, state, previous, tape, get_day):
             limited=True,
             combined=paired_entries,
             attribution=branch == "capital",
+            channel=branch == "channel",
         )
         experiment.summary(latest)
     except Exception as exc:  # noqa: BLE001 - restore each group independently
@@ -189,6 +221,7 @@ def _advance(
     limited=False,
     combined=False,
     attribution=False,
+    channel=False,
 ):
     roles = paired.ROLES if matched else {k: k for k in LABELS}
     factory = Pool
@@ -202,6 +235,12 @@ def _advance(
                 capital.PLANS,
                 capital.CapitalPool,
             )
+        if channel:
+            version, roles, factory = (
+                channels.VERSION,
+                channels.PLANS,
+                channels.ChannelPool,
+            )
     through = now.replace(minute=0, second=0, microsecond=0)
     if previous is None:
         start, cursor = now, through
@@ -213,6 +252,8 @@ def _advance(
         )
         fills, nav = [], []
     else:
+        if channel:
+            channels.summary(previous)
         start = datetime.fromisoformat(previous["start"])
         cursor = datetime.fromisoformat(previous["cursor"])
         if (
@@ -222,7 +263,13 @@ def _advance(
             or start - cursor >= HOUR
         ):
             raise ValueError("Invalid clock")
-        signals = {s.key: s for s in (Signal(**row) for row in previous["signals"])}
+        signals = {
+            s.key: s
+            for s in (
+                channels.decode(row) if channel else Signal(**row)
+                for row in previous["signals"]
+            )
+        }
         if len(signals) != len(previous["signals"]) or not signals:
             raise ValueError("Duplicate or empty tape")
         if limited and previous["version"] != version:
@@ -251,7 +298,10 @@ def _advance(
                 keys.update(
                     k
                     for k, s in signals.items()
-                    if s.direct or s.early or (combined and k[0] == C and s.vote)
+                    if s.direct
+                    or s.early
+                    or (combined and k[0] == C and s.vote)
+                    or (channel and k[0] == B and s.code(True))
                 )
             for k in sorted(keys):
                 if k not in held and isinstance(tape, PublicTape):
@@ -302,6 +352,7 @@ def _advance(
             nav.append(
                 dict(
                     date=day,
+                    **(channels.observation(signals) if channel else {}),
                     **{role: p.equity for role, p in zip(roles, pools, strict=True)},
                 )
             )

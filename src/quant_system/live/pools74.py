@@ -138,6 +138,27 @@ def _public(state, version, now):
         except (TypeError, ValueError, KeyError, IndexError, OverflowError):
             # A diagnostic projection must not reset or interrupt either book.
             msgs.append("模拟成交容量暂无法核对，收益尚未通过成交量检查。")
+    if swaps and (swaps.get("depth_error") or "depth_study" in swaps):
+        from quant_system.strategies.pools74 import depth
+
+        try:
+            if (
+                swaps.get("depth_error")
+                or "swaps" in state["failed"]
+                or swaps["depth_study"]["cursor"] != swaps["cursor"]
+            ):
+                raise ValueError("Unavailable depth study")
+            result["depth_study"] = depth.summary(swaps["depth_study"])
+        except (
+            TypeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            AttributeError,
+        ):
+            result["depth_error"] = True
+            msgs.append("限量前向对照本次延后，原有模拟独立核算。")
     if state["failed"]:
         status = "partial" if len(state["failed"]) == 1 else "error"
         labels = "、".join({"cn": "沪深", "swaps": "境外"}[k] for k in state["failed"])

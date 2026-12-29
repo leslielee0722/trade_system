@@ -1181,6 +1181,85 @@ function validCapacity(book: LiquidityBook76, cutoff: number, start: number) {
     (share_pct > 1 + 1e-10) === (above_one_pct > 0) && (share_pct > 100 + 1e-10) === (exceeds_hour > 0);
 }
 
+const baseDepthIds = ["WU", "WO", "FU", "FO", "WB", "FB", "W1U", "W1O", "W0U", "W0O"] as const;
+
+const feeDepthIds = ["NU", "NO", "DU", "DO"] as const;
+const timeDepthIds = ["AU", "AO", "TU", "TO"] as const;
+const depthIds = [...baseDepthIds, ...feeDepthIds, ...timeDepthIds] as const;
+
+export interface DepthBook77 {
+  id: typeof depthIds[number];
+  equity: number;
+  closed: number;
+  dd_pct: number;
+  fees: number;
+  funding: number;
+  adds: number;
+  fills: number;
+  waiting: number;
+  queued_usdt: number;
+  longest_hours: number;
+  partial_fills: number;
+  fee_signals?: number;
+  time_signals?: number;
+  halted: boolean;
+}
+
+export interface DepthStudy77 {
+  version: "7.7";
+  start: string;
+  as_of: string;
+  initial: 65000;
+  currency: "USDT";
+  limit_pct: 1;
+  books: DepthBook77[];
+}
+
+function validDepthBook(book: DepthBook77, beforeStart: boolean) {
+  const { id, fills, adds, partial_fills, waiting, longest_hours, equity, closed, dd_pct, fees, funding, queued_usdt } = book;
+  const timed = book.time_signals;
+  if (timed !== undefined && (!timeDepthIds.some(code => code === id) ||
+      !Number.isSafeInteger(timed) || timed < 0 || timed > fills)) return false;
+  const triggers = book.fee_signals;
+  if (triggers !== undefined && (!feeDepthIds.some(code => code === id) ||
+      !Number.isSafeInteger(triggers) || triggers < 0 || triggers > fills)) return false;
+  if (![equity, closed, dd_pct, fees, funding, queued_usdt].every(Number.isFinite) ||
+      equity <= 0 || dd_pct < 0 || dd_pct >= 100 || fees < 0 || queued_usdt < 0 ||
+      typeof book.halted !== "boolean" ||
+      ![fills, adds, partial_fills, waiting, longest_hours].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      adds + partial_fills > fills || waiting > fills || (id.startsWith("W0") && adds !== 0) ||
+      (id.endsWith("B") && (partial_fills || waiting || longest_hours)) ||
+      (waiting === 0) !== (queued_usdt === 0) || (beforeStart && fills !== 0)) return false;
+  return fills > 0 || (equity === 65000 && closed === 0 && fees === 0 && funding === 0 &&
+    dd_pct === 0 && !waiting && !longest_hours);
+}
+
+// A rejected book disables only its own comparisons. A duplicate ID is ambiguous.
+function depthData(data: Pools74Status) {
+  const study = data.depth_study;
+  if (data.depth_error === true) return { depth_study: undefined };
+  const invalid = { depth_study: undefined, depthInvalid: true };
+  if (data.depth_error !== undefined && data.depth_error !== false) return invalid;
+  if (study == null) return { depth_study: undefined };
+  const start = stamp(study.start), cutoff = stamp(study.as_of), now = stamp(data.as_of);
+  if (study.version !== "7.7" || study.initial !== 65000 || study.currency !== "USDT" ||
+      study.limit_pct !== 1 || cutoff % 3_600_000 !== 0 ||
+      !(start <= now && cutoff <= now && start - cutoff < 3_600_000) ||
+      !Array.isArray(study.books)) return invalid;
+  const books = depthIds.flatMap(id => {
+    const matches = study.books.filter(b => b?.id === id);
+    return matches.length === 1 && validDepthBook(matches[0], cutoff <= start) ? matches : [];
+  });
+  if (!books.length) return invalid;
+  const withFees = study.books.some(book => feeDepthIds.some(code => code === book?.id));
+  const withTime = study.books.some(book => timeDepthIds.some(code => code === book?.id));
+  const expected = baseDepthIds.length + (withFees ? feeDepthIds.length : 0) + (withTime ? timeDepthIds.length : 0);
+  return {
+    depth_study: { ...study, books },
+    depthInvalid: books.length !== expected || books.length !== study.books.length,
+  };
+}
+
 export interface Pools74Status {
   version: "7.4";
   mode: "shadow";
@@ -1193,6 +1272,9 @@ export interface Pools74Status {
   usStudyInvalid?: boolean;
   liquidity?: Liquidity76;
   liquidityInvalid?: boolean;
+  depth_study?: DepthStudy77;
+  depth_error?: boolean;
+  depthInvalid?: boolean;
 }
 
 async function getPools74(controller: AbortController): Promise<Pools74Status> {
@@ -1219,7 +1301,7 @@ async function getPools74(controller: AbortController): Promise<Pools74Status> {
   // A bad optional comparison must not hide the independently validated 7.4 books.
   const invalid = data.us_study != null && !validUsStudy(data.us_study, data.as_of);
   const us_study = invalid ? undefined : data.us_study;
-  const result = { ...data, usStudyInvalid: invalid, us_study, liquidityInvalid: false };
+  const result = { ...data, ...depthData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
   const audit = data.liquidity;
   if (audit == null) return result;
   const cutoff = stamp(audit.as_of);

@@ -138,7 +138,7 @@ def current_interval(events, live, inst, end):
     return last, due
 
 
-def funding(rows, inst, begin, end, *, interval=None, prior_window=None):
+def funding(rows, inst, begin, end, *, interval=None, prior_window=None, receipts=()):
     due = {}
     prior = []
     for row in rows:
@@ -178,7 +178,16 @@ def funding(rows, inst, begin, end, *, interval=None, prior_window=None):
             proof is not None and previous == proof[0] and previous < ts < proof[1]
             for proof in (prior_window, interval)
         )
-        if expected and not covered:
+        # Only reuse a span that was fully reconciled before an independent
+        # turnover check failed. Never skip a settlement or an earlier hole.
+        if (
+            expected
+            and not covered
+            and not any(
+                first <= ts and previous == last and last < ts < due_at
+                for first, last, due_at in receipts
+            )
+        ):
             raise FundingGap("Funding window incomplete")
     return due
 
@@ -195,7 +204,9 @@ class PublicTape:
         self.cache = {}
         self.entry_quotes = {}
         self.observed_turnover = {}
+        self.depth_bars = {}
         self.windows = {}
+        self.retry_evidence = []
 
     def remember(self, snapshots):
         # A new tape is created at every refresh. Keep only public evidence of
@@ -209,6 +220,53 @@ class PublicTape:
         return [
             self.windows[key].copy() for key in sorted(self.windows) if key[1] > cutoff
         ]
+
+    def checked_windows(self, cursor):
+        """Persist only already reconciled public intervals on a failed depth pass."""
+        floor_ms = int(cursor.timestamp()) * 1000
+        proofs = {
+            (a["proof"]["instId"], a["end"]): a
+            for a in self.retry_evidence
+            if int(a["proof"]["fundingTime"]) > floor_ms
+        }
+        for (inst, due), row in self.windows.items():
+            boundary = int(row["ts"]) // HOUR_MS * HOUR_MS
+            if due <= floor_ms or boundary <= floor_ms:
+                continue
+            symbol = inst.removesuffix("-USDT-SWAP")
+            first = boundary
+            while first > floor_ms and (symbol, first - HOUR_MS) in self.cache:
+                first -= HOUR_MS
+            if first < boundary:
+                index = inst, boundary
+                if index not in proofs or first < proofs[index]["begin"]:
+                    proofs[index] = {
+                        "begin": first,
+                        "end": boundary,
+                        "proof": row.copy(),
+                    }
+        return [proofs[k] for k in sorted(proofs)]
+
+    def _receipt_spans(self, inst, events, begin, end):
+        spans = []
+        for item in self.retry_evidence:
+            proof = item["proof"]
+            first, boundary = item["begin"], item["end"]
+            due = int(proof["fundingTime"])
+            if proof["instId"] != inst or due <= begin or first >= end:
+                continue
+            if not (
+                type(first) is int
+                and type(boundary) is int
+                and first % HOUR_MS == 0
+                and first < boundary <= end
+                and int(proof["ts"]) // HOUR_MS * HOUR_MS == boundary
+            ):
+                raise FundingGap("Invalid checked interval")
+            earlier = [e for e in events if int(e["fundingTime"]) < boundary]
+            last, target = current_interval(earlier, [proof], inst, boundary)
+            spans.append((first, last, target))
+        return spans
 
     def verified_previous(self, inst, events, begin):
         for key, row in sorted(self.windows.items()):
@@ -320,15 +378,47 @@ class PublicTape:
         self.remember([{k: live[0][k] for k in kept}])
         return interval
 
+    @staticmethod
+    def _depth_row(row):
+        # An exchange-confirmed hour with no trades is different from a missing
+        # quote or contradictory volume. Unknown data delays the new study.
+        amount = turnover(row)
+        if amount is not None:
+            return amount, amount / float(row[6])
+        try:
+            if (
+                len(row) >= 9
+                and str(row[-1]) == "1"
+                and all(not isinstance(v, bool) and float(v) == 0 for v in row[5:8])
+            ):
+                return 0.0, 0.0
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return None
+
+    def capacity(self, symbol, at):
+        stamp = int(at.timestamp()) * 1000
+        previous = self.depth_bars.get((symbol, stamp - HOUR_MS))
+        current = self.depth_bars.get((symbol, stamp))
+        if stamp % HOUR_MS or previous is None or current is None:
+            raise ValueError("Two confirmed, adjacent trade hours required")
+        return previous[0], current[0], current[1]
+
     def trade_bars(self, rows, symbol, first, end):
         # Capture only published, completed trade bars already read by the
         # simulation. Do not request a second tape or condition a fill on it.
         parsed = bars(rows, first, end)
         for row in rows:
             stamp = int(row[0])
-            if stamp not in parsed:
+            if stamp not in parsed and stamp != first - HOUR_MS:
                 continue
             key = symbol, stamp
+            pair = self._depth_row(row)
+            if key in self.depth_bars and self.depth_bars[key] != pair:
+                pair = None
+            self.depth_bars[key] = pair
+            if stamp not in parsed:
+                continue
             amount = turnover(row)
             if key in self.observed_turnover and self.observed_turnover[key] != amount:
                 # A conflict is missing evidence, not a reason to block a price.
@@ -337,7 +427,7 @@ class PublicTape:
         return parsed
 
     def entry_quote(self, symbol, at, through):
-        """Read only one closed trade bar. No position owes a payment at this open.
+        """Use the closed entry bar and its previous turnover, without any prior payments.
 
         Do not populate the settled cache. A separate account group may already
         hold this instrument and must reconcile its own realized payments.
@@ -356,7 +446,7 @@ class PublicTape:
                 instId=symbol + "-USDT-SWAP",
                 bar="1H",
                 after=end,
-                limit=1,
+                limit=2,
             )
             prices = self.trade_bars(rows, symbol, first, end)[first]
             self.entry_quotes[key] = Quote(*prices, step, minimum)
@@ -385,12 +475,21 @@ class PublicTape:
         if not events or not any(int(row["fundingTime"]) <= first for row in events):
             raise ValueError("Funding history unavailable")
         confirmed = self.verified_previous(inst, events, first)
+        spans = self._receipt_spans(inst, events, first, end)
         try:
-            rates = funding(events, inst, first, end, prior_window=confirmed)
+            rates = funding(
+                events, inst, first, end, prior_window=confirmed, receipts=spans
+            )
         except FundingGap:
             interval = self.confirm_window(inst, events, end)
             rates = funding(
-                events, inst, first, end, interval=interval, prior_window=confirmed
+                events,
+                inst,
+                first,
+                end,
+                interval=interval,
+                prior_window=confirmed,
+                receipts=spans,
             )
         else:
             # A one-hour cadence may revert at an even hour. The next refresh

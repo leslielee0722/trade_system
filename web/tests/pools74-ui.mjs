@@ -48,6 +48,13 @@ try {
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   await interceptTerminal(page, errors);
+  // Allow a separate release preview without writing over this checkout's dist.
+  if (process.env.POOLS_UI_DIST) {
+    await page.route(url => url.origin === base && /^\/(assets\/[\w.-]+|yc\.svg)?$/.test(url.pathname), route => {
+      const { pathname } = new URL(route.request().url());
+      return route.fulfill({path: process.env.POOLS_UI_DIST + (pathname === "/" ? "/index.html" : pathname)});
+    });
+  }
   let payload = demo;
   await page.route("**/api/research/latest", route => route.fulfill({status: 404, json:{}}));
   await page.route(api, route => {
@@ -57,6 +64,10 @@ try {
   await page.context().route(api + "/report", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock historical report</h1>"});
+  });
+  await page.context().route(api + "/report77", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.7 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.7 report</h1>"});
   });
   await page.context().route(api + "/report76", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.6 report operation");
@@ -218,6 +229,182 @@ try {
     assert.equal(await rows.count(), 4);
     await update(demo,"暂无成交容量核查记录。");
   }
+  const limited = panel.getByRole("region",{name:"7.7 · 小时限量对照"});
+  await limited.getByText("尚无限量对照记录。").waitFor();
+  const report77 = limited.getByRole("link",{name:"7.7 历史看板"});
+  const [exits] = await Promise.all([page.waitForEvent("popup"), report77.click()]);
+  await exits.getByRole("heading", {name:"Mock 7.7 report"}).waitFor();
+  assert.equal(exits.url(), api + "/report77");
+  assert(await exits.evaluate(() => window.opener === null));
+  await exits.close();
+  const unfilled = {equity:65000,closed:0,dd_pct:0,fees:0,funding:0,adds:0,fills:0,
+    waiting:0,queued_usdt:0,longest_hours:0,partial_fills:0,halted:false};
+  const book77 = (id, equity, closed, extra={}) => ({...unfilled,id,equity,closed,fills:6,fees:3.5,
+    funding:-1.25,dd_pct:2.1,adds:id.startsWith("W0") ? 0 : 1,...extra});
+  const limitedStudy = {
+    version:"7.7",start:study.start,as_of:at,initial:65000,currency:"USDT",limit_pct:1,
+    books:[
+      book77("FB",64800,-300),book77("W1U",65800,500),book77("WO",66100,100,{longest_hours:32}),
+      book77("W0O",65700,0),book77("FO",64200,-500,{halted:true,dd_pct:14.25}),
+      book77("WB",66400,-100),book77("W0U",66000,200),book77("FU",65000,-200),
+      book77("W1O",65950,-10),book77("WU",67000.75,350,{adds:2,waiting:2,queued_usdt:1700.25,longest_hours:7,partial_fills:3}),
+    ],
+  };
+  const limitedData = {...complete,depth_study:limitedStudy};
+  const idleStudy = {...limitedStudy, books:limitedStudy.books.map(({id}) => ({id,...unfilled}))};
+  const ledgers = limited.locator(".depth77-book");
+  const diagnostics = limited.locator("summary");
+  const primary = limited.locator(".depth77-primary");
+  const extended = limited.locator(".depth77-more");
+  const compare = (a, label) => a.getByRole("article",{name:label,exact:true});
+  const range = limited.getByRole("group",{name:"BTC 方案对照范围"});
+  const include = range.getByRole("button",{name:"含美股"});
+  const exclude = range.getByRole("button",{name:"暂停美股"});
+  await update(limitedData, "试仓组净差 · USDT");
+  assert.match(await limited.innerText(), /商品和美股.*1%.*BTC 不受此限.*65,000 USDT.*不可相加/);
+  assert.match(await limited.innerText(), /2026-12-12 17:30:26 北京时间/);
+  assert.match(await limited.textContent(), /最大日末回撤.*FO · 14.25%.*1 组排队.*WU · 2 笔 · 1,700.25 USDT.*WO · 32 小时/);
+  assert.match(await limited.innerText(), /已停机 · FO/);
+  assert.equal(await limited.getByRole("link").count(), 1);
+  assert.equal(await report77.getAttribute("href"), "/api/strategy/pools74/report77");
+  assert.equal(await include.getAttribute("aria-pressed"),"true");
+  assert.match(await compare(primary,"BTC 滚仓").textContent(),/WU − W0U.*权益差.*\+1,000.75.*完整周期差.*\+150.00/);
+  assert.match(await compare(primary,"加入商品").textContent(),/WO − WB.*−300.00.*\+200.00/);
+  assert.match(await compare(primary,"加入美股").textContent(),/WU − WO.*\+900.75.*\+250.00/);
+  await include.focus();
+  await page.keyboard.press("Tab");
+  assert(await exclude.evaluate(el => document.activeElement === el));
+  await page.keyboard.press("Space");
+  assert.equal(await exclude.getAttribute("aria-pressed"),"true");
+  assert.equal(await include.getAttribute("aria-pressed"),"false");
+  assert.match(await compare(primary,"BTC 滚仓").textContent(),/WO − W0O.*\+400.00.*\+100.00/);
+  await page.keyboard.press("Tab");
+  assert(await diagnostics.evaluate(el => document.activeElement === el));
+  await page.keyboard.press("Enter");
+  await extended.waitFor();
+  assert.equal(await ledgers.count(),10);
+  assert.deepEqual(await ledgers.first().locator("dd").allTextContents(),
+    ["67,000.75","+350.00","2.10%","1,700.25","2","7 小时","3","6","2","3.50","−1.25"]);
+  assert.match(await compare(extended,"试仓与突破").textContent(),/WO − FO.*\+1,900.00.*\+600.00/);
+  assert.match(await compare(extended,"第二级追加").textContent(),/WO − W1O.*\+150.00.*\+110.00/);
+  assert.match(await compare(extended,"第一级追加").textContent(),/W1O − W0O.*\+250.00.*−10.00/);
+  assert.match(await compare(extended,"突破组加入商品").textContent(),/FO − FB.*−600.00.*−200.00/);
+  assert.match(await compare(extended,"突破组加入美股").textContent(),/FU − FO.*\+800.00.*\+300.00/);
+  await include.press("Enter");
+  assert.match(await compare(extended,"试仓与突破").textContent(),/WU − FU.*\+2,000.75.*\+550.00/);
+  assert.match(await compare(extended,"第二级追加").textContent(),/WU − W1U.*\+1,200.75.*−150.00/);
+  assert.match(await compare(extended,"第一级追加").textContent(),/W1U − W0U.*−200.00.*\+300.00/);
+  const feeRegion = limited.getByRole("region",{name:"亏损且高资金费退出"});
+  assert.equal(await feeRegion.count(),0); // Ten-book preview remains readable.
+  const premium = [
+    book77("DO",64100,-400,{fee_signals:1}),
+    book77("DU",65000,-200,{fee_signals:0}),
+    book77("NO",66200,210,{fee_signals:2}),
+    book77("NU",66750.75,610,{fee_signals:3}),
+  ];
+  const withFees = books => ({...complete,depth_study:{...limitedStudy,books:[...books,...limitedStudy.books]}});
+  await update(withFees(premium),"方案拆分与各账明细（14）");
+  assert.equal(await ledgers.count(),14);
+  assert.match(await feeRegion.innerText(),/待验证/);
+  assert.match(await feeRegion.innerText(),/净付资金费超过.*0.22%（22 基点）.*不高于零.*01:00 UTC.*盈利仓保留/);
+  const trial=compare(feeRegion,"试仓组"), breakout=compare(feeRegion,"突破组");
+  assert.match(await trial.textContent(), /触发 3 次.*NU − WU.*−250.00.*\+260.00/);
+  assert.match(await breakout.textContent(), /触发 0 次.*DU − FU.*尚未触发，暂无可判断样本/);
+  assert.equal(await breakout.locator("dd").count(),0);
+  await exclude.press("Space");
+  assert.match(await trial.textContent(), /触发 2 次.*NO − WO.*\+100.00.*\+110.00/);
+  assert.match(await breakout.textContent(), /触发 1 次.*DO − FO.*−100.00.*\+100.00/);
+  await include.press("Enter");
+  assert.match(await ledgers.nth(10).textContent(),/NU.*触发 3 次/);
+  const timed = [
+    book77("TO",66300,210,{time_signals:2}),
+    book77("TU",65100,210,{time_signals:1}),
+    book77("AO",66200,210,{time_signals:0}),
+    book77("AU",67750.75,610,{time_signals:3}),
+  ];
+  await update(withFees([...premium,...timed]),"方案拆分与各账明细（18）");
+  assert.equal(await ledgers.count(),18);
+  const timeRegion=limited.getByRole("region",{name:"持仓满八天未盈利退出"});
+  assert.match(await timeRegion.innerText(), /首仓日.*8 天.*不高于零.*01:00 UTC.*追加不重置天数/);
+  const timer=compare(timeRegion,"试仓组");
+  assert.match(await timer.textContent(),/触发 3 次.*AU − WU.*\+750.00.*\+260.00/);
+  await exclude.press("Enter");
+  assert.match(await timer.textContent(),/触发 0 次.*AO − WO.*尚未触发/);
+  assert.equal(await timer.locator("dd").count(),0);
+  assert.match(await compare(timeRegion,"突破组").textContent(), /TO − FO/);
+  await include.press("Space");
+  for (const w of [1440,1280,1024,961,870,768,621,540,450,390,360,320]) {
+    await page.setViewportSize({width:w,height:930});
+    const errors77 = await limited.evaluate(el =>
+      [...el.querySelectorAll("p, summary, article, dl, dt, dd, div, button, strong")]
+        .filter(n => n.scrollWidth > n.clientWidth + 1)
+        .map(n => n.outerHTML.slice(0,100)));
+    assert.deepEqual(errors77,[], "Depth overflow at " + w + JSON.stringify(errors77));
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (screens && [1440,768,390,320].includes(w)) {
+      if (w === 1440) {
+        await page.setViewportSize({width:w,height:Math.ceil((await limited.boundingBox()).height)+360});
+        await limited.evaluate(el => el.scrollIntoView({block:"center"}));
+        await limited.screenshot({path:screens+"/pools77-details.png", animations:"disabled"});
+      }
+      await diagnostics.press("Space");
+      assert.equal(await limited.getByRole("article").count(),7);
+      await page.setViewportSize({width:w,height:Math.ceil((await limited.boundingBox()).height)+360});
+      await limited.evaluate(el => el.scrollIntoView({block:"center"}));
+      await limited.screenshot({path:screens+"/pools77-"+w+".png", animations:"disabled"});
+      await diagnostics.press("Enter");
+    }
+  }
+  await diagnostics.press("Space");
+  await update(withFees([...premium,...timed.slice(0,3),{...timed[3],time_signals:-1}]),
+    "部分限量账缺失或未通过核验，以下仅统计有效账。");
+  assert.match(await timer.textContent(),/缺少可核数据/);
+  assert.match(await trial.textContent(),/触发 3 次/);
+  await update(withFees(premium),"方案拆分与各账明细（14）");
+  for (const fee_signals of [-1,1.2,7,"1",null]) {
+    await update(withFees([...premium.slice(0,3),{...premium[3],fee_signals}]),
+      "部分限量账缺失或未通过核验，以下仅统计有效账。");
+    assert.match(await trial.textContent(),/缺少可核数据/);
+    assert.match(await compare(primary,"BTC 滚仓").textContent(),/\+1,000.75/);
+    await update(withFees(premium),"方案拆分与各账明细（14）");
+  }
+  await update(withFees([...premium.slice(0,3),{...premium[3],fee_signals:undefined}]),"未提供触发次数，暂不比较");
+  assert.equal(await trial.locator("dd").count(),0);
+  await update({...limitedData,depth_study:{...idleStudy,books:[...idleStudy.books,
+    ...premium.map(({id}) => ({...unfilled,id,fee_signals:0}))]}},"尚未触发，暂无可判断样本。");
+  assert.equal(await primary.count(),0);
+  await update({...limitedData,depth_error:true},"限量对照本期延后，其他监测独立更新。");
+  assert.equal(await limited.getByRole("article").count(),0);
+  assert.match(await capacity.innerText(),/模拟数量失真/);
+  await update({...limitedData,depth_study:idleStudy},"限量对照尚无模拟成交，暂不能判断增收。");
+  assert.equal(await limited.getByRole("button").count(),0);
+  assert.doesNotMatch(await limited.innerText(),/权益差|正值表示|增加收益/);
+  await update({...limitedData,as_of:"2026-12-28T22:30:00Z",depth_study:{...idleStudy,start:"2026-12-28T22:21:22Z"}},
+    "限量对照启动后首个小时尚未收盘。");
+  await update({...limitedData,status:"stale"},"限量对照已过期，以下仅为上次记录。");
+  await update({...limitedData,status:"partial"},"部分数据未更新，请核对限量对照的截止时间。");
+  for (const fields of [{version:"7.8"},{currency:"CNY"},{limit_pct:2},{initial:64000},{start:"bad"},
+    {as_of:"2026-12-28T22:01:00Z"},{as_of:"2026-12-28T23:00:00Z"},{books:[]},{books:null}]) {
+    await update({...limitedData,depth_study:{...limitedStudy,...fields}},"限量对照数据未通过核验，已隐藏本次差额。");
+    assert.equal(await primary.count(),0);
+    assert.equal(await comparisons.count(),2);
+    assert.match(await capacity.innerText(),/模拟数量失真/);
+    await update(limitedData,"试仓组净差 · USDT");
+  }
+  const good = limitedStudy.books.slice(0,-1);
+  const target = limitedStudy.books.at(-1);
+  for (const invalid of [[], [target,target], [null], ...[{funding:null},{id:"bad"},{fills:0},{dd_pct:-1},{waiting:-1},
+    {queued_usdt:-1},{longest_hours:1.5},{equity:"1"},{fees:-1},{partial_fills:7},{adds:7},{halted:0}]
+    .map(fields => [{...target,...fields}])]) {
+    await update({...limitedData,depth_study:{...limitedStudy,books:[...good,...invalid]}},
+      "部分限量账缺失或未通过核验，以下仅统计有效账。");
+    assert.match(await compare(primary,"加入美股").innerText(),/缺少可核数据/);
+    assert.match(await compare(primary,"加入商品").textContent(),/−300.00/);
+    assert.match(await capacity.innerText(),/模拟数量失真/);
+    await update(limitedData,"方案拆分与各账明细（10）");
+  }
+  await update(demo,"尚无限量对照记录。");
+  await page.setViewportSize({width:320,height:930});
   await update({...demo,us_study:undefined},"等待首份美股对照记录。");
   assert.equal(await comparisons.count(), 0);
   assert.equal(await rows.count(), 4);
@@ -278,7 +465,7 @@ try {
   assert(await other.evaluate(() => window.opener === null));
   await other.close();
   assert.deepEqual(errors, []);
-  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, three reports and ten widths.");
+  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), keyboard navigation, four reports and twelve widths.");
 } finally {
   await browser.close();
 }

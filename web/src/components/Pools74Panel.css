@@ -151,3 +151,84 @@
 @container (max-width: 565px) {
   .pool76-book { grid-template-columns: minmax(0, 1fr); }
 }
+
+.depth77 {
+  container-type: inline-size;
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 14px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.depth77 .between { gap: 4px 12px; }
+.depth77 .row { gap: 3px 8px; }
+.depth77-dates { margin-top: 6px; }
+.depth77-dates > span { display: flex; gap: 2px 7px; flex-wrap: wrap; }
+.depth77-controls { margin: 10px 0 7px; }
+.depth77-controls > strong { font-size: 14px; color: var(--text-0); }
+.depth77-primary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-inset);
+}
+.depth77-pair { padding: 10px 14px; }
+.depth77-primary .depth77-pair + .depth77-pair { border-left: 1px solid var(--line); }
+.depth77-pair > div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 6px; }
+.depth77-pair strong { color: var(--text-0); font-size: 14px; }
+.depth77-pair small, .depth77 dt { font-size: 12px; color: var(--muted); }
+.depth77 dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 0; }
+.depth77 dd { font-size: 14px; margin: 0; }
+.depth77-pair dl { align-items: baseline; margin-top: 5px; }
+.depth77-primary dd { font-weight: 600; font-size: 16px; }
+.depth77-pair > small { display: block; margin-top: 2px; }
+.depth77-risk { display: flex; flex-wrap: wrap; gap: 5px 22px; margin-top: 10px; }
+.depth77-risk span { display: flex; align-items: baseline; gap: 2px 7px; flex-wrap: wrap; }
+.depth77 summary { list-style: none; color: var(--blue); margin-top: 4px; padding: 6px 0; width: fit-content; }
+.depth77 summary::-webkit-details-marker { display: none; }
+.depth77 details[open] summary svg { transform: rotate(180deg); }
+.depth77 summary:focus-visible, .depth77 button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.depth77-more { margin: 10px 0; border-block: 1px solid var(--line); }
+.depth77-more article { display: grid; align-items: baseline; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 8px 24px; padding: 6px; }
+.depth77-more article:nth-child(odd) { background: var(--bg-inset); }
+.depth77-more dl { margin: 0; }
+.depth77-more dl > div { display: flex; justify-content: flex-end; gap: 3px 12px; align-items: baseline; flex-wrap: wrap; }
+.depth77-book { display: grid; grid-template-columns: 80px minmax(0, 1fr); border-top: 1px solid var(--line); gap: 6px; padding: 9px 0; }
+.depth77-book:first-of-type { margin-top: 10px; }
+.depth77-book dl { grid-template-columns: 1.4fr 1.1fr 1fr 1.2fr repeat(6, 1fr) 1.35fr; text-align: right; }
+
+@container (max-width: 1070px) {
+  .depth77-book dl { grid-template-columns: repeat(6, minmax(0, 1fr)); text-align: left; }
+}
+@container (max-width: 795px) {
+  .depth77-primary { grid-template-columns: minmax(0, 1fr); }
+  .depth77-primary .depth77-pair + .depth77-pair { border-left: none; border-top: 1px solid var(--line); }
+  .depth77-pair, .depth77-more article { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: center; gap: 8px; padding: 8px 10px; }
+  .depth77-pair > div { flex-direction: column; }
+  .depth77-pair > small { grid-column: 1 / -1; grid-row: 2; margin: -5px 0 0; }
+  .depth77-pair dl { margin: 0; }
+  .depth77-more dl > div { display: block; }
+  .depth77-book { grid-template-columns: minmax(0, 1fr); }
+  .depth77-book dl { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@container (max-width: 490px) {
+  .depth77 .depth77-controls > .row { width: 100%; justify-content: space-between; }
+  .depth77-risk { display: grid; gap: 3px; }
+  .depth77-risk span { justify-content: space-between; }
+  .depth77-primary dd { font-size: 14px; }
+  .depth77-book dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (max-width: 355px) {
+  .depth77-pair, .depth77-more article { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .depth77-pair > div { flex-direction: row; }
+  .depth77-pair > small { margin: 0; }
+  .depth77-book dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.depth77-fees h3 { gap: 6px; align-items: center; margin-top: 11px; }
+.depth77-fees .depth77-more { margin-block: 7px 0; }
+.depth77-book strong small { display: block; font-weight: 400; font-size: 12px; color: var(--muted); }
+@container (max-width: 1070px) {
+  .depth77-book strong small { display: inline-block; margin-left: 5px; }
+}

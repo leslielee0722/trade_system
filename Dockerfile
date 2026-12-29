@@ -32,6 +32,7 @@ COPY docs/ ./docs/
 COPY ["交易思路/回测报告/2026-12-29-双池云端发布/", "./交易思路/回测报告/2026-12-29-双池云端发布/"]
 COPY ["交易思路/回测报告/2026-12-29-美股前向对照/", "./交易思路/回测报告/2026-12-29-美股前向对照/"]
 COPY ["交易思路/回测报告/2026-12-29-成交容量核查/", "./交易思路/回测报告/2026-12-29-成交容量核查/"]
+COPY ["交易思路/回测报告/2026-12-29-限量前向与退出对照/", "./交易思路/回测报告/2026-12-29-限量前向与退出对照/"]
 COPY --from=web-builder /app/web/dist ./web/dist
 
 # A new revision must change runtime identity without invalidating the layers above.

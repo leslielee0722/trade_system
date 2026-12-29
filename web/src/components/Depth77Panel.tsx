@@ -49,13 +49,13 @@ function Risk({ books }: { books: DepthBook77[] }) {
         <span>最大日末回撤 <strong className={drawdown.dd_pct ? "red" : ""}>
           {drawdown.dd_pct > 0 && drawdown.id + " · "}{fmtPct(drawdown.dd_pct, false)}
         </strong></span>
-        <span>当前待退出 <strong className={queue.length ? "amber" : ""}>
+        <span>商品和美股待退出 <strong className={queue.length ? "amber" : ""}>
           {queue.length ? `${queue.length} 组排队` : "无排队"}
         </strong></span>
         {queue.length > 0 && <span>排队金额最高 <strong className="amber">
           {queue[0].id} · {queue[0].waiting} 笔 · {fmtNum(queue[0].queued_usdt)} USDT
         </strong></span>}
-        <span>最长退出等待 <strong className={longest.longest_hours ? "amber" : ""}>
+        <span>商品和美股最长等待 <strong className={longest.longest_hours ? "amber" : ""}>
           {longest.longest_hours > 0 && longest.id + " · "}{longest.longest_hours} 小时
         </strong></span>
       </div>
@@ -161,7 +161,7 @@ function Diagnostics({ study, tz }: { study: DepthStudy77; tz: DisplayTimezone }
         {filled && <div className="depth77-more">
           {more.map(pair => <Comparison key={pair[0]} pair={pair} books={books} />)}
         </div>}
-        <p className="muted">最长等待含历史与当前队列。部分退出只计有成交且仍未退完的次数。资金费净支出为负表示净收取。</p>
+        <p className="muted">排队金额、待退笔数和最长等待仅计商品和美股。最长等待含历史与当前队列。部分退出只计有成交且仍未退完的次数。资金费净支出为负表示净收取。</p>
         {study.books.map(book => <Ledger key={book.id} book={book} />)}
       </details>
     </>

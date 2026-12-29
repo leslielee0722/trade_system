@@ -520,6 +520,10 @@ def _verify_account(a, transactions, nav):
 
 
 def summary(record):
+    return checked_summary(record, "7.7", ROLES, DepthPool)
+
+
+def checked_summary(record, version, roles, factory, extra=None):
     """Only publish account aggregates after checking the underlying state."""
     from collections import defaultdict
     from datetime import datetime, timedelta
@@ -533,7 +537,7 @@ def summary(record):
         or cursor.second
         or cursor.microsecond
         or start >= cursor + timedelta(hours=1)
-        or record["version"] != "7.7"
+        or record["version"] != version
     ):
         raise ValueError("Inconsistent depth study clock")
     n_days = (cursor.date() - start.date()).days
@@ -543,17 +547,17 @@ def summary(record):
     ):
         raise ValueError("Missing daily checkpoint")
     stored = record["accounts"]
-    if [a["role"] for a in stored] != list(ROLES):
+    if [a["role"] for a in stored] != list(roles):
         raise ValueError("Mismatched depth roster")
     groups = defaultdict(list)
     for event in record["fills"]:
         r = event["plan"]
-        if r not in ROLES or event["market"] not in ALLOWED[r[-1]]:
+        if r not in roles or event["market"] not in ALLOWED[r[-1]]:
             raise ValueError("Unknown trade")
         groups[r].append(event)
     result = []
     for account in stored:
-        a = DepthPool.restore(account)
+        a = factory.restore(account)
         if (
             a.cost != 1
             or a.start != 65000.0
@@ -622,6 +626,7 @@ def summary(record):
         result.append(
             {
                 "id": a.role,
+                **(extra(a, transactions) if extra else {}),
                 **({"fee_signals": a.fee_signals} if a.role in FEE_ROLES else {}),
                 **({"time_signals": a.time_signals} if a.role in TIME_ROLES else {}),
                 "equity": a.equity,
@@ -639,7 +644,7 @@ def summary(record):
             }
         )
     return {
-        "version": "7.7",
+        "version": version,
         "start": record["start"],
         "as_of": record["cursor"],
         "initial": 65000.0,

@@ -65,6 +65,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock historical report</h1>"});
   });
+  await page.context().route(api + "/report78", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.8 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.8 report</h1>"});
+  });
   await page.context().route(api + "/report77", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.7 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.7 report</h1>"});
@@ -403,7 +407,120 @@ try {
     assert.match(await capacity.innerText(),/模拟数量失真/);
     await update(limitedData,"方案拆分与各账明细（10）");
   }
+  const combo = panel.getByRole("region",{name:"7.8 · 试仓减半与商品月选"});
+  await combo.getByText("尚无组合对照记录。").waitFor();
+  const report78 = combo.getByRole("link",{name:"7.8 历史看板"});
+  const [history78] = await Promise.all([page.waitForEvent("popup"), report78.click()]);
+  await history78.getByRole("heading", {name:"Mock 7.8 report"}).waitFor();
+  assert.equal(history78.url(), api + "/report78");
+  assert(await history78.evaluate(() => window.opener === null));
+  await history78.close();
+  const book78 = (id, equity, closed, probe_cuts, cm_opens, dd_pct) =>
+    book77(id,equity,closed,{fills:12,probe_cuts,cm_opens,dd_pct});
+  const combos = [
+    book78("HMO",65000,0,0,0,1),book78("OMO",65000,0,0,0,1),
+    book78("HCO",64800,-50,1,0,2),book78("OCO",65000,0,0,0,1),
+    book78("HMU",67750.75,-80,1,2,4.55),book78("OMU",67300,120,0,1,5.85),
+    book78("HCU",66900,300,2,3,4.5),book78("OCU",67000,100,0,3,5.5),
+  ];
+  const withCombo = (books, fields={}) => ({...withFees([...premium,...timed]),
+    combo_study:{...limitedStudy,version:"7.8",books,...fields}});
+  const summary78 = combo.locator("summary");
+  const group78 = combo.getByRole("group",{name:"组合对照范围"});
+  const withUs = group78.getByRole("button",{name:"含美股",exact:true});
+  const noUs = group78.getByRole("button",{name:"暂停美股",exact:true});
+  const hm = compare(combo,"两项同时改"), hc = compare(combo,"仅试仓减半"), om = compare(combo,"仅商品月选");
+  const rows78 = combo.locator(".combo78-book");
+  const label78 = "规则与本组明细（4）";
+  await update(withCombo(combos),label78);
+  assert.match(await limited.innerText(), /商品和美股待退出.*1 组排队/s);
+  assert.match(await combo.textContent(), /只读模拟.*北京时间.*USDT.*65,000 USDT.*不可相加/);
+  assert.equal(await combo.getByRole("button").count(),2);
+  assert.equal(await withUs.getAttribute("aria-pressed"),"true");
+  assert.match(await hm.textContent(),/HMU − OCU.*减半 1 笔.*商品首仓 2 \/ 3 笔/);
+  assert.deepEqual(await hm.locator("dd").allTextContents(),["+750.75","−180.00","−0.95"]);
+  assert.equal(await hm.locator("dd").last().getAttribute("class"),"green");
+  assert.deepEqual(await hc.locator("dd").allTextContents(),["−100.00","+200.00","−1.00"]);
+  assert.deepEqual(await om.locator("dd").allTextContents(),["+300.00","+20.00","+0.35"]);
+  assert.equal(await om.locator("dd").last().getAttribute("class"),"red");
+  await withUs.focus();
+  await page.keyboard.press("Tab");
+  assert(await noUs.evaluate(el => document.activeElement === el));
+  await page.keyboard.press("Space");
+  assert.equal(await noUs.getAttribute("aria-pressed"),"true");
+  assert.match(await hm.innerText(),/两项均无样本/);
+  assert.match(await om.innerText(),/双方尚无商品首仓/);
+  assert.equal(await hm.locator("dd").count(),0);
+  assert.match(await hc.textContent(),/HCO − OCO.*−200.00.*−50.00.*\+1.00/);
+  assert.equal(await include.getAttribute("aria-pressed"),"true");
+  await page.keyboard.press("Tab");
+  assert(await summary78.evaluate(el => document.activeElement === el));
+  await page.keyboard.press("Enter");
+  assert.equal(await rows78.count(),4);
+  assert.match(await rows78.first().innerText(),/OCO/);
+  await withUs.press("Enter");
+  assert.match(await rows78.first().innerText(),/OCU/);
+  assert.match(await rows78.last().textContent(),/HMU.*67,750.75.*−80.00.*4.55%.*净支出−1.25/);
+  for (const w of [1440,1280,1024,961,870,768,621,540,450,390,360,320]) {
+    await page.setViewportSize({width:w,height:930});
+    const overflow = await combo.evaluate(el =>
+      [...el.querySelectorAll("p, summary, article, dl, dt, dd, div, button, strong")]
+        .filter(n => n.scrollWidth > n.clientWidth + 1)
+        .map(n => n.outerHTML.slice(0,100)));
+    assert.deepEqual(overflow, [], "Combo overflow at " + w + JSON.stringify(overflow));
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (screens && [1440,768,390,320].includes(w)) {
+      if (w === 1440 || w === 390) {
+        await page.setViewportSize({width:w,height:Math.ceil((await combo.boundingBox()).height)+360});
+        await combo.evaluate(el => el.scrollIntoView({block:"center"}));
+        await combo.screenshot({path:screens+"/pools78-details-"+w+".png", animations:"disabled"});
+      }
+      await summary78.press("Space");
+      await page.setViewportSize({width:w,height:Math.ceil((await combo.boundingBox()).height)+360});
+      await combo.evaluate(el => el.scrollIntoView({block:"center"}));
+      await combo.screenshot({path:screens+"/pools78-"+w+".png", animations:"disabled"});
+      await summary78.press("Enter");
+    }
+  }
+  await summary78.press("Space");
+  const partial78 = "部分组合账缺失或未通过核验，仅显示可核数据。";
+  for (const fields of [{cm_opens:-1},{cm_opens:1.2},{probe_cuts:"1"},{probe_cuts:null},{probe_cuts:5},
+    {cm_opens:undefined},{equity:0},{fees:-1},{halted:0},{dd_pct:101},{waiting:2}]) {
+    await update(withCombo(combos.map(b => b.id==="HMU" ? {...b,...fields} : b)),partial78);
+    assert.match(await hm.textContent(),/缺少可核数据/);
+    assert.equal(await om.locator("dd").count(),3);
+    await update(withCombo(combos),label78);
+  }
+  for (const bad of [combos.slice(0,-1),[...combos,combos[7]],
+    combos.map(b => b.id==="OCU" ? {...b,probe_cuts:1} : b)]) {
+    await update(withCombo(bad),"缺少原方案数据，暂停比较。");
+    assert.equal(await hm.count(),0);
+    await update(withCombo(combos),"两项同时改");
+  }
+  await update(withCombo(combos.map(b => b.id==="HCU" ? {...b,probe_cuts:0} : b)),"尚无试仓减半成交");
+  assert.equal(await hc.locator("dd").count(),0);
+  await update({...withCombo(combos),combo_error:true},"组合对照本期延后，其他监测独立更新。");
+  assert.equal(await hm.count(),0);
+  assert.equal(await ledgers.count(),18);
+  await update({...withCombo(combos),depth_error:true},"限量对照本期延后，其他监测独立更新。");
+  assert.equal(await hm.locator("dd").count(),3);
+  for (const fields of [{version:"7.7"},{currency:"CNY"},{limit_pct:0.01},{initial:200000},{books:null},
+    {start:"2026-12-28T23:00:00Z"},{as_of:"2026-12-28T22:00:00"},{as_of:"2026-12-28T21:55:00Z"}]) {
+    await update(withCombo(combos,fields),"组合对照数据未通过核验，已隐藏本次差额。");
+    assert.equal(await hm.count(),0);
+    assert.equal(await ledgers.count(),18);
+    await update(withCombo(combos),label78);
+  }
+  const idle78 = combos.map(({id}) => ({id,...unfilled,cm_opens:0,probe_cuts:0}));
+  await update(withCombo(idle78),"此范围尚无模拟成交，暂不能判断增收。");
+  assert.equal(await hm.count(),0);
+  await update({...withCombo(idle78,{start:"2026-12-28T22:15:00Z"}),as_of:"2026-12-28T22:25:00Z"},
+    "组合对照启动后首个小时尚未收盘。");
+  await update({...withCombo(combos),status:"stale"},"组合对照已过期，以下仅为上次记录。");
+  await update({...withCombo(combos),status:"waiting"},"等待组合对照启动。");
+  await update({...withCombo(combos),status:"error"},"当前无法读取组合对照。");
   await update(demo,"尚无限量对照记录。");
+  assert.match(await combo.innerText(),/尚无组合对照记录/);
   await page.setViewportSize({width:320,height:930});
   await update({...demo,us_study:undefined},"等待首份美股对照记录。");
   assert.equal(await comparisons.count(), 0);
@@ -465,7 +582,7 @@ try {
   assert(await other.evaluate(() => window.opener === null));
   await other.close();
   assert.deepEqual(errors, []);
-  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), keyboard navigation, four reports and twelve widths.");
+  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), 7.8 probe and commodity comparisons (8 books), keyboard navigation, five reports and twelve widths.");
 } finally {
   await browser.close();
 }

@@ -4,6 +4,7 @@ import { api, type LiquidityBook76, type Pool74Book, type Pools74Status, type Us
 import type { DisplayTimezone } from "../types/navigation";
 import { fmtNum, fmtPct, fmtSignedNum, MARKET_LABELS } from "../utils/format";
 import { displayCode } from "../utils/labels";
+import { Combine78Panel } from "./Combine78Panel";
 import { Depth77Panel } from "./Depth77Panel";
 import { TimeText } from "./TimeText";
 import "./Pools74Panel.css";
@@ -347,6 +348,7 @@ export function Pools74Panel({ tz }: { tz: DisplayTimezone }) {
           <p className="muted">当前没有可供核查的前向数据，历史看板仍可单独查看。</p>
         </section>}
       <Depth77Panel snapshot={snapshot} tz={tz} failed={failed} />
+      <Combine78Panel snapshot={snapshot} tz={tz} failed={failed} />
     </section>
   );
 }

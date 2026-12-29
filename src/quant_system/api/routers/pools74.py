@@ -56,6 +56,13 @@ def build_pools74_router(cfg: AppConfig) -> APIRouter:
             raise HTTPException(404, "未找到 7.7 退出对照看板")
         return FileResponse(page, media_type="text/html")
 
+    @router.get("/report78")
+    def pools78_report():
+        page = ROOT.parent / "2026-12-29-首仓与商品前向对照" / "双池联合对照.html"
+        if not page.is_file():
+            raise HTTPException(404, "未找到 7.8 联合对照看板")
+        return FileResponse(page, media_type="text/html")
+
     @router.get("/{filename}")
     def pools74_download(filename: str):
         if filename not in FILES or not (ROOT / filename).is_file():

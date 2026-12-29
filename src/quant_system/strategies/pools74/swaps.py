@@ -34,6 +34,8 @@ class Signal:
     exit_line: float
     direct: int
     early: int = 0
+    probe_line: float = 0.0
+    vote: int = 0
 
     @property
     def key(self):
@@ -111,6 +113,26 @@ def signal(market, symbol, history):
             direct = breakout(40 if market == B else 30)
             if market == B and not direct:
                 early = breakout(10)
+    line = 0.0
+    if early:
+        line = float(hi[-11:-1].max() if early > 0 else lo[-11:-1].min())
+    vote = 0
+    stamp = history.index[-1]
+    if (
+        market == C
+        and len(history) >= 91
+        and hasattr(stamp, "weekday")
+        and stamp.weekday() == 2
+        and stamp.day <= 7
+        and atr > 0
+        and cap > 0
+        and amount[-1] > 0
+    ):
+        anchor = float(history.iloc[-91]["close"])
+        if isfinite(anchor) and anchor > 0:
+            count = int(np.sign(np.diff(np.r_[anchor, cl])).sum())
+            if count * score > 0:
+                vote = count
     return Signal(
         market,
         symbol,
@@ -121,6 +143,8 @@ def signal(market, symbol, history):
         float(cl[-finish:].mean()),
         direct,
         early,
+        line,
+        vote,
     )
 
 

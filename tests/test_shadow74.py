@@ -275,7 +275,15 @@ def test_publications_require_dashboard_auth_and_only_serve_archived_files(
     path = "/api/strategy/pools74"
     auth = ("operator", "synthetic")
     with TestClient(app) as c:
-        for suffix in ("", "/report", "/年度.csv", "/report75", "/report76", "/report77"):
+        for suffix in (
+            "",
+            "/report",
+            "/年度.csv",
+            "/report75",
+            "/report76",
+            "/report77",
+            "/report78",
+        ):
             assert c.get(path + suffix).status_code == 401
         view = c.get(path, auth=auth)
         assert view.json()["mode"] == "shadow" and view.json()["status"] == "waiting"
@@ -293,6 +301,10 @@ def test_publications_require_dashboard_auth_and_only_serve_archived_files(
         assert exit_view.status_code == 200 and "双池退出对照 · 7.7" in exit_view.text
         assert "__ARCHIVE77__" not in exit_view.text and "日末" in exit_view.text
         assert c.post(path + "/report77", auth=auth).status_code == 405
+        combo = c.get(path + "/report78", auth=auth)
+        assert combo.status_code == 200 and "双池联合对照 · 7.8" in combo.text
+        assert "__ARCHIVE78__" not in combo.text and "日末" in combo.text
+        assert c.post(path + "/report78", auth=auth).status_code == 405
         links = re.findall('href="([^"]+)"', chart.text)
         assert len(links) == 6
         for link in links:

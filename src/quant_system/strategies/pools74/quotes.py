@@ -53,7 +53,7 @@ def normalized(history, symbol, day, window):
     return d
 
 
-def daily(data_dir, cfg, day, tape=None):
+def daily(data_dir, cfg, day, tape=None, *, monthly=False):
     records = {}
     for market, kind in ((U, Market.US_STOCK), (C, Market.COMMODITY), (B, Market.BTC)):
         for code in cfg.markets[kind].universe.all_symbols:
@@ -73,7 +73,9 @@ def daily(data_dir, cfg, day, tape=None):
                 and cached.index.max() < pd.Timestamp(day)
             ):
                 cached = tape.complete(cached, sym, day)
-            d = normalized(cached, sym, day, MA[market][0])
+            d = normalized(
+                cached, sym, day, MA[market][0] + int(monthly and market == C)
+            )
             one = signal(market, sym, d)
             if one:
                 if one.key in records:
@@ -82,6 +84,10 @@ def daily(data_dir, cfg, day, tape=None):
     if not all(any(k[0] == m for k in records) for m in (U, C, B)):
         raise ValueError("At least one market is not ready")
     return records
+
+
+class TapeGap(ValueError):
+    """Incomplete hourly evidence. A later hour may no longer be required."""
 
 
 def bars(rows, begin, end, *, mark=False):
@@ -101,12 +107,18 @@ def bars(rows, begin, end, *, mark=False):
         if not all(math.isfinite(z) for z in result[ts]) or min(result[ts][:4]) <= 0:
             raise ValueError("Missing trade or mark")
     if set(result) != set(range(begin, end, HOUR_MS)):
-        raise ValueError("Incomplete hourly tape")
+        raise TapeGap("Incomplete hourly tape")
     return result
 
 
 class FundingGap(ValueError):
     """An expected settlement is absent from the realized tape."""
+
+
+class MissingSettlement(FundingGap):
+    def __init__(self, stamp):
+        self.stamp = stamp
+        super().__init__("Funding window incomplete")
 
 
 def current_interval(events, live, inst, end):
@@ -188,7 +200,7 @@ def funding(rows, inst, begin, end, *, interval=None, prior_window=None, receipt
                 for first, last, due_at in receipts
             )
         ):
-            raise FundingGap("Funding window incomplete")
+            raise MissingSettlement(ts)
     return due
 
 
@@ -448,8 +460,10 @@ class PublicTape:
                 after=end,
                 limit=2,
             )
-            prices = self.trade_bars(rows, symbol, first, end)[first]
-            self.entry_quotes[key] = Quote(*prices, step, minimum)
+            prices = bars(rows, first, end)[first]
+            quote = Quote(*prices, step, minimum)
+            self.trade_bars(rows, symbol, first, end)
+            self.entry_quotes[key] = quote
         return self.entry_quotes[key]
 
     def read(self, symbol, at, through):
@@ -459,12 +473,31 @@ class PublicTape:
         end = min(first + 72 * HOUR_MS, int(through.timestamp()) * 1000)
         if first >= end or first % HOUR_MS or end % HOUR_MS:
             raise ValueError("Invalid hour boundary")
+        try:
+            return self._range(symbol, first, end, through)
+        except TapeGap:
+            # A stop can close the position before a later gap. Validate this
+            # hour on its own. A missing current hour must still fail closed.
+            if end == first + HOUR_MS:
+                raise
+            return self._range(symbol, first, first + HOUR_MS, through)
+
+    def _range(self, symbol, first, end, through):
+        # A provisional funding receipt belongs to this block only. Never let
+        # a subsequent price / quantity conflict make it available on retry.
+        prior = self.windows.copy()
+        try:
+            return self._reconcile(symbol, first, end, through)
+        except Exception:
+            self.windows = prior
+            raise
+
+    def _reconcile(self, symbol, first, end, through):
         inst = symbol + "-USDT-SWAP"
         step, minimum = self.units(symbol)
         params = {"instId": inst, "limit": 100, "after": end}
-        trades = self.trade_bars(
-            self.get("market/history-candles", bar="1H", **params), symbol, first, end
-        )
+        rows = self.get("market/history-candles", bar="1H", **params)
+        trades = bars(rows, first, end)
         marks = bars(
             self.get("market/history-mark-price-candles", bar="1H", **params),
             first,
@@ -480,8 +513,15 @@ class PublicTape:
             rates = funding(
                 events, inst, first, end, prior_window=confirmed, receipts=spans
             )
-        except FundingGap:
-            interval = self.confirm_window(inst, events, end)
+        except MissingSettlement as gap:
+            if gap.stamp > first:
+                # Prefetch ends before the first unverified payment. If the
+                # account still holds at that hour it must request it again.
+                end = gap.stamp
+                trades = {t: row for t, row in trades.items() if t < end}
+                interval = None
+            else:
+                interval = self.confirm_window(inst, events, end)
             rates = funding(
                 events,
                 inst,
@@ -515,11 +555,19 @@ class PublicTape:
                     # Every payment for the current window already reconciles.
                     # A later gap still requires evidence or stops the replay.
                     pass
+        checked = {}
         for time_ms, prices in trades.items():
             entry = self.entry_quotes.get((symbol, time_ms))
             if entry is not None and entry != Quote(*prices, step, minimum):
                 raise ValueError("Inconsistent trade bar in comparison")
-            self.cache[symbol, time_ms] = Quote(
+            value = Quote(
                 *prices, step, minimum, rates.get(time_ms, 0) * marks[time_ms][0]
             )
+            key = (symbol, time_ms)
+            if key in self.cache and self.cache[key] != value:
+                raise ValueError("Conflicting settled quote")
+            checked[key] = value
+        # No partial writes on a late mismatch or a missing settlement.
+        self.trade_bars(rows, symbol, first, end)
+        self.cache.update(checked)
         return self.cache[symbol, first]

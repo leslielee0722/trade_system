@@ -1215,12 +1215,25 @@ export interface DepthStudy77 {
   books: DepthBook77[];
 }
 
-function validDepthBook(book: DepthBook77, beforeStart: boolean) {
+const comboIds = ["OCU", "HCU", "OMU", "HMU", "OCO", "HCO", "OMO", "HMO"] as const;
+
+export interface ComboBook78 extends Omit<DepthBook77, "id" | "fee_signals" | "time_signals"> {
+  id: typeof comboIds[number];
+  probe_cuts: number;
+  cm_opens: number;
+}
+
+export interface ComboStudy78 extends Omit<DepthStudy77, "version" | "books"> {
+  version: "7.8";
+  books: ComboBook78[];
+}
+
+function validDepthBook(book: DepthBook77 | ComboBook78, beforeStart: boolean) {
   const { id, fills, adds, partial_fills, waiting, longest_hours, equity, closed, dd_pct, fees, funding, queued_usdt } = book;
-  const timed = book.time_signals;
+  const timed = "time_signals" in book ? book.time_signals : undefined;
   if (timed !== undefined && (!timeDepthIds.some(code => code === id) ||
       !Number.isSafeInteger(timed) || timed < 0 || timed > fills)) return false;
-  const triggers = book.fee_signals;
+  const triggers = "fee_signals" in book ? book.fee_signals : undefined;
   if (triggers !== undefined && (!feeDepthIds.some(code => code === id) ||
       !Number.isSafeInteger(triggers) || triggers < 0 || triggers > fills)) return false;
   if (![equity, closed, dd_pct, fees, funding, queued_usdt].every(Number.isFinite) ||
@@ -1260,6 +1273,35 @@ function depthData(data: Pools74Status) {
   };
 }
 
+function comboData(data: Pools74Status) {
+  const study = data.combo_study;
+  const empty = { combo_study: undefined, comboInvalid: false };
+  const invalid = { combo_study: undefined, comboInvalid: true };
+  if (data.combo_error === true) return empty;
+  if (data.combo_error !== undefined && data.combo_error !== false) return invalid;
+  if (study == null) return empty;
+  const start = stamp(study.start), cutoff = stamp(study.as_of), now = stamp(data.as_of);
+  if (study.version !== "7.8" || study.initial !== 65000 || study.currency !== "USDT" ||
+      study.limit_pct !== 1 || cutoff % 3_600_000 !== 0 ||
+      !(start <= now && cutoff <= now && start - cutoff < 3_600_000) ||
+      !Array.isArray(study.books)) return invalid;
+  const books = comboIds.flatMap(id => {
+    const matches = study.books.filter(b => b?.id === id);
+    if (matches.length !== 1 || !validDepthBook(matches[0], cutoff <= start)) return [];
+    const { cm_opens, probe_cuts, adds, fills, partial_fills, halted } = matches[0];
+    if (![cm_opens, probe_cuts].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        (id.startsWith("O") && probe_cuts !== 0) || (!fills && halted) ||
+        // A probe cut needs its own prior BTC opening and cannot repeat in that cycle.
+        cm_opens + 2 * probe_cuts + adds + partial_fills > fills) return [];
+    return matches;
+  });
+  if (!books.length) return invalid;
+  return {
+    combo_study: { ...study, books },
+    comboInvalid: books.length !== comboIds.length || books.length !== study.books.length,
+  };
+}
+
 export interface Pools74Status {
   version: "7.4";
   mode: "shadow";
@@ -1275,6 +1317,9 @@ export interface Pools74Status {
   depth_study?: DepthStudy77;
   depth_error?: boolean;
   depthInvalid?: boolean;
+  combo_study?: ComboStudy78;
+  combo_error?: boolean;
+  comboInvalid?: boolean;
 }
 
 async function getPools74(controller: AbortController): Promise<Pools74Status> {
@@ -1301,7 +1346,7 @@ async function getPools74(controller: AbortController): Promise<Pools74Status> {
   // A bad optional comparison must not hide the independently validated 7.4 books.
   const invalid = data.us_study != null && !validUsStudy(data.us_study, data.as_of);
   const us_study = invalid ? undefined : data.us_study;
-  const result = { ...data, ...depthData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
+  const result = { ...data, ...depthData(data), ...comboData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
   const audit = data.liquidity;
   if (audit == null) return result;
   const cutoff = stamp(audit.as_of);

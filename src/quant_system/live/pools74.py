@@ -159,6 +159,27 @@ def _public(state, version, now):
         ):
             result["depth_error"] = True
             msgs.append("限量前向对照本次延后，原有模拟独立核算。")
+    if swaps and (swaps.get("combo_error") or "combo_study" in swaps):
+        from quant_system.strategies.pools74 import combo
+
+        try:
+            if (
+                swaps.get("combo_error")
+                or "swaps" in state["failed"]
+                or swaps["combo_study"]["cursor"] != swaps["cursor"]
+            ):
+                raise ValueError("Unavailable combined study")
+            result["combo_study"] = combo.summary(swaps["combo_study"])
+        except (
+            TypeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            AttributeError,
+        ):
+            result["combo_error"] = True
+            msgs.append("首仓与商品联合模拟本次延后，其他观察账独立更新。")
     if state["failed"]:
         status = "partial" if len(state["failed"]) == 1 else "error"
         labels = "、".join({"cn": "沪深", "swaps": "境外"}[k] for k in state["failed"])

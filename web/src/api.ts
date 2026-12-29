@@ -1377,6 +1377,66 @@ function capitalData(data: Pools74Status) {
   return { capital_study: { ...s, books }, capitalInvalid: false };
 }
 
+const channelIds = ["ZU","LU","WU","TFU","ZO","LO","WO","TFO","ZB","LB","WB","TFB"] as const;
+
+export interface ChannelBook714 extends Omit<CapitalBook713, "id" | "idle" | "open_net"> {
+  id: typeof channelIds[number];
+  first: number;
+  second: number;
+}
+
+export interface ChannelStudy714 {
+  version: "7.14";
+  start: string;
+  as_of: string;
+  initial: 65000;
+  limit_pct: 1;
+  currency: "USDT";
+  days: number;
+  disagreements: number;
+  signal_day: string;
+  original: number;
+  alternative: number;
+  books: ChannelBook714[];
+}
+
+function channelData(data: Pools74Status) {
+  const s = data.channel_study;
+  const empty = { channel_study: undefined, channelInvalid: false };
+  const invalid = { channel_study: undefined, channelInvalid: true };
+  if (data.channel_error === true) return empty;
+  if (data.channel_error !== undefined && data.channel_error !== false) return invalid;
+  if (s == null) return empty;
+  const from = stamp(s.start), at = stamp(s.as_of), now = stamp(data.as_of);
+  const day = (ms: number) => Math.floor(ms / 86_400_000);
+  const same = (x: number, y: number) => Math.abs(x - y) < 1e-6;
+  const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  if (s.version !== "7.14" || s.currency !== "USDT" || s.initial !== 65000 || s.limit_pct !== 1 ||
+      !Number.isFinite(at) || at % 3_600_000 !== 0 || !(from <= now && at <= now && from - at < 3_600_000) ||
+      s.days !== day(at) - day(from) || !count(s.days) || !count(s.disagreements) || s.disagreements > s.days ||
+      s.signal_day !== new Date(at - 86_400_000).toISOString().slice(0,10) ||
+      ![s.original, s.alternative].every(n => Number.isInteger(n) && Math.abs(n) <= 2) ||
+      s.original * s.alternative < 0 || Math.abs(s.original) > Math.abs(s.alternative) ||
+      (s.days > 0 && s.original !== s.alternative && !s.disagreements) ||
+      !Array.isArray(s.books) || s.books.length !== channelIds.length) return invalid;
+
+  const books = channelIds.map(id => s.books.find(b => b?.id === id)!);
+  for (const b of books) {
+    if (!b || typeof b.halted !== "boolean" ||
+        ![b.equity,b.closed,b.fees,b.funding,b.dd_pct,b.queued_usdt,b.btc,b.commodity,b.us].every(Number.isFinite) ||
+        b.equity <= 0 || b.fees < 0 || b.dd_pct < 0 || b.dd_pct >= 100 || (!s.days && b.dd_pct) ||
+        ![b.cycles,b.fills,b.adds,b.first,b.second,b.waiting].every(count) || b.second > b.first ||
+        b.adds !== b.first + b.second || (b.id.startsWith("Z") && b.adds) || (b.id.startsWith("L") && b.second) ||
+        b.fills < b.cycles * 2 + b.adds + b.waiting || b.queued_usdt < 0 ||
+        (b.waiting === 0) !== (b.queued_usdt === 0) || (!b.cycles && !same(b.closed,0)) ||
+        (b.id.endsWith("B") && (b.waiting || b.us || b.commodity)) || (b.id.endsWith("O") && b.us) ||
+        !same(b.equity - 65000, b.btc + b.commodity + b.us) ||
+        (at <= from && b.fills) || (!b.fills && (b.halted || b.equity !== 65000 ||
+          [b.btc,b.commodity,b.us,b.dd_pct,b.fees,b.funding].some(x => x !== 0)))) return invalid;
+  }
+  return { channel_study: { ...s, books }, channelInvalid: false };
+}
+
 export interface Pools74Status {
   version: "7.4";
   mode: "shadow";
@@ -1398,6 +1458,9 @@ export interface Pools74Status {
   capital_study?: CapitalStudy713;
   capital_error?: boolean;
   capitalInvalid?: boolean;
+  channel_study?: ChannelStudy714;
+  channel_error?: boolean;
+  channelInvalid?: boolean;
 }
 
 async function getPools74(controller: AbortController): Promise<Pools74Status> {
@@ -1424,7 +1487,7 @@ async function getPools74(controller: AbortController): Promise<Pools74Status> {
   // A bad optional comparison must not hide the independently validated 7.4 books.
   const invalid = data.us_study != null && !validUsStudy(data.us_study, data.as_of);
   const us_study = invalid ? undefined : data.us_study;
-  const result = { ...data, ...depthData(data), ...comboData(data), ...capitalData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
+  const result = { ...data, ...depthData(data), ...comboData(data), ...capitalData(data), ...channelData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
   const audit = data.liquidity;
   if (audit == null) return result;
   const cutoff = stamp(audit.as_of);

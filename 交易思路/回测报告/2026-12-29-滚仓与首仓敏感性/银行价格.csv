@@ -1,0 +1,4 @@
+symbol,record,ex,cash,prev_close,implied_cash,ref,raw_preclose,raw_open,raw_close,f_before,f_after,url
+601229.SH,2026-10-26,2026-10-27,0.3,9.55,0.299999987422,9.25,,9.27,9.45,3.850436,3.975315,https://static.cninfo.com.cn/finalpage/2026-10-21/1225612720.PDF
+601939.SH,2026-12-11,2026-12-14,0.201,12.04,0.199998716028,11.84,,11.76,11.58,2.54669293873,2.58971111969,https://static.cninfo.com.cn/finalpage/2026-12-08/1225712132.PDF
+601988.SH,2026-12-10,2026-12-11,0.119,7.16,0.120000924253,7.04,,7.06,7.04,2.63827839411,2.68324940083,https://static.cninfo.com.cn/finalpage/2026-12-07/1225710428.PDF

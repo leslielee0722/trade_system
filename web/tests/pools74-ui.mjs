@@ -73,6 +73,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.10 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.10 report</h1>"});
   });
+  await page.context().route(api + "/report715", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.15 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.15 report</h1>"});
+  });
   await page.context().route(api + "/report713", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.13 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.13 report</h1>"});
@@ -104,7 +108,7 @@ try {
   const checkReports = async () => {
     const links = panel.getByRole("link");
     const paths = await links.evaluateAll(nodes => nodes.map(link => link.href).sort());
-    assert.deepEqual(paths, ["","710","711","713","75","76","77","78","79"].map(id => api + "/report" + id));
+    assert.deepEqual(paths, ["","710","711","713","715","75","76","77","78","79"].map(id => api + "/report" + id));
   };
   await page.goto(base + "/?page=research");
   await panel.getByText("已更新", {exact:true}).waitFor();
@@ -650,6 +654,66 @@ try {
   await update(funded({books:absent, difference:0,closed_difference:0,btc_scale:0,commodity_step:0,us_step:0}),
     "共池与分账尚无模拟成交，暂不能判断增收。");
   assert.equal(await main713.count(),0);
+  const channel=panel.getByRole("region",{name:"滚仓与首仓敏感性",exact:true});
+  const report715=channel.getByRole("link",{name:"7.14–7.15 历史对照"});
+  assert.equal(await report715.getAttribute("rel"),"noopener noreferrer");
+  const [old715]=await Promise.all([page.waitForEvent("popup"),report715.press("Enter")]);
+  await old715.getByRole("heading",{name:"Mock 7.15 report"}).waitFor();
+  assert.equal(old715.url(),api+"/report715");
+  assert(await old715.evaluate(()=>window.opener===null));
+  await old715.close();
+  const all714=["U","O","B"].flatMap((m,i)=>["Z","L","W","TF"].map((p,j)=>{
+    const b=seat(p+m,[100,300,220,410][j], i===2?0:20*j, i===0?10*j:0, 40*j,7);
+    return {...b,first:Number(j>0),second:Number(j>1),adds:Math.min(2,j)};
+  })).reverse();
+  const chPayload={version:"7.14",currency:"USDT",limit_pct:1,initial:65000,start:study.start,as_of:at,
+    days:16,disagreements:3,signal_day:"2026-12-27",original:0,alternative:-2,books:all714};
+  const comparison=(x={})=>({...funded(),channel_study:{...chPayload,...x}});
+  const control=channel.getByRole("combobox",{name:"市场范围"});
+  const paired=channel.locator(".cap713-main");
+  const channelOK="一级减无追加";
+  await update(comparison(),channelOK);
+  assert.match(await channel.innerText(),/其中 3 天突破判断不同/);
+  assert.match(await channel.innerText(),/无突破.*直接空头/);
+  assert.deepEqual(await paired.locator("dd").allTextContents(),["+230.00","−50.00","+220.00","−80.00"]);
+  await control.selectOption("1");
+  assert.match(await paired.innerText(),/−60\.00/);
+  await control.selectOption("2");
+  assert.deepEqual(await paired.locator("dd").allTextContents(),["+200.00","−80.00","+190.00","−80.00"]);
+  await control.selectOption("0");
+  await channel.locator("summary").press("Space");
+  assert.equal(await channel.locator(".cap713-row").count(),4);
+  for (const width of [1440,1200,1024,960,768,760,650,470,390,375,350,320]) {
+    await page.setViewportSize({width,height:1780});
+    assert(await channel.evaluate(el=>document.documentElement.scrollWidth<=innerWidth &&
+      [...el.querySelectorAll("summary,a,p,dt,dd,dl,article,div,select")].every(n=>n.scrollWidth<=n.clientWidth+1)),
+      "Channel comparison overflow "+width);
+    for(const el of [control,report715]){
+      const box=await el.boundingBox();
+      assert(box.x>=0 && box.x+box.width<=width && box.height>=(width<=760?44:32));
+    }
+    if(screens && [1440,390,320].includes(width)){
+      await page.setViewportSize({width,height:Math.ceil((await channel.boundingBox()).height)+480});
+      await channel.evaluate(el=>el.scrollIntoView({block:"center"}));
+      await channel.screenshot({path:screens+"/pools714-"+width+".png",animations:"disabled"});
+    }
+  }
+  await channel.locator("summary").press("Enter");
+  assert(!await channel.locator(".cap713-row").first().isVisible());
+  for(const bad of [{version:"7.5"},{signal_day:"2026-12-28"},{alternative:3},{original:1},{disagreements:0},
+    {days:-1},{days:42},{books:null},{books:all714.slice(1)},{books:[...all714.slice(1),all714[1]]},
+    ...[{btc:2},{us:5},{commodity:1},{fee:5,fees:-1},{second:2},{adds:8},{first:0},{cycles:12},{equity:"100"}].map(
+      f=>({books:all714.map(b=>b.id==="TFB"?{...b,...f}:b)}))]){
+    await update(comparison(bad),"滚仓对照未通过核验，已隐藏本次差额。");
+    assert.equal(await paired.count(),0);
+    assert.equal(await main713.count(),1);
+    await update(comparison(),channelOK);
+  }
+  await update({...comparison(),channel_error:true},"滚仓对照延后，其他模拟独立更新。");
+  await update({...comparison(),status:"stale"},"滚仓对照已过期，以下仅为上次记录。");
+  const idle714=all714.map(b=>({...b,...unfilled,cycles:0,first:0,second:0,btc:0,us:0,commodity:0}));
+  await update(comparison({books:idle714}),"此范围暂无模拟成交，暂不能判断滚仓效果。");
+  assert.equal(await paired.count(),0);
   const idle78 = combos.map(({id}) => ({id,...unfilled,cm_opens:0,probe_cuts:0}));
   await update(withCombo(idle78),"此范围尚无模拟成交，暂不能判断增收。");
   assert.equal(await hm.count(),0);
@@ -723,7 +787,7 @@ try {
   assert(await other.evaluate(() => window.opener === null));
   await other.close();
   assert.deepEqual(errors, []);
-  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), 7.8 probe and commodity comparisons (8 books), 7.9 historical attribution, 7.10 budget, 7.11 timing, 7.13 capital attribution, keyboard navigation, nine reports and twelve widths.");
+  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), 7.8 probe and commodity comparisons (8 books), 7.9 historical attribution, 7.10 budget, 7.11 timing, 7.13 capital attribution, 7.14 breakout and paired additions, keyboard navigation, ten reports and twelve widths.");
 } finally {
   await browser.close();
 }

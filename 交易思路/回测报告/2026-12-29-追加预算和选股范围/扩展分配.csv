@@ -1,0 +1,5 @@
+date,code,cycle,ratio,credit,assumed_pay,window,begin,start,end,cost,mode,scope,removed,cash,notice,record,pay,evidence,held
+2024-08-13,512700,9,1,1487.4,2024-08-16,three,2023-12-25,2023-12-25,2026-12-25,1,C,drop,512820,0.067,2024-08-08,2024-08-12,2024-08-16,https://www.sse.com.cn/disclosure/fund/announcement/c/new/2024-08-08/512700_20240808_SZ2Q.pdf,22200
+2024-08-13,512700,9,1,1487.4,2024-08-16,cut_three,2023-12-25,2023-12-25,2025-12-31,1,C,drop,512820,0.067,2024-08-08,2024-08-12,2024-08-16,https://www.sse.com.cn/disclosure/fund/announcement/c/new/2024-08-08/512700_20240808_SZ2Q.pdf,22200
+2024-08-13,512700,9,1,1480.7,2024-08-16,three,2023-12-25,2023-12-25,2026-12-25,2,C,drop,512820,0.067,2024-08-08,2024-08-12,2024-08-16,https://www.sse.com.cn/disclosure/fund/announcement/c/new/2024-08-08/512700_20240808_SZ2Q.pdf,22100
+2024-08-13,512700,9,1,1480.7,2024-08-16,cut_three,2023-12-25,2023-12-25,2025-12-31,2,C,drop,512820,0.067,2024-08-08,2024-08-12,2024-08-16,https://www.sse.com.cn/disclosure/fund/announcement/c/new/2024-08-08/512700_20240808_SZ2Q.pdf,22100

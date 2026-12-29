@@ -1,0 +1,9 @@
+source,start,end,market,underlying,observed_rate,eligible,frozen_base,frozen_delayed
+train,2012-01-01,2016-12-31,US01,members,False,False,37159.6669052,0.0
+train,2013-01-01,2016-12-31,US01,members,False,False,32040.1748884,0.0
+train,2014-01-01,2016-12-31,US01,members,False,False,21380.50396965,0.0
+train,2015-01-01,2016-12-31,US01,members,False,False,18320.44796575,0.0
+train,2012-01-01,2016-12-31,CM01,continuous,False,False,37159.6669052,0.0
+train,2013-01-01,2016-12-31,CM01,continuous,False,False,32040.1748884,0.0
+train,2014-01-01,2016-12-31,CM01,continuous,False,False,21380.50396965,0.0
+train,2015-01-01,2016-12-31,CM01,continuous,False,False,18320.44796575,0.0

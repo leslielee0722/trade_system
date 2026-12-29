@@ -1,0 +1,9 @@
+source,start,end,market,underlying,observed_rate,eligible,frozen_base,frozen_delayed
+proxy,2017-01-01,2021-12-31,US01,members,False,False,66453.59628799,0.0
+proxy,2022-01-01,2026-12-25,US01,members,False,False,25300.6430367,9748.6952449122
+proxy,2017-01-01,2026-12-25,US01,members,False,False,113166.32288065,0.0
+proxy,2023-12-25,2026-12-25,US01,members,False,False,18097.567823817,9841.2455583437
+proxy,2017-01-01,2021-12-31,CM01,continuous,False,False,66453.59628799,0.0
+proxy,2022-01-01,2026-12-25,CM01,continuous,False,False,25300.6430367,9748.6952449122
+proxy,2017-01-01,2026-12-25,CM01,continuous,False,False,113166.32288065,0.0
+proxy,2023-12-25,2026-12-25,CM01,continuous,False,False,18097.567823817,9841.2455583437

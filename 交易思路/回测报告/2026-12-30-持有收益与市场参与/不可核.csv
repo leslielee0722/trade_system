@@ -1,0 +1,9 @@
+source,start,cost,budget,scenario,reason
+okx,2017-01-01,1,I,N,"(Timestamp('2021-07-26 00:00:00'), '01 protection requires within-order ordering')"
+okx,2017-01-01,2,I,N,"(Timestamp('2021-07-26 00:00:00'), '01 protection requires within-order ordering')"
+okx,2017-01-01,1,J,N,"(Timestamp('2021-07-26 00:00:00'), '01 protection requires within-order ordering')"
+okx,2017-01-01,2,J,N,"(Timestamp('2021-07-26 00:00:00'), '01 protection requires within-order ordering')"
+binance,2017-01-01,1,I,N,"(Timestamp('2021-07-26 00:00:00'), '01 protection requires within-order ordering')"
+binance,2017-01-01,2,I,N,"(Timestamp('2021-07-26 00:00:00'), '01 protection requires within-order ordering')"
+binance,2017-01-01,1,J,N,"(Timestamp('2021-07-26 00:00:00'), '01 protection requires within-order ordering')"
+binance,2017-01-01,2,J,N,"(Timestamp('2021-07-26 00:00:00'), '01 protection requires within-order ordering')"

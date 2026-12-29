@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>三市共池与新仓准入 · 7.36</title>
+<style>
+__REPORT_STYLE__
+.filters{grid-template-columns:1fr 1.12fr 1fr 1.18fr 1.12fr 1.2fr}
+.key.mid{border-color:#95592b;border-top-style:dotted}
+.eye{color:var(--teal);font-size:14px;font-weight:600}
+.warn{color:var(--warn)}.headnote{font-size:14px;color:var(--muted);padding-top:8px}
+.readout span{font-size:13px;font-weight:550}
+#cards small{display:block}
+.tagline{letter-spacing:.04em}
+#cards dt{font-size:14px}
+#readout strong{font-size:14px}
+.hint b{font-weight:600}
+p a{color:var(--teal)}
+@media(max-width:1070px){
+ .filters{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .filters label:nth-child(n){grid-column:span 1}
+}
+@media(max-width:680px) {
+ .filters{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .filters label:nth-child(n){grid-row:auto}
+ .legend{gap:11px} .readout{gap:4px}
+ #cards dt{font-size:13px}
+}
+@media(max-width:365px){
+ .filters{gap:8px}.filters select{font-size:13px;padding:7px 4px}
+ .cards dd{font-size:17px}
+}
+.titleflex{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.switch{display:flex;gap:3px;border:1px solid #d5e0e5;padding:3px;border-radius:10px;background:#f5f8f9}
+.switch button{color:#435969;font-size:13px;min-height:40px;padding:6px 13px;background:none;border:0;border-radius:7px}
+.switch button[aria-pressed=true]{color:#fff;background:#12695f}
+.meta strong{color:#15485a}
+.section h3{margin:22px 0 8px}
+nav{flex-wrap:wrap}
+#cards small{line-height:1.45}
+#caution{line-height:1.65}
+#cards dd{overflow-wrap:anywhere}
+#explain{border-top:1px solid #e0e6e9;margin-top:16px;padding-top:14px}
+.counts{display:grid;grid-template-columns:1.1fr 2.5fr;gap:18px;align-items:center}
+.counts p{font-size:14px;line-height:1.7;margin-top:5px;color:var(--muted)}
+#delta .barline{grid-template-columns:8.2em minmax(35px,1fr) 8em}
+#delta .barline b{text-align:right}
+.pairkey{font-weight:650;color:#11685c}
+#legend{margin-top:6px}
+.disclaimer{line-height:1.75;color:var(--muted);font-size:14px}
+.disclaimer p+p{margin-top:10px}
+@media(max-width:810px){.counts{grid-template-columns:1fr;gap:10px}.switch button{min-height:42px}}
+@media(max-width:555px){#delta .barline{grid-template-columns:6.4em minmax(20px,1fr) 6.6em;font-size:12px}.titleflex{gap:9px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div>
+  <div class="tagline"><span class="tag">历史模拟</span> 双池策略　/　7.32–7.36　/　截至 2026-12-25</div>
+  <h1>三市共池与新仓准入</h1>
+  <p class="headnote">同样的本金，多交易一个品类，整账多赚了多少？</p>
+ </div>
+ <button id="csv" class="export">↓　导出月末权益</button>
+</header>
+<section class="box" aria-label="对照条件与结果">
+ <div class="grid filters">
+  <label>境外场所<select id="venue"><option value="okx">OKX</option><option value="binance">Binance</option></select></label>
+  <label>起算日<select id="start"><option>2017-01-01</option><option>2022-03-01</option><option selected>2023-12-25</option><option>2026-01-01</option></select></label>
+  <label>交易成本<select id="cost"><option value="1">正常</option><option value="2">双倍支出</option></select></label>
+  <label>预算与入场<select id="plan"><option value="IW">IW · 原通道</option><option value="IF">IF · 均线距离</option><option value="JW" selected>JW · 加大首仓</option><option value="JF">JF · 距离加大仓</option></select></label>
+  <label>比较市场<select id="pair"><option value="BCU-BC">三市对比去美股</option><option value="BCU-BU">三市对比去商品</option><option value="BC-B">BTC 加商品</option><option value="BU-B">BTC 加美股</option></select></label>
+  <label>成交量<select id="volume"><option value="O">原始量</option><option value="H">合成半量</option></select></label>
+ </div>
+ <dl class="grid cards" id="cards" aria-live="polite"></dl>
+ <div class="counts" id="explain">
+  <div><h2 id="versus"></h2><p id="caution" aria-live="polite"></p></div>
+  <div id="delta" aria-label="净额拆分，人民币元"></div>
+ </div>
+</section>
+<section class="box">
+ <div class="titleflex">
+  <h2 id="charttitle">月末权益 <small>万元</small></h2>
+  <div class="switch" role="group" aria-label="图表内容">
+    <button data-chart="nav" aria-pressed="true">账户权益</button>
+    <button data-chart="gap" aria-pressed="false">累计差额</button>
+  </div>
+ </div>
+ <div id="legend" class="legend"></div>
+ <svg id="chart" role="img" aria-label="同一时间范围的月末表现，下方滑杆可查看数值"></svg>
+ <input type="range" id="scrub" min="0" step="1" aria-label="按月查看权益与差额">
+ <div class="readout" id="readout" aria-live="polite"></div>
+ <p class="note meta">初始 66.8 万元。沪深 20 万元独立，境外 65,000 USDT 自由分配，7.2 仅作折算。最大回撤含初资和每日估值，图形仅取月末，最后一天为 12 月 25 日。</p>
+</section>
+<section class="box">
+ <nav aria-label="复核明细">
+  <button data-view="compare" aria-pressed="true">四种资金用途</button>
+  <button data-view="time" aria-pressed="false">长短窗口</button>
+  <button data-view="limits" aria-pressed="false">风控拦截</button>
+  <button data-view="cash" aria-pressed="false">沪深与美股</button>
+  <button data-view="past" aria-pressed="false">往期实验</button>
+ </nav>
+ <div id="compare" class="section"></div>
+ <div id="time" class="section" hidden></div>
+ <div id="limits" class="section" hidden></div>
+ <div id="cash" class="section" hidden></div>
+ <div id="past" class="section" hidden></div>
+</section>
+<section class="box disclaimer">
+ <h2>如何解读</h2>
+ <p>训练只用 2012–2016 年代理资料，原选 JW，JF 等均为诊断对照。四个起点均为已见历史，不能再用于盲验。境外合约从实际可交易且信号充分时参与，美股差异只出现在 2026 年。相同市场、账户和窗口高度重叠，模拟不保证未来收益。</p>
+ <p>W 用原通道，F 用均线距离。I 保留风险预算，J 将 BTC 首仓风险提高一半，商品减半。盈利后最多两级追加。BTC 每日 UTC 01 时登记，收完首分钟再按原价带尝试五次，触发保护后下一分钟才可退出。商品和美股按上一小时金额申请、成交小时结束后核量。半量是合成压力，早期部分资金费为估算。双费提高交易成本和资金费支出，收入不放大。</p>
+ <p>四种资金用途使用各自独立的 65,000 USDT。只比较相同起点、预算、费用与执行方式下的账户差额。沪深允许双向研究，未确认当日可借券时不做空。全页离线可用，不连交易接口。</p>
+</section>
+</main>
+<script type="application/json" id="archive">__ARCHIVE736__</script>
+<script>
+"use strict";
+const $=s=>document.getElementById(s), data=JSON.parse($("archive").textContent);
+const fmt=(n,d=2)=>Number(n).toLocaleString("zh-CN",{minimumFractionDigits:d,maximumFractionDigits:d});
+const signed=(n,d=2)=>(n>=.5*10**(-d)?"+":"")+fmt(n,d);
+const pc=n=>fmt(n)+"%", inc=(n,d=2)=>'<span class="'+(n<-.005?"neg":n>.005?"pos":"")+'">'+signed(n,d)+'</span>';
+const ten=n=>fmt(n/10000);
+function table(head,rows,chosen="",stack=true){
+ const bold=h=>"<th scope='col'>"+h+"</th>";
+ return '<table class="'+(stack?"stack":"")+'"><thead><tr>'+head.map(bold).join("")+'</tr></thead><tbody>'+
+ rows.map(([key,...vals])=>'<tr'+(key===chosen?' class="selected"':'')+'><th scope="row">'+key+'</th>'+
+ vals.map((v,i)=>'<td data-head="'+head[i+1]+'">'+v+'</td>').join("")+'</tr>').join("")+"</tbody></table>";
+}
+function bars(items){
+ const m=Math.max(1,...items.map(r=>Math.abs(r[1])));
+ return items.map(([label,n])=>'<div class="barline"><span>'+label+'</span><div class="track" aria-hidden="true"><i class="'+(n<0?'down':'')+'" style="width:'+Math.min(100,Math.abs(n)*100/m)+'%"></i></div><b>'+inc(n,0)+'</b></div>').join("");
+}
+const value=id=>$(id).value;
+const names={BCU:"三市",BC:"BTC＋商品",BU:"BTC＋美股",B:"只做 BTC"};
+const arms=Object.keys(names), starts=["2017-01-01","2022-03-01","2023-12-25","2026-01-01"];
+let g, left,right, x,y, code, series,active="compare", mode="nav";
+const select=(day=value("start"),cost=value("cost"))=>data.groups[[value("venue"),day,cost].join("/")];
+const row=(arm,group=g,plan=value("plan"))=>group.rows["B"+value("volume")+plan+"_"+arm];
+const brief=(name,a)=>[name,pc(a.net_pct),pc(a.annual_pct),pc(a.dd_pct),pc(a.off_dd_pct),inc(a.closed_cny,0),inc(a.open_cny,0)];
+function compare(){
+ const h=["启用品类","累计","年化","组合回撤","境外回撤","完整已平 · 元","未完周期 · 元"];
+ $("compare").innerHTML='<h3>同一预算与信号</h3>'+table(h,arms.map(arm=>brief(names[arm],row(arm))),names[left])+
+ '<h3>成交与资金占用 · 境外</h3>'+table(["启用品类","平均占用","一 / 二级追加","BTC 申请","成交量占比","交易成本","资金费净付"],arms.map(arm=>{
+ const a=row(arm);return [names[arm],pc(a.gross_pct),a.first+" / "+a.second,a.triggers,pc(100*a.received/a.registered),fmt(a.fees),fmt(a.funding)]}),names[left])+
+ '<p class="note">金额以 USDT 计。成交量占比为已成交 BTC 数量除以申请量。资金费净付为负时表示净收入。</p>'+
+ '<h3>保留 '+names[left]+'，切换信号和预算</h3>'+table(h,["IW","IF","JW","JF"].map(p=>brief(p,row(left,g,p))),value("plan"));
+}
+
+
+const card=(l,v,h)=>"<div><dt>"+l+"</dt><dd>"+v+"</dd><small>"+h+"</small></div>";
+function time(){
+ const data=starts.flatMap(d=>["1","2"].map(c=>{
+  const a=row(left,select(d,c)),b=row(right,select(d,c));
+  return [d+(c==="1"?" 正常":" 双倍"),pc(a.net_pct),pc(a.annual_pct),pc(a.dd_pct),pc(b.annual_pct),inc(a.ending-b.ending,0),inc(a.closed_cny-b.closed_cny,0),a.cut!==undefined?inc(a.cut-b.cut,0):"—"];
+ }));
+ $("time").innerHTML="<h3>"+names[left]+" 相对 "+names[right]+" · 元</h3>"+
+ table(["独立起算","累计","年化","最大回撤","对照年化","期末差","已平差","截至 2025 年差"],data,value("start")+(value("cost")==="1"?" 正常":" 双倍"))+
+ '<p class="note">每行重新起算，两种成本下独立运行。前三列是加入品类后的整账表现，差额用加入后的结果减去对照。起算时间有重叠。上市前资金留在共池，可被其他品类占用。</p>';
+}
+function limits(){
+ const pct=n=>n==null?"未越线":pc(100*n);
+ const lines=(a,b)=>[names[a],...b(row(a))];
+ $("limits").innerHTML='<h3>开仓、加仓后的峰值</h3>'+table(["启用品类","保护距离 ≤ 8%","BTC 名义 ≤ 90%","总名义 ≤ 98%","商品开仓","美股开仓"],
+ arms.map(k=>lines(k,a=>[pct(a.peak_entry_risk),pct(a.peak_entry_btc),pct(a.peak_entry_gross),a.cm_opens,a.us_opens])),names[left])+
+ '<h3>持有途中 · 出现被动越线时</h3>'+table(["启用品类","保护距离峰值","BTC 越线峰值","总名义越线峰值","越线小时","持仓小时"],
+ arms.map(k=>lines(k,a=>[pct(a.risk_peak),pct(a.btc_peak),pct(a.gross_peak),fmt(a.tail_hours,0),fmt(a.active_hours,0)])),names[left])+
+ '<p class="note">价格和权益变化会使持仓越线。保护距离含浮盈回吐，无法保证亏损上限。越线不会立即强平，原有保护、减险与退出规则继续执行。小时按各户任一指标越线计一次。</p>'+
+ '<h3>商品和美股新仓审核</h3>'+table(["启用品类","申请","持仓已越线","计费后越线","BTC 在途封锁","已成交","7.35 原结果"],
+ arms.map(k=>lines(k,a=>[a.orders,a.passive,a.fee_count,a.shadow,a.fills,a.recovered?"中止后复算":"保持一致"])),names[left])+
+ '<p class="note">审核通过后仍需核对成交量。完整回放 512 户，原 91 户中止均可复现，421 户原有结果未变。共拦截 1,474 张申请，合并重复窗口后涉及 60 个场所、日期与标的组合。另有 265 张因 BTC 申请在途而封锁。</p>';
+}
+function older(key,map){
+ return table(["比较规则","累计","组合回撤","完整已平 · 元"],Object.entries(map).map(([tag,l])=>{
+ const v=g.old[key+"-"+tag];
+ return v?[l,pc(v.net_pct),pc(v.dd_pct),inc(v.closed_cny,0)]:[l,"缺历史","—","—"];}));
+}
+function cash(){
+ $("cash").innerHTML='<h3>沪深 · 股票和宽基预算</h3>'+older("736",{V:"原公告口径",R:"股票半额，基金可全用",H:"股基独立各半",C:"股票与宽基共享全额",F:"个股 5 万，宽基 15 万",E:"只做宽基"})+
+ '<h3>美股 · 品种选择</h3>'+older("736",{MW:"原版",MO:"暂停美股",MR:"按 60 日涨幅",MD:"按涨幅回撤比",TW:"原版紧量",TO:"暂停美股紧量",TR:"按 60 日涨幅紧量",TD:"按涨幅回撤比紧量"})+
+ '<p class="note">本页下方两组为独立对照。只跟随场所、起算日和成本，沿用原研究的成交假设，不能直接归因于上方的分钟执行方式。</p>';
+}
+function past(){
+ $("past").innerHTML='<p class="note">逐组只比较同一市场内的选项，以下随场所、起算日与费用切换，保留原研究的预算和执行约束。含失败试验。</p>'+
+ '<h3>7.32 · 持有与参与</h3>'+older("732",{O:"沪深原组合",K:"沪深盈利调节宽基",H:"沪深六成持有",BIW:"BTC 突破",BIN:"BTC 涨跌计数",MS:"美股周检",MO:"暂停美股",TS:"美股周检紧量",TO:"暂停美股紧量"})+
+ '<h3>7.33 · 风险预算</h3>'+older("733",{F:"沪深独立运行",T:"沪深利润转底仓",D:"沪深高预算单笔",P:"沪深分笔补足",BCW:"BTC 通道固定平均",BSW:"BTC 通道动态首仓",BCF:"BTC 距离固定平均",BSF:"BTC 距离动态首仓"})+
+ '<h3>7.34 · 执行时段</h3>'+older("734",{O:"沪深开盘参考",B:"沪深前收限价",BJW_O:"BTC 通道前五次",BJW_B:"BTC 通道分两段",BJF_O:"BTC 距离前五次",BJF_B:"BTC 距离分两段",MW:"商品原时段",MK:"商品改时段"});
+}
+function panel(){
+ const views={compare,time,limits,cash,past};
+ for(const id in views)$(id).hidden=id!==active;
+ views[active]();
+ for(const b of document.querySelectorAll("nav button"))b.setAttribute("aria-pressed",b.dataset.view===active);
+}
+function plot(){
+ const gap=mode==="gap";
+ series=gap?[[0,...x.series.map((v,i)=>v-y.series[i])],Array(g.days.length+1).fill(0)]:[x,y].map(a=>[668000,...a.series]);
+ $("charttitle").innerHTML=(gap?"加入品类后的累计差额":"月末权益")+" <small>万元</small>";
+ $("legend").innerHTML='<span><i class="key"></i>'+(gap?names[left]+" 减 "+names[right]:names[left])+'</span><span><i class="key ref"></i>'+(gap?"零线":names[right])+'</span>';
+ for(const b of document.querySelectorAll("[data-chart]"))b.setAttribute("aria-pressed",b.dataset.chart===mode);
+ chart();
+}
+
+function chart(){
+ const $svg=$("chart"),w=$svg.clientWidth,h=$svg.clientHeight;
+ if(w<1)return;
+ const l=w<450?43:55,r=w-11,t=19,end=h-27,n=g.days.length,sel=Number($("scrub").value);
+ const all=series.flat(),hi=Math.max(...all),lo=Math.min(...all),padded=Math.max(1000,(hi-lo)*.08);
+ const bottom=Math.floor((lo-padded)/1000)*1000;
+ const step=Math.max(1000,Math.ceil((hi+padded-bottom)/4/1000)*1000);
+ const px=q=>l+(r-l)*q/n,py=v=>end-(end-t)*(v-bottom)/(step*4);
+
+ const label=(x,y,v,anchor="start")=>'<text x="'+x+'" y="'+y+'" fill="#546b7c" font-size="12" text-anchor="'+anchor+'">'+v+"</text>";
+ const line=(x1,y1,x2,y2,c)=>'<path d="M'+x1+' '+y1+'L'+x2+' '+y2+'" stroke="'+c+'" fill="none"/>';
+ const path=s=>s.map((v,i)=>(i?"L":"M")+px(i).toFixed(2)+" "+py(v).toFixed(2)).join("");
+ let html='<defs><linearGradient id="shade" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#16796b" stop-opacity=".16"/><stop offset="1" stop-color="#16796b" stop-opacity=".01"/></linearGradient></defs>';
+ for(let i=0;i<=4;i++){
+  const val=bottom+i*step,yy=py(val);
+  html+=line(l,yy,r,yy,"#dde5e8")+label(l-7,yy+4,+(val/10000).toFixed(1),"end");
+ }
+ const ticks=w<470?2:w<670?3:5;
+ for(let i=0;i<=ticks;i++){
+  const index=Math.round(n*i/ticks);
+  const stamp=index?g.days[index-1].slice(0,7):$("start").value.slice(0,7);
+  html+=label(px(index),h-4,stamp,i===0?"start":i===ticks?"end":"middle");
+ }
+ if(mode!=="gap")html+='<path d="'+path(series[0])+" L"+r+" "+end+" L"+l+" "+end+'Z" fill="url(#shade)"/>';
+ html+='<path d="'+path(series[0])+'" stroke="#00695e" stroke-width="2.6" fill="none"/>';
+ html+='<path d="'+path(series[1])+'" stroke="#355c96" stroke-width="2.2" stroke-dasharray="5 4" fill="none"/>';
+ $svg.setAttribute("viewBox","0 0 "+w+" "+h);
+ $svg.innerHTML=html+'<g id="mark"></g>';
+ function read(i){
+  const [m,u]=series.map(s=>s[i]);
+  $("mark").innerHTML=line(px(i),t,px(i),end,"#9aadb9")+[m,u].map((z,j)=>'<circle cx="'+px(i)+'" cy="'+py(z)+'" r="4.7" fill="'+["#00695e","#355c96"][j]+'" stroke="#fff" stroke-width="1.5"/>').join("");
+  const date=i?g.days[i-1]:"起算前";
+  const a=i?x.series[i-1]:668000,b=i?y.series[i-1]:668000;
+  $("readout").innerHTML='<strong>'+date+'</strong><span>'+names[left]+'　'+fmt(a)+'</span><span>'+names[right]+'　'+fmt(b)+'</span><span>差额 '+inc(a-b)+' 元</span>';
+  $("scrub").setAttribute("aria-valuetext",date+"，累计差额 "+signed(a-b)+" 元");
+ }
+ read(sel);
+ $("scrub").oninput=()=>read(Number($("scrub").value));
+ $svg.onpointerdown=$svg.onpointermove=e=>{
+  if(e.pointerType==="touch"&&e.type!=="pointerdown"&&!e.buttons)return;
+  let rel=e.clientX-$svg.getBoundingClientRect().left;
+  const i=Math.max(0,Math.min(n,Math.round((rel-l)*n/(r-l))));
+  $("scrub").value=i;read(i);
+ };
+}
+
+
+function update(){
+ g=select();
+ [left,right]=value("pair").split("-");
+ x=row(left);y=row(right);
+ code=value("plan")+"-"+value("volume")+"-"+value("pair");
+ const market=left.replace("B","").replace(right.slice(1),"");
+ const title=market==="C"?"商品":"美股";
+ $("cards").innerHTML=card(names[left]+" · 累计收益",pc(x.net_pct),"年化 "+pc(x.annual_pct))+
+ card("组合最大回撤",pc(x.dd_pct),"境外共池 "+pc(x.off_dd_pct))+
+ card("完整已平",ten(x.closed_cny)+" 万元","未完周期 "+ten(x.open_cny)+" 万元")+
+ card("加入"+title+"后净差",inc(x.ending-y.ending,0)+" 元","完整已平差 "+signed(x.closed_cny-y.closed_cny,0)+" 元");
+ $("versus").textContent=names[left]+" 对比 "+names[right];
+ $("caution").innerHTML='<b>'+value("plan")+'　</b>对照累计 '+pc(y.net_pct)+'，年化 '+pc(y.annual_pct)+'。加入'+title+'后，整账累计变化 '+signed(x.net_pct-y.net_pct)+' 个百分点。'+(x.cut!==undefined?"截至 2025 年末，差额为 "+signed(x.cut-y.cut,0)+" 元。":"本组从 2026 年起算。");
+ $("delta").innerHTML=bars([["BTC 差额",7.2*(x.BTC01-y.BTC01)],["商品差额",7.2*(x.CM01-y.CM01)],["美股差额",7.2*(x.US01-y.US01)],["共池合计 · 元",x.ending-y.ending]]);
+ $("scrub").max=g.days.length;$("scrub").value=g.days.length;
+ plot();panel();
+}
+for(const b of document.querySelectorAll("[data-chart]"))b.onclick=()=>{mode=b.dataset.chart;plot()};
+for(const b of document.querySelectorAll("nav button"))b.onclick=()=>{active=b.dataset.view;panel()};
+for(const pick of document.querySelectorAll("select"))pick.onchange=update;
+$("csv").onclick=()=>{
+ const site=value("venue"),start=value("start"),cost=value("cost");
+ const rows=[["场所","独立起算","成本倍数","日期","策略与量档","加入后品类","对照品类","加入后权益元","对照权益元","差额元"],
+ ...g.days.map((d,i)=>[site,start,cost,d,value("plan")+"-"+value("volume"),left,right,x.series[i].toFixed(3),y.series[i].toFixed(3),(x.series[i]-y.series[i]).toFixed(3)])];
+ const object=URL.createObjectURL(new Blob(["\uFEFF"+rows.map(r=>r.join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"}));
+ const link=document.createElement("a");link.href=object;link.download=[site,start,cost+"x",code].join("-")+".csv";link.click();setTimeout(()=>URL.revokeObjectURL(object),2000);
+};
+update();new ResizeObserver(chart).observe($("chart"));
+</script>
+</body>
+</html>

@@ -126,6 +126,13 @@ def build_pools74_router(cfg: AppConfig) -> APIRouter:
             raise HTTPException(404, "未找到 7.31 分钟执行对照")
         return FileResponse(page, media_type="text/html")
 
+    @router.get("/report736")
+    def pools736_report():
+        page = ROOT.parent / "2026-12-30-被动超限与新仓准入" / "被动超限与新仓准入.html"
+        if not page.is_file():
+            raise HTTPException(404, "未找到 7.36 新仓准入对照")
+        return FileResponse(page, media_type="text/html")
+
     @router.get("/{filename}")
     def pools74_download(filename: str):
         if filename not in FILES or not (ROOT / filename).is_file():

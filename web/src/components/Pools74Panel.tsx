@@ -4,6 +4,7 @@ import { api, type LiquidityBook76, type Pool74Book, type Pools74Status, type Us
 import type { DisplayTimezone } from "../types/navigation";
 import { fmtNum, fmtPct, fmtSignedNum, MARKET_LABELS } from "../utils/format";
 import { displayCode } from "../utils/labels";
+import { Allocation736Panel } from "./Allocation736Panel";
 import { Minute731Panel } from "./Minute731Panel";
 import { Permit723Panel } from "./Permit723Panel";
 import { Budget718Panel } from "./Budget718Panel";
@@ -328,6 +329,7 @@ export function Pools74Panel({ tz }: { tz: DisplayTimezone }) {
           {rest.map(b => b && <Book key={b.id} book={b} tz={tz} />)}
         </>}
       </>}
+      <Allocation736Panel snapshot={snapshot} tz={tz} failed={failed} />
       <Minute731Panel snapshot={snapshot} tz={tz} failed={failed} />
       <Permit723Panel snapshot={snapshot} tz={tz} failed={failed} />
       <Budget718Panel snapshot={snapshot} tz={tz} failed={failed} />

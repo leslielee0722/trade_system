@@ -285,6 +285,27 @@ def _public(state, version, now):
         ):
             result["minute_error"] = True
             msgs.append("分钟成交对照未通过本次核验，保留上次记录并暂停展示。")
+    if swaps and (swaps.get("allocation_error") or "allocation_study" in swaps):
+        from quant_system.strategies.pools74 import allocation
+
+        try:
+            if (
+                swaps.get("allocation_error")
+                or "swaps" in state["failed"]
+                or swaps["allocation_study"]["cursor"] != swaps["cursor"]
+            ):
+                raise ValueError("Unavailable allocation comparison")
+            result["allocation_study"] = allocation.summary(swaps["allocation_study"])
+        except (
+            TypeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            AttributeError,
+        ):
+            result["allocation_error"] = True
+            msgs.append("三市资金对照未通过本次核验，保留上次记录并暂停展示。")
     if result.get("depth_study"):
         from quant_system.strategies.pools74 import observation
 

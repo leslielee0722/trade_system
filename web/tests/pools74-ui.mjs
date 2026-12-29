@@ -73,6 +73,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.10 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.10 report</h1>"});
   });
+  await page.context().route(api + "/report736", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.36 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.36 report</h1>"});
+  });
   await page.context().route(api + "/report731", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.31 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.31 report</h1>"});
@@ -124,7 +128,7 @@ try {
   const checkReports = async () => {
     const links = panel.getByRole("link");
     const paths = await links.evaluateAll(nodes => nodes.map(link => link.href).sort());
-    assert.deepEqual(paths, ["","710","711","713","715","718","723","727","731","75","76","77","78","79"].map(id => api + "/report" + id));
+    assert.deepEqual(paths, ["","710","711","713","715","718","723","727","731","736","75","76","77","78","79"].map(id => api + "/report" + id));
   };
   await page.goto(base + "/?page=research");
   await panel.getByText("已更新", {exact:true}).waitFor();
@@ -901,6 +905,70 @@ try {
     "已有 BTC 申请，尚未确认任何模拟成交。");
   assert.equal(await minute.getByRole("meter").getAttribute("aria-valuenow"),"0");
   assert.equal(await metrics731.count(),0);
+  const alloc=panel.getByRole("region",{name:"三市资金对照",exact:true});
+  const open736=alloc.getByRole("link",{name:"7.32–7.36 资金与收益"});
+  const [tab736]=await Promise.all([page.waitForEvent("popup"),open736.press("Enter")]);
+  await tab736.getByRole("heading",{name:"Mock 7.36 report"}).waitFor();
+  assert.equal(tab736.url(),api+"/report736");
+  assert(await tab736.evaluate(()=>window.opener===null));
+  await tab736.close();
+  const fundRows = ["IW","IF","JW","JF"].flatMap((g,j)=>["BCU","BC","BU","B"].map((arm,k)=>{
+    const btc=(j+1)*[150,170,140,165][k],coin=k===3;
+    return {...seat(g+"S2_"+arm,btc,[75,80,0,0][k],[-45,0,-30,0][k],100+20*k,5+j),
+      first:1,second:0,orders:3,completed:2,full:1,children:7,conflicts:coin?0:1,registered:4,received:3,
+      gross_pct:coin?45:73,btc_pct:45,risk_pct:4,protected:0,pending_stop:false,
+      proposals:coin?0:11,opened:coin?0:2,blocked_new:coin?0:3,blocked_fees:coin?0:1,
+      blocked_existing:coin?0:2,last_block:coin?null:"2026-12-20"};
+  })).reverse();
+  const fundData=(changes={})=>({...withMinute(),allocation_study:{...withMinute().minute_study,
+    version:"7.36",books:fundRows,...changes}});
+  const ok736="整账净利差含未平仓，等于美股自身净利加其他品类变化。完整已平差只看已结束的周期。";
+  await update(fundData(),ok736);
+  const diff736=alloc.locator(".cap713-main dd");
+  const risk736=alloc.getByRole("combobox",{name:"BTC 方向与预算"});
+  const pair736=alloc.getByRole("combobox",{name:"资金对照"});
+  assert.deepEqual(await diff736.allTextContents(),["−110.00","−45.00","−65.00","−20.00"]);
+  for(const [j,regime] of ["IW","IF","JW","JF"].entries()){
+    await risk736.selectOption(regime);
+    for(const [k,[i,b,field]] of [[0,1,"us"],[0,2,"commodity"],[2,3,"us"],[1,3,"commodity"]].entries()){
+      await pair736.selectOption(String(k));
+      const accounts=fundRows.filter(b=>b.id.startsWith(regime)).reverse();
+      const gap=accounts[i].equity-accounts[b].equity;
+      const num=x=>x>0?"+"+x.toFixed(2):x.toFixed(2).replace("-", "−");
+      assert.deepEqual(await diff736.allTextContents(),[gap,accounts[i][field],gap-accounts[i][field],accounts[i].closed-accounts[b].closed].map(num),"pair "+j+" / "+k);
+    }
+  }
+  await pair736.selectOption("0");
+  await alloc.locator("summary").press("Enter");
+  assert.equal(await alloc.locator(".cap713-row").count(),4);
+  for(const width of [1440,1200,1024,960,768,761,760,650,470,420,390,375,360,350,320]){
+    await page.setViewportSize({width,height:1950});
+    assert(await alloc.evaluate(el=>document.documentElement.scrollWidth<=innerWidth+1 &&
+      [el,...el.querySelectorAll("dt,dd,dl,.cap713-row,.permit723-signal,select")].every(n=>n.scrollWidth<=n.clientWidth+2)),"Allocation overflow "+width);
+    for(const el of [risk736,pair736,open736]){
+      const box=await el.boundingBox();
+      assert(box.x>=0 && box.x+box.width<=width+1 && box.height>=(width<=760?44:32));
+    }
+    if(screens && [1440,390,320].includes(width))await alloc.screenshot({path:screens+"/pools736-"+width+".png",animations:"disabled"});
+  }
+  await alloc.locator("summary").press("Enter");
+  const change736=patch=>fundRows.map(b=>b.id==="JFS2_BCU"?{...b,...patch}:b);
+  for(const changes of [{version:"7.31"},{books:fundRows.slice(1)},{books:change736({blocked_existing:4})},
+      {books:change736({blocked_fees:3})},{books:change736({proposals:2})},{books:change736({btc_pct:90})},
+      {books:change736({last_block:"2026-12-10"})},{books:change736({last_block:"2026-12-31"})},
+      {books:fundRows.map(b=>b.id==="JFS2_B"?{...b,us:2,btc:b.btc-2}:b)}]){
+    await update(fundData(changes),"三市资金对照未通过核验，已隐藏差额。");
+    assert.equal(await diff736.count(),0);
+    assert.equal(await metrics731.count(),4);
+    await update(fundData(),ok736);
+  }
+  await update({...fundData(),allocation_error:true},"资金对照已延后，保留先前账户记录。");
+  await update({...fundData(),status:"stale"},"三市资金对照已过期，以下仅为上次记录。");
+  await risk736.selectOption("JF");
+  await update(fundData({books:change736({gross_pct:99,btc_pct:91})}),"持仓变动后已超过新增额度。减仓和保护仍生效，下一次申请将重新核算。");
+  const fresh736=fundRows.map(b=>({...fresh731[0],id:b.id,proposals:0,opened:0,blocked_new:0,blocked_fees:0,blocked_existing:0,btc_pct:0,last_block:null}));
+  await update(fundData({books:fresh736}),"两组均无模拟成交，等待首个可比较的交易机会。");
+  assert.equal(await diff736.count(),0);
   const idle78 = combos.map(({id}) => ({id,...unfilled,cm_opens:0,probe_cuts:0}));
   await update(withCombo(idle78),"此范围尚无模拟成交，暂不能判断增收。");
   assert.equal(await hm.count(),0);

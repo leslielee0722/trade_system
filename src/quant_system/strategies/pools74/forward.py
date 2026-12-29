@@ -8,7 +8,17 @@ from datetime import UTC, datetime, timedelta
 from functools import cache
 from math import isclose
 
-from . import budgets, capital, channels, combo, depth, minute, paired, permits
+from . import (
+    allocation,
+    budgets,
+    capital,
+    channels,
+    combo,
+    depth,
+    minute,
+    paired,
+    permits,
+)
 from .quotes import PublicTape, daily
 from .swaps import LABELS, NAMES, B, C, Pool, Signal, U
 
@@ -183,21 +193,29 @@ def advance(
                 tape,
                 permit_day,
             )
-        if ((not history or permit_history) and hasattr(tape, "minute_hour")) or (
-            previous and "minute_study" in previous
-        ):
-            comparison = _study("minute", now, comparison, previous, tape, permit_day)
+
+        @cache
+        def minute_hour(at, through, quote):
+            return tape.minute_hour(at, through, quote)
+
+        for branch in ("minute", "allocation"):
+            if ((not history or permit_history) and hasattr(tape, "minute_hour")) or (
+                previous and branch + "_study" in previous
+            ):
+                comparison = _study(
+                    branch, now, comparison, previous, tape, permit_day, minute_hour
+                )
         return comparison
     finally:
         tape.close()
 
 
-def _minute_reader(tape, at, through, quotes):
-    # All twenty independent alternatives observe a single immutable, closed hour.
+def _minute_reader(tape, at, through, quotes, minute_hour=None):
+    # Both groups of independent alternatives observe a single immutable, closed hour.
     # Do not fetch again during a partial replay or consult another symbol.
     @cache
     def load():
-        return tape.minute_hour(at, through, quotes[minute.BTC])
+        return (minute_hour or tape.minute_hour)(at, through, quotes[minute.BTC])
 
     def read(day, hour, quote):
         if (day, hour, quote) != (at.date().isoformat(), at.hour, quotes[minute.BTC]):
@@ -207,14 +225,14 @@ def _minute_reader(tape, at, through, quotes):
     return read
 
 
-def _study(branch, now, state, previous, tape, get_day):
+def _study(branch, now, state, previous, tape, get_day, minute_hour=None):
     old = previous or {}
     name = branch + "_study"
     error = branch + "_error"
     evidence = branch + "_evidence"
     saved = old.get(name)
     if not hasattr(tape, "capacity") or (
-        branch == "minute" and not hasattr(tape, "minute_hour")
+        branch in ("minute", "allocation") and not hasattr(tape, "minute_hour")
     ):
         if name in old:
             return {**state, name: saved, error: True, evidence: old.get(evidence, [])}
@@ -227,6 +245,7 @@ def _study(branch, now, state, previous, tape, get_day):
         "budget": budgets,
         "permit": permits,
         "minute": minute,
+        "allocation": allocation,
     }[branch]
     paired_entries = branch == "combo"
     try:
@@ -246,8 +265,10 @@ def _study(branch, now, state, previous, tape, get_day):
             attribution=branch == "capital",
             channel=branch == "channel",
             budget=branch == "budget",
-            permit=branch in ("permit", "minute"),
-            staged=branch == "minute",
+            permit=branch in ("permit", "minute", "allocation"),
+            staged=branch in ("minute", "allocation"),
+            allocated=branch == "allocation",
+            minute_hour=minute_hour,
         )
         experiment.summary(latest)
     except Exception as exc:  # noqa: BLE001 - restore each group independently
@@ -282,6 +303,8 @@ def _advance(
     budget=False,
     permit=False,
     staged=False,
+    allocated=False,
+    minute_hour=None,
 ):
     roles = paired.ROLES if matched else {k: k for k in LABELS}
     factory = Pool
@@ -305,7 +328,13 @@ def _advance(
             version, roles, factory = budgets.VERSION, budgets.PLANS, budgets.BudgetPool
         if permit:
             version, roles, factory = permits.VERSION, permits.PLANS, permits.PermitPool
-        if staged:
+        if allocated:
+            version, roles, factory = (
+                allocation.VERSION,
+                allocation.PLANS,
+                allocation.AllocationPool,
+            )
+        elif staged:
             version, roles, factory = minute.VERSION, minute.PLANS, minute.MinutePool
     through = now.replace(minute=0, second=0, microsecond=0)
     if previous is None:
@@ -322,7 +351,9 @@ def _advance(
             channels.summary(previous)
         if budget:
             budgets.summary(previous)
-        if staged:
+        if allocated:
+            allocation.summary(previous)
+        elif staged:
             minute.summary(previous)
         elif permit:
             permits.summary(previous)
@@ -391,7 +422,9 @@ def _advance(
             if limited:
                 volumes = {k: tape.capacity(k[1], cursor) for k in keys if k[0] != B}
             if staged:
-                minute_reader = _minute_reader(tape, cursor, through, quotes)
+                minute_reader = _minute_reader(
+                    tape, cursor, through, quotes, minute_hour
+                )
             for role, p in zip(roles, pools, strict=True):
                 if staged:
                     p.minute_source = minute_reader

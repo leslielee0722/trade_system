@@ -1,0 +1,2 @@
+market_id,exchange,code,reserved_7,date_raw,category_raw,category_name,c1_float,c2_float,c3_float,c4_float,cash_per_10_shares,rights_issue_price,bonus_shares_per_10,rights_shares_per_10,raw_record_hex,source_seq
+1,SH,600005,0,20110407,1,除权除息,0,3.7000000476837,0,3,0,3.7000000476837,0,3,013630303030350047dc32010100000000cdcc6c400000000000004040,128594

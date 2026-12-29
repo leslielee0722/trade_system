@@ -1437,6 +1437,48 @@ function channelData(data: Pools74Status) {
   return { channel_study: { ...s, books }, channelInvalid: false };
 }
 
+const budgetIds = ["W2","B2","N2","J2","W1","B1","N1","J1","W0","B0","N0","J0"] as const;
+
+export interface BudgetBook718 extends Omit<ChannelBook714,"id"> {
+  id: typeof budgetIds[number];
+}
+export interface BudgetStudy718 extends Pick<ChannelStudy714,
+  "start" | "as_of" | "initial" | "limit_pct" | "currency" | "days" | "signal_day"> {
+  version: "7.18";
+  books: BudgetBook718[];
+}
+
+function budgetData(data: Pools74Status) {
+  const s = data.budget_study;
+  const empty = { budget_study: undefined, budgetInvalid: false };
+  const invalid = { budget_study: undefined, budgetInvalid: true };
+  if (data.budget_error === true) return empty;
+  if (data.budget_error !== undefined && data.budget_error !== false) return invalid;
+  if (s == null) return empty;
+  const at = stamp(s.as_of), from = stamp(s.start), now = stamp(data.as_of);
+  const count = (x: number) => Number.isSafeInteger(x) && x >= 0;
+  if (s.version !== "7.18" || s.currency !== "USDT" || s.limit_pct !== 1 || s.initial !== 65000 ||
+      ![at,from,now].every(Number.isFinite) || at % 3_600_000 !== 0 || at > now || from > now || from - at >= 3_600_000 ||
+      !count(s.days) || s.days !== Math.floor(at / 86400000) - Math.floor(from / 86400000) ||
+      s.signal_day !== new Date(at - 86_400_000).toISOString().slice(0,10) ||
+      !Array.isArray(s.books) || s.books.length !== budgetIds.length) return invalid;
+  const books = budgetIds.map(id => s.books.find(b => b?.id === id)!);
+  for (const b of books) {
+    if (!b || typeof b.halted !== "boolean" ||
+        ![b.equity,b.closed,b.fees,b.funding,b.dd_pct,b.queued_usdt,b.btc,b.commodity,b.us].every(Number.isFinite) ||
+        b.equity <= 0 || b.fees < 0 || b.dd_pct < 0 || b.dd_pct >= 100 || (!s.days && b.dd_pct) ||
+        ![b.cycles,b.fills,b.adds,b.first,b.second,b.waiting].every(count) ||
+        b.adds !== b.first + b.second || b.second > b.first ||
+        (b.id.endsWith("0") && b.adds) || (b.id.endsWith("1") && b.second) ||
+        b.fills < b.cycles * 2 + b.adds + b.waiting || b.queued_usdt < 0 ||
+        (b.waiting === 0) !== (b.queued_usdt === 0) || (!b.cycles && Math.abs(b.closed) > 1e-6) ||
+        Math.abs((b.equity - 65000) - (b.btc + b.commodity + b.us)) > 1e-6 ||
+        (at <= from && b.fills) || (!b.fills && (b.halted || b.equity !== 65000 ||
+        [b.btc,b.commodity,b.us,b.dd_pct,b.fees,b.funding].some(x => x !== 0)))) return invalid;
+  }
+  return {budget_study: {...s, books}, budgetInvalid: false};
+}
+
 export interface Pools74Status {
   version: "7.4";
   mode: "shadow";
@@ -1461,6 +1503,9 @@ export interface Pools74Status {
   channel_study?: ChannelStudy714;
   channel_error?: boolean;
   channelInvalid?: boolean;
+  budget_study?: BudgetStudy718;
+  budget_error?: boolean;
+  budgetInvalid?: boolean;
 }
 
 async function getPools74(controller: AbortController): Promise<Pools74Status> {
@@ -1487,7 +1532,7 @@ async function getPools74(controller: AbortController): Promise<Pools74Status> {
   // A bad optional comparison must not hide the independently validated 7.4 books.
   const invalid = data.us_study != null && !validUsStudy(data.us_study, data.as_of);
   const us_study = invalid ? undefined : data.us_study;
-  const result = { ...data, ...depthData(data), ...comboData(data), ...capitalData(data), ...channelData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
+  const result = { ...data, ...depthData(data), ...comboData(data), ...capitalData(data), ...channelData(data), ...budgetData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
   const audit = data.liquidity;
   if (audit == null) return result;
   const cutoff = stamp(audit.as_of);

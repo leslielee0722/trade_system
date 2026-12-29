@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from math import isclose
 
-from . import capital, channels, combo, depth, paired
+from . import budgets, capital, channels, combo, depth, paired
 from .quotes import PublicTape, daily
 from .swaps import LABELS, NAMES, B, C, Pool, Signal, U
 
@@ -149,7 +149,7 @@ def advance(
                 comparison = previous
             else:
                 comparison = dict(main, us_study=comparison, study_error=False)
-        for branch in ("depth", "combo", "capital"):
+        for branch in ("depth", "combo", "capital", "budget"):
             comparison = _study(branch, now, comparison, previous, tape, get_day)
         if not history or channel_history or (previous and "channel_study" in previous):
             comparison = _study("channel", now, comparison, previous, tape, channel_day)
@@ -173,6 +173,7 @@ def _study(branch, now, state, previous, tape, get_day):
         "combo": combo,
         "capital": capital,
         "channel": channels,
+        "budget": budgets,
     }[branch]
     paired_entries = branch == "combo"
     try:
@@ -191,6 +192,7 @@ def _study(branch, now, state, previous, tape, get_day):
             combined=paired_entries,
             attribution=branch == "capital",
             channel=branch == "channel",
+            budget=branch == "budget",
         )
         experiment.summary(latest)
     except Exception as exc:  # noqa: BLE001 - restore each group independently
@@ -222,6 +224,7 @@ def _advance(
     combined=False,
     attribution=False,
     channel=False,
+    budget=False,
 ):
     roles = paired.ROLES if matched else {k: k for k in LABELS}
     factory = Pool
@@ -241,6 +244,8 @@ def _advance(
                 channels.PLANS,
                 channels.ChannelPool,
             )
+        if budget:
+            version, roles, factory = budgets.VERSION, budgets.PLANS, budgets.BudgetPool
     through = now.replace(minute=0, second=0, microsecond=0)
     if previous is None:
         start, cursor = now, through
@@ -254,6 +259,8 @@ def _advance(
     else:
         if channel:
             channels.summary(previous)
+        if budget:
+            budgets.summary(previous)
         start = datetime.fromisoformat(previous["start"])
         cursor = datetime.fromisoformat(previous["cursor"])
         if (

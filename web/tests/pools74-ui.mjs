@@ -73,6 +73,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.10 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.10 report</h1>"});
   });
+  await page.context().route(api + "/report718", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.18 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.18 report</h1>"});
+  });
   await page.context().route(api + "/report715", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.15 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.15 report</h1>"});
@@ -108,7 +112,7 @@ try {
   const checkReports = async () => {
     const links = panel.getByRole("link");
     const paths = await links.evaluateAll(nodes => nodes.map(link => link.href).sort());
-    assert.deepEqual(paths, ["","710","711","713","715","75","76","77","78","79"].map(id => api + "/report" + id));
+    assert.deepEqual(paths, ["","710","711","713","715","718","75","76","77","78","79"].map(id => api + "/report" + id));
   };
   await page.goto(base + "/?page=research");
   await panel.getByText("已更新", {exact:true}).waitFor();
@@ -714,6 +718,58 @@ try {
   const idle714=all714.map(b=>({...b,...unfilled,cycles:0,first:0,second:0,btc:0,us:0,commodity:0}));
   await update(comparison({books:idle714}),"此范围暂无模拟成交，暂不能判断滚仓效果。");
   assert.equal(await paired.count(),0);
+  const budget = panel.getByRole("region",{name:"首仓预算与滚仓",exact:true});
+  const open718 = budget.getByRole("link",{name:"7.16–7.18 历史对照"});
+  assert.equal(await open718.getAttribute("rel"),"noopener noreferrer");
+  const [newReport]=await Promise.all([page.waitForEvent("popup"),open718.press("Enter")]);
+  await newReport.getByRole("heading",{name:"Mock 7.18 report"}).waitFor();
+  assert.equal(newReport.url(),api+"/report718");
+  assert(await newReport.evaluate(()=>window.opener===null));
+  await newReport.close();
+  const books718=[2,1,0].flatMap(n=>["W","B","N","J"].map((k,j)=>({
+    ...seat(k+n, [10,45,12,55][j]*(n+1),[30,28,12,11][j],-7,80+j,6+j),
+    first:Number(n>0),second:Number(n>1),adds:n
+  }))).reverse();
+  const budgetPayload={version:"7.18",currency:"USDT",limit_pct:1,initial:65000,start:study.start,as_of:at,
+    days:16,signal_day:"2026-12-27",books:books718};
+  const sampled=(changes={})=>({...comparison(),budget_study:{...budgetPayload,...changes}});
+  const sizeOK="与原预算相比的净利变化，单位 USDT";
+  const cards718=budget.locator(".cap713-main dd");
+  await update(sampled(),sizeOK);
+  assert.deepEqual(await cards718.allTextContents(),["+103.00","−12.00","+116.00","+3.00 个百分点"]);
+  const mode718=budget.getByRole("combobox",{name:"BTC 盈利追加"});
+  await mode718.selectOption("1");
+  assert.equal(await cards718.nth(2).innerText(),"+71.00");
+  await mode718.selectOption("2");
+  assert.equal(await cards718.nth(2).innerText(),"+26.00");
+  await mode718.selectOption("0");
+  await budget.locator("summary").press("Enter");
+  assert.equal(await budget.locator(".cap713-row").count(),4);
+  for (const width of [1440,1200,1024,960,768,760,650,470,390,375,350,320]) {
+    await page.setViewportSize({width,height:1780});
+    assert(await budget.evaluate(el=>document.documentElement.scrollWidth<=innerWidth+1 && [el,...el.querySelectorAll("dt,dd,dl,.cap713-row")].every(n=>n.scrollWidth<=n.clientWidth+2)),"Budget comparison overflow "+width);
+    for(const el of [mode718,open718]){
+      const box=await el.boundingBox();
+      assert(box.x>=0 && box.x+box.width<=width && box.height>=(width<=760?44:32));
+    }
+    if(screens && [1440,390,320].includes(width))await budget.screenshot({path:screens+"/pools718-"+width+".png",animations:"disabled"});
+  }
+  await budget.locator("summary").press("Enter");
+  for (const bad of [{version:"7.14"},{signal_day:"2026-12-28"},{days:5},{currency:"CNY"},{limit_pct:2},{initial:5},
+    {books:[...books718.slice(1),books718[1]]},{books:null},{books:[]},{as_of:"2026-12-28T22:05:00Z"},
+    ...[{equity:3},{closed:null},{adds:3},{halted:1},{first:-1},{fees:-1},{adds:1,first:1},{waiting:1}].map(fields=>({
+      books:books718.map(b=>b.id==="J0"?{...b,...fields}:b)
+    }))]){
+    await update(sampled(bad),"预算对照未通过核验，已隐藏本次差额。");
+    assert.equal(await cards718.count(),0);
+    assert.equal(await paired.count(),1);
+    await update(sampled(),sizeOK);
+  }
+  await update({...sampled(),budget_error:true},"预算对照本次延后，其他模拟独立更新。");
+  await update({...sampled(),status:"stale"},"预算数据已过期，以下仅为上次记录。");
+  const vacant=books718.map(b=>({...b,...unfilled,cycles:0,first:0,second:0,btc:0,us:0,commodity:0}));
+  await update(sampled({books:vacant}),"当前层级尚无模拟成交，等待首次入场。");
+  assert.equal(await cards718.count(),0);
   const idle78 = combos.map(({id}) => ({id,...unfilled,cm_opens:0,probe_cuts:0}));
   await update(withCombo(idle78),"此范围尚无模拟成交，暂不能判断增收。");
   assert.equal(await hm.count(),0);

@@ -127,6 +127,10 @@ class DepthPool(Pool):
         else:
             self._queue(key, reason, self.stamp)
 
+    def _entry_risk(self, market, equity):
+        """Cash at risk on a non-BTC reservation before the pool-wide cap."""
+        return 0.02 * equity / RULES[market].seats
+
     def _bids(self, prior, quotes, volume):
         """Use only prior signals, prior turnover and opening quotes for reservations."""
         seats = {
@@ -159,7 +163,7 @@ class DepthPool(Pool):
             ):
                 continue
             fee = rule.cost * self.cost
-            budget = min(0.02 * equity / rule.seats, 0.08 * equity - risk)
+            budget = min(self._entry_risk(m, equity), 0.08 * equity - risk)
             available = min(
                 volume[key][0] * RATE,
                 s.cap,

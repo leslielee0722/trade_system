@@ -288,6 +288,7 @@ def test_publications_require_dashboard_auth_and_only_serve_archived_files(
             "/report711",
             "/report713",
             "/report715",
+            "/report718",
         ):
             assert c.get(path + suffix).status_code == 401
         view = c.get(path, auth=auth)
@@ -330,6 +331,10 @@ def test_publications_require_dashboard_auth_and_only_serve_archived_files(
         assert entry.status_code == 200 and "滚仓与首仓敏感性 · 7.15" in entry.text
         assert "__ARCHIVE715__" not in entry.text and "漏掉一笔" in entry.text
         assert c.post(path + "/report715", auth=auth).status_code == 405
+        risk = c.get(path + "/report718", auth=auth)
+        assert risk.status_code == 200 and "风险预算与滚仓归因 · 7.18" in risk.text
+        assert "__ARCHIVE718__" not in risk.text and "等风险" in risk.text
+        assert c.post(path + "/report718", auth=auth).status_code == 405
         links = re.findall('href="([^"]+)"', chart.text)
         assert len(links) == 6
         for link in links:

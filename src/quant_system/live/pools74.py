@@ -222,6 +222,27 @@ def _public(state, version, now):
         ):
             result["channel_error"] = True
             msgs.append("滚仓层级对照本次未能对齐，保留旧记录，暂停展示差额。")
+    if swaps and (swaps.get("budget_error") or "budget_study" in swaps):
+        from quant_system.strategies.pools74 import budgets
+
+        try:
+            if (
+                swaps.get("budget_error")
+                or "swaps" in state["failed"]
+                or swaps["budget_study"]["cursor"] != swaps["cursor"]
+            ):
+                raise ValueError("Unavailable budget comparison")
+            result["budget_study"] = budgets.summary(swaps["budget_study"])
+        except (
+            TypeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            AttributeError,
+        ):
+            result["budget_error"] = True
+            msgs.append("首仓预算对照本次未能对齐，保留旧记录，暂停展示差额。")
     if result.get("depth_study"):
         from quant_system.strategies.pools74 import observation
 

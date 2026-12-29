@@ -1,0 +1,3 @@
+cost,pass,main_both,months,positive,closed,both,median,median_closed,worst,best,dd_lower,prior_halt,new_halt,omit_halt,omit_both,omit_median,notice_both
+1,False,1,84,51,51,51,1824.914675,1628.9596375,-3924.6006,23841.319875,0,0,0,0,25,-2354.0110875,51
+2,False,1,84,51,49,49,1581.6341749999,1290.98025,-4231.1763999999,23404.97565,0,8,0,1,23,-2504.553125,49

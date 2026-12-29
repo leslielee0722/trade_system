@@ -243,6 +243,27 @@ def _public(state, version, now):
         ):
             result["budget_error"] = True
             msgs.append("首仓预算对照本次未能对齐，保留旧记录，暂停展示差额。")
+    if swaps and (swaps.get("permit_error") or "permit_study" in swaps):
+        from quant_system.strategies.pools74 import permits
+
+        try:
+            if (
+                swaps.get("permit_error")
+                or "swaps" in state["failed"]
+                or swaps["permit_study"]["cursor"] != swaps["cursor"]
+            ):
+                raise ValueError("Unavailable permit comparison")
+            result["permit_study"] = permits.summary(swaps["permit_study"])
+        except (
+            TypeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            AttributeError,
+        ):
+            result["permit_error"] = True
+            msgs.append("入场与确认对照本次未能对齐，保留旧记录，暂停展示差额。")
     if result.get("depth_study"):
         from quant_system.strategies.pools74 import observation
 

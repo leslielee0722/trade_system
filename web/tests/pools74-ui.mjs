@@ -73,6 +73,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.10 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.10 report</h1>"});
   });
+  await page.context().route(api + "/report723", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.23 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.23 report</h1>"});
+  });
   await page.context().route(api + "/report718", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.18 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.18 report</h1>"});
@@ -112,7 +116,7 @@ try {
   const checkReports = async () => {
     const links = panel.getByRole("link");
     const paths = await links.evaluateAll(nodes => nodes.map(link => link.href).sort());
-    assert.deepEqual(paths, ["","710","711","713","715","718","75","76","77","78","79"].map(id => api + "/report" + id));
+    assert.deepEqual(paths, ["","710","711","713","715","718","723","75","76","77","78","79"].map(id => api + "/report" + id));
   };
   await page.goto(base + "/?page=research");
   await panel.getByText("已更新", {exact:true}).waitFor();
@@ -770,6 +774,55 @@ try {
   const vacant=books718.map(b=>({...b,...unfilled,cycles:0,first:0,second:0,btc:0,us:0,commodity:0}));
   await update(sampled({books:vacant}),"当前层级尚无模拟成交，等待首次入场。");
   assert.equal(await cards718.count(),0);
+  const permit = panel.getByRole("region",{name:"趋势启动和确认",exact:true});
+  const open723 = permit.getByRole("link",{name:"7.19–7.23 历史对照"});
+  assert.equal(await open723.getAttribute("rel"),"noopener noreferrer");
+  const [tab723]=await Promise.all([page.waitForEvent("popup"),open723.press("Enter")]);
+  await tab723.getByRole("heading",{name:"Mock 7.23 report"}).waitFor();
+  assert.equal(tab723.url(),api+"/report723");
+  assert(await tab723.evaluate(()=>window.opener===null));
+  await tab723.close();
+  const seats723 = ["I","J"].flatMap((group,g) => ["W","A","B","F"].map((k,j)=>({
+    ...seat(group+k,[10,45,12,55][j]*(g+1),[30,28,12,11][j],-7,80+j,6+j),
+    first:1,second:1,adds:2
+  }))).reverse();
+  const permits=(changes={})=>({...sampled(),permit_study:{...budgetPayload,books:seats723,version:"7.23",
+    original:0,alternative:-2,changed:true,disagreements:8,...changes}});
+  const signalOK="原通道净利及其余三组相对增量，单位 USDT";
+  const metrics723=permit.locator(".cap713-main dd");
+  await update(permits(),signalOK);
+  assert.deepEqual(await metrics723.allTextContents(),["+33.00","+33.00","−16.00","+26.00"]);
+  assert.match(await permit.innerText(),/空头确认/);
+  const group723 = permit.getByRole("combobox",{name:"首仓风险预算"});
+  await group723.selectOption("J");
+  assert.equal(await metrics723.nth(3).innerText(),"+71.00");
+  await permit.locator("summary").press("Enter");
+  assert.equal(await permit.locator(".cap713-row").count(),4);
+  for (const width of [1440,1200,1024,960,768,760,650,470,390,375,350,320]) {
+    await page.setViewportSize({width,height:1780});
+    assert(await permit.evaluate(el=>document.documentElement.scrollWidth<=innerWidth+1 && [el,...el.querySelectorAll("dt,dd,dl,.cap713-row,.permit723-signal")].every(n=>n.scrollWidth<=n.clientWidth+2)),"Permit overflow "+width);
+    for(const el of [group723,open723]){
+      const box=await el.boundingBox();
+      assert(box.x>=0 && box.x+box.width<=width && box.height>=(width<=760?44:32));
+    }
+    if(screens && [1440,390,320].includes(width))await permit.screenshot({path:screens+"/pools723-"+width+".png",animations:"disabled"});
+  }
+  await permit.locator("summary").press("Enter");
+  for(const changes of [{version:"7.18"},{changed:1},{original:1},{alternative:-3},{original:null},{disagreements:17},
+      {disagreements:0},{alternative:0,disagreements:16},{signal_day:"2026-12-28"},{books:seats723.slice(1)},
+      {books:seats723.map(x=>x.id==="JB"?{...x,id:"IA"}:x)}, {initial:1},{as_of:"2026-12-28T22:05:00Z"},
+      ...[{equity:null},{equity:4},{first:0},{waiting:1},{dd_pct:-3},{halted:1}].map(f=>({
+        books:seats723.map(x=>x.id==="JA"?{...x,...f}:x)
+      }))]){
+    await update(permits(changes),"趋势对照未通过核验，已隐藏本次差额。");
+    assert.equal(await metrics723.count(),0);
+    assert.equal(await cards718.count(),4);
+    await update(permits(),signalOK);
+  }
+  await update({...permits(),permit_error:true},"趋势对照本次延后，其他模拟独立更新。");
+  await update(permits({as_of:"2026-12-28T21:00:00Z"}),"趋势数据已过期，以下仅为上次记录。");
+  await update(permits({books:seats723.map(b=>({...b,...vacant[0],id:b.id}))}),"本组尚无模拟成交，等待首笔入场。");
+  assert.equal(await metrics723.count(),0);
   const idle78 = combos.map(({id}) => ({id,...unfilled,cm_opens:0,probe_cuts:0}));
   await update(withCombo(idle78),"此范围尚无模拟成交，暂不能判断增收。");
   assert.equal(await hm.count(),0);
@@ -843,7 +896,7 @@ try {
   assert(await other.evaluate(() => window.opener === null));
   await other.close();
   assert.deepEqual(errors, []);
-  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), 7.8 probe and commodity comparisons (8 books), 7.9 historical attribution, 7.10 budget, 7.11 timing, 7.13 capital attribution, 7.14 breakout and paired additions, keyboard navigation, ten reports and twelve widths.");
+  console.log("Verified 7.23 permit comparisons, 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, 7.7 hourly, funding and holding time comparisons (10, 14 and 18 books), 7.8 probe and commodity comparisons (8 books), 7.9 historical attribution, 7.10 budget, 7.11 timing, 7.13 capital attribution, 7.14 breakout and paired additions, keyboard navigation, ten reports and twelve widths.");
 } finally {
   await browser.close();
 }

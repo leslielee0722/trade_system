@@ -1,0 +1,8 @@
+profit_W,realized_W,profit_O,realized_O,us,us_realized,after_best,drop_profit,drop_realized,stage,arm,mode,groups,passed,halt_W,halt_G,smaller,risk_ok,delete_ok
+4,4,0,0,1,1,0,0,0,训练,W,proxy,8,0,0,0,8,8,0
+7,7,0,0,0,0,0,0,0,代理,J,proxy,8,0,2,0,6,6,0
+5,5,0,0,0,0,0,0,0,代理,W,proxy,8,0,1,3,8,0,0
+9,13,0,0,1,1,0,0,0,原生,J,normal,16,0,0,0,13,16,0
+15,16,3,3,1,1,0,2,2,原生,J,tight,16,0,0,0,16,16,1
+13,13,0,0,1,1,0,0,0,原生,W,normal,16,0,0,0,10,16,0
+16,16,9,9,12,12,3,1,1,原生,W,tight,16,1,0,0,14,16,1

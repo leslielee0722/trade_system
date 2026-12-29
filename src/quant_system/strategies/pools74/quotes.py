@@ -53,7 +53,9 @@ def normalized(history, symbol, day, window):
     return d
 
 
-def daily(data_dir, cfg, day, tape=None, *, monthly=False, derive=signal):
+def daily(
+    data_dir, cfg, day, tape=None, *, monthly=False, derive=signal, previous_btc=False
+):
     records = {}
     for market, kind in ((U, Market.US_STOCK), (C, Market.COMMODITY), (B, Market.BTC)):
         for code in cfg.markets[kind].universe.all_symbols:
@@ -74,7 +76,11 @@ def daily(data_dir, cfg, day, tape=None, *, monthly=False, derive=signal):
             ):
                 cached = tape.complete(cached, sym, day)
             d = normalized(
-                cached, sym, day, MA[market][0] + int(monthly and market == C)
+                cached,
+                sym,
+                day,
+                MA[market][0]
+                + int((monthly and market == C) or (previous_btc and market == B)),
             )
             one = derive(market, sym, d)
             if one:

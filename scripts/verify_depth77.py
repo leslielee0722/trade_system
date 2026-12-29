@@ -137,7 +137,9 @@ def observations(raw, venue, symbol, dates, hours, asset):
     )
 
 
-def history(source, venue, *, derive=signal):
+def history(source, venue, *, derive=signal, lookback=120):
+    if lookback not in (120, 121):
+        raise ValueError("Unexpected daily observation count")
     features, quotes = {}, {}
     for group in ("btc", "cm", "us"):
         folder = PERIODS / "panels/test" / (venue + "_" + group)
@@ -168,7 +170,7 @@ def history(source, venue, *, derive=signal):
             bars = bars[valid[a:b]]
             for k, r in enumerate(a + np.flatnonzero(valid[a:b])):
                 stamp = bars.index[k]
-                s = derive(market, sym, bars.iloc[max(k - 119, 0) : k + 1])
+                s = derive(market, sym, bars.iloc[max(k + 1 - lookback, 0) : k + 1])
                 if s is None:
                     continue
                 if not np.isclose(s.atr, x[r, 9], atol=1e-8, rtol=0) or not np.isclose(

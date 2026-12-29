@@ -1,0 +1,5 @@
+product,mult,tick,tick_value,contract_floor,url,sha256
+IF,300,0.2,60,0.08,http://www.cffex.com.cn/cn/hs300.html,4de40649110c2c93ddc44c3d1a05b00bb13400c141edb6e0df12b47a29fcef68
+IH,300,0.2,60,0.08,http://www.cffex.com.cn/cn/sz50gzqh.html,e926d78cb86fbf35cbe17f1530e31b929bb34b2edd6e494e720ec68ad456bc59
+IC,200,0.2,40,0.08,http://www.cffex.com.cn/cn/zz500.html,69c76cab18da850d26cf197dd3838ab52cdd47b09672148c9ab572fb69f60ddf
+IM,200,0.2,40,0.08,http://www.cffex.com.cn/cn/zz1000.html,cf996b053a3a696b8f45611b0dd79ff6bb4c498dfe191193c20a6591d39919c9

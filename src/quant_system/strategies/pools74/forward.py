@@ -171,7 +171,12 @@ def _advance(now, previous, tape, get_day, *, matched):
                 if role in paired.NO_US:
                     eligible = {k: v for k, v in signals.items() if k[0] != U}
                 p.process(day, cursor.hour, eligible, quotes)
-                fills.extend(dict(plan=role, **event) for event in p.events)
+                for event in p.events:
+                    item = dict(plan=role, **event)
+                    if isinstance(tape, PublicTape):
+                        key = event["symbol"], int(cursor.timestamp()) * 1000
+                        item["hour_turnover_usdt"] = tape.observed_turnover.get(key)
+                    fills.append(item)
                 p.events.clear()
         if cursor.hour == 23:
             signals = get_day(cursor.date())

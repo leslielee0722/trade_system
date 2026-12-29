@@ -13,6 +13,7 @@ import requests
 
 from quant_system.core.models import Market
 
+from .liquidity import turnover
 from .swaps import MA, B, C, Quote, U, signal
 
 # Ratios, and adjusted extremes on the mixed-unit day, from the audited event tapes.
@@ -193,6 +194,7 @@ class PublicTape:
         self.deadline = time.monotonic() + 135
         self.cache = {}
         self.entry_quotes = {}
+        self.observed_turnover = {}
         self.windows = {}
 
     def remember(self, snapshots):
@@ -318,6 +320,22 @@ class PublicTape:
         self.remember([{k: live[0][k] for k in kept}])
         return interval
 
+    def trade_bars(self, rows, symbol, first, end):
+        # Capture only published, completed trade bars already read by the
+        # simulation. Do not request a second tape or condition a fill on it.
+        parsed = bars(rows, first, end)
+        for row in rows:
+            stamp = int(row[0])
+            if stamp not in parsed:
+                continue
+            key = symbol, stamp
+            amount = turnover(row)
+            if key in self.observed_turnover and self.observed_turnover[key] != amount:
+                # A conflict is missing evidence, not a reason to block a price.
+                amount = None
+            self.observed_turnover[key] = amount
+        return parsed
+
     def entry_quote(self, symbol, at, through):
         """Read only one closed trade bar. No position owes a payment at this open.
 
@@ -340,7 +358,7 @@ class PublicTape:
                 after=end,
                 limit=1,
             )
-            prices = bars(rows, first, end)[first]
+            prices = self.trade_bars(rows, symbol, first, end)[first]
             self.entry_quotes[key] = Quote(*prices, step, minimum)
         return self.entry_quotes[key]
 
@@ -354,8 +372,8 @@ class PublicTape:
         inst = symbol + "-USDT-SWAP"
         step, minimum = self.units(symbol)
         params = {"instId": inst, "limit": 100, "after": end}
-        trades = bars(
-            self.get("market/history-candles", bar="1H", **params), first, end
+        trades = self.trade_bars(
+            self.get("market/history-candles", bar="1H", **params), symbol, first, end
         )
         marks = bars(
             self.get("market/history-mark-price-candles", bar="1H", **params),

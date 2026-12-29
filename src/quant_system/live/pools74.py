@@ -130,6 +130,14 @@ def _public(state, version, now):
         from quant_system.strategies.pools74.paired import summary
 
         result["us_study"] = summary(swaps["us_study"])
+    if swaps:
+        from quant_system.strategies.pools74 import liquidity
+
+        try:
+            result["liquidity"] = liquidity.summary(swaps)
+        except (TypeError, ValueError, KeyError, IndexError, OverflowError):
+            # A diagnostic projection must not reset or interrupt either book.
+            msgs.append("模拟成交容量暂无法核对，收益尚未通过成交量检查。")
     if state["failed"]:
         status = "partial" if len(state["failed"]) == 1 else "error"
         labels = "、".join({"cn": "沪深", "swaps": "境外"}[k] for k in state["failed"])

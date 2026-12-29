@@ -58,6 +58,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock historical report</h1>"});
   });
+  await page.context().route(api + "/report76", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.6 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.6 report</h1>"});
+  });
   await page.context().route(api + "/report75", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.5 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.5 report</h1>"});
@@ -114,6 +118,106 @@ try {
     await refresh.click();
     await panel.getByText(label,{exact:true}).waitFor();
   }
+  const capacity = panel.getByRole("region", {name:"7.6 · 成交容量核查"});
+  const report76 = capacity.getByRole("link",{name:"7.6 历史看板"});
+  const [depth] = await Promise.all([page.waitForEvent("popup"), report76.click()]);
+  await depth.getByRole("heading", {name:"Mock 7.6 report"}).waitFor();
+  assert.equal(depth.url(), api + "/report76");
+  assert(await depth.evaluate(() => window.opener === null));
+  await depth.close();
+  const toggle = capacity.locator("summary");
+  const audits = capacity.getByRole("article");
+  await capacity.getByText("暂无成交容量核查记录。").waitFor(); // older backend
+  const idle = {id:"FO", fills:0, hours:0, missing:0, above_one_pct:0, exceeds_hour:0, worst:null};
+  const worst = {market:"BTC",symbol:"BTC-USDT-SWAP",at:"2026-12-28T21:00:00+00:00",
+    notional:0.01234567,turnover:0.00000001,share_pct:123456700};
+  const breach = {id:"wait", fills:9, hours:5, missing:2, above_one_pct:2, exceeds_hour:1, worst};
+  const warning = {...breach,id:"once",exceeds_hour:0,worst:{...worst,notional:500,turnover:500,share_pct:100}};
+  const threshold = {...warning,id:"reference",missing:0,above_one_pct:0,
+    worst:{...worst,notional:500,turnover:50000,share_pct:1}};
+  const unknown = {...idle,id:"WU",fills:1,hours:1,missing:1};
+  const audit = (...books) => ({...demo,liquidity:{version:"7.6",as_of:at,books}});
+  const complete = audit(idle,unknown,{...idle,id:"WO"},{...idle,id:"FU"},warning,threshold,breach);
+  await update(complete,"模拟数量失真");
+  assert.match(await capacity.innerText(), /123,456,700.00%.*BTC-USDT-SWAP.*7.4 · 10 日/);
+  assert.match(await capacity.innerText(), /不能视为可兑现收益/);
+  assert.match(await capacity.innerText(), /缺少可靠成交额.*未计入占比/);
+  assert.match(await capacity.innerText(), /1% 仅作提醒.*不可相加/);
+  assert.equal(await audits.count(), 0);
+  await toggle.press("Enter");
+  await audits.first().waitFor();
+  assert.equal(await audits.count(), 7);
+  assert.deepEqual(await audits.first().locator("dd").allTextContents(), ["5","2","2","1"]);
+  assert.match(await audits.first().textContent(), /9 笔.*模拟 0.01234567 \/ OKX 0.00000001 USDT.*2026-12-29 05:00:00 北京时间/);
+  assert.match(await audits.nth(1).textContent(), /最高 100.00%/);
+  assert.match(await audits.nth(2).textContent(), /最高 1.00%/);
+  assert.match(await audits.nth(3).textContent(), /10 日试仓 · 含美股.*无法核查占比/);
+  assert.match(await audits.last().textContent(), /追加一次 · 暂停美股.*尚无模拟成交/);
+  for (const w of [1440, 1024, 961, 768, 621, 390, 320]) {
+    await page.setViewportSize({width:w,height:930});
+    assert(await capacity.evaluate(el => document.documentElement.scrollWidth <= innerWidth &&
+      [...el.querySelectorAll("p, summary, article, dl, dt, dd, div")].every(n => n.scrollWidth <= n.clientWidth + 1)),
+      "Capacity overflow at " + w);
+    if (screens && [1440,390,320].includes(w)) {
+      // Fit the full expansion between the fixed mobile header and bottom navigation.
+      await page.setViewportSize({width:w, height:Math.ceil((await capacity.boundingBox()).height) + 360});
+      await capacity.evaluate(el => el.scrollIntoView({block:"center"}));
+      await capacity.screenshot({path:screens+"/pools76-"+w+".png", animations:"disabled"});
+    }
+  }
+  await page.setViewportSize({width:320,height:930});
+  await toggle.press("Space");
+  assert.equal(await audits.count(), 0);
+  await update(audit(warning),"占比超 1%");
+  assert.doesNotMatch(await capacity.innerText(), /模拟数量失真|可兑现收益/);
+  await update(audit(threshold),"1.00%");
+  assert.doesNotMatch(await capacity.innerText(), /占比超 1%|模拟数量失真|安全/);
+  if (screens) {
+    await page.setViewportSize({width:1440,height:900});
+    await toggle.click();
+    await capacity.evaluate(el => el.scrollIntoView({block:"center"}));
+    await capacity.screenshot({path:screens+"/pools76-normal.png", animations:"disabled"});
+    await toggle.click();
+    await page.setViewportSize({width:320,height:930});
+  }
+  const near = {...warning, worst:{...warning.worst,notional:5.00001,share_pct:1.000002}};
+  await update(audit(near),"> 1%");
+  await update(audit({...breach,worst:{...warning.worst,notional:500.00001,share_pct:100.000002}}),"> 100%");
+  assert.match(await capacity.innerText(), /模拟数量失真/);
+  await toggle.press("Enter");
+  assert.match(await audits.first().textContent(), /模拟 500.00001 \/ OKX 500.00 USDT/);
+  await toggle.press("Space");
+  await update(audit({...threshold,worst:{...threshold.worst,share_pct:1.0000000000000002}}),"1.00%");
+  assert.doesNotMatch(await capacity.innerText(), /占比超 1%|模拟数量失真/);
+  await update(audit(unknown),"缺少可靠成交额，暂时无法核查占比。");
+  assert.doesNotMatch(await capacity.innerText(), /最高可核占比|安全/);
+  await update(audit(idle),"尚无模拟成交，无法判断成交容量。");
+  assert.doesNotMatch(await capacity.innerText(), /最高可核占比|安全/);
+  await update(audit(),"暂无成交容量核查记录。");
+  assert.equal(await toggle.count(), 0);
+  await update({...complete,us_study:{...study,pairs:[wait]}},"已隐藏未通过核验的容量数据。");
+  assert.equal(await comparisons.count(), 0);
+  await toggle.press("Enter");
+  assert.equal(await audits.count(), 3);
+  assert.doesNotMatch(await capacity.textContent(), /7.5 ·/);
+  await update({...complete,status:"partial",us_study:undefined},"本次没有可核验的美股对照数据。");
+  assert.equal(await audits.count(), 3);
+  await update({...complete,status:"stale"},"容量核查已过期，以下仅为上次记录。");
+  assert.equal(await audits.count(), 7);
+  const invalidRows = [
+    {...breach,missing:6}, {...breach,exceeds_hour:0}, {...breach,fills:"9"},
+    {...breach,id:"cn"}, {...breach,worst:null},
+    ...[{at}, {turnover:0}, {notional:null}, {share_pct:1}, {at:"2026-12-28T21:00:00"}]
+      .map(fields => ({...breach,worst:{...worst,...fields}})),
+  ];
+  for (const bad of [audit(breach,breach), ...invalidRows.map(row => audit(row)),
+    {...demo,liquidity:{...complete.liquidity,version:"7.4"}}]) {
+    await update(bad,"已隐藏未通过核验的容量数据。");
+    assert.equal(await toggle.count(), 0);
+    assert.equal(await comparisons.count(), 2);
+    assert.equal(await rows.count(), 4);
+    await update(demo,"暂无成交容量核查记录。");
+  }
   await update({...demo,us_study:undefined},"等待首份美股对照记录。");
   assert.equal(await comparisons.count(), 0);
   assert.equal(await rows.count(), 4);
@@ -167,13 +271,14 @@ try {
   assert(await tab.evaluate(() => window.opener === null));
   await tab.close();
   assert.equal(await comparisons.count(), 0);
+  assert.equal(await panel.getByRole("link",{name:"7.6 历史看板"}).count(),1);
   const [other] = await Promise.all([page.waitForEvent("popup"), report75.click()]);
   await other.getByRole("heading", {name:"Mock 7.5 report"}).waitFor();
   assert.equal(other.url(), api + "/report75");
   assert(await other.evaluate(() => window.opener === null));
   await other.close();
   assert.deepEqual(errors, []);
-  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, two reports and ten widths.");
+  console.log("Verified 7.4 read-only research, isolated balances, signal details, stale/error handling, 7.5 US comparison, 7.6 capacity, three reports and ten widths.");
 } finally {
   await browser.close();
 }

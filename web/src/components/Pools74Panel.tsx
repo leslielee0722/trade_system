@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ArrowUpRight, ChevronDown, RefreshCw } from "lucide-react";
-import { api, type Pool74Book, type Pools74Status, type UsStudy75 } from "../api";
+import { api, type LiquidityBook76, type Pool74Book, type Pools74Status, type UsStudy75 } from "../api";
 import type { DisplayTimezone } from "../types/navigation";
 import { fmtNum, fmtPct, fmtSignedNum, MARKET_LABELS } from "../utils/format";
 import { displayCode } from "../utils/labels";
@@ -143,6 +143,105 @@ function StudyData({ snapshot, tz, failed }: {
   );
 }
 
+const capacityNames = {
+  wait: `7.4 · ${plans.wait}`,
+  once: `7.4 · ${plans.once}`,
+  reference: `7.4 · ${plans.reference}`,
+  WU: "7.5 · 10 日试仓 · 含美股",
+  WO: "7.5 · 10 日试仓 · 暂停美股",
+  FU: "7.5 · 追加一次 · 含美股",
+  FO: "7.5 · 追加一次 · 暂停美股",
+};
+
+function capacityNumber(n: number, digits = 8) {
+  if (n < 1e-8 || n >= 1e12) return n.toExponential(4);
+  return n.toLocaleString("zh-CN", {
+    minimumFractionDigits: 2, maximumFractionDigits: n < 0.0001 ? 12 : n < 1 ? 8 : digits,
+  });
+}
+
+function shareLabel(n: number) {
+  // A rounded percentage must not contradict the strict threshold counts.
+  for (const limit of [1, 100]) {
+    if ((n > limit + 1e-10 || n < limit - 1e-10) && Number(n.toFixed(2)) === limit) {
+      return (n > limit ? "> " : "< ") + limit + "%";
+    }
+  }
+  return capacityNumber(n, 2) + "%";
+}
+
+function CapacityRow({ book, tz }: { book: LiquidityBook76; tz: DisplayTimezone }) {
+  const { worst, fills, hours, missing, above_one_pct, exceeds_hour } = book;
+  const name = capacityNames[book.id];
+  return (
+    <article className="pool76-book" aria-label={name}>
+      <div>
+        <strong>{name}</strong>
+        <p>{fills ? `模拟成交 ${fills} 笔` : "尚无模拟成交"}</p>
+      </div>
+      <dl>
+        <div><dt>合约小时</dt><dd>{hours}</dd></div>
+        <div><dt>缺成交额</dt><dd className={missing ? "amber" : ""}>{missing}</dd></div>
+        <div><dt>超 1%</dt><dd className={above_one_pct ? "amber" : ""}>{above_one_pct}</dd></div>
+        <div><dt>超 100%</dt><dd className={exceeds_hour ? "red" : ""}>{exceeds_hour}</dd></div>
+      </dl>
+      {worst ? <div>
+        <div className="row">
+          <strong className={exceeds_hour ? "red" : above_one_pct ? "amber" : ""}>最高 {shareLabel(worst.share_pct)}</strong>
+          <span>{MARKET_LABELS[worst.market]} · {worst.symbol}</span>
+        </div>
+        <p>模拟 {capacityNumber(worst.notional)} / OKX {capacityNumber(worst.turnover)} USDT</p>
+        <p>小时起点 <TimeText value={worst.at} tz={tz} compact={false} /></p>
+      </div> : <span className={fills ? "amber" : "muted"}>{fills ? "缺少可靠成交额，无法核查占比。" : "暂无可核占比"}</span>}
+    </article>
+  );
+}
+
+function Capacity({ snapshot, tz }: { snapshot: Pools74Status; tz: DisplayTimezone }) {
+  const audit = snapshot.liquidity;
+  const books = audit?.books ?? [];
+  const peak = books.reduce<LiquidityBook76 | undefined>((best, book) =>
+    (book.worst?.share_pct ?? 0) > (best?.worst?.share_pct ?? 0) ? book : best, undefined);
+  const missing = books.some(book => book.missing > 0);
+  const stale = audit && (snapshot.status === "stale" ||
+    (snapshot.as_of && Date.parse(snapshot.as_of) - Date.parse(audit.as_of) >= 3_600_000));
+  return (
+    <section className="pool76" aria-label="7.6 · 成交容量核查">
+      <div className="between">
+        <div className="row">
+          <h2>7.6 · 成交容量核查</h2>
+          {peak?.exceeds_hour ? <span className="chip red">模拟数量失真</span>
+            : peak?.above_one_pct ? <span className="chip amber">占比超 1%</span>
+            : <span className="chip blue">仅作观察</span>}
+        </div>
+        <a className="btn btn-sm" href="/api/strategy/pools74/report76" target="_blank" rel="noopener noreferrer">
+          7.6 历史看板 <ArrowUpRight size={16} aria-hidden />
+        </a>
+        {audit && <span className="muted">核查截至 <TimeText value={audit.as_of} tz={tz} compact={false} /></span>}
+      </div>
+      {stale ? <p className="amber">容量核查已过期，以下仅为上次记录。</p>
+        : audit && snapshot.status === "partial" && <p className="amber">部分数据未更新，请留意容量核查的截止时间。</p>}
+      {snapshot.liquidityInvalid && <p className="amber">已隐藏未通过核验的容量数据。</p>}
+      {!books.length && !snapshot.liquidityInvalid && <p className="muted">暂无成交容量核查记录。</p>}
+      {peak?.worst && <p className="pool76-peak">
+        最高可核占比 <strong className={peak.exceeds_hour ? "red" : peak.above_one_pct ? "amber" : ""}>{shareLabel(peak.worst.share_pct)}</strong>
+        {" · "}{peak.worst.symbol} · {capacityNames[peak.id]}
+      </p>}
+      {!!peak?.exceeds_hour && <p className="red">模拟成交额超过该合约整小时的 OKX 成交额，相关模拟收益不能视为可兑现收益。</p>}
+      {missing && <p className="amber">{peak ? "部分合约小时缺少可靠成交额，未计入占比。" : "缺少可靠成交额，暂时无法核查占比。"}</p>}
+      {!!books.length && <>
+        {!peak && !missing && <p className="muted">尚无模拟成交，无法判断成交容量。</p>}
+        <p className="muted">按合约和已结束的 UTC 小时汇总模拟成交金额的绝对值，再除以 OKX 同小时成交额。1% 仅作提醒，各账独立，不可相加。</p>
+        <details>
+          <summary className="row">各账明细（{books.length}）<ChevronDown aria-hidden size={15} /></summary>
+          {books.map(book => <CapacityRow key={book.id} book={book} tz={tz} />)}
+          <p>同一合约在一个小时内有多笔成交，只计一个合约小时。超 1% 的计数包含超 100% 的合约小时。</p>
+        </details>
+      </>}
+    </section>
+  );
+}
+
 export function Pools74Panel({ tz }: { tz: DisplayTimezone }) {
   const [snapshot, setSnapshot] = useState<Pools74Status | null>(null);
   const [failed, setFailed] = useState(false);
@@ -235,6 +334,17 @@ export function Pools74Panel({ tz }: { tz: DisplayTimezone }) {
         <p>两种 BTC 方案各跑两组，分别计入或暂停美股。各组同一时间从 65,000 USDT 独立起算，权益不可相加。</p>
         <StudyData snapshot={snapshot} tz={tz} failed={failed} />
       </section>
+      {snapshot && snapshot.status !== "error" && snapshot.status !== "waiting"
+        ? <Capacity snapshot={snapshot} tz={tz} />
+        : <section className="pool76" aria-label="7.6 · 历史成交容量">
+          <div className="between">
+            <h2>7.6 · 成交容量核查</h2>
+            <a className="btn btn-sm" href="/api/strategy/pools74/report76" target="_blank" rel="noopener noreferrer">
+              7.6 历史看板 <ArrowUpRight size={16} aria-hidden />
+            </a>
+          </div>
+          <p className="muted">当前没有可供核查的前向数据，历史看板仍可单独查看。</p>
+        </section>}
     </section>
   );
 }

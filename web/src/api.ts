@@ -1117,8 +1117,11 @@ export interface UsStudy75 {
   }[];
 }
 
+function stamp(s: string | null) {
+  return typeof s === "string" && /T.*(Z|[+-]\d\d:\d\d)$/.test(s) ? Date.parse(s) : NaN;
+}
+
 function validUsStudy(study: UsStudy75, updated: string | null) {
-  const stamp = (s: string | null) => typeof s === "string" && /T.*(Z|[+-]\d\d:\d\d)$/.test(s) ? Date.parse(s) : NaN;
   const start = stamp(study.start), end = stamp(study.as_of), now = stamp(updated);
   // At activation the last completed hour can predate the common start.
   if (!(start <= now && end <= now && start - end < 3_600_000) ||
@@ -1138,6 +1141,46 @@ function validUsStudy(study: UsStudy75, updated: string | null) {
   }) && study.pairs[0].plan !== study.pairs[1].plan;
 }
 
+export interface LiquidityBook76 {
+  id: "wait" | "once" | "reference" | "WU" | "WO" | "FU" | "FO";
+  fills: number;
+  hours: number;
+  missing: number;
+  above_one_pct: number;
+  exceeds_hour: number;
+  worst?: {
+    market: Exclude<Market, "A_SHARE">;
+    symbol: string;
+    at: string;
+    notional: number;
+    turnover: number;
+    share_pct: number;
+  } | null;
+}
+
+interface Liquidity76 {
+  version: "7.6";
+  as_of: string;
+  books: LiquidityBook76[];
+}
+
+function validCapacity(book: LiquidityBook76, cutoff: number, start: number) {
+  const { fills, hours, missing, above_one_pct, exceeds_hour, worst } = book;
+  if (![fills, hours, missing, above_one_pct, exceeds_hour].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      hours > fills || (hours === 0) !== (fills === 0) ||
+      above_one_pct > hours - missing || exceeds_hour > above_one_pct) return false;
+  if (hours === missing) return worst == null;
+  if (!worst || !["BTC", "US_STOCK", "COMMODITY"].includes(worst.market) ||
+      typeof worst.symbol !== "string" || !worst.symbol.trim()) return false;
+  const at = stamp(worst.at);
+  if (at % 3_600_000 !== 0 || at < start || at >= cutoff) return false;
+  const { notional, turnover, share_pct } = worst;
+  return [notional, turnover, share_pct].every(n => Number.isFinite(n) && n > 0) &&
+    Math.abs(share_pct - notional / turnover * 100) <= share_pct * 1e-8 &&
+    // Match the simulation's floating-point tolerance at both boundaries.
+    (share_pct > 1 + 1e-10) === (above_one_pct > 0) && (share_pct > 100 + 1e-10) === (exceeds_hour > 0);
+}
+
 export interface Pools74Status {
   version: "7.4";
   mode: "shadow";
@@ -1148,6 +1191,8 @@ export interface Pools74Status {
   books: Pool74Book[];
   us_study?: UsStudy75;
   usStudyInvalid?: boolean;
+  liquidity?: Liquidity76;
+  liquidityInvalid?: boolean;
 }
 
 async function getPools74(controller: AbortController): Promise<Pools74Status> {
@@ -1173,7 +1218,24 @@ async function getPools74(controller: AbortController): Promise<Pools74Status> {
   }
   // A bad optional comparison must not hide the independently validated 7.4 books.
   const invalid = data.us_study != null && !validUsStudy(data.us_study, data.as_of);
-  return { ...data, usStudyInvalid: invalid, us_study: invalid ? undefined : data.us_study };
+  const us_study = invalid ? undefined : data.us_study;
+  const result = { ...data, usStudyInvalid: invalid, us_study, liquidityInvalid: false };
+  const audit = data.liquidity;
+  if (audit == null) return result;
+  const cutoff = stamp(audit.as_of);
+  if (audit.version !== "7.6" || cutoff % 3_600_000 !== 0 ||
+      !(cutoff <= stamp(data.as_of)) || !Array.isArray(audit.books)) {
+    return { ...result, liquidity: undefined, liquidityInvalid: true };
+  }
+  // Never mix a rejected comparison into the 7.4 capacity check.
+  const primary = ["wait", "once", "reference"].filter(id => data.books.some(b => b.id === id));
+  const paired = us_study && stamp(us_study.as_of) === cutoff ? ["WU", "WO", "FU", "FO"] : [];
+  const books = [...primary, ...paired].flatMap(id => {
+    const matches = audit.books.filter(b => b?.id === id);
+    const start = paired.includes(id) && us_study ? stamp(us_study.start) : 0;
+    return matches.length === 1 && validCapacity(matches[0], cutoff, start) ? matches : [];
+  });
+  return { ...result, liquidity: { ...audit, books }, liquidityInvalid: books.length !== audit.books.length };
 }
 
 export const api = {

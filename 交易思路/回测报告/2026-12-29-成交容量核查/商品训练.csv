@@ -1,0 +1,3 @@
+arm,passed,weakest,repeat,without_asset,max_dd,min_adds,failures
+H,False,1.38893039442,2,-24.95397688893,19.406943511786,33,ex_asset
+P,False,-12.50058018517,0,-32.97666616198,19.226751625441,31,edge|repeat|ex_asset

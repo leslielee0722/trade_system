@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from math import isclose
 
-from . import budgets, capital, channels, combo, depth, paired, permits
+from . import budgets, capital, channels, combo, depth, minute, paired, permits
 from .quotes import PublicTape, daily
 from .swaps import LABELS, NAMES, B, C, Pool, Signal, U
 
@@ -168,6 +169,11 @@ def advance(
                 tape,
                 lambda d: variant_day(d, channel_history, channels.derive),
             )
+
+        @cache
+        def permit_day(day):
+            return variant_day(day, permit_history, permits.derive, True)
+
         if not history or permit_history or (previous and "permit_study" in previous):
             comparison = _study(
                 "permit",
@@ -175,11 +181,30 @@ def advance(
                 comparison,
                 previous,
                 tape,
-                lambda d: variant_day(d, permit_history, permits.derive, True),
+                permit_day,
             )
+        if ((not history or permit_history) and hasattr(tape, "minute_hour")) or (
+            previous and "minute_study" in previous
+        ):
+            comparison = _study("minute", now, comparison, previous, tape, permit_day)
         return comparison
     finally:
         tape.close()
+
+
+def _minute_reader(tape, at, through, quotes):
+    # All twenty independent alternatives observe a single immutable, closed hour.
+    # Do not fetch again during a partial replay or consult another symbol.
+    @cache
+    def load():
+        return tape.minute_hour(at, through, quotes[minute.BTC])
+
+    def read(day, hour, quote):
+        if (day, hour, quote) != (at.date().isoformat(), at.hour, quotes[minute.BTC]):
+            raise ValueError("Minute clock mismatch")
+        return load()
+
+    return read
 
 
 def _study(branch, now, state, previous, tape, get_day):
@@ -188,7 +213,9 @@ def _study(branch, now, state, previous, tape, get_day):
     error = branch + "_error"
     evidence = branch + "_evidence"
     saved = old.get(name)
-    if not hasattr(tape, "capacity"):
+    if not hasattr(tape, "capacity") or (
+        branch == "minute" and not hasattr(tape, "minute_hour")
+    ):
         if name in old:
             return {**state, name: saved, error: True, evidence: old.get(evidence, [])}
         return state
@@ -199,6 +226,7 @@ def _study(branch, now, state, previous, tape, get_day):
         "channel": channels,
         "budget": budgets,
         "permit": permits,
+        "minute": minute,
     }[branch]
     paired_entries = branch == "combo"
     try:
@@ -218,7 +246,8 @@ def _study(branch, now, state, previous, tape, get_day):
             attribution=branch == "capital",
             channel=branch == "channel",
             budget=branch == "budget",
-            permit=branch == "permit",
+            permit=branch in ("permit", "minute"),
+            staged=branch == "minute",
         )
         experiment.summary(latest)
     except Exception as exc:  # noqa: BLE001 - restore each group independently
@@ -252,6 +281,7 @@ def _advance(
     channel=False,
     budget=False,
     permit=False,
+    staged=False,
 ):
     roles = paired.ROLES if matched else {k: k for k in LABELS}
     factory = Pool
@@ -275,6 +305,8 @@ def _advance(
             version, roles, factory = budgets.VERSION, budgets.PLANS, budgets.BudgetPool
         if permit:
             version, roles, factory = permits.VERSION, permits.PLANS, permits.PermitPool
+        if staged:
+            version, roles, factory = minute.VERSION, minute.PLANS, minute.MinutePool
     through = now.replace(minute=0, second=0, microsecond=0)
     if previous is None:
         start, cursor = now, through
@@ -290,7 +322,9 @@ def _advance(
             channels.summary(previous)
         if budget:
             budgets.summary(previous)
-        if permit:
+        if staged:
+            minute.summary(previous)
+        elif permit:
             permits.summary(previous)
         start = datetime.fromisoformat(previous["start"])
         cursor = datetime.fromisoformat(previous["cursor"])
@@ -356,7 +390,11 @@ def _advance(
                 raise ValueError("Unverified price scale")
             if limited:
                 volumes = {k: tape.capacity(k[1], cursor) for k in keys if k[0] != B}
+            if staged:
+                minute_reader = _minute_reader(tape, cursor, through, quotes)
             for role, p in zip(roles, pools, strict=True):
+                if staged:
+                    p.minute_source = minute_reader
                 eligible = signals
                 if role in paired.NO_US:
                     eligible = {k: v for k, v in signals.items() if k[0] != U}

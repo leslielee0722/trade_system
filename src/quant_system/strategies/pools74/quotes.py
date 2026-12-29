@@ -414,6 +414,12 @@ class PublicTape:
             pass
         return None
 
+    def minute_hour(self, at, through, quote):
+        """Consumed only by the independent 7.31 simulation."""
+        from .minute_tape import verified_hour
+
+        return verified_hour(self, at, through, quote)
+
     def capacity(self, symbol, at):
         stamp = int(at.timestamp()) * 1000
         previous = self.depth_bars.get((symbol, stamp - HOUR_MS))

@@ -73,6 +73,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.10 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.10 report</h1>"});
   });
+  await page.context().route(api + "/report731", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.31 report operation");
+    return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.31 report</h1>"});
+  });
   await page.context().route(api + "/report727", route => {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.27 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.27 report</h1>"});
@@ -120,7 +124,7 @@ try {
   const checkReports = async () => {
     const links = panel.getByRole("link");
     const paths = await links.evaluateAll(nodes => nodes.map(link => link.href).sort());
-    assert.deepEqual(paths, ["","710","711","713","715","718","723","727","75","76","77","78","79"].map(id => api + "/report" + id));
+    assert.deepEqual(paths, ["","710","711","713","715","718","723","727","731","75","76","77","78","79"].map(id => api + "/report" + id));
   };
   await page.goto(base + "/?page=research");
   await panel.getByText("已更新", {exact:true}).waitFor();
@@ -834,6 +838,69 @@ try {
   await update(permits({as_of:"2026-12-28T21:00:00Z"}),"趋势数据已过期，以下仅为上次记录。");
   await update(permits({books:seats723.map(b=>({...b,...vacant[0],id:b.id}))}),"本组尚无模拟成交，等待首笔入场。");
   assert.equal(await metrics723.count(),0);
+  const minute=panel.getByRole("region",{name:"分钟成交与滚仓",exact:true});
+  const open731=minute.getByRole("link",{name:"7.28–7.31 资金占用与执行"});
+  assert.equal(await open731.getAttribute("rel"),"noopener noreferrer");
+  const [tab731]=await Promise.all([page.waitForEvent("popup"),open731.press("Enter")]);
+  await tab731.getByRole("heading",{name:"Mock 7.31 report"}).waitFor();
+  assert.equal(tab731.url(),api+"/report731");
+  assert(await tab731.evaluate(()=>window.opener===null));
+  await tab731.close();
+  const rows731=["IW","IF","JW","JF"].flatMap((g,j)=>["D2","K2","S0","S1","S2"].map((k,i)=>{
+    const adds=Number(k[1]);
+    return {
+      ...seat(g+k,[25,10,20,40,60][i]*(j+1),15,-5,20+i,5+j),adds,first:Number(adds>0),second:Number(adds>1),
+      orders:i?5:0,completed:i?4:0,full:i?2:0,children:i?i===1?5:8:0,
+      conflicts:i===4?1:0,registered:i?8:0,received:i?6:0,gross_pct:48,risk_pct:4.7,protected:i?1:0,pending_stop:i===4
+    };
+  })).reverse();
+  const withMinute=(changes={})=>({...permits(),minute_study:{...budgetPayload,books:rows731,version:"7.31",
+    original:0,alternative:-2,changed:true,disagreements:8,...changes}});
+  const minutesOK="两级分次滚仓相对各方案的净利差，单位 USDT";
+  const metrics731=minute.locator(".cap713-main dd");
+  await update(withMinute(),minutesOK);
+  assert.deepEqual(await metrics731.allTextContents(),["+120.00","+60.00","+150.00","+105.00"]);
+  assert.equal(await minute.getByRole("meter").getAttribute("aria-valuenow"),"75");
+  assert.match(await minute.innerText(),/剩余 BTC 持仓/);
+  const select731=minute.getByRole("combobox",{name:"信号与首仓预算"});
+  for(const [n,label] of ["IW","IF","JW","JF"].entries()){
+    await select731.selectOption(label);
+    assert.equal(await metrics731.nth(0).innerText(),"+"+(n+1)*40+".00");
+  }
+  await minute.locator("summary").press("Enter");
+  assert.equal(await minute.locator(".cap713-row").count(),5);
+  for(const width of [1440,1200,1024,960,768,761,760,650,470,420,390,375,360,350,320]){
+    await page.setViewportSize({width,height:1950});
+    assert(await minute.evaluate(el=>document.documentElement.scrollWidth<=innerWidth+1 &&
+      [el,...el.querySelectorAll("dt,dd,dl,.cap713-row,.min731-fill,select")].every(n=>n.scrollWidth<=n.clientWidth+2)),"Minute overflow "+width);
+    for(const el of [select731,open731]){
+      const box=await el.boundingBox();
+      assert(box.x>=0 && box.x+box.width<=width+1 && box.height>=(width<=760?44:32));
+    }
+    if(screens && [1440,390,320].includes(width))await minute.screenshot({path:screens+"/pools731-"+width+".png",animations:"disabled"});
+  }
+  await minute.locator("summary").press("Enter");
+  for(const changes of [{version:"7.23"},{changed:1},{original:2},{disagreements:17},{disagreements:0},
+      {books:rows731.slice(1)},{initial:10},{start:"2027-12-25T00:00:00Z"},{signal_day:"2001-12-28"},
+      ...[{gross_pct:-1},{risk_pct:null},{open_net:10},{children:26},{orders:-1},{orders:0},{registered:0},
+        {received:9},{completed:6},{full:5},{conflicts:-1},{protected:2},{pending_stop:0},{dd_pct:-3},{second:2}].map(f=>({
+          books:rows731.map(x=>x.id==="JFS2"?{...x,...f}:x)
+      }))]){
+    await update(withMinute(changes),"分钟成交记录未通过核验，已隐藏本次差额。");
+    assert.equal(await metrics731.count(),0);
+    assert.equal(await metrics723.count(),4);
+    await update(withMinute(),minutesOK);
+  }
+  await update({...withMinute(),minute_error:true},"分钟对照延后，其他模拟独立更新。");
+  await update({...withMinute(),status:"stale"},"分钟对照已过期，以下仅为上次记录。");
+  const fresh731=rows731.map(b=>({...vacant[0],id:b.id,open_net:0,risk_pct:0,gross_pct:0,pending_stop:false,
+    registered:0,received:0,children:0,completed:0,orders:0,full:0,protected:0,conflicts:0}));
+  await update(withMinute({books:fresh731}),"等待首次模拟成交。此时没有可比较的滚仓收益。");
+  assert.equal(await minute.getByRole("meter").count(),0);
+  await update(withMinute({books:fresh731.map(b=>b.id.endsWith("S2")?{...b,orders:1,registered:.01}:b)}),
+    "已有 BTC 申请，尚未确认任何模拟成交。");
+  assert.equal(await minute.getByRole("meter").getAttribute("aria-valuenow"),"0");
+  assert.equal(await metrics731.count(),0);
   const idle78 = combos.map(({id}) => ({id,...unfilled,cm_opens:0,probe_cuts:0}));
   await update(withCombo(idle78),"此范围尚无模拟成交，暂不能判断增收。");
   assert.equal(await hm.count(),0);

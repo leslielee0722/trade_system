@@ -287,6 +287,20 @@ class DepthPool(Pool):
                 )
             if q.volume:
                 self.mark(key, q.opening)
+        self._orders(date, hour, prior, quotes, volume)
+        for key, p in self.positions.items():
+            q = quotes[key]
+            if (
+                p.market != B
+                and key not in self.waiting
+                and q.volume
+                and (q.low if p.side == 1 else q.high) * p.side <= p.stop * p.side
+            ):
+                self._queue(key, "stop", self.stamp + 1)
+            self.mark(key, q.close)
+        self.check()
+
+    def _orders(self, date, hour, prior, quotes, volume):
         if hour == 1:
             # Complete BTC orders first. Other held positions remain encumbered
             # even if they are scheduled to exit in this same hour.
@@ -322,17 +336,6 @@ class DepthPool(Pool):
                 self.exit(date, key, "stop")
         for req in requests:
             self._confirm(date, quotes, volume, *req)
-        for key, p in self.positions.items():
-            q = quotes[key]
-            if (
-                p.market != B
-                and key not in self.waiting
-                and q.volume
-                and (q.low if p.side == 1 else q.high) * p.side <= p.stop * p.side
-            ):
-                self._queue(key, "stop", self.stamp + 1)
-            self.mark(key, q.close)
-        self.check()
 
     def close(self, signals):
         super().close(signals)

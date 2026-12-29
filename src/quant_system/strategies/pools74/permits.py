@@ -183,6 +183,10 @@ def summary(record):
     result = depth.checked_summary(
         record, VERSION, PLANS, PermitPool, channels.reconcile, definitions=DEFINITIONS
     )
+    return check_signals(record, result, PLANS)
+
+
+def check_signals(record, result, plans):
     last = datetime.fromisoformat(record["cursor"]).date() - timedelta(days=1)
     decoded = [decode(s) for s in record["signals"]]
     signals = {s.key: s for s in decoded}
@@ -198,7 +202,7 @@ def summary(record):
         raise ValueError("Latest transition changed")
     for item in nav:
         if (
-            set(item) != {"date", *info, *PLANS}
+            set(item) != {"date", *info, *plans}
             or type(item["changed"]) is not bool
             or any(
                 type(item[k]) is not int or abs(item[k]) > 2

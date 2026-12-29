@@ -264,6 +264,27 @@ def _public(state, version, now):
         ):
             result["permit_error"] = True
             msgs.append("入场与确认对照本次未能对齐，保留旧记录，暂停展示差额。")
+    if swaps and (swaps.get("minute_error") or "minute_study" in swaps):
+        from quant_system.strategies.pools74 import minute
+
+        try:
+            if (
+                swaps.get("minute_error")
+                or "swaps" in state["failed"]
+                or swaps["minute_study"]["cursor"] != swaps["cursor"]
+            ):
+                raise ValueError("Unavailable minute comparison")
+            result["minute_study"] = minute.summary(swaps["minute_study"])
+        except (
+            TypeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            AttributeError,
+        ):
+            result["minute_error"] = True
+            msgs.append("分钟成交对照未通过本次核验，保留上次记录并暂停展示。")
     if result.get("depth_study"):
         from quant_system.strategies.pools74 import observation
 

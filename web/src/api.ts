@@ -1478,16 +1478,72 @@ function permitData(data: Pools74Status) {
   if (data.permit_error !== undefined && data.permit_error !== false) return invalid;
   if (s == null) return empty;
   const books = s.version === "7.23" && validPooledBooks(s, data.as_of, permitIds);
-  if (!books || typeof s.changed !== "boolean" ||
-      ![s.original,s.alternative].every(n => Number.isInteger(n) && Math.abs(n) <= 2) ||
-      s.original * s.alternative < 0 || !Number.isSafeInteger(s.disagreements) ||
-      s.disagreements < 0 || s.disagreements > s.days ||
-      (s.days > 0 && s.original !== s.alternative && !s.disagreements) ||
-      (s.days > 0 && s.original === s.alternative && s.disagreements === s.days)) return invalid;
+  if (!books || !validTransition(s)) return invalid;
   return {permit_study: {...s, books}, permitInvalid: false};
 }
 
-function validPooledBooks<T extends PermitBook723 | BudgetBook718>(
+export const minuteRegimes = ["IW","IF","JW","JF"] as const;
+export const minuteClocks = ["D2","K2","S0","S1","S2"] as const;
+type MinuteId = `${typeof minuteRegimes[number]}${typeof minuteClocks[number]}`;
+const minuteIds = minuteRegimes.flatMap(g => minuteClocks.map(clock => (g+clock) as MinuteId));
+export interface MinuteBook731 extends Omit<ChannelBook714, "id"> {
+  id: MinuteId;
+  open_net: number;
+  gross_pct: number;
+  risk_pct: number;
+  orders: number;
+  children: number;
+  completed: number;
+  full: number;
+  registered: number;
+  received: number;
+  protected: number;
+  pending_stop: boolean;
+  conflicts: number;
+}
+export interface MinuteStudy731 extends Omit<PermitStudy723,"books"|"version"> {
+  version: "7.31";
+  books: MinuteBook731[];
+}
+
+function minuteData(data: Pools74Status) {
+  const s = data.minute_study;
+  const empty = {minute_study: undefined, minuteInvalid: false};
+  const invalid = {minute_study: undefined, minuteInvalid: true};
+  if (data.minute_error === true) return empty;
+  if (data.minute_error !== undefined && data.minute_error !== false) return invalid;
+  if (s == null) return empty;
+  const books = s.version === "7.31" && validPooledBooks(s, data.as_of, minuteIds);
+  if (!books || !validTransition(s)) return invalid;
+  for (const b of books) {
+    const hourly = b.id.endsWith("D2");
+    const tries = b.id.endsWith("K2") ? 1 : 5;
+    if (typeof b.pending_stop !== "boolean" || !Number.isFinite(b.open_net) ||
+        Math.abs(b.equity - 65000 - b.closed - b.open_net) > 1e-6 ||
+        ![b.gross_pct,b.risk_pct,b.registered,b.received].every(x=>Number.isFinite(x) && x>=0) ||
+        ![b.orders,b.children,b.completed,b.full,b.protected,b.conflicts].every(x=>Number.isSafeInteger(x) && x>=0) ||
+        (hourly && (b.orders || b.registered || b.conflicts || b.protected || b.pending_stop)) ||
+        (!hourly && (b.completed < b.adds || b.protected > b.cycles)) ||
+        b.completed > b.fills || b.completed > b.children || b.children > tries*b.orders ||
+        b.full > b.completed || b.completed > b.orders || b.orders > s.days+1 ||
+        b.received > b.registered+1e-8 || (!!b.registered !== !!b.orders) ||
+        (!!b.received !== !!b.completed) || (b.pending_stop && !(b.gross_pct>0)) ||
+        (!b.fills && (b.gross_pct || b.risk_pct)) || (!b.orders && b.conflicts) ||
+        (b.id.endsWith("0") && b.conflicts) || (stamp(s.as_of)<=stamp(s.start) && b.orders)) return invalid;
+  }
+  return {minute_study:{...s, books}, minuteInvalid:false};
+}
+
+function validTransition(s: PermitStudy723 | MinuteStudy731) {
+  return typeof s.changed === "boolean" &&
+    [s.original,s.alternative].every(n => Number.isInteger(n) && Math.abs(n)<=2) &&
+    s.original*s.alternative >= 0 && Number.isSafeInteger(s.disagreements) &&
+    s.disagreements >= 0 && s.disagreements <= s.days &&
+    !(s.days > 0 && s.original !== s.alternative && !s.disagreements) &&
+    !(s.days > 0 && s.original === s.alternative && s.disagreements === s.days);
+}
+
+function validPooledBooks<T extends PermitBook723 | BudgetBook718 | MinuteBook731>(
   s: Omit<BudgetStudy718, "version" | "books"> & {books: T[]},
   parent: string | null, ids: readonly T["id"][],
 ): T[] | null {
@@ -1545,6 +1601,9 @@ export interface Pools74Status {
   permit_study?: PermitStudy723;
   permit_error?: boolean;
   permitInvalid?: boolean;
+  minute_study?: MinuteStudy731;
+  minute_error?: boolean;
+  minuteInvalid?: boolean;
 }
 
 async function getPools74(controller: AbortController): Promise<Pools74Status> {
@@ -1571,7 +1630,7 @@ async function getPools74(controller: AbortController): Promise<Pools74Status> {
   // A bad optional comparison must not hide the independently validated 7.4 books.
   const invalid = data.us_study != null && !validUsStudy(data.us_study, data.as_of);
   const us_study = invalid ? undefined : data.us_study;
-  const result = { ...data, ...depthData(data), ...comboData(data), ...capitalData(data), ...channelData(data), ...budgetData(data), ...permitData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
+  const result = { ...data, ...depthData(data), ...comboData(data), ...capitalData(data), ...channelData(data), ...budgetData(data), ...permitData(data), ...minuteData(data), usStudyInvalid: invalid, us_study, liquidityInvalid: false };
   const audit = data.liquidity;
   if (audit == null) return result;
   const cutoff = stamp(audit.as_of);

@@ -355,3 +355,17 @@
 @media(max-width: 470px) {
   .permit723-links, .permit723-links .btn { width: 100%; }
 }
+
+.min731-fill { display: grid; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; grid-template-columns: 1.25fr 1fr 1fr 1fr; }
+.min731-fill span { display: block; font-size: 12px; color: var(--muted); }
+.min731-fill strong { display: block; font-size: 14px; padding-top: 3px; color: var(--text-0); overflow-wrap: anywhere; }
+.min731-fill [role=meter] { margin: 6px 0 1px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.min731-fill [role=meter] div { height: 100%; background: var(--blue); }
+.min731 .cap713-row dl { row-gap: 12px; }
+@media(max-width: 760px) {
+  .min731-fill { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .min731 .btn { width: 100%; }
+}
+@media(max-width: 375px) {
+  .min731-fill { grid-template-columns: 1fr; }
+}

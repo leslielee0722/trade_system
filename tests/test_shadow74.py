@@ -275,13 +275,16 @@ def test_publications_require_dashboard_auth_and_only_serve_archived_files(
     path = "/api/strategy/pools74"
     auth = ("operator", "synthetic")
     with TestClient(app) as c:
-        for suffix in ("", "/report", "/年度.csv"):
+        for suffix in ("", "/report", "/年度.csv", "/report75"):
             assert c.get(path + suffix).status_code == 401
         view = c.get(path, auth=auth)
         assert view.json()["mode"] == "shadow" and view.json()["status"] == "waiting"
         assert "no-store" in view.headers["cache-control"]
         chart = c.get(path + "/report", auth=auth)
         assert chart.status_code == 200 and "双池趋势与滚仓" in chart.text
+        new = c.get(path + "/report75", auth=auth)
+        assert new.status_code == 200 and "7.5" in new.text and "滚仓" in new.text
+        assert c.post(path + "/report75", auth=auth).status_code == 405
         links = re.findall('href="([^"]+)"', chart.text)
         assert len(links) == 6
         for link in links:

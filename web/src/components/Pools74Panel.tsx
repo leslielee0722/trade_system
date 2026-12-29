@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { ArrowUpRight, ChevronDown, RefreshCw } from "lucide-react";
-import { api, type Pool74Book, type Pools74Status } from "../api";
+import { api, type Pool74Book, type Pools74Status, type UsStudy75 } from "../api";
 import type { DisplayTimezone } from "../types/navigation";
-import { fmtNum, fmtPct, MARKET_LABELS } from "../utils/format";
+import { fmtNum, fmtPct, fmtSignedNum, MARKET_LABELS } from "../utils/format";
 import { displayCode } from "../utils/labels";
 import { TimeText } from "./TimeText";
 import "./Pools74Panel.css";
@@ -73,6 +73,73 @@ function Book({ book, tz }: { book: Pool74Book; tz: DisplayTimezone }) {
         ) : <p>本次记录中没有模拟信号。</p>}
       </div>
     </details>
+  );
+}
+
+function Difference({ label, value }: { label: string; value: number }) {
+  const rounded = Math.abs(value) < 0.005 ? 0 : value;
+  return (
+    <div>
+      <dt>{label}</dt>
+      <dd className={rounded > 0 ? "green" : rounded < 0 ? "red" : ""}>{fmtSignedNum(rounded)}</dd>
+    </div>
+  );
+}
+
+function StudyRow({ pair }: { pair: UsStudy75["pairs"][number] }) {
+  return (
+    <article className="pool75-pair" aria-label={plans[pair.plan]}>
+      <div>
+        <div className="row">
+          <h4>{plans[pair.plan]}</h4>
+          {pair.halted && <span className="chip red">有方案停机</span>}
+        </div>
+        <p className="muted">{pair.us_opens
+          ? <>美股开仓 {pair.us_opens} 次 · 已平 {pair.us_closed} 次</>
+          : "美股尚未成交"}</p>
+      </div>
+      <dl>
+        <div><dt>含美股权益</dt><dd>{fmtNum(pair.with_us)}</dd></div>
+        <div><dt>暂停美股权益</dt><dd>{fmtNum(pair.without_us)}</dd></div>
+        <Difference label="权益净差" value={pair.net} />
+        <Difference label="已平周期差" value={pair.closed} />
+      </dl>
+      <dl>
+        <Difference label="美股直接净额" value={pair.us_direct} />
+        <Difference label="BTC 损益变化" value={pair.btc_change} />
+        <Difference label="商品损益变化" value={pair.commodity_change} />
+      </dl>
+    </article>
+  );
+}
+
+function StudyData({ snapshot, tz, failed }: {
+  snapshot: Pools74Status | null; tz: DisplayTimezone; failed: boolean;
+}) {
+  if (failed || snapshot?.status === "error") return <p className="red">模拟异常，暂不展示美股对照。</p>;
+  if (!snapshot) return <p className="muted">正在读取美股对照。</p>;
+  if (snapshot.usStudyInvalid) return <p className="red">美股对照数据未通过核验，已隐藏本次差额。</p>;
+  const study = snapshot.us_study;
+  if (!study && (snapshot.status === "partial" || snapshot.status === "stale")) {
+    return <p className="amber">本次没有可核验的美股对照数据。</p>;
+  }
+  if (!study || snapshot.status === "waiting") return <p className="muted">等待首份美股对照记录。</p>;
+  const cutoff = Date.parse(study.as_of);
+  const stale = snapshot.status === "stale" || (snapshot.as_of && Date.parse(snapshot.as_of) - cutoff >= 3_600_000);
+  const firstHour = cutoff < Date.parse(study.start);
+  const [a, b] = study.pairs;
+  return (
+    <>
+      <div className="between pool75-dates muted">
+        <span>共同起点 <TimeText value={study.start} tz={tz} compact={false} /></span>
+        <span>小时收盘截至 <TimeText value={study.as_of} tz={tz} compact={false} /></span>
+      </div>
+      {stale ? <p className="amber">美股对照已过期，以下仅为上次记录。</p>
+        : snapshot.status === "partial" && <p className="amber">部分数据未更新，请核对对照截止时间。</p>}
+      {firstHour && <p className="muted">启动后首个小时尚未收盘。</p>}
+      {(a.plan === "wait" ? [a, b] : [b, a]).map(pair => <StudyRow key={pair.plan} pair={pair} />)}
+      <p className="muted">差额均为含美股减暂停美股，单位为 USDT。权益净差含浮盈亏，计入美股直接净额和共池资金分配对 BTC、商品损益的影响。已平周期差只计各组已结束的交易。</p>
+    </>
   );
 }
 
@@ -155,6 +222,19 @@ export function Pools74Panel({ tz }: { tz: DisplayTimezone }) {
           {rest.map(b => b && <Book key={b.id} book={b} tz={tz} />)}
         </>}
       </>}
+      <section className="pool75-study" aria-label="7.5 · 美股增量">
+        <div className="between">
+          <div className="row">
+            <h2>7.5 · 美股增量</h2>
+            <span className="chip blue">仅作观察</span>
+          </div>
+          <a className="btn btn-sm" href="/api/strategy/pools74/report75" target="_blank" rel="noopener noreferrer">
+            7.5 历史看板 <ArrowUpRight size={16} aria-hidden />
+          </a>
+        </div>
+        <p>两种 BTC 方案各跑两组，分别计入或暂停美股。各组同一时间从 65,000 USDT 独立起算，权益不可相加。</p>
+        <StudyData snapshot={snapshot} tz={tz} failed={failed} />
+      </section>
     </section>
   );
 }

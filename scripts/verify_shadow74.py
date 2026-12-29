@@ -14,7 +14,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from quant_system.strategies.pools74.swaps import LABELS, Pool, Quote, signal
+from quant_system.strategies.pools74.paired import NO_US, ROLES
+from quant_system.strategies.pools74.swaps import LABELS, Pool, Quote, U, signal
 
 START = {
     "": "2017-01-01",
@@ -94,7 +95,7 @@ def inputs(rows, hour, keys, positions):
     return q
 
 
-def run(frames, archive, suffix, plan, cost):
+def run(frames, archive, suffix, plan, cost, *, role=None):
     dates = pd.date_range(START[suffix], END)
     features, quotes = frames
     base = (
@@ -106,6 +107,11 @@ def run(frames, archive, suffix, plan, cost):
         ("cost", "=", cost),
         ("variant", "=", "N40-B300-L1" if plan == "once" else plan),
     ]
+    if role is not None:
+        if ROLES[role] != plan:
+            raise ValueError("Invalid paired plan")
+        base = archive / "美股归因" / "逐窗" / ("okx_equity_" + START[suffix])
+        filters = [("cost", "=", cost), ("variant", "=", role + "_" + role[-1])]
     expected = pd.read_parquet(base / "daily.parquet", filters=filters).set_index(
         "date"
     )
@@ -117,6 +123,8 @@ def run(frames, archive, suffix, plan, cost):
     prev = 0
     for date in dates:
         prior = features.get(date - pd.Timedelta(days=1), {})
+        if role in NO_US:
+            prior = {k: v for k, v in prior.items() if k[0] != U}
         bars = quotes.get(date, {})
         for hour in range(24):
             keys = set(account.positions)
@@ -129,7 +137,10 @@ def run(frames, archive, suffix, plan, cost):
             q = inputs(bars, hour, keys, account.positions)
             account.process(date, hour, prior, q)
         account.close(features.get(date, {}))
-        diff = abs(account.equity - expected.at[date, "equity"])
+        diff = max(
+            abs(account.equity - expected.at[date, "equity"]),
+            *(abs(v - expected.at[date, k + "_pnl"]) for k, v in account.pnl.items()),
+        )
         if diff > 1e-5:
             raise ValueError(
                 (
@@ -160,7 +171,7 @@ def run(frames, archive, suffix, plan, cost):
         raise ValueError("Missing fills")
     return {
         "window": START[suffix],
-        "plan": plan,
+        "plan": role or plan,
         "cost": cost,
         "fills": prev,
         "days": len(dates),
@@ -173,14 +184,28 @@ def main():
     args = argparse.ArgumentParser()
     args.add_argument("source", type=Path)
     args.add_argument("--output", type=Path)
+    args.add_argument(
+        "--paired",
+        action="store_true",
+        help="Check the four U/O forward comparisons against the 7.5 archive.",
+    )
     opts = args.parse_args()
     frames = history(opts.source / "reports/v35_periods/panels/test")
     archive = opts.source / "交易思路/回测报告/2026-12-29-双池趋势与滚仓"
+    if opts.paired:
+        archive = archive.parent / "2026-12-29-双池增益验证"
     rows = []
     for suffix in ("_2026", "_3y", "_fees", ""):
-        for plan in LABELS:
+        for key in ROLES if opts.paired else LABELS:
             for cost in (1, 2):
-                row = run(frames, archive, suffix, plan, cost)
+                row = run(
+                    frames,
+                    archive,
+                    suffix,
+                    ROLES.get(key, key),
+                    cost,
+                    role=key if opts.paired else None,
+                )
                 print(row, flush=True)
                 rows.append(row)
     if opts.output:

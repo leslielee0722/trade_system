@@ -117,7 +117,7 @@ def _scan(root, day, sessions, index, eligible, bars, holdings, weekly):
     """Only close-time decisions use today's liquidity screen or benchmark."""
     idx_close = index[day]
     index_ma = np.mean([index[k] for k in sessions[-120:]])
-    count = above = covered = 0
+    count = above = covered = stale = 0
     entries = []
     atrs = {}
     for sym in sorted(eligible | set(holdings)):
@@ -128,6 +128,11 @@ def _scan(root, day, sessions, index, eligible, bars, holdings, weekly):
         if history is None:
             continue
         dates, close, high, tr, dollar = history
+        # Today's raw previous close only rebases the immediately preceding
+        # trading session. Otherwise a missing move can look like low volatility.
+        if dates[-1] != sessions[-2]:
+            stale += int(sym in eligible)
+            continue
         if sym in holdings and not holdings[sym].get("closes"):
             # A new position needs an independent tail for future days on
             # which it may no longer be in the scanner's eligible list.
@@ -179,6 +184,7 @@ def _scan(root, day, sessions, index, eligible, bars, holdings, weekly):
     quality = {
         "universe": len(eligible),
         "history": covered,
+        "stale_history": stale,
         "liquid": count,
         "above": above,
         "gate": gate,

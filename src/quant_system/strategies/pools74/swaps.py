@@ -179,6 +179,7 @@ class Pool(Book):
         return (
             p.market == B
             and not p.pending
+            and p.cycle_net > 0
             and (not self.probe or self.confirmed)
             and p.stage < (1 if self.plan == "once" else 2)
             and min((s.close - p.entry) * p.side, (price - p.entry) * p.side)
@@ -219,7 +220,14 @@ class Pool(Book):
             room / (price * (1 + fee)),
         )
         qty = floor(size / q.step) * q.step
-        if qty <= 0 or qty < q.minimum or qty * price < q.min_value:
+        # Gross price appreciation can be consumed by settled funding and fees.
+        # Never modify the protective stop or stage on a refused addition.
+        if (
+            qty <= 0
+            or qty < q.minimum
+            or qty * price < q.min_value
+            or p.cycle_net <= qty * price * fee
+        ):
             return
         p.qty += qty
         p.stop = stop

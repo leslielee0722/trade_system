@@ -361,3 +361,32 @@ def test_no_history_does_not_advance_the_clock(tape):
     tape.snapshot(START)
     with pytest.raises(ValueError, match="历史报价"):
         cn.advance(tape.root, at(START), None)
+
+
+def test_missing_last_session_cannot_create_a_low_volatility_entry(tape):
+    state = tape.prepare()
+    sym = state["queue"][0]["symbol"]
+    path = tape.root / "a_share" / "1d" / (sym.replace(".", "_") + ".parquet")
+    history = pd.read_parquet(path)
+    path.unlink()
+    history.drop(pd.Timestamp("2026-12-28")).to_parquet(path)
+    actual = cn.advance(tape.root, at(START), None)
+    quality = actual["days"][-1]
+    assert quality["stale_history"] == 1 and quality["history"] == 104
+    assert sym not in {q["symbol"] for q in actual["queue"]}
+
+
+def test_missing_yesterday_still_protects_held_position(tape):
+    state = tape.prepare()
+    tape.snapshot(NEXT)
+    opened = cn.advance(tape.root, at(NEXT), state)
+    sym = next(iter(opened["holdings"]))
+    path = tape.root / "a_share" / "1d" / (sym.replace(".", "_") + ".parquet")
+    history = pd.read_parquet(path)
+    path.unlink()
+    history.drop(pd.Timestamp(NEXT)).to_parquet(path)
+    tape.snapshot(LAST, low=9.1)
+    updated = cn.advance(tape.root, at(LAST), opened)
+    assert updated["days"][-1]["stale_history"] == 1
+    assert updated["holdings"][sym]["exit"] == "日内触及止损"
+    assert sym not in {q["symbol"] for q in updated["queue"]}

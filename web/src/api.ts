@@ -1097,6 +1097,47 @@ export interface Pool74Book {
   signals: { market: Market; symbol: string; action: string; side: Direction; reason: string }[];
 }
 
+export interface UsStudy75 {
+  start: string;
+  as_of: string;
+  initial: 65000;
+  currency: "USDT";
+  pairs: {
+    plan: "wait" | "once";
+    with_us: number;
+    without_us: number;
+    net: number;
+    closed: number;
+    us_direct: number;
+    btc_change: number;
+    commodity_change: number;
+    us_opens: number;
+    us_closed: number;
+    halted: boolean;
+  }[];
+}
+
+function validUsStudy(study: UsStudy75, updated: string | null) {
+  const stamp = (s: string | null) => typeof s === "string" && /T.*(Z|[+-]\d\d:\d\d)$/.test(s) ? Date.parse(s) : NaN;
+  const start = stamp(study.start), end = stamp(study.as_of), now = stamp(updated);
+  // At activation the last completed hour can predate the common start.
+  if (!(start <= now && end <= now && start - end < 3_600_000) ||
+      study.initial !== 65000 || study.currency !== "USDT" ||
+      !Array.isArray(study.pairs) || study.pairs.length !== 2) return false;
+  const zero = (n: number) => Math.abs(n) <= 1e-6;
+  return study.pairs.every(p => {
+    if (!p || !["wait", "once"].includes(p.plan) || typeof p.halted !== "boolean" ||
+        !Number.isSafeInteger(p.us_opens) || !Number.isSafeInteger(p.us_closed) ||
+        p.us_closed < 0 || p.us_closed > p.us_opens) return false;
+    const differences = [p.net, p.closed, p.us_direct, p.btc_change, p.commodity_change];
+    return [p.with_us, p.without_us, ...differences].every(Number.isFinite) &&
+      p.with_us > 0 && p.without_us > 0 &&
+      zero(p.with_us - p.without_us - p.net) &&
+      zero(p.us_direct + p.btc_change + p.commodity_change - p.net) &&
+      (p.us_opens > 0 || differences.every(zero));
+  }) && study.pairs[0].plan !== study.pairs[1].plan;
+}
+
 export interface Pools74Status {
   version: "7.4";
   mode: "shadow";
@@ -1105,6 +1146,8 @@ export interface Pools74Status {
   status: "ready" | "waiting" | "partial" | "error" | "stale";
   message: string;
   books: Pool74Book[];
+  us_study?: UsStudy75;
+  usStudyInvalid?: boolean;
 }
 
 async function getPools74(controller: AbortController): Promise<Pools74Status> {
@@ -1128,7 +1171,9 @@ async function getPools74(controller: AbortController): Promise<Pools74Status> {
       new Set(data.books.map(b => b.id)).size !== data.books.length) {
     throw new Error("双池模拟数据与 7.4 版本不符");
   }
-  return data;
+  // A bad optional comparison must not hide the independently validated 7.4 books.
+  const invalid = data.us_study != null && !validUsStudy(data.us_study, data.as_of);
+  return { ...data, usStudyInvalid: invalid, us_study: invalid ? undefined : data.us_study };
 }
 
 export const api = {

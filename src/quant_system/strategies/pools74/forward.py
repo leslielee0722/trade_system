@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from math import isclose
 
+from . import paired
 from .quotes import PublicTape, daily
 from .swaps import LABELS, NAMES, B, C, Pool, Signal, U
 
 HOUR = timedelta(hours=1)
+logger = logging.getLogger(__name__)
 
 
 def status(pool, signals, cursor, start):
@@ -74,11 +77,48 @@ def advance(data_dir, cfg, now, previous=None, *, history=None, feed=PublicTape)
     if now.tzinfo is None:
         raise ValueError("Timezone required")
     now = now.astimezone(UTC)
+    tape = feed()
+    days = {}
+
+    def get_day(day):
+        if day not in days:
+            days[day] = (
+                history(data_dir, cfg, day)
+                if history
+                else daily(data_dir, cfg, day, tape)
+            )
+        return days[day]
+
+    try:
+        main = _advance(now, previous, tape, get_day, matched=False)
+        prior = previous.get("us_study") if previous else None
+        try:
+            if (
+                previous
+                and "us_study" in previous
+                and prior is None
+                and not previous.get("study_error")
+            ):
+                raise ValueError("Missing comparison")
+            comparison = _advance(now, prior, tape, get_day, matched=True)
+            paired.summary(comparison)
+        except Exception as exc:  # noqa: BLE001 - a new comparison cannot reset or stall the primary books
+            logger.warning("US comparison deferred (%s)", type(exc).__name__)
+            return dict(main, us_study=prior, study_error=True)
+        if main is previous and comparison is prior and not previous.get("study_error"):
+            return previous
+        return dict(main, us_study=comparison, study_error=False)
+    finally:
+        tape.close()
+
+
+def _advance(now, previous, tape, get_day, *, matched):
+    roles = paired.ROLES if matched else {k: k for k in LABELS}
     through = now.replace(minute=0, second=0, microsecond=0)
     if previous is None:
         start, cursor = now, through
         signals = None
-        pools = [Pool(plan) for plan in LABELS]
+        pools = [Pool(plan) for plan in roles.values()]
         fills, nav = [], []
     else:
         start = datetime.fromisoformat(previous["start"])
@@ -94,65 +134,75 @@ def advance(data_dir, cfg, now, previous=None, *, history=None, feed=PublicTape)
         if len(signals) != len(previous["signals"]) or not signals:
             raise ValueError("Duplicate or empty tape")
         pools = [Pool.restore(row) for row in previous["accounts"]]
-        if [p.plan for p in pools] != list(LABELS) or any(p.cost != 1 for p in pools):
+        if matched and [row.get("role") for row in previous["accounts"]] != list(roles):
+            raise ValueError("Comparison roster changed")
+        if [p.plan for p in pools] != list(roles.values()) or any(
+            p.cost != 1 for p in pools
+        ):
             raise ValueError("Account roster changed")
         fills, nav = list(previous["fills"]), list(previous["nav"])
         if cursor == through:
             return previous
-    tape = feed()
-
-    def get_day(day):
-        if history is not None:
-            return history(data_dir, cfg, day)
-        return daily(data_dir, cfg, day, tape)
-
-    try:
-        if signals is None:
-            signals = get_day(cursor.date() - timedelta(days=1))
-        while cursor < through:
-            quotes = {}
-            day = cursor.date().isoformat()
-            if cursor >= start:
-                keys = set().union(*(p.positions for p in pools))
-                if cursor.hour == 1:
-                    keys.update(k for k, s in signals.items() if s.direct or s.early)
-                quotes = {k: tape.read(k[1], cursor, through) for k in sorted(keys)}
+        if isinstance(tape, PublicTape):
+            tape.remember(previous.get("funding_windows", []))
+    if signals is None:
+        signals = get_day(cursor.date() - timedelta(days=1))
+    while cursor < through:
+        quotes = {}
+        day = cursor.date().isoformat()
+        if cursor >= start:
+            keys = set().union(*(p.positions for p in pools))
+            if cursor.hour == 1:
+                keys.update(k for k, s in signals.items() if s.direct or s.early)
+            quotes = {k: tape.read(k[1], cursor, through) for k in sorted(keys)}
+            if any(
+                not 0.35 <= q.opening / signals[k].close <= 2.8
+                or not 0.35 <= q.close / signals[k].close <= 2.8
+                for k, q in quotes.items()
+            ):
+                raise ValueError("Unverified price scale")
+            for role, p in zip(roles, pools, strict=True):
+                eligible = signals
+                if role in paired.NO_US:
+                    eligible = {k: v for k, v in signals.items() if k[0] != U}
+                p.process(day, cursor.hour, eligible, quotes)
+                fills.extend(dict(plan=role, **event) for event in p.events)
+                p.events.clear()
+        if cursor.hour == 23:
+            signals = get_day(cursor.date())
+            for p in pools:
                 if any(
-                    not 0.35 <= q.opening / signals[k].close <= 2.8
-                    or not 0.35 <= q.close / signals[k].close <= 2.8
-                    for k, q in quotes.items()
+                    not isclose(
+                        quotes[k].close,
+                        signals[k].close,
+                        rel_tol=1e-9,
+                        abs_tol=1e-10,
+                    )
+                    for k in p.positions
                 ):
-                    raise ValueError("Unverified price scale")
-                for p in pools:
-                    p.process(day, cursor.hour, signals, quotes)
-                    fills.extend(dict(plan=p.plan, **event) for event in p.events)
-                    p.events.clear()
-            if cursor.hour == 23:
-                signals = get_day(cursor.date())
-                for p in pools:
-                    if any(
-                        not isclose(
-                            quotes[k].close,
-                            signals[k].close,
-                            rel_tol=1e-9,
-                            abs_tol=1e-10,
-                        )
-                        for k in p.positions
-                    ):
-                        raise ValueError("Hourly and daily closes disagree")
-                    p.close(signals)
-                    p.blocked.clear()
-                nav.append(dict(date=day, **{p.plan: p.equity for p in pools}))
-            cursor += HOUR
-    finally:
-        tape.close()
+                    raise ValueError("Hourly and daily closes disagree")
+                p.close(signals)
+                p.blocked.clear()
+            nav.append(
+                dict(
+                    date=day,
+                    **{role: p.equity for role, p in zip(roles, pools, strict=True)},
+                )
+            )
+        cursor += HOUR
     return {
         "start": start.isoformat(),
         "cursor": cursor.isoformat(),
         "signal_day": (cursor.date() - timedelta(days=1)).isoformat(),
-        "accounts": [p.dump() for p in pools],
+        "funding_windows": tape.outstanding(through)
+        if isinstance(tape, PublicTape)
+        else [],
+        "accounts": [
+            dict(p.dump(), role=key) if matched else p.dump()
+            for key, p in zip(roles, pools, strict=True)
+        ],
         "signals": [asdict(s) for s in signals.values()],
         "fills": fills,
         "nav": nav,
-        "books": [status(p, signals, cursor, start) for p in pools],
+        "books": [] if matched else [status(p, signals, cursor, start) for p in pools],
     }

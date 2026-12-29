@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import numpy as np
 import pandas as pd
@@ -104,7 +104,40 @@ def bars(rows, begin, end, *, mark=False):
     return result
 
 
-def funding(rows, inst, begin, end):
+class FundingGap(ValueError):
+    """An expected settlement is absent from the realized tape."""
+
+
+def current_interval(events, live, inst, end):
+    """Verify the current active interval only. Never use a forecast as a payment."""
+    if len(live) != 1:
+        raise FundingGap("Unverified funding schedule")
+    row = live[0]
+    due, nxt, stamp = (
+        int(row["fundingTime"]),
+        int(row["nextFundingTime"]),
+        int(row["ts"]),
+    )
+    last = due - (nxt - due)
+    actual = [
+        e for e in events if e["instId"] == inst and int(e["fundingTime"]) >= last
+    ]
+    if (
+        row["instId"] != inst
+        or row["settState"] != "settled"
+        or not last < end <= stamp < min(due, end + HOUR_MS)
+        or nxt - due not in {2 * HOUR_MS, 4 * HOUR_MS, 8 * HOUR_MS}
+        or due % (nxt - due)
+        or len(actual) != 1
+        or int(actual[0]["fundingTime"]) != last
+        or not math.isfinite(float(row["settFundingRate"]))
+        or Decimal(row["settFundingRate"]) != Decimal(actual[0]["realizedRate"])
+    ):
+        raise FundingGap("Inconsistent funding schedule")
+    return last, due
+
+
+def funding(rows, inst, begin, end, *, interval=None, prior_window=None):
     due = {}
     prior = []
     for row in rows:
@@ -135,10 +168,17 @@ def funding(rows, inst, begin, end):
                 if cadence not in {h * HOUR_MS for h in (1, 2, 4, 8)}:
                     raise ValueError("Unexpected funding interval")
             previous = ts
-        elif ts % (8 * HOUR_MS) == 0 or (
+            continue
+        expected = ts % (8 * HOUR_MS) == 0 or (
             previous is not None and ts - previous >= cadence
-        ):
-            raise ValueError("Funding window incomplete")
+        )
+        # A confirmed current interval never justifies skipping an earlier gap.
+        covered = any(
+            proof is not None and previous == proof[0] and previous < ts < proof[1]
+            for proof in (prior_window, interval)
+        )
+        if expected and not covered:
+            raise FundingGap("Funding window incomplete")
     return due
 
 
@@ -152,6 +192,32 @@ class PublicTape:
         self.last = 0.0
         self.deadline = time.monotonic() + 135
         self.cache = {}
+        self.windows = {}
+
+    def remember(self, snapshots):
+        # A new tape is created at every refresh. Keep only public evidence of
+        # an already verified span, never the forecasted rate or future flows.
+        for row in snapshots:
+            key = (row["instId"], int(row["fundingTime"]))
+            self.windows.setdefault(key, row.copy())
+
+    def outstanding(self, through):
+        cutoff = int(through.timestamp()) * 1000
+        return [
+            self.windows[key].copy() for key in sorted(self.windows) if key[1] > cutoff
+        ]
+
+    def verified_previous(self, inst, events, begin):
+        for key, row in sorted(self.windows.items()):
+            if key[0] != inst or key[1] <= begin:
+                continue
+            # A proof obtained on a later replay must not certify an earlier gap.
+            boundary = int(row["ts"]) // HOUR_MS * HOUR_MS
+            if boundary > begin:
+                continue
+            earlier = [e for e in events if int(e["fundingTime"]) < boundary]
+            return current_interval(earlier, [row], inst, boundary)
+        return None
 
     def close(self):
         self.session.close()
@@ -162,6 +228,7 @@ class PublicTape:
             "market/history-candles",
             "market/history-mark-price-candles",
             "public/funding-rate-history",
+            "public/funding-rate",
         }:
             raise ValueError("Not a public quote route")
         for attempt in range(2):
@@ -236,6 +303,20 @@ class PublicTape:
             raise ValueError("Invalid trading unit")
         return step, minimum
 
+    def confirm_window(self, inst, events, end):
+        live = self.get("public/funding-rate", instId=inst)
+        interval = current_interval(events, live, inst, end)
+        kept = (
+            "instId",
+            "fundingTime",
+            "nextFundingTime",
+            "settState",
+            "settFundingRate",
+            "ts",
+        )
+        self.remember([{k: live[0][k] for k in kept}])
+        return interval
+
     def read(self, symbol, at, through):
         first = int(at.timestamp()) * 1000
         if (symbol, first) in self.cache:
@@ -258,7 +339,38 @@ class PublicTape:
         events = self.get("public/funding-rate-history", **params)
         if not events or not any(int(row["fundingTime"]) <= first for row in events):
             raise ValueError("Funding history unavailable")
-        rates = funding(events, inst, first, end)
+        confirmed = self.verified_previous(inst, events, first)
+        try:
+            rates = funding(events, inst, first, end, prior_window=confirmed)
+        except FundingGap:
+            interval = self.confirm_window(inst, events, end)
+            rates = funding(
+                events, inst, first, end, interval=interval, prior_window=confirmed
+            )
+        else:
+            # A one-hour cadence may revert at an even hour. The next refresh
+            # could already see the *following* settlement, so capture the
+            # current span while it is independently observable.
+            settled = {int(e["fundingTime"]) for e in events if e["instId"] == inst}
+            if (
+                end == int(through.timestamp()) * 1000
+                and (end - HOUR_MS) % (2 * HOUR_MS) == 0
+                and {end - HOUR_MS, end - 2 * HOUR_MS}.issubset(settled)
+            ):
+                try:
+                    self.confirm_window(inst, events, end)
+                except (
+                    FundingGap,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    InvalidOperation,
+                    requests.RequestException,
+                    TimeoutError,
+                ):
+                    # Every payment for the current window already reconciles.
+                    # A later gap still requires evidence or stops the replay.
+                    pass
         for time_ms, prices in trades.items():
             self.cache[symbol, time_ms] = Quote(
                 *prices, step, minimum, rates.get(time_ms, 0) * marks[time_ms][0]

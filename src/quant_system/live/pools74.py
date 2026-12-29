@@ -113,12 +113,23 @@ def _public(state, version, now):
         msgs.append(
             f"沪深 {cn['date']}，{quality['history']} / {quality['universe']} 只具备所需历史，缺券拦截 {quality['denied_missing_borrow']} 只。"
         )
+        if quality.get("stale_history"):
+            msgs.append(
+                f"{quality['stale_history']} 只缺前一交易日日档，未参与新开仓和追加。"
+            )
     if swaps:
         result["books"].extend(_book(book) for book in swaps["books"])
         msgs.append(
             f"境外 {swaps['signal_day']} 收盘，{len(swaps['signals'])} 份合约已完成预热。"
         )
     status = "ready"
+    if swaps and swaps.get("study_error"):
+        status = "partial"
+        msgs.append("美股对照更新未通过，暂停展示差额，原有模拟独立核算。")
+    elif swaps and swaps.get("us_study"):
+        from quant_system.strategies.pools74.paired import summary
+
+        result["us_study"] = summary(swaps["us_study"])
     if state["failed"]:
         status = "partial" if len(state["failed"]) == 1 else "error"
         labels = "、".join({"cn": "沪深", "swaps": "境外"}[k] for k in state["failed"])

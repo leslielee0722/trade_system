@@ -1,0 +1,9 @@
+{
+  "reports/pools751/roll/验证周期.parquet": "bfec1e08a8c003a6dee4544cca71c9dfad8fcf3fb1ac37b668f8fdf6bc9060f2",
+  "reports/pools751/roll/验证成交.parquet": "1042ab1a1211f6288eb3b6661ad624d909c22aeb7b5ac7c2fe0e9b9981f6f46f",
+  "reports/pools751/roll/验证日账.parquet": "fe2a4bf94852f560abb88f2083519b288e3c990a569e78f56036ef7e769ada8b",
+  "交易思路/回测报告/2026-12-30-继续探索51/共池滚仓/验证基线复算.csv": "da20bedd978cfe2981ce158d9d1f3a1785c0dd36c2fedbbfd009dcfedc55fdf6",
+  "交易思路/回测报告/2026-12-30-继续探索51/共池滚仓/验证对照.csv": "42c4ddcd4be0766d1c9c602b734ea5c4c27fb9f123bbb06cc037dc75ee37fd2a",
+  "交易思路/回测报告/2026-12-30-继续探索51/共池滚仓/验证账户.csv": "1e0952f7fe9ce6d6f43ee364d42a1e7a1271982c8b32fbae18b16e89830d05a3",
+  "交易思路/回测报告/2026-12-30-继续探索51/共池滚仓/验证输入锁.json": "4a50a4b1fd8d3f2dfc9b9248277c82dc2d1e1430b15789b85d2de8217275f4a2"
+}

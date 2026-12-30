@@ -1,0 +1,5 @@
+plan,cost,days,fills,closed,unfinished,first,second,increased,decreased,size_limit,cash,risk_limit
+baseline,1,1827,1172,569,7,16,11,25,2,20,7,0.0
+baseline,2,1827,1159,561,7,17,13,27,3,21,9,0.0
+larger_cap,1,1827,1172,569,7,16,11,25,2,19,7,1.0
+larger_cap,2,1827,1163,563,7,17,13,27,3,19,10,1.0

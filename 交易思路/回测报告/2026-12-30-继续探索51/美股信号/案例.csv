@@ -1,0 +1,2 @@
+cycle,market,symbol,side,start,entry,distance,end,days,adds,closed,reason,net,sample,source,variant,case,cost,plan,policy,signal,close,ma60,prior,keep
+1,US01,TMUS@20090630,1,2012-01-03,66.942145503468737,5.5704686225652429,2012-01-05,2,0,True,gap,-244.47695728832244,train_2012-01-01,train,WU_P301_base_W_W,U1C1B0BF,2,JW,control,2011-12-30,65.214124955119644,63.910591268265364,66.769343986016167,False

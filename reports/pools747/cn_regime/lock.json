@@ -1,0 +1,26 @@
+{
+  "files": {
+    "交易思路/回测报告/2026-12-30-新仓与增量回报/沪深有效资金/训练输入.json": "a5dd010c6b407d22624574d4ad503b737d0fed9b45a5567bd8d0789b71c7651c",
+    "交易思路/回测报告/2026-12-30-趋势启动与资金效率/宽基追加报价/训练输入.json": "cc7775acddf4eab0b69e3dc133278a941e0d9ea4c24dbe64ec8d2469d08fb89b",
+    "交易思路/回测报告/2026-12-30-退出与盈利留存/沪深退出/训练输入.json": "7768ad79582d7d2fa7534c215dce466b18e809daac1da61ace8fabfeda5f22f7",
+    "交易思路/回测报告/2026-12-30-越限准入与资金复用/沪深资金复用/训练输入.json": "310d17bc1e133f4e706ae23c48ba61f8bec2805ef1dce9a0d5c1baf1aac42269",
+    "交易思路/回测报告/2026-12-30-组合风险与收益区间/沪深组合利用/训练输入.json": "e020df711a2ca05571148f38aaeda20162d2588c5e25ce97ae77c2b92ad50e2d",
+    "交易思路/回测报告/2026-12-30-持有基准与趋势参与/沪深趋势参与/训练输入.json": "437d6ceb6fd6e15320da2b4f80ef2b69be9991da22d95d8546f8bea13147d257",
+    "交易思路/回测报告/2026-12-30-时钟偏差与净收益/沪深信号时钟/训练输入.json": "b9961e52d91962275f3e97de1ff6fe666777c2ba5643057cd92b27e80109c69b",
+    "交易思路/回测报告/2026-12-29-盈利追加与成交约束/沪深盈利保护/训练输入.json": "44e2d64004110697fb4bd6c4c20bd5fe5c2cfc64779d4e2a6ac83f079543cfee",
+    "交易思路/回测报告/2026-12-30-风险预算与收益基准/沪深资金机会/训练输入.json": "3aaf573bdfe6490114e5a947a99c77ff34671cb88733186966040e3b6a370d7d",
+    "scripts/pools747/cn_regime/audit.py": "40959566d7156f88a3f488b79bebc116ccdc8e4e5c7b09577d39064388214f50",
+    "交易思路/回测报告/2026-12-30-继续探索47/A股过滤/事前约定.md": "a21811edfbf7fd8640945bd10dd5b0034c6b54795240def7992e4c1b18c34e33",
+    "reports/pools747/cn_regime/fit_index.csv": "65e0a9c84274c39ea0d282ee764c9fc2a4ac97e3dd865dd0409dbb92ab49b2b2"
+  },
+  "days": 1214,
+  "start": "2012-01-04 00:00:00",
+  "end": "2016-12-30 00:00:00",
+  "source": "reports/v34_long/raw/cn/index_daily.parquet",
+  "available": [
+    "000001"
+  ],
+  "required": "000985.CSI",
+  "matched": 0,
+  "status": "BLOCKED_INPUT"
+}

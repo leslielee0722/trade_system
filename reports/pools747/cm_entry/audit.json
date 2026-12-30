@@ -1,0 +1,69 @@
+{
+  "candidates_run": 0,
+  "config": {
+    "C1": {
+      "EXIT": 30,
+      "TREND": 90,
+      "TRIGGERS": "b30"
+    },
+    "C2": {
+      "EXIT": 40,
+      "TREND": 120,
+      "TRIGGERS": "b55"
+    }
+  },
+  "controls": [
+    {
+      "CM01_opens": "104",
+      "case": "U1C1B0BF",
+      "choice": "P301",
+      "cost": "1",
+      "end": "2016-12-31",
+      "fees": "17890.412405844803",
+      "funding": "0",
+      "plan": "JW",
+      "start": "2012-01-01"
+    },
+    {
+      "CM01_opens": "104",
+      "case": "U1C1B0BF",
+      "choice": "P301",
+      "cost": "2",
+      "end": "2016-12-31",
+      "fees": "31407.994710788756",
+      "funding": "0",
+      "plan": "JW",
+      "start": "2012-01-01"
+    },
+    {
+      "CM01_opens": "103",
+      "case": "U1C1B0BF",
+      "choice": "P301",
+      "cost": "1",
+      "end": "2016-12-31",
+      "fees": "17594.831185654446",
+      "funding": "0",
+      "plan": "JF",
+      "start": "2012-01-01"
+    },
+    {
+      "CM01_opens": "103",
+      "case": "U1C1B0BF",
+      "choice": "P301",
+      "cost": "2",
+      "end": "2016-12-31",
+      "fees": "31553.637752492268",
+      "funding": "0",
+      "plan": "JF",
+      "start": "2012-01-01"
+    }
+  ],
+  "matched_745": [
+    "scripts/pools745/btc/train.py",
+    "scripts/pools723/confirm/study.py",
+    "scripts/pools718/joint/engine.py",
+    "scripts/pools74/offshore/execution.py",
+    "scripts/pools74/offshore/portfolio.py"
+  ],
+  "status": "STOP_BASELINE_MISMATCH"
+}

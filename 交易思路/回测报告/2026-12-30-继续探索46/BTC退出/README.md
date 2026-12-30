@@ -28,6 +28,6 @@
 
 ## 复核
 
-从仓库根目录运行 `PYTHONPATH=src:. .venv/bin/python -m scripts.pools746.btc_exit.train`。首次运行后仅整理导入和字典语法，[初次运行](初次运行/)保留源码快照与当时的锁。复跑六份数据文件的 SHA-256 全部一致。
+从仓库根目录运行 `PYTHONPATH=src:. .venv/bin/python -m scripts.pools746.btc_exit.train`。首次运行后仅整理导入和字典语法，[初次运行记录](初次运行/训练输入锁.json)保留源码快照与当时的锁。复跑六份数据文件的 SHA-256 全部一致。
 
-[脚本](../../../../scripts/pools746/btc_exit/train.py) · [规则](../../../../scripts/pools746/btc_exit/model.py) · [账户](训练账户.csv) · [判定](训练判定.csv) · [破位日](训练破位.csv) · [逐日、成交及周期](../../../../reports/pools746/btc_exit/) · [输入锁](训练输入锁.json) · [输出锁](训练输出锁.json)
+[脚本](../../../../scripts/pools746/btc_exit/train.py) · [规则](../../../../scripts/pools746/btc_exit/model.py) · [账户](训练账户.csv) · [判定](训练判定.csv) · [破位日](训练破位.csv) · [逐日净值](../../../../reports/pools746/btc_exit/训练逐日净值.parquet) · [输入锁](训练输入锁.json) · [输出锁](训练输出锁.json)

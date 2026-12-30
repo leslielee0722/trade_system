@@ -1,0 +1,19 @@
+{
+  "study": "7.45 A-share rank-32 hysteresis screen",
+  "training_only": true,
+  "panel_last_date": "2016-12-30",
+  "holdout_loaded_or_computed": false,
+  "holdout_read": false,
+  "scheduled_months": 59,
+  "common_valid_months": 50,
+  "coverage": 0.847457627118644,
+  "years_beat_12_1": 3,
+  "mean_monthly_spread_pp": -0.025776490570011693,
+  "candidate_mean_monthly_return_pct": 2.8940023858301527,
+  "baseline_mean_rank_turnover_pct": 95.375,
+  "candidate_mean_rank_turnover_pct": 89.25,
+  "turnover_reduction_pct": 6.422018348623854,
+  "train_pass": false,
+  "candidate_stopped": true,
+  "account_replay_allowed": false
+}

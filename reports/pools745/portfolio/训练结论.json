@@ -1,0 +1,53 @@
+{
+  "candidate":"BTC close above prior 120 valid-close SMA => weights 1.20\/0.90\/0.90; otherwise 1\/1\/1",
+  "training_window":[
+    "2012-01-01",
+    "2016-12-31"
+  ],
+  "training_source":"continuous futures and BTC price proxies; fit panels only",
+  "baseline":"SYS46 U1C1B0BF, 65000 USDT",
+  "gate_passed":false,
+  "validation_accessed":false,
+  "validation_status":"not run because training gate failed",
+  "decision_rows":[
+    {
+      "cost":1,
+      "baseline_net_pct":86.1494104514,
+      "candidate_net_pct":98.2721680896,
+      "net_delta_pp":12.1227576382,
+      "baseline_realized":47350.7220946151,
+      "candidate_realized":54636.6971283015,
+      "realized_delta":7285.9750336864,
+      "baseline_dd_pct":12.7564775314,
+      "candidate_dd_pct":11.2097523791,
+      "dd_delta_pp":-1.5467251523,
+      "baseline_halt":false,
+      "candidate_halt":false,
+      "net_profit_higher":true,
+      "closed_net_higher":true,
+      "drawdown_within_1pp":true,
+      "no_halt":true,
+      "all_pass":true
+    },
+    {
+      "cost":2,
+      "baseline_net_pct":67.9242449422,
+      "candidate_net_pct":75.3636122932,
+      "net_delta_pp":7.439367351,
+      "baseline_realized":35853.1186527964,
+      "candidate_realized":40526.8309957646,
+      "realized_delta":4673.7123429682,
+      "baseline_dd_pct":13.5819240778,
+      "candidate_dd_pct":15.4575578559,
+      "dd_delta_pp":1.875633778,
+      "baseline_halt":false,
+      "candidate_halt":false,
+      "net_profit_higher":true,
+      "closed_net_higher":true,
+      "drawdown_within_1pp":false,
+      "no_halt":true,
+      "all_pass":false
+    }
+  ],
+  "limitation":"Early BTC history and continuous commodity\/US series are proxies, not native perpetual records."
+}

@@ -1,0 +1,3 @@
+cost,baseline_net_pct,candidate_net_pct,net_delta_pp,baseline_realized,candidate_realized,realized_delta,baseline_dd_pct,candidate_dd_pct,dd_delta_pp,baseline_halt,candidate_halt,net_profit_higher,closed_net_higher,drawdown_within_1pp,no_halt,all_pass
+1,86.149410451366,98.272168089592,12.122757638226,47350.722094615,54636.697128302,7285.9750336864,12.756477531355,11.209752379061,-1.5467251522934,False,False,True,True,True,True,True
+2,67.924244942202,75.363612293197,7.4393673509952,35853.118652796,40526.830995765,4673.7123429682,13.581924077836,15.457557855864,1.8756337780272,False,False,True,True,False,True,False

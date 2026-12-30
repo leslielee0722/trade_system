@@ -1,0 +1,3 @@
+date,market,symbol,side,exit_reason,closed_cycle,reopened,plan,cost
+2014-01-04,BTC01,BTCUSD,1,signal,227,True,JW,1
+2014-01-04,BTC01,BTCUSD,1,signal,227,True,JW,2

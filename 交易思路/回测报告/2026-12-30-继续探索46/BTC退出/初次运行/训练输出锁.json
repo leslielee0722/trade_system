@@ -1,0 +1,9 @@
+{
+  "reports/pools746/btc_exit/训练周期.parquet": "8459b240cef7ae635c9671513eb70d92e836214bb764f3f045a2a91abfb6d0d3",
+  "reports/pools746/btc_exit/训练成交.parquet": "4e01e314359e8ee853273e28f0c6f2e44d97a21633ff734fec6a4ee40f2218ca",
+  "reports/pools746/btc_exit/训练逐日净值.parquet": "c6aefdf33f83518055b4fbb9c78cd237b780d426cc6b954992c9c73cb8bcd0db",
+  "交易思路/回测报告/2026-12-30-继续探索46/BTC退出/训练判定.csv": "6ce3e475b6bf929532a07448aad752e48b88bd28475a4977b339e2aba4321edb",
+  "交易思路/回测报告/2026-12-30-继续探索46/BTC退出/训练破位.csv": "89c95f61bc5512ced05e07377bfad84201431714ccde9d106e44630bc4d73bb1",
+  "交易思路/回测报告/2026-12-30-继续探索46/BTC退出/训练账户.csv": "979d622bc2cfc0c7f2b51820d4054fa0c6bd9293a622a7cbe90aa28138c6be76",
+  "交易思路/回测报告/2026-12-30-继续探索46/BTC退出/训练输入锁.json": "6bebf61fa4c0936c998b29890d6854e6a2fea7b9173c9bfa90e445670b394dde"
+}

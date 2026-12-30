@@ -1,0 +1,9 @@
+{
+  "reports/pools746/roll/训练交易周期.parquet": "26e051f942ea0022c40fda06c5719fa09d98d87280163225385ff1708b8e9187",
+  "reports/pools746/roll/训练成交.parquet": "d706d790980349d7e487321c639d6b6a66d5ba9d8c2ef40189920bccb7a4b1c1",
+  "reports/pools746/roll/训练日账.parquet": "e98f1ebe6617d721f972da7cda6f93cfe4c9d3d629f4ba3a628715e709292901",
+  "交易思路/回测报告/2026-12-30-继续探索46/滚仓分配/SYS46基线复算.csv": "346aa75c19727115eb53b8020dbf980ad32fe6386be9de0efe4824c78d761128",
+  "交易思路/回测报告/2026-12-30-继续探索46/滚仓分配/训练晋级门槛.csv": "00d4eb683641bcc97233ced70962bae2c27d9b91808163df58e9d029e34f1f87",
+  "交易思路/回测报告/2026-12-30-继续探索46/滚仓分配/训练账户.csv": "5653433c02768b8f4d61c809e89c9d6f05e221347bcc2791cf82086c2bc69112",
+  "交易思路/回测报告/2026-12-30-继续探索46/滚仓分配/训练输入锁.json": "14f0c156568e5e64bf24d0a5551cbfdffc1c184a9edb62e6b8755ff3393e5bbe"
+}

@@ -1,0 +1,19 @@
+{
+  "reports/pools745/portfolio/BTC状态.csv": "f9e33c6f90b9d9f9add82f9ef1e0e64bed0a3b99fc66da4d8d8e0ebb46288523",
+  "reports/pools745/portfolio/SYS46基线复算.csv": "a5f832f752338dbf882e47583afef760183bc735fbdf14eff2a92a9f2ef93049",
+  "reports/pools745/portfolio/训练交易周期.parquet": "2440bbf783ad23b74eee1d29a3cb878d56bdcaace18ff27cb6bda449f123fa0b",
+  "reports/pools745/portfolio/训练成交.parquet": "30da7168abb66d218d7776ae16a329b885e8e2af9ca380c1280b99a9e2208490",
+  "reports/pools745/portfolio/训练日账.parquet": "7ead6ab1f0b93d6b086832ee057d4436aa7e766d7d7d783e271dc1e40b61b53e",
+  "reports/pools745/portfolio/训练晋级门槛.csv": "5b921c2674a94abf69309fb2acffa578ec3a4b3ed80b2978a6b8dc855c582192",
+  "reports/pools745/portfolio/训练结论.json": "72acac5b11be3e4fb6fde61f6c0188e8e35a58976a8530db535a6e3561f7ead2",
+  "reports/pools745/portfolio/训练账户.csv": "a6f5f2866814649dcf2c46d5082179fc8c2a6c1948d5f2aaba78dd6d3c9bf687",
+  "交易思路/回测报告/2026-12-30-继续探索45/共享资金/BTC状态.csv": "f9e33c6f90b9d9f9add82f9ef1e0e64bed0a3b99fc66da4d8d8e0ebb46288523",
+  "交易思路/回测报告/2026-12-30-继续探索45/共享资金/SYS46基线复算.csv": "a5f832f752338dbf882e47583afef760183bc735fbdf14eff2a92a9f2ef93049",
+  "交易思路/回测报告/2026-12-30-继续探索45/共享资金/训练交易周期.parquet": "2440bbf783ad23b74eee1d29a3cb878d56bdcaace18ff27cb6bda449f123fa0b",
+  "交易思路/回测报告/2026-12-30-继续探索45/共享资金/训练成交.parquet": "30da7168abb66d218d7776ae16a329b885e8e2af9ca380c1280b99a9e2208490",
+  "交易思路/回测报告/2026-12-30-继续探索45/共享资金/训练日账.parquet": "7ead6ab1f0b93d6b086832ee057d4436aa7e766d7d7d783e271dc1e40b61b53e",
+  "交易思路/回测报告/2026-12-30-继续探索45/共享资金/训练晋级门槛.csv": "5b921c2674a94abf69309fb2acffa578ec3a4b3ed80b2978a6b8dc855c582192",
+  "交易思路/回测报告/2026-12-30-继续探索45/共享资金/训练结论.json": "72acac5b11be3e4fb6fde61f6c0188e8e35a58976a8530db535a6e3561f7ead2",
+  "交易思路/回测报告/2026-12-30-继续探索45/共享资金/训练账户.csv": "a6f5f2866814649dcf2c46d5082179fc8c2a6c1948d5f2aaba78dd6d3c9bf687",
+  "交易思路/回测报告/2026-12-30-继续探索45/共享资金/训练输入锁.json": "8a44e6ed519514edf1b2114337dfcc2f961fa56e340839b464f21f5436d5b5c2"
+}

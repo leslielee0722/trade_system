@@ -1,0 +1,15 @@
+{
+  "reports/pools739/first/train_2012-01-01_2016-12-31/cycles.parquet": "76d1e8535081a9191f6b11b0931105e279f87d13c7a6995a1b329454a262ac2a",
+  "reports/pools739/first/train_2012-01-01_2016-12-31/daily.parquet": "941d6a3aca6f1bc939496dcd8e86b18f51682103af65cda9a90cd47a6ae9b38e",
+  "reports/pools739/first/train_2012-01-01_2016-12-31/fills.parquet": "8d469bea9bc41c7b97eeb202d25ee55ff7be57fda59162925904f99afb27210c",
+  "scripts/pools718/joint/engine.py": "11115753884d936e791460eb5f5f4ca9d8e3ca2df6bba3a11b663622b69f16f0",
+  "scripts/pools718/joint/replay.py": "d2587d16d719f20db5415dbca04c7a392a529278de65992ba225c0f75951b90e",
+  "scripts/pools723/confirm/study.py": "9f112699354ee2617af1324ba3523d00a9f969dbf355b18108d2205ca94c0219",
+  "scripts/pools74/offshore/execution.py": "a10fcadbdb4a092a380f6ff43f52ce8c87c11f2663dd8ff5ad23f59220cf3522",
+  "scripts/pools74/offshore/portfolio.py": "355726c9a07a9ec3080827b15aec778ec09077032b2d0df30b4aaf596aff96fb",
+  "scripts/pools745/btc/model.py": "e6765501c635e9000faf2fd1ca6caf13802a23a2abd9589a15ea952c90361eb6",
+  "scripts/pools745/btc/train.py": "d719411989364dcb74a8949d4b4bf6e1be8dbbb8d422525dde33fe90a88cfcc6",
+  "交易思路/回测报告/2026-12-30-新仓与增量回报/新仓风险/训练账户.csv": "bd2dba2f22fa9b3b03a94bde8a35552a319abe5ab91fb7e1d1460ecf51e503ee",
+  "交易思路/回测报告/2026-12-30-新仓与增量回报/新仓风险/训练锁.json": "a9789ba7c2fbf9eb4aad665c83f15ff375d0e59d980fbbfaab9a3d5c016b0c75",
+  "交易思路/回测报告/2026-12-30-继续探索45/BTC/事前约定.md": "b645ac1fb3c028fe40481feeb5284e911dd6b0136b9c26095a11b8a7559e1c13"
+}

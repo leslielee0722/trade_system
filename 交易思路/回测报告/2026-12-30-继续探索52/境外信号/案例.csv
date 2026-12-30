@@ -1,0 +1,2 @@
+cycle,market,symbol,side,start,entry,distance,end,days,adds,closed,reason,net,sample,source,variant,case,cost,plan,policy,signal,score,prior,assigned,changed
+2,US01,ARG-201605@20090909,1,2012-01-04,178.34947297141971,6.9215881070366585,2012-01-23,19,0,True,signal,33.118086983522119,train_2012-01-01,train,WU_P301_base_W_W,U1C1B0BF,2,JW,control,2012-01-03,0.042111074776730602,4.2346357953720517,2.2465202901638661,True

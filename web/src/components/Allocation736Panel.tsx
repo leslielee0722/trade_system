@@ -100,6 +100,9 @@ export function Allocation736Panel({snapshot,failed,tz}:{
       <a className="btn btn-sm" href="/api/strategy/pools74/report736" target="_blank" rel="noopener noreferrer">
         7.32–7.36 资金与收益 <ArrowUpRight size={16} aria-hidden />
       </a>
+      <a className="btn btn-sm" href="/api/strategy/pools74/archive752" target="_blank" rel="noopener noreferrer">
+        7.52 最新研究 <ArrowUpRight size={16} aria-hidden />
+      </a>
     </div>
     {failed || snapshot?.status==="error" ? <p className="red">暂时无法读取三市资金对照。</p>
       : snapshot?.allocation_error===true ? <p className="amber">资金对照已延后，保留先前账户记录。</p>

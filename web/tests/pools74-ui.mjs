@@ -121,6 +121,10 @@ try {
     if (route.request().method() !== "GET") errors.push("Unexpected 7.5 report operation");
     return route.fulfill({contentType:"text/html",body:"<h1>Mock 7.5 report</h1>"});
   });
+  await page.context().route(api + "/archive752", route => {
+    if (route.request().method() !== "GET") errors.push("Unexpected 7.52 archive operation");
+    return route.fulfill({contentType:"text/plain; charset=utf-8",body:"# 7.52 单因素收益研究与停机归因"});
+  });
   const panel = page.getByRole("region", {name:"双池前向模拟 7.4"});
   const rows = panel.locator("details");
   const refresh = panel.getByRole("button", {name:"刷新模拟"});
@@ -128,7 +132,7 @@ try {
   const checkReports = async () => {
     const links = panel.getByRole("link");
     const paths = await links.evaluateAll(nodes => nodes.map(link => link.href).sort());
-    assert.deepEqual(paths, ["","710","711","713","715","718","723","727","731","736","75","76","77","78","79"].map(id => api + "/report" + id));
+    assert.deepEqual(paths, ["","710","711","713","715","718","723","727","731","736","75","76","77","78","79"].map(id => api + "/report" + id).concat(api + "/archive752").sort());
   };
   await page.goto(base + "/?page=research");
   await panel.getByText("已更新", {exact:true}).waitFor();
@@ -912,6 +916,12 @@ try {
   assert.equal(tab736.url(),api+"/report736");
   assert(await tab736.evaluate(()=>window.opener===null));
   await tab736.close();
+  const open752=alloc.getByRole("link",{name:"7.52 最新研究"});
+  const [tab752]=await Promise.all([page.waitForEvent("popup"),open752.press("Enter")]);
+  await tab752.waitForURL("**/archive752");
+  await tab752.getByText(/7\.52 单因素收益研究与停机归因/).waitFor();
+  assert(await tab752.evaluate(()=>window.opener===null));
+  await tab752.close();
   const fundRows = ["IW","IF","JW","JF"].flatMap((g,j)=>["BCU","BC","BU","B"].map((arm,k)=>{
     const btc=(j+1)*[150,170,140,165][k],coin=k===3;
     return {...seat(g+"S2_"+arm,btc,[75,80,0,0][k],[-45,0,-30,0][k],100+20*k,5+j),

@@ -9,6 +9,8 @@ from quant_system.core.config import AppConfig
 from quant_system.live.pools74 import snapshot
 
 ROOT = Path(__file__).resolve().parents[4] / "交易思路/回测报告/2026-12-29-双池云端发布"
+RESEARCH_751 = ROOT.parent / "2026-12-30-继续探索51"
+RESEARCH_752 = ROOT.parent / "2026-12-30-继续探索52"
 FILES = frozenset(
     (
         "README.md",
@@ -132,6 +134,20 @@ def build_pools74_router(cfg: AppConfig) -> APIRouter:
         if not page.is_file():
             raise HTTPException(404, "未找到 7.36 新仓准入对照")
         return FileResponse(page, media_type="text/html")
+
+    @router.get("/archive751")
+    def pools751_archive():
+        page = RESEARCH_751 / "README.md"
+        if not page.is_file():
+            raise HTTPException(404, "未找到 7.51 研究总览")
+        return FileResponse(page, media_type="text/plain; charset=utf-8")
+
+    @router.get("/archive752")
+    def pools752_archive():
+        page = RESEARCH_752 / "README.md"
+        if not page.is_file():
+            raise HTTPException(404, "未找到 7.52 研究总览")
+        return FileResponse(page, media_type="text/plain; charset=utf-8")
 
     @router.get("/{filename}")
     def pools74_download(filename: str):

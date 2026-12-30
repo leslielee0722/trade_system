@@ -1,0 +1,11 @@
+{
+  "reports/pools752/btc/训练交易周期.parquet": "6c756d34381cef27b3ba2529936d08ec082f7d4dabdca155bb6356ef3aa41a03",
+  "reports/pools752/btc/训练成交.parquet": "d64137b94a7b5f0db4870dcf3f2980f8699021e2020262791a97a355828532eb",
+  "reports/pools752/btc/训练日账.parquet": "596991832cd429c7ba569915771ca65ff20de96badbf617b4f3d7ad3328d2635",
+  "reports/pools752/btc/追加变化.csv": "9c9bacfec2fb1c13057c5886f1d70ea2339c577a7d1e9dec7a9c8607d71032b7",
+  "reports/pools752/btc/追加限额.csv": "1176558c8e4c0a24ec383ce29aac6e92ff71a2d3e0bf01d3f179093c8eceadcd",
+  "交易思路/回测报告/2026-12-30-继续探索52/BTC/SYS46基线复算.csv": "346aa75c19727115eb53b8020dbf980ad32fe6386be9de0efe4824c78d761128",
+  "交易思路/回测报告/2026-12-30-继续探索52/BTC/训练晋级门槛.csv": "f7cf39e6dba93edbe4f71c32672ef054a4fe2b703250117da8306f026f12001e",
+  "交易思路/回测报告/2026-12-30-继续探索52/BTC/训练账户.csv": "02c2ba4d85ac130cda48f455c28c86dde0fef8642e2057a72a3e957c2b5d963e",
+  "交易思路/回测报告/2026-12-30-继续探索52/BTC/训练输入锁.json": "3528aca6418ca04099096e160da56d6b91ab884f4fbcdb2e34aa5b603d8e936d"
+}

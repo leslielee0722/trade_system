@@ -1,0 +1,13 @@
+{
+  "reports/pools752/signal/信号.parquet": "c91201103363b60215b3e67df5c188688c2ae6482826e79d97e29be4dc32fc39",
+  "reports/pools752/signal/训练周期.parquet": "fa6562c9bcfd02a11903cdb8613ee665850f75c738f50354e7d1d110ec48d3aa",
+  "reports/pools752/signal/训练成交.parquet": "f50287bf26bff8561aa93b99d8707389ae4716ff035f5d629abd7fd0c530d27a",
+  "reports/pools752/signal/训练逐日净值.parquet": "d33b907cd3ccac3817b977c35887e54de5b6651c4148a5ac9cc0380d98cbba15",
+  "交易思路/回测报告/2026-12-30-继续探索52/境外信号/信号年度.csv": "d5d0b0a3c20b585e2af566cdd20fd84ede7a060a8282e1dc13279871b14bcad0",
+  "交易思路/回测报告/2026-12-30-继续探索52/境外信号/年度.csv": "83f5ebc6531ca2d65d662a83c89b538284b0e41780fcf4ad26a7041972162417",
+  "交易思路/回测报告/2026-12-30-继续探索52/境外信号/成本.csv": "f1fe55e0be18286276a647c22ca6f74f3dc8a6e1f5147db5d001d1b4a2aa8e1e",
+  "交易思路/回测报告/2026-12-30-继续探索52/境外信号/案例.csv": "a25a4ecc957d13a4664c31886f9087b4ffa235b8baff34ed2d6d60310c7aecc0",
+  "交易思路/回测报告/2026-12-30-继续探索52/境外信号/训练判定.csv": "6559c398b54f55e20f282a1edd793664d43aae90982d0d0b6c6e4b80ae1b37ca",
+  "交易思路/回测报告/2026-12-30-继续探索52/境外信号/训练账户.csv": "d95bb2591d5b6e39f55ab2012a6a78fa9e8d6d8975b97aa2f06532ac28c26cf0",
+  "交易思路/回测报告/2026-12-30-继续探索52/境外信号/训练输入锁.json": "57df882401ff2b1aef5ff9c4567db4f4695f9e1560508fe42b66a86fdd257eb1"
+}

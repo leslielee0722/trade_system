@@ -1,0 +1,3 @@
+cycle,symbol,start,end,days,added,paid,income,recovery,net,reason,stale
+37,601166.SH,2012-04-05,2012-05-17,28,True,4094.0,59.2,4022.968,-11.832000000000335,stop,1
+32,600356.SH,2012-04-05,2012-06-11,45,True,4932.0,0.0,5015.974,83.97400000000016,stop,2

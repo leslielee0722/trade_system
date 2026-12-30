@@ -293,6 +293,8 @@ def test_publications_require_dashboard_auth_and_only_serve_archived_files(
             "/report727",
             "/report731",
             "/report736",
+            "/archive751",
+            "/archive752",
         ):
             assert c.get(path + suffix).status_code == 401
         view = c.get(path, auth=auth)
@@ -357,6 +359,12 @@ def test_publications_require_dashboard_auth_and_only_serve_archived_files(
         assert pool.status_code == 200 and "三市共池与新仓准入 · 7.36" in pool.text
         assert "__ARCHIVE736__" not in pool.text and "持有途中" in pool.text
         assert c.post(path + "/report736", auth=auth).status_code == 405
+        archive = c.get(path + "/archive751", auth=auth)
+        assert archive.status_code == 200 and "多品类并行训练与滚仓验证" in archive.text
+        assert c.post(path + "/archive751", auth=auth).status_code == 405
+        newest = c.get(path + "/archive752", auth=auth)
+        assert newest.status_code == 200 and "单因素收益研究与停机归因" in newest.text
+        assert c.post(path + "/archive752", auth=auth).status_code == 405
         links = re.findall('href="([^"]+)"', chart.text)
         assert len(links) == 6
         for link in links:

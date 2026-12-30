@@ -17,4 +17,4 @@
 
 在项目根目录运行 `.venv/bin/python -B -m scripts.pools752.signal.train`。依赖本地训练面板和 7.39 档案。四组原账户、逐日、成交和周期已与历史对照复核。
 
-[模型](../../../../scripts/pools752/signal/model.py) · [训练](../../../../scripts/pools752/signal/train.py) · [账户](训练账户.csv) · [判定](训练判定.csv) · [年度](年度.csv) · [输入锁](训练输入锁.json) · [输出锁](训练输出锁.json) · [本地明细](../../../../reports/pools752/signal/)
+[模型](../../../../scripts/pools752/signal/model.py) · [训练](../../../../scripts/pools752/signal/train.py) · [账户](训练账户.csv) · [判定](训练判定.csv) · [年度](年度.csv) · [输入锁](训练输入锁.json) · [输出锁](训练输出锁.json)。逐笔本地明细另存于 `reports/pools752/signal/`，该目录未随 GitHub 报告归档。

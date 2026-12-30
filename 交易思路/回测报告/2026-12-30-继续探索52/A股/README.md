@@ -15,6 +15,6 @@
 
 四组股票周期剔除 open 行后净额均与股票已平吻合，基准两档逐日账户与 7.50 原档逐字段一致。历史价格复权、交易状态及成交深度仍有不确定性。重复使用训练期，结果不构成样本外证据。
 
-[账户](accounts.csv) · [年度](annual.csv) · [门槛](verdict.csv) · [程序](../../../../scripts/pools752/ashare/study.py) · [本地明细](../../../../reports/pools752/ashare/)
+[账户](accounts.csv) · [年度](annual.csv) · [门槛](verdict.csv) · [程序](../../../../scripts/pools752/ashare/study.py)。逐笔本地明细另存于 `reports/pools752/ashare/`，该目录未随 GitHub 报告归档。
 
 在含旧批次封存输入的工作区根目录运行 `PYTHONPATH=src:. .venv/bin/python -m scripts.pools752.ashare.study`。base 为动量，high 为距高，1 和 2 为常费和双费。
